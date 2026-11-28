@@ -29,7 +29,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Once, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -373,6 +373,8 @@ struct TestHooks {
     panic_on: Mutex<Option<(String, String)>>,
     /// Replaces `LANE_ENTRIES_BOUND` when non-zero.
     entries_bound: AtomicUsize,
+    /// The spawn of this lane's consumer fails.
+    fail_spawn_of: Mutex<Option<usize>>,
 }
 
 /// Counts the fences begun, so a test can release parked lanes once a
@@ -413,7 +415,7 @@ impl Shared {
 /// The fan-out lanes of one `QueryRegistry`.
 pub(crate) struct FanoutLanes {
     shared: Arc<Shared>,
-    started: OnceLock<()>,
+    started: Once,
 }
 
 impl Drop for FanoutLanes {
@@ -447,7 +449,7 @@ impl FanoutLanes {
                 #[cfg(any(test, feature = "simulation"))]
                 fences: FenceWatch::default(),
             }),
-            started: OnceLock::new(),
+            started: Once::new(),
         }
     }
 
@@ -528,7 +530,13 @@ impl FanoutLanes {
             }
             state = lane.state.lock();
         }
-        self.start(registry);
+        if !self.started.is_completed() {
+            // Spawned outside the lane lock; the key's pending count cannot move
+            // meanwhile, since this task holds the key's writer.
+            drop(state);
+            self.start(registry);
+            state = lane.state.lock();
+        }
         let charge = payload_charge(&payload);
         *state
             .pending
@@ -575,24 +583,50 @@ impl FanoutLanes {
         metrics::histogram!(LANE_FENCE_WAIT_HISTOGRAM).record(started.elapsed().as_secs_f64());
     }
 
-    /// Spawns the consumers once, each holding `registry` by `Weak`.
+    /// Spawns the consumers once, each holding `registry` by `Weak`. A spawn
+    /// that fails stops the process: spawning again would give a lane whose
+    /// consumer already runs a second one, and two consumers of one lane break
+    /// its keys' order.
     fn start(&self, registry: &Arc<QueryRegistry>) {
-        self.started.get_or_init(|| {
+        self.started.call_once(|| {
             for index in 0..self.shared.lanes.len() {
                 let shared = Arc::clone(&self.shared);
                 let registry = Arc::downgrade(registry);
                 *self.shared.live_threads.lock() += 1;
-                let spawned = std::thread::Builder::new()
-                    .name(format!("topgun-fanout-{index}"))
-                    .spawn(move || consume(&shared, index, &registry));
+                #[cfg(test)]
+                let injected = *self.shared.hooks.fail_spawn_of.lock() == Some(index);
+                #[cfg(not(test))]
+                let injected = false;
+                let spawned = if injected {
+                    Err(std::io::Error::other("injected spawn failure"))
+                } else {
+                    std::thread::Builder::new()
+                        .name(format!("topgun-fanout-{index}"))
+                        .spawn(move || consume(&shared, index, &registry))
+                        .map(drop)
+                };
                 if let Err(error) = spawned {
-                    // Without its consumer a lane fills and refuses every write that
-                    // needs it, so the node could not deliver a live event again.
-                    panic!("cannot spawn the fan-out consumer of lane {index}: {error}");
+                    *self.shared.live_threads.lock() -= 1;
+                    spawn_failed(index, &error);
                 }
             }
         });
     }
+}
+
+/// Stops the process after a lane consumer could not be spawned: without it the
+/// lane fills and refuses every write that needs it. In test builds it panics
+/// instead, which poisons the `Once` of `start`, so the spawn is never retried.
+fn spawn_failed(lane: usize, error: &std::io::Error) -> ! {
+    tracing::error!(
+        lane,
+        %error,
+        "fan-out fail-stop: a lane consumer could not be spawned, terminating process"
+    );
+    #[cfg(not(test))]
+    std::process::abort();
+    #[cfg(test)]
+    panic!("cannot spawn the fan-out consumer of lane {lane}: {error}");
 }
 
 impl Default for FanoutLanes {
@@ -871,6 +905,11 @@ impl FanoutLanes {
         *self.shared.hooks.panic_on.lock() = Some((map.to_string(), key.to_string()));
     }
 
+    /// Makes the spawn of `lane`'s consumer fail.
+    pub(crate) fn fail_spawn_of(&self, lane: usize) {
+        *self.shared.hooks.fail_spawn_of.lock() = Some(lane);
+    }
+
     /// Replaces the entries bound.
     pub(crate) fn set_entries_bound(&self, bound: usize) {
         self.shared
@@ -1025,6 +1064,30 @@ mod tests {
         });
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("writer");
+    }
+
+    /// A consumer that cannot be spawned stops the start for good: a second
+    /// start spawns no lane again, so no lane ever has two consumers.
+    #[test]
+    fn a_failed_consumer_spawn_is_never_retried() {
+        let registry = Arc::new(QueryRegistry::new());
+        let lanes = registry.fanout_lanes();
+        let failing = lanes.lane_count() - 1;
+        lanes.fail_spawn_of(failing);
+        let watch = lanes.thread_watch();
+        let first = catch_unwind(AssertUnwindSafe(|| lanes.start(&registry)));
+        assert!(first.is_err(), "the failed spawn stops the start");
+        assert_eq!(
+            watch.live(),
+            failing,
+            "the lanes before the failing one run"
+        );
+        *lanes.shared.hooks.fail_spawn_of.lock() = None;
+        let second = catch_unwind(AssertUnwindSafe(|| lanes.start(&registry)));
+        assert!(second.is_err(), "the start is not run again");
+        assert_eq!(watch.live(), failing, "no lane got a second consumer");
+        drop(registry);
+        assert_eq!(watch.wait_exited(Duration::from_secs(1)), 0);
     }
 
     /// The charge of an entry is its value's structural estimate plus its key.

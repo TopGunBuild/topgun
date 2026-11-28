@@ -3820,7 +3820,10 @@ weaker than a test.
   subscription registry, and the consumer lowers the count under it after the delivery's last
   read of the registry. The fence's cut on a lane is the sequence the next ticket would get; it
   passes once no outstanding ticket is below it. The consumers hold the registry only by `Weak`,
-  are signalled when it is dropped and are never joined. Each delivery runs under `catch_unwind`.
+  are signalled when it is dropped and are never joined; they are spawned once, at the first
+  enqueue and outside the lane lock, and a consumer that cannot be spawned stops the process
+  (logged at `ERROR`, then `abort`) instead of being spawned again, since a second spawn would give
+  a lane two consumers. Each delivery runs under `catch_unwind`.
   The position predicates of `TG-KEY-001` cover where the admission, the ticket and the enqueue
   sit. The tests below.
 - **Not claimed:**
@@ -3888,6 +3891,7 @@ weaker than a test.
 | `expire_admits_every_removal_of_a_key_at_once` (`crdt.rs`) | one entry below the entries bound, all three expired tags of a key are removed; at the bound none is and the expire returns `Overloaded`. Shown red on the tree that admits each removal on its own | CI (`cargo test`) |
 | `the_fence_resolves_under_hand_over_hand_writers_on_every_lane` (`fanout_lane.rs`) | a fence resolves while writers on every lane take a fresh ticket every millisecond and give the previous one back only after it, so no lane's outstanding count is ever zero. Shown red on the tree whose fence waits for the count to reach zero | CI (`cargo test`) |
 | `the_lane_threads_end_once_the_registry_is_dropped` (`crdt.rs`) | every consumer of a registry ends within 1 s of the registry's drop, counted per registry. Shown red on the tree whose consumers hold the registry by `Arc` | CI (`cargo test`) |
+| `a_failed_consumer_spawn_is_never_retried` (`fanout_lane.rs`) | a consumer whose spawn fails stops the start for good (in test builds its panic poisons the start; in production the process aborts): a second start spawns nothing, so no lane gets a second consumer. Shown red on the tree that retries the start | CI (`cargo test`) |
 | `every_lane_series_is_registered_at_zero_and_a_fence_is_observed` (`fanout_lane.rs`) | every lane gauge and counter, and the refusal counter for each `bound`, is on the first scrape at zero; one fence gives a histogram count of 1. Shown red on the tree that registers no series at construction | CI (`cargo test`) |
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`) | the ticket and the pending-key enqueue, as `TG-LIVE-001` lists them | CI (`cargo test`) |
 
