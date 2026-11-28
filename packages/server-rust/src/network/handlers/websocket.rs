@@ -456,7 +456,7 @@ async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool)
     let mut rate_limiter = crate::network::rate_limit::TokenBucket::new(
         state.config.connection.data_plane_max_ops_per_sec,
         state.config.connection.data_plane_ops_burst,
-        std::time::Instant::now(),
+        tokio::time::Instant::now(),
     );
 
     // The connection closes at its token's `exp` plus the leeway unless an
@@ -577,7 +577,12 @@ async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool)
                     other => InboundFrame::Message(other),
                 };
                 let op_cost = frame.cost();
-                if !rate_limiter.try_consume(op_cost) {
+                rate_limiter.refill_at(tokio::time::Instant::now());
+                let admitted = rate_limiter.covers(op_cost);
+                if admitted {
+                    rate_limiter.consume(op_cost);
+                }
+                if !admitted {
                     debug!(
                         "rate limit exceeded for {:?} (op_cost={}); backing off",
                         conn_id, op_cost

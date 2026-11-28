@@ -28,6 +28,7 @@ use super::handlers::{
     refresh_handler, token_exchange_handler, ws_upgrade_handler, AppState,
 };
 use super::middleware::build_http_layers;
+use super::rate_limit::trusted_forwarded_ip;
 use super::openapi::openapi_json;
 use super::shutdown::ShutdownController;
 use crate::cluster::state::ClusterState;
@@ -521,40 +522,6 @@ struct AppServices {
     >,
 }
 
-/// Extracts the client IP a trusted proxy attributed to the request, reading
-/// the **rightmost** `X-Forwarded-For` entry (then `X-Real-IP`).
-///
-/// This is the security-critical detail. A reverse proxy that appends to XFF
-/// (nginx's `$proxy_add_x_forwarded_for`) produces
-/// `<client-forgeable values…>, <real peer the proxy saw>`: the entry the
-/// closest trusted proxy appended is the **last** one, and the client controls
-/// only the entries to its left. Reading the rightmost entry therefore bounds an
-/// attacker — they cannot move their own request into another IP's bucket or
-/// spin up fresh buckets by rotating a forged value, because anything they put
-/// in the header lands to the left of the proxy's appended IP and is ignored.
-/// (`tower_governor`'s `SmartIpKeyExtractor` reads the *leftmost* entry, which is
-/// exactly the forgeable position, so it is unsafe for rate-limit keying behind
-/// an appending proxy — hence this bespoke extractor.)
-///
-/// Returns `None` when no forwarding header carries a parseable IP, so the
-/// caller falls back to the socket peer address.
-fn trusted_forwarded_ip<T>(req: &http::Request<T>) -> Option<std::net::IpAddr> {
-    let headers = req.headers();
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        // rsplit → rightmost parseable entry (appended by the closest proxy).
-        .and_then(|s| s.rsplit(',').find_map(|p| p.trim().parse().ok()))
-        .or_else(|| {
-            // X-Real-IP is a single value the proxy overwrites, not a client-
-            // appendable list, so it is safe to take as-is when present.
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse().ok())
-        })
-}
-
 /// Governor rate-limit key extractor that is aware of reverse-proxy headers
 /// only when the operator asserts a trusted proxy sits in front.
 ///
@@ -579,7 +546,7 @@ impl KeyExtractor for ProxyAwareIpKeyExtractor {
         req: &http::Request<T>,
     ) -> Result<Self::Key, tower_governor::GovernorError> {
         if self.trust_forwarded_for {
-            if let Some(ip) = trusted_forwarded_ip(req) {
+            if let Some(ip) = trusted_forwarded_ip(req.headers()) {
                 return Ok(ip);
             }
         }
