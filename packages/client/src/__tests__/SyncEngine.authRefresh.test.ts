@@ -100,12 +100,16 @@ async function settle(ms = 0): Promise<void> {
   await jest.advanceTimersByTimeAsync(ms);
 }
 
-function createEngine(pending: unknown[] = [], onAuthRequired?: () => void): SyncEngine {
+function createEngine(
+  pending: unknown[] = [],
+  onAuthRequired?: () => void,
+  listenNetworkEvents = false,
+): SyncEngine {
   engine = new SyncEngine({
     nodeId: 'test-node',
     connectionProvider: new SingleServerProvider({
       url: 'ws://localhost:8080',
-      listenNetworkEvents: false,
+      listenNetworkEvents,
     }),
     storageAdapter: storage(pending),
     heartbeat: { enabled: false },
@@ -113,6 +117,53 @@ function createEngine(pending: unknown[] = [], onAuthRequired?: () => void): Syn
   });
   engine.onConnectionStateChange((event) => states.push(event.to));
   return engine;
+}
+
+/**
+ * A browser's network events on the global object, as SingleServerProvider
+ * listens for them: `fire('offline' | 'online')` flips `navigator.onLine` and
+ * runs the listeners registered at that moment.
+ */
+function browserNetwork() {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stubbing browser globals in Node
+  const g = globalThis as any;
+  const saved = {
+    add: g.addEventListener,
+    remove: g.removeEventListener,
+    navigator: Object.getOwnPropertyDescriptor(g, 'navigator'),
+  };
+  const listeners = new Map<string, Set<() => void>>();
+  let online = true;
+  g.addEventListener = (type: string, handler: () => void) => {
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type)!.add(handler);
+  };
+  g.removeEventListener = (type: string, handler: () => void) => {
+    listeners.get(type)?.delete(handler);
+  };
+  Object.defineProperty(g, 'navigator', {
+    configurable: true,
+    value: {
+      get onLine() {
+        return online;
+      },
+    },
+  });
+  return {
+    setOnline(value: boolean) {
+      online = value;
+    },
+    fire(type: 'online' | 'offline') {
+      online = type === 'online';
+      for (const handler of [...(listeners.get(type) ?? [])]) handler();
+    },
+    restore() {
+      g.addEventListener = saved.add;
+      g.removeEventListener = saved.remove;
+      if (saved.navigator) Object.defineProperty(g, 'navigator', saved.navigator);
+      else delete g.navigator;
+    },
+  };
 }
 
 /** Opens the next socket the engine dials and lets its handshake AUTH go out. */
@@ -383,6 +434,50 @@ describe('proactive in-band refresh', () => {
     expect(ws.auths()).toEqual([token]);
   });
 
+  test('a refresh timer beyond what setTimeout keeps is clamped, not run at once', async () => {
+    const MAX = 2 ** 31 - 1;
+    // R = 30 days, and an exp written in milliseconds (read as seconds, a date
+    // far ahead): both would overflow the timer.
+    for (const token of [
+      jwtFromNow('g1', 30 * 24 * 3600),
+      `${part({ alg: 'HS256' })}.${part({ sub: 'g1', exp: Date.now() })}.sig`,
+    ]) {
+      const provider = sequence(token);
+      await admitted(provider);
+      await settle(30_000);
+      expect(provider).toHaveBeenCalledTimes(1);
+      await settle(MAX - 30_000 - 1);
+      expect(provider).toHaveBeenCalledTimes(1);
+      await settle(1);
+      expect(provider).toHaveBeenCalledTimes(2);
+      // The same token re-arms at the ceiling again, not in a loop.
+      await settle(60_000);
+      expect(provider).toHaveBeenCalledTimes(2);
+      engine!.close();
+    }
+  });
+
+  test('a refresh never sends a token the server refused as expired', async () => {
+    const stale = jwtFromNow('g1', -20);
+    const fresh = jwtFromNow('g1', 40);
+    // Handshake, expiry loop, next handshake, then a refresh that returns the
+    // refused token again (a provider serving an old cache).
+    const provider = sequence(stale, fresh, fresh, stale);
+    createEngine().setTokenProvider(provider);
+    const ws = await opened();
+    ws.deliver({ type: 'AUTH_FAIL', error: 'token expired', code: 4401 });
+    await settle(0);
+    expect(await socketCountWithin(2, 2_000)).toBe(2);
+    const next = await opened();
+    next.deliver({ type: 'AUTH_ACK' });
+    await settle(0);
+    expect(next.auths()).toEqual([fresh]);
+
+    await settle(30_000);
+    expect(provider).toHaveBeenCalledTimes(4);
+    expect(next.auths()).toEqual([fresh]);
+  });
+
   test('refresh ack does not bounce state', async () => {
     const provider = sequence(jwt('g1', -20), jwt('g1', 900));
     const ws = await admitted(provider);
@@ -526,9 +621,9 @@ describe('the expiry guard', () => {
     expect(next.auths()).toEqual([refreshToken]);
   });
 
-  test('a refresh naming another principal keeps its token and reconnects at once', async () => {
+  test("a refresh naming another principal reconnects at once with the provider's token", async () => {
     const other = jwt('u1', 900);
-    const ws = await admitted(sequence(jwt('g1', 40), other, null));
+    const ws = await admitted(sequence(jwt('g1', 40), other));
     await settle(30_000);
     expect(ws.auths()).toEqual([jwt('g1', 40), other]);
 
@@ -542,5 +637,77 @@ describe('the expiry guard', () => {
     expect(await socketCountWithin(2, 2_000)).toBe(2);
     const next = await opened();
     expect(next.auths()).toEqual([other]);
+  });
+
+  test('after an expiry recovery the browser online and offline events still reconnect', async () => {
+    const net = browserNetwork();
+    try {
+      const stale = jwtFromNow('g1', -20);
+      const provider = jest.fn(async () => stale);
+      createEngine([], undefined, true).setTokenProvider(provider);
+      const ws = await opened();
+      ws.deliver({ type: 'AUTH_FAIL', error: 'token expired', code: 4401 });
+      await settle(0);
+
+      // The browser is offline when the provider has a newer token: the
+      // connect attempt is skipped, and the 'online' event retries it.
+      net.setOnline(false);
+      provider.mockImplementation(async () => jwtFromNow('g1', 900));
+      await settle(2_000);
+      expect(sockets()).toHaveLength(1);
+      net.fire('online');
+      expect(await socketCountWithin(2, 2_000)).toBe(2);
+      const second = await opened();
+      second.deliver({ type: 'AUTH_ACK' });
+      await settle(0);
+      expect(engine!.getConnectionState()).toBe(SyncState.CONNECTED);
+
+      // Offline then online again: the listeners are still in place.
+      net.fire('offline');
+      await settle(5_000);
+      expect(sockets()).toHaveLength(2);
+      net.fire('online');
+      expect(await socketCountWithin(3, 2_000)).toBe(3);
+    } finally {
+      net.restore();
+    }
+  });
+
+  test('an online event during the expiry recovery opens no socket', async () => {
+    const net = browserNetwork();
+    try {
+      const stale = jwtFromNow('g1', -20);
+      const provider = jest.fn(async () => stale);
+      createEngine([], undefined, true).setTokenProvider(provider);
+      const ws = await opened();
+      ws.deliver({ type: 'AUTH_FAIL', error: 'token expired', code: 4401 });
+      await settle(0);
+
+      net.fire('offline');
+      net.fire('online');
+      await settle(10_000);
+      expect(sockets()).toHaveLength(1);
+      expect(sockets().flatMap((s) => s.auths())).toEqual([stale]);
+    } finally {
+      net.restore();
+    }
+  });
+
+  test('a provider that returns null sends no earlier token', async () => {
+    const first = jwt('g1', 900);
+    const provider = sequence(first, null);
+    const ws = await admitted(provider);
+    ws.close();
+    expect(await socketCountWithin(2, 2_000)).toBe(2);
+    const next = await opened();
+    // Asked on open and again on AUTH_REQUIRED; both answers are null.
+    expect(provider.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(next.auths()).toEqual([]);
+  });
+
+  test('a new provider replaces a static token', async () => {
+    createEngine().setAuthToken(jwt('u-static', 900));
+    engine!.setTokenProvider(async () => jwt('u-provider', 900));
+    expect(await engine!.getResolvedToken()).toBe(jwt('u-provider', 900));
   });
 });

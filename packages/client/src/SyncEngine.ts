@@ -227,6 +227,8 @@ const orMapMarkerKey = (mapName: string): string => `__sys__:${mapName}:ormap`;
 // so it is never matched as a held-map name by the enumeration regex.
 const ORMAP_BACKFILL_DONE_KEY = '__sys__:ormapBackfillDone';
 
+/** The longest delay setTimeout honours; a longer one runs at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** `AUTH_FAIL.code` of a token the server refused as expired (TG-AUTH-001). */
 const AUTH_FAIL_TOKEN_EXPIRED = 4401;
 /** `AUTH_FAIL.code` of an in-band token that names another principal than the socket's. */
@@ -1914,6 +1916,7 @@ export class SyncEngine {
 
   public setTokenProvider(provider: () => Promise<string | null>): void {
     this.tokenProvider = provider;
+    this.authToken = null;
     this.credentialsChanged();
     this.applyNewCredentials(false);
   }
@@ -2000,11 +2003,14 @@ export class SyncEngine {
       try {
         const token = await provider();
         if (stale()) return;
-        if (token) {
-          this.authToken = token;
-        }
+        // The provider decides: a token it no longer returns, the previous
+        // principal's included, is never sent in its place.
+        this.authToken = token;
       } catch (err) {
         if (stale()) return;
+        // Nothing is sent, and AUTH_REQUIRED, skipped while this call was
+        // pending, is not answered: the server closes the socket at its
+        // handshake timeout and the next connection asks the provider again.
         this.handshakeAuth = 'none';
         logger.error({ err }, 'Failed to get token from provider');
         return;
@@ -2026,6 +2032,8 @@ export class SyncEngine {
     //     (see handleConnectionEstablished), never an empty-token AUTH (a real JWT server
     //     would AUTH_FAIL + disconnect it).
     if (!token) {
+      // As after a provider error: the socket waits for the server's handshake
+      // timeout, and the next connection asks again.
       this.handshakeAuth = 'none';
       return;
     }
@@ -2133,9 +2141,13 @@ export class SyncEngine {
     const exp = this.admittedToken === null ? null : decodeJwtExp(this.admittedToken);
     if (exp === null) return;
     const remaining = exp * 1000 - Date.now();
-    const delay = Math.max(
-      this.REFRESH_FLOOR_MS,
-      remaining - Math.min(this.REFRESH_LEAD_MS, remaining / 2),
+    // Clamped to the longest timer setTimeout keeps: a longer one fires at
+    // once, and a token tens of days from its exp (or an exp written in
+    // milliseconds) would ask the provider in a tight loop. A timer that fires
+    // early finds the same token and re-arms.
+    const delay = Math.min(
+      MAX_TIMER_MS,
+      Math.max(this.REFRESH_FLOOR_MS, remaining - Math.min(this.REFRESH_LEAD_MS, remaining / 2)),
     );
     this.refreshTimer = unrefTimer(
       setTimeout(() => {
@@ -2168,7 +2180,7 @@ export class SyncEngine {
     ) {
       return;
     }
-    if (!token || token === this.admittedToken) {
+    if (!token || token === this.admittedToken || this.isRefusedAsExpired(token)) {
       this.armRefresh();
       return;
     }
@@ -2489,9 +2501,6 @@ export class SyncEngine {
     if (message.code === AUTH_FAIL_PRINCIPAL_CHANGED) {
       // The token verified, but for another principal than the socket's: the
       // credentials are good, only the socket is not. The server closes it.
-      if (this.refreshInFlight) {
-        this.authToken = this.refreshInFlight.token;
-      }
       this.lastAckedEpoch = 0;
       this.webSocketManager.getConnectionProvider().forceReconnect();
       return;
