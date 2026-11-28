@@ -192,7 +192,9 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 ///
 /// Lock order (TG-LIVE-001): a subscription's buffer lock may be taken before a
 /// registry lock, never after. Nothing here holds a registry guard while it
-/// takes a buffer lock.
+/// takes a buffer lock. A fan-out lane lock may be taken before a registry read
+/// (admission reads the map's subscriptions under it), never a registry guard
+/// before a lane lock (TG-FAN-001).
 pub struct QueryRegistry {
     /// `map_name` -> { (`connection_id`, `query_id`) -> `QuerySubscription` }
     subscriptions: DashMap<String, DashMap<(ConnectionId, String), Arc<QuerySubscription>>>,

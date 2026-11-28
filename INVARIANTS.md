@@ -3818,7 +3818,9 @@ weaker than a test.
   (`topgun-fanout-{i}`). A lane's pending counts, entries, charge and outstanding tickets live
   under one lane lock: the enqueue reads the key's pending count under it before it reads the
   subscription registry, and the consumer lowers the count under it after the delivery's last
-  read of the registry. The fence's cut on a lane is the sequence the next ticket would get; it
+  read of the registry. Lock order: a lane lock may be taken before a registry read (admission
+  reads the map's subscriptions under it), never a registry guard before a lane lock. The fence's
+  cut on a lane is the sequence the next ticket would get; it
   passes once no outstanding ticket is below it. The consumers hold the registry only by `Weak`,
   are signalled when it is dropped and are never joined; they are spawned once, at the first
   enqueue and outside the lane lock, and a consumer that cannot be spawned stops the process
