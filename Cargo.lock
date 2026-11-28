@@ -4700,6 +4700,7 @@ dependencies = [
  "rmp-serde",
  "rmpv",
  "rocksdb",
+ "rustls",
  "serde",
  "serde_json",
  "serial_test",

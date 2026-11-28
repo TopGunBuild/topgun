@@ -867,6 +867,7 @@ fn build_app(
         ))
     });
 
+    let op_budgets = AppState::op_budgets_for(&config);
     let state = AppState {
         registry,
         shutdown,
@@ -902,6 +903,7 @@ fn build_app(
         // Resolve the vector-index sidecar path from env once here, at the
         // construction boundary, so request handlers stay env-free.
         vector_index_path: Some(crate::network::handlers::admin::vector_index_path_from_env()),
+        op_budgets,
     };
 
     // Delegate all route wiring to admin_routes() — the single source of truth
@@ -966,6 +968,13 @@ async fn serve_tls(
 ) -> anyhow::Result<()> {
     use axum_server::tls_rustls::RustlsConfig;
 
+    // Both rustls crypto providers are compiled into this crate (axum-server's
+    // `tls-rustls` enables aws-lc-rs, reqwest's `rustls-tls` enables ring), so
+    // rustls cannot pick one by itself and building the server configuration
+    // panics unless a process default is installed. Installing is idempotent:
+    // a provider already installed wins and this call is a no-op.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let rustls_config = RustlsConfig::from_pem_file(&tls_config.cert_path, &tls_config.key_path)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to load TLS certificates: {e}"))?;
@@ -986,7 +995,9 @@ async fn serve_tls(
 
     axum_server::from_tcp_rustls(std_listener, rustls_config)
         .handle(handle)
-        .serve(router.into_make_service())
+        // With connect info, as plain serving does, so handlers that key by
+        // the client address see the peer (`TG-RATE-002`).
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
 
     drain_connections(registry, shutdown_ctrl).await;
@@ -1185,6 +1196,90 @@ mod tests {
     }
 
     // ── Unit tests ────────────────────────────────────────────────────
+
+    /// A self-signed certificate for `localhost` / `127.0.0.1` and its key, for
+    /// the TLS serve path. The client accepts any certificate, so its dates and
+    /// names never matter.
+    const TEST_CERT_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIBejCCASCgAwIBAgIUc5xSjHWpqTFu2kLrsViAN/tIF7UwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyODE2NDAyOVoYDzIxMjYxMTA0
+MTY0MDI5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAS4fTH60GidK6dAb+RsGqEu0FEfp8bCZKQYXFArbTBp3A/0f8Ddv2BN
+jvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Zo04wTDAdBgNVHQ4EFgQU2qoKhE5MYiKx
+pQSf4j62yvqEtXQwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgEvr8/Lt7An8yQsoyajj3HyweqThe
+CMUwyOP4TDbU72ICIQCDmIxDdbU93mriaKXRBUqdn8gDEvtL3RJXGmJkhlO/jQ==
+-----END CERTIFICATE-----
+";
+    const TEST_KEY_PEM: &str = r"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgplVH+k2N0q5TKIPv
+APtu2n4ahnTBkJRSj8RGvPWknEmhRANCAAS4fTH60GidK6dAb+RsGqEu0FEfp8bC
+ZKQYXFArbTBp3A/0f8Ddv2BNjvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Z
+-----END PRIVATE KEY-----
+";
+
+    #[tokio::test]
+    async fn serve_tls_passes_the_peer_address() {
+        use axum::extract::ConnectInfo;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).expect("write cert");
+        std::fs::write(&key_path, TEST_KEY_PEM).expect("write key");
+        let tls = super::super::config::TlsConfig {
+            cert_path,
+            key_path,
+            ca_cert_path: None,
+        };
+
+        let router = Router::new().route(
+            "/peer",
+            get(|request: axum::extract::Request| async move {
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map_or_else(|| "absent".to_string(), |info| info.0.ip().to_string())
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            serve_tls(
+                listener,
+                router,
+                &tls,
+                Arc::new(ConnectionRegistry::new()),
+                Arc::new(ShutdownController::new()),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("client");
+        let mut answer = None;
+        for _ in 0..50 {
+            match client.get(format!("https://127.0.0.1:{port}/peer")).send().await {
+                Ok(response) => {
+                    answer = Some(response.text().await.expect("body"));
+                    break;
+                }
+                Err(_) if !server.is_finished() => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("serve_tls ended: {e}; {:?}", server.await),
+            }
+        }
+        assert_eq!(answer.as_deref(), Some("127.0.0.1"));
+        let _ = stop_tx.send(());
+    }
+
 
     #[test]
     fn set_registry_setters_store_provided_arcs() {
