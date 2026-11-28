@@ -6981,33 +6981,39 @@ mod tests {
     }
 
     /// A SERVER_EVENT that cannot be encoded disconnects its target, and the
-    /// same entry's live-query delivery still runs: the subscriber's open
-    /// buffer captures the write, and its snapshot carries it.
+    /// same entry's live-query delivery still runs: `w` watches the map and is
+    /// the event's one target; S, whose buffer is open, writes its own `k`, is
+    /// excluded from the event, stays connected, and gets a snapshot carrying
+    /// `k`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery() {
         let mut fx = live();
+        fx.watch_map().await;
         let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
         let task = fx.spawn_subscribe(None);
         hold.wait_reached().await;
         fx.lanes().fail_next_server_event_encode();
-        fx.client(fx.w, put("k", v(1))).await;
-        let s = fx.conns.get(fx.s).expect("s registered");
-        assert!(
-            s.owed_closed(),
-            "the SERVER_EVENT that failed to encode disconnects S"
-        );
+        fx.client(fx.s, put("k", v(1))).await;
         assert!(
             !fx.lanes().take_server_event_encode_failure(),
             "the armed failure was the write's"
         );
+        let w = fx.conns.get(fx.w).expect("w registered");
+        assert!(
+            w.owed_closed(),
+            "the SERVER_EVENT that failed to encode disconnects its target"
+        );
 
         let returned = release(hold, task).await;
         assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        let s = fx.conns.get(fx.s).expect("s registered");
+        assert!(!s.owed_closed(), "S, the excluded writer, stays connected");
+        assert!(!s.is_cancelled(), "S is not cancelled");
         let (snapshot, _) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
         assert_eq!(
             snapshot.get("k"),
             Some(&v(1)),
-            "the live-query delivery captured the write"
+            "the live-query delivery captured S's own write"
         );
     }
 }
