@@ -234,9 +234,9 @@ impl QueryRegistry {
         key: &str,
     ) -> Result<LaneTicket, OperationError> {
         let mut tickets = self.admit_fanout_many(map_name, key, 1)?;
-        tickets
-            .pop()
-            .ok_or_else(|| OperationError::Internal(anyhow::anyhow!("one ticket was admitted")))
+        tickets.pop().ok_or_else(|| {
+            OperationError::Internal(anyhow::anyhow!("admission of one write returned no ticket"))
+        })
     }
 
     /// Admits `n` writes of `(map_name, key)` together, as [`admit_fanout`]
