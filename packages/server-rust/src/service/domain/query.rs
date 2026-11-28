@@ -6719,6 +6719,17 @@ mod tests {
             self.lanes().lane_of(LIVE_MAP, key)
         }
 
+        /// A live query of the map held by the writer `w`, so the map's writes
+        /// are queued on the lanes before `s` subscribes.
+        async fn watch_map(&self) {
+            let mut op = self.subscribe_op("watch", LIVE_MAP, None);
+            if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+                ctx.connection_id = Some(self.w);
+            }
+            let watched = Arc::clone(&self.svc).oneshot(op).await.expect("watch");
+            assert!(matches!(watched, OperationResponse::Empty), "{watched:?}");
+        }
+
         /// Spawns the live subscribe, with the count of fences begun before it.
         fn spawn_counted(&self) -> (usize, Subscribe) {
             let begun = self.lanes().fences_begun();
@@ -6790,10 +6801,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot() {
         let mut fx = live();
+        fx.watch_map().await;
         fx.registry.park_fanout_lanes();
         fx.client_queued(fx.w, put("k", v(1))).await;
         fx.client_queued(fx.w, put("k", v(2))).await;
         let lane = fx.lane("k");
+        assert_eq!(fx.lanes().entries(lane), 2, "both writes are queued");
         let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
         let (begun, task) = fx.spawn_counted();
         hold.wait_reached().await;
@@ -6821,9 +6834,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_subscribers_own_queued_write_is_in_the_snapshot() {
         let mut fx = live();
+        fx.watch_map().await;
         fx.registry.park_fanout_lanes();
         fx.client_queued(fx.w, put("k", v(1))).await;
         fx.client_queued(fx.s, put("k", v(2))).await;
+        assert_eq!(
+            fx.lanes().entries(fx.lane("k")),
+            2,
+            "both writes are queued"
+        );
         let (begun, task) = fx.spawn_counted();
 
         let (snapshot, view) = fx.release_and_view(begun, task).await;
@@ -6847,9 +6866,11 @@ mod tests {
     async fn a_write_parked_between_apply_and_enqueue(own: bool) {
         let mut fx = live();
         let writer = if own { fx.s } else { fx.w };
+        fx.watch_map().await;
         fx.registry.park_fanout_lanes();
         fx.client_queued(fx.w, put("k", v(1))).await;
         let lane = fx.lane("k");
+        assert_eq!(fx.lanes().entries(lane), 1, "the older write is queued");
         let mut park = fx.crdt.test_park_after_apply(LIVE_MAP, "k");
         let newer = fx.spawn_client(writer, "k", v(2));
         park.wait_parked().await;
@@ -6935,6 +6956,11 @@ mod tests {
         );
         let writer = if own { fx.s } else { fx.w };
         fx.client_queued(writer, put("k", v(2))).await;
+        assert_eq!(
+            fx.lanes().entries(fx.lane("k")),
+            2,
+            "W2 is queued behind W1"
+        );
         let (begun, task) = fx.spawn_counted();
 
         let (snapshot, view) = fx.release_and_view(begun, task).await;

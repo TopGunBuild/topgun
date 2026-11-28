@@ -163,6 +163,17 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         let map = format!("fanout-{iteration}");
         let keys: Vec<String> = (0..4).map(|i| format!("k{i}")).collect();
 
+        // Another connection's live query of the map, so its writes are queued
+        // on the lanes before the subscriber subscribes.
+        let node_id = cluster.nodes[0].node_id.clone();
+        let watched = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, other.id),
+        )
+        .await
+        .expect("watch");
+        assert!(matches!(watched, OperationResponse::Empty), "{watched:?}");
+
         cluster.inject_partition(&[1], &[2]);
         registry.park_fanout_lanes();
         for (i, key) in keys.iter().enumerate() {
@@ -172,7 +183,6 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         }
 
         let begun = registry.fanout_fences_begun();
-        let node_id = cluster.nodes[0].node_id.clone();
         let response = {
             let subscribe = Service::call(
                 &mut cluster.nodes[0].operation_router,
