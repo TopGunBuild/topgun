@@ -1,0 +1,111 @@
+---
+title: "The Write Landed, the Reply Didn't: Making an Offline Queue Safe to Replay"
+excerpt: "A write reaches the server, the response is lost, the client retries and the effect happens twice. Op ids, server-side dedupe, one send per connection, and what a client can honestly call synced."
+date: "Dec 01, 2026"
+readTime: "6 min read"
+author: "Ivan Kalashnik"
+role: "Creator"
+category: "Engineering"
+image: "/images/blog-conflict-resolution.png"
+avatar: "/images/ivan-avatar.jpeg"
+---
+
+A user taps Pay on a train. The request reaches your server and the charge goes through. The response dies in a tunnel. A recent r/expo post put the rest in three sentences: "Your app thinks it failed. It retries. The user gets charged twice."
+
+I spent part of November on the client side of this problem in TopGun, so this post is mostly the mechanism, with TopGun as the worked example near the end. Nothing here needs TopGun installed. The same rules apply to a hand-rolled outbox in SQLite, IndexedDB or AsyncStorage.
+
+## Why the client can't tell
+
+From the client's side, three different events look the same:
+
+```text
+request lost on the way up      -> server did nothing
+server crashed mid-write        -> server did nothing (if the write is atomic)
+response lost on the way down   -> server did everything
+```
+
+All three end in a timeout or a dropped socket. The client can't tell the last case from the first two, so it has two options: never retry and lose writes, or retry and risk applying one twice. An offline-first app has already picked. The queue exists to retry, so delivery is at-least-once, and the server has to make the second delivery harmless.
+
+Some writes are harmless by construction. "Set the title of note 42 to X" applied twice leaves the same title, as long as nothing else wrote the title in between. "Add an expense" and "charge a card" are not. Those need an id.
+
+## Give each write an id before it leaves the device
+
+The id is created once, when the user acts, and stored in the same local transaction as the change. Every resend carries the same id, including one after an app restart.
+
+```ts
+await db.transaction(async (tx) => {
+  await tx.expenses.put(expense);
+  await tx.outbox.add({
+    opId: crypto.randomUUID(),
+    kind: 'expense.create',
+    payload: expense,
+  });
+});
+```
+
+The change and its outbox row commit together, so there is never a saved expense without a queued op, or the other way round. If the id is generated at send time instead, a retry after a restart gets a new id and the server sees two different writes. That's how an app can have idempotency keys and still get duplicates.
+
+## Dedupe on the server, in the same transaction as the effect
+
+The server keeps a table of op ids it has applied:
+
+```sql
+BEGIN;
+INSERT INTO applied_ops (device_id, op_id)
+VALUES ($1, $2)
+ON CONFLICT DO NOTHING;
+-- 0 rows: a replay. Roll back, return the stored result.
+-- 1 row: first delivery. Apply the effect, save its result on the row.
+COMMIT;
+```
+
+Two details decide whether this works. The id row and the effect commit together: as separate transactions, a crash between them brings the duplicate back. And a replay gets the first result, not an error, because the client is still waiting for an answer to the same request.
+
+The other choice is the shape of the key. Pick whichever matches your case:
+
+| Key | Server keeps | Works when |
+|---|---|---|
+| random UUID per op | one row per op, expired after a TTL | ops can arrive in any order |
+| device id + sequence number | the highest applied number per device | the device sends in order and the server applies in order |
+
+With UUIDs the TTL has to outlast the longest time a device can sit offline with a queued write. I don't have a good default for that; it depends on how long your users really stay offline.
+
+If the effect is a call to a payment provider, pass the op id through as that provider's idempotency key, so the last hop is covered too.
+
+## One send per connection
+
+Retries also multiply. A flush that sends every unacknowledged op on every new write sends the first op n times when n writes happen before the first ack. Dedupe stops the copies from taking effect, but the server still pays for each one.
+
+The rule I ended up with: mark an op when it's handed to the transport, and send it again only on a new connection, or after its batch has gone unanswered for a while, with backoff. That cuts the copies down. It doesn't remove them: a timeout resend of an op whose ack is just slow is still a duplicate, so this rule sits on top of dedupe.
+
+## What the client can call "synced"
+
+One r/expo thread called it "pending that lies". The UI usually has one flag where it needs four:
+
+- `local-only`: in the outbox, no connection
+- `pending`: sent on a live connection, no verdict yet
+- `synced`: the server acknowledged this op id
+- `rejected`: the server refused it for good (permission, validation); never resend it
+
+Only an ack that names the op makes it synced. A reconnect or a batch that went out says nothing about what the server did. A permanent refusal has to leave the queue, or it blocks every write behind it, and it has to survive a reload, or the user believes in a write that never happened.
+
+## TopGun as the worked example
+
+TopGun is an offline-first sync engine: TypeScript client, Rust server, Apache-2.0. This is where it stands on main as of Nov 28, 2026.
+
+- Ids: a local write and its op-log entry are committed to storage before the op reaches memory or the wire, and the op id is the id storage assigns (`packages/client/src/SyncEngine.ts:1435-1446`). After a reload, pending ops come back with the same ids.
+- One send per connection: commit `7359664e` (Nov 21) fixed a flush that put 1 + 2 + ... + n ops on the wire for n writes made before the first ack. A flush now skips ops already on the wire of this connection (`SyncEngine.ts:1520`), and an op with no verdict goes again after 10 s, 20 s, 40 s, then every 60 s (`SyncEngine.ts:321`). It is under Unreleased in the changelog, so no published release has it yet.
+- States: `RecordSyncState` has the four states above, with `conflicted` in place of `rejected` (`packages/client/src/RecordSyncState.ts:40-61`). It covers both a resolver rejection and a permanent refusal; `client.onWriteRejected()` gives the cause.
+
+Here's the catch. The server keeps no table of applied op ids; the id only addresses the verdict. A replay is safe only if the op itself is, and the project's invariants say so: re-applying an LWW write is idempotent, OR-Map re-apply is a known hazard, tracked as TODO-665 (`INVARIANTS.md:2811-2813`). The server mints a new HLC stamp for every client write (`packages/server-rust/src/service/domain/crdt.rs:281-288`) and rebuilds an OR-Map entry's tag from it (`crdt.rs:625-628`), while add dedupe matches by tag (`crdt.rs:1742`). So a replayed add whose first copy landed shows up as a second item. If the record has its own client-generated key in an LWW map, a replay rewrites that key instead. It rewrites it with a fresh stamp, though, so a late replay can still undo a newer write another device made in between.
+
+A second limit is in the comment itself: after a page reload a refused record reads `synced` again, so `'synced'` "does not by itself guarantee the server accepted the write" (`RecordSyncState.ts:55-59`). The durable store that would close it is TODO-667.
+
+## Checklist
+
+- The op id is created with the change, in the same local transaction.
+- The server stores applied ids in the same transaction as the effect, and a replay gets the first result.
+- An op goes out once per connection and is resent on timeout, with backoff.
+- `synced` means an ack that names the op; a refusal is stored and survives a reload.
+
+The two parts I'm least sure about are the TTL for random ids and what to show for a write refused while the app was closed. If you've solved either one differently, I'd like to hear how.
