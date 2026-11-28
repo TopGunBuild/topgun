@@ -765,4 +765,55 @@ describe('the expiry guard', () => {
     expect(provider).toHaveBeenCalledTimes(2);
     expect(ws.auths()).toEqual([jwt('g1', -20), jwt('g1', 900)]);
   });
+
+  test('a provider that sends nothing after the grace window ran out still completes the open', async () => {
+    const eng = createEngine();
+    await settle(1);
+    let release: (token: string | null) => void = () => undefined;
+    eng.setTokenProvider(() => new Promise<string | null>((resolve) => (release = resolve)));
+    await settle(600);
+    expect(eng.getConnectionState()).toBe(SyncState.AUTHENTICATING);
+    release(null);
+    await settle(0);
+    expect(eng.getConnectionState()).toBe(SyncState.CONNECTED);
+    expect(last().auths()).toEqual([]);
+  });
+
+  test('an AUTH sent inside the grace window keeps a late DEVICE_ACK effective', async () => {
+    const eng = createEngine();
+    await settle(1);
+    eng.setTokenProvider(sequence(jwt('g1', 900)));
+    await settle(0);
+    expect(last().auths()).toEqual([jwt('g1', 900)]);
+    // A NO_AUTH server with a device store answers the DEVICE_HELLO late and
+    // ignores the AUTH.
+    await settle(600);
+    last().deliver({ type: 'DEVICE_ACK', deviceId: 'dev-1', deviceToken: 'dev-1.token' });
+    await settle(0);
+    expect(eng.getConnectionState()).toBe(SyncState.CONNECTED);
+  });
+
+  test('a frame handled after close() does not reconnect the engine', async () => {
+    await admitted(sequence(jwt('g1', 900)));
+    engine!.close();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- delivering a frame that was in flight at close()
+    await (engine as any).handleServerMessage({ type: 'AUTH_FAIL', error: 'x', code: 4409 });
+    await settle(5_000);
+    expect(sockets()).toHaveLength(1);
+  });
+
+  test("an expiry refusal between sockets is not charged to the lost socket's token", async () => {
+    const token = jwt('g1', 900);
+    createEngine().setTokenProvider(sequence(token));
+    const first = await opened();
+    expect(first.auths()).toEqual([token]);
+    first.close();
+    // The socket is gone; the next provider returns the same token string.
+    engine!.setTokenProvider(sequence(token));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a 4401 left over from the lost socket
+    await (engine as any).handleServerMessage({ type: 'AUTH_FAIL', error: 'x', code: 4401 });
+    expect(await socketCountWithin(2, 3_000)).toBe(2);
+    const next = await opened();
+    expect(next.auths()).toEqual([token]);
+  });
 });

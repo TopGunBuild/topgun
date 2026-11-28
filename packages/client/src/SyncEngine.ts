@@ -477,6 +477,12 @@ export class SyncEngine {
    * calls with different principals would have the socket closed at once.
    */
   private handshakeAuth: 'none' | 'pending' | 'sent' = 'none';
+  /**
+   * Set when the auth-optional completion of a token-less open was skipped
+   * because a handshake provider call was pending: if that call then sends
+   * nothing, the completion is owed.
+   */
+  private authOptionalOwed = false;
   /** The token of the handshake AUTH sent on the current socket. */
   private handshakeToken: string | null = null;
   /**
@@ -786,6 +792,7 @@ export class SyncEngine {
    */
   private handleConnectionEstablished(): void {
     this.handshakeAuth = 'none';
+    this.authOptionalOwed = false;
     this.handshakeToken = null;
     this.admittedToken = null;
     this.refreshStopped = false;
@@ -842,6 +849,8 @@ export class SyncEngine {
     this.connectionGeneration += 1;
     this.clearRefresh();
     this.handshakeAuth = 'none';
+    this.authOptionalOwed = false;
+    this.handshakeToken = null;
     this.orMapSyncHandler.onConnectionLost();
   }
 
@@ -863,10 +872,11 @@ export class SyncEngine {
     // out (a token set inside the grace window) is answered by the server: its
     // AUTH_ACK, not this path, admits the socket.
     const state = this.stateMachine.getState();
-    if (
-      (state !== SyncState.CONNECTING && state !== SyncState.AUTHENTICATING) ||
-      this.handshakeAuth !== 'none'
-    ) {
+    if (state !== SyncState.CONNECTING && state !== SyncState.AUTHENTICATING) {
+      return;
+    }
+    if (this.handshakeAuth !== 'none') {
+      this.authOptionalOwed = this.handshakeAuth === 'pending';
       return;
     }
 
@@ -894,6 +904,7 @@ export class SyncEngine {
   private handleAuthRequired(): void {
     // The server demands JWT auth — abandon the opportunistic device-ack wait.
     this.deviceAckPending = false;
+    this.authOptionalOwed = false;
     if (this.authRequiredGraceTimer) {
       clearTimeout(this.authRequiredGraceTimer);
       this.authRequiredGraceTimer = null;
@@ -2018,8 +2029,8 @@ export class SyncEngine {
         // Nothing is sent, and AUTH_REQUIRED, skipped while this call was
         // pending, is not answered: the server closes the socket at its
         // handshake timeout and the next connection asks the provider again.
-        this.handshakeAuth = 'none';
         logger.error({ err }, 'Failed to get token from provider');
+        this.handshakeSentNothing();
         return;
       }
     }
@@ -2041,7 +2052,7 @@ export class SyncEngine {
     if (!token) {
       // As after a provider error: the socket waits for the server's handshake
       // timeout, and the next connection asks again.
-      this.handshakeAuth = 'none';
+      this.handshakeSentNothing();
       return;
     }
 
@@ -2068,6 +2079,20 @@ export class SyncEngine {
       this.authRequiredGraceTimer = null;
     }
     this.sendMessage(authMessage);
+  }
+
+  /**
+   * A handshake that sends no AUTH. On a token-less open whose grace window
+   * ran out meanwhile, the server sent neither AUTH_REQUIRED nor DEVICE_ACK,
+   * and no AUTH will be answered: the connection is completed auth-optionally,
+   * as the window would have done.
+   */
+  private handshakeSentNothing(): void {
+    this.handshakeAuth = 'none';
+    if (this.authOptionalOwed) {
+      this.authOptionalOwed = false;
+      this.completeAuthOptionalConnection();
+    }
   }
 
   /**
@@ -2368,6 +2393,9 @@ export class SyncEngine {
     payload?: unknown;
     timestamp?: Timestamp;
   }): Promise<void> {
+    // A frame handled after close() (the rest of a batch, or one whose handler
+    // was awaiting storage) must not reconnect or re-wire a closed engine.
+    if (this.closed) return;
     // Emit to generic listeners (used by EventJournalReader)
     this.emitMessage(message);
 
