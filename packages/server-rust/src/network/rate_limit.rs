@@ -267,14 +267,18 @@ pub fn client_address(
 /// exactly the forgeable position, so it is unsafe for rate-limit keying behind
 /// an appending proxy — hence this bespoke extractor.)
 ///
-/// Returns `None` when no forwarding header carries a parseable IP, so the
-/// caller falls back to the socket peer address.
+/// Only the rightmost entry is read: when it does not parse (`unknown`, an
+/// address with a port), the header counts as absent rather than walking left
+/// into the entries the client wrote. Returns `None` when no forwarding header
+/// carries a parseable IP this way, so the caller falls back to the socket peer
+/// address.
 pub(crate) fn trusted_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        // rsplit → rightmost parseable entry (appended by the closest proxy).
-        .and_then(|s| s.rsplit(',').find_map(|p| p.trim().parse().ok()))
+        // The rightmost entry, appended by the closest proxy, or nothing.
+        .and_then(|s| s.rsplit(',').next())
+        .and_then(|p| p.trim().parse().ok())
         .or_else(|| {
             // X-Real-IP is a single value the proxy overwrites, not a client-
             // appendable list, so it is safe to take as-is when present.
@@ -760,6 +764,20 @@ mod tests {
             Some(peer.ip()),
             "trusted, but no header: the peer"
         );
+    }
+
+    #[test]
+    fn an_unparsable_rightmost_entry_is_no_forwarded_address() {
+        let peer: SocketAddr = "192.0.2.1:4000".parse().expect("addr");
+        for value in ["1.2.3.4, unknown", "1.2.3.4, 5.6.7.8:443"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", value.parse().expect("header"));
+            assert_eq!(
+                client_address(Some(peer), &headers, true),
+                Some(peer.ip()),
+                "{value}: the client-written entry to the left is never read"
+            );
+        }
     }
 
     #[test]
