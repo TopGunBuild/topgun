@@ -2978,10 +2978,24 @@ mod tests {
             .write(0, map_name, "rec-a", score_record(10))
             .await
             .expect("write rec-a");
+        // The lanes order one key's writes, not writes of different keys: the
+        // displacement asserted below needs these delivered in write order.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         cluster
             .write(0, map_name, "rec-b", score_record(20))
             .await
             .expect("write rec-b");
+        // The lanes order one key's writes, not writes of different keys: the
+        // displacement asserted below needs these delivered in write order.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         cluster
             .write(0, map_name, "rec-c", score_record(5))
             .await
@@ -3079,10 +3093,24 @@ mod tests {
             .write(0, map_name, "rec-a", score_record(10))
             .await
             .expect("write rec-a");
+        // The lanes order one key's writes, not writes of different keys: the
+        // displacement asserted below needs these delivered in write order.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         cluster
             .write(0, map_name, "rec-b", score_record(20))
             .await
             .expect("write rec-b");
+        // The lanes order one key's writes, not writes of different keys: the
+        // displacement asserted below needs these delivered in write order.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
 
         // Displace: rec-c=5 enters, rec-b=20 is pushed out (window {rec-c, rec-a}).
         cluster
