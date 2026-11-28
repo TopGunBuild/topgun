@@ -67,7 +67,17 @@ pub(crate) fn broadcast_server_event(
     let msg = Message::ServerEvent {
         payload: payload.clone(),
     };
-    let bytes = match rmp_serde::to_vec_named(&msg) {
+    let encoded = rmp_serde::to_vec_named(&msg);
+    #[cfg(test)]
+    let encoded = if query_registry
+        .fanout_lanes()
+        .take_server_event_encode_failure()
+    {
+        Err(rmp_serde::encode::Error::Syntax("injected".to_string()))
+    } else {
+        encoded
+    };
+    let bytes = match encoded {
         Ok(bytes) => bytes,
         Err(error) => {
             // Every target is owed this event: a subscriber that silently missed
@@ -144,6 +154,14 @@ pub struct CrdtService {
     #[cfg(test)]
     /// The one park a test may arm in front of this service's writer acquire.
     before_acquire_park: BeforeAcquirePark,
+    #[cfg(test)]
+    /// The park a test may arm between a client op's apply and its fan-out
+    /// enqueue, with the key's writer and the op's lane ticket held.
+    after_apply_park: BeforeAcquirePark,
+    #[cfg(test)]
+    /// The park a test may arm right after a client op released its key's
+    /// writer, as a preempted task would stop there.
+    after_release_park: BeforeAcquirePark,
 }
 
 impl CrdtService {
@@ -167,7 +185,19 @@ impl CrdtService {
             frontier: None,
             #[cfg(test)]
             before_acquire_park: BeforeAcquirePark::default(),
+            #[cfg(test)]
+            after_apply_park: BeforeAcquirePark::default(),
+            #[cfg(test)]
+            after_release_park: BeforeAcquirePark::default(),
         }
+    }
+
+    /// The query registry this service enqueues fan-out on, so a simulation
+    /// can park, release and fence its lanes.
+    #[cfg(feature = "simulation")]
+    #[must_use]
+    pub fn query_registry(&self) -> &Arc<QueryRegistry> {
+        &self.query_registry
     }
 
     /// Attaches the shared Event Journal sink, enabling write-path journaling.
@@ -936,19 +966,22 @@ impl CrdtService {
             .await
     }
 
-    /// The critical section of one client write: stamps the op, applies it and
-    /// runs the standard write fanout — server-event broadcast, live-query
-    /// updates, journal recording — all under the key's per-key writer
-    /// (TG-KEY-001).
+    /// The critical section of one client write, under the key's per-key
+    /// writer (TG-KEY-001): admits the op to its key's fan-out lane and takes
+    /// its lane ticket, stamps it, applies it, enqueues its fan-out on the lane
+    /// and records it in the journal (TG-FAN-001). The lane, not this task,
+    /// runs the server-event broadcast and the live-query updates, after the
+    /// writer is released, in the key's enqueue order.
     ///
     /// Every client op of every class passes through here, whichever worker it
     /// arrived on, so two writers of one key are applied one after the other.
     /// The stamp is minted under the writer because the store keeps whichever
     /// write arrived last without comparing stamps: minted outside, a writer
     /// could take the lower stamp and still reach the store second, leaving an
-    /// acknowledged newer write replaced by an older one. Held across the
-    /// fanout as well, so subscribers and the journal see one key's writes in
-    /// stamp order; none of the three fanout calls awaits.
+    /// acknowledged newer write replaced by an older one. The enqueue and the
+    /// journal stay under the writer, so the lane and the journal see one key's
+    /// writes in apply order; neither awaits. The admission comes before the
+    /// stamp, so a refused op changes nothing.
     ///
     /// A `Verbatim` op keeps its caller's stamp, so for it the writer orders
     /// the engine and the durable store by arrival only.
@@ -964,33 +997,30 @@ impl CrdtService {
         #[cfg(test)]
         self.before_acquire_park.pass(&op.map_name, &op.key).await;
         let key_guard = self.key_writer.acquire(&op.map_name, &op.key).await;
+        let ticket = self.query_registry.admit_fanout(&op.map_name, &op.key)?;
 
         let sanitized_ts = match stamp {
             StampPolicy::Mint => Some(self.write_validator.sanitize_hlc()),
             StampPolicy::Verbatim => None,
         };
-        let event_payload = self
-            .apply_single_op(&key_guard, op, partition_id, sanitized_ts.as_ref())
-            .await?;
-        broadcast_server_event(
-            &self.query_registry,
-            &self.connection_registry,
-            &event_payload,
+        let event_payload = Arc::new(
+            self.apply_single_op(&key_guard, op, partition_id, sanitized_ts.as_ref())
+                .await?,
+        );
+        #[cfg(test)]
+        self.after_apply_park.pass(&op.map_name, &op.key).await;
+        self.query_registry.enqueue_fanout(
+            ticket,
+            Arc::clone(&event_payload),
             exclude_connection_id,
-        )?;
-        // Live-query delivery (TG-LIVE-001), under the writer so one key's
-        // writes reach every live query in the order the store applied them.
-        self.query_registry.deliver_mutation(
-            &self.connection_registry,
-            &event_payload.map_name,
-            &event_payload.key,
-            event_payload.record.as_ref(),
-            exclude_connection_id,
-            || self.record_store_factory.now_ms(),
+            Arc::clone(&self.connection_registry),
+            Arc::clone(&self.record_store_factory),
         );
         self.record_journal(&event_payload, sanitized_ts.as_ref(), None);
 
         drop(key_guard);
+        #[cfg(test)]
+        self.after_release_park.pass(&op.map_name, &op.key).await;
         Ok(())
     }
 
@@ -1002,9 +1032,12 @@ impl CrdtService {
     /// the writer: a write that landed since then either replaced the record
     /// (another LWW timestamp, another shape) or added live OR entries, and
     /// neither may be deleted. What is removed goes through `apply_single_op`
-    /// and the same fan-out as a client remove, so subscribers, live queries,
-    /// indexes, Merkle trees and the journal see an ordinary delete; the journal
-    /// event also carries `reason = "expired"`.
+    /// and the same fan-out lane as a client remove, so subscribers, live
+    /// queries, indexes, Merkle trees and the journal see an ordinary delete;
+    /// the journal event also carries `reason = "expired"`. Every removal of
+    /// the key is admitted to the lane at once, before the first is applied:
+    /// a refusal (`Overloaded`) removes none, and the sweep keeps the candidate
+    /// and backs off (TG-FAN-001).
     ///
     /// A map that is neither resident nor in the data store is never created:
     /// the op bypasses authorization, so this check is what keeps an expiry
@@ -1079,12 +1112,16 @@ impl CrdtService {
             }
         };
 
+        let tickets = self
+            .query_registry
+            .admit_fanout_many(map_name, key, removals.len())?;
         let reason =
             std::collections::HashMap::from([("reason".to_string(), rmpv::Value::from("expired"))]);
-        for op in &removals {
-            let event_payload = self
-                .apply_single_op(&key_guard, op, partition_id, None)
-                .await?;
+        for (op, ticket) in removals.iter().zip(tickets) {
+            let event_payload = Arc::new(
+                self.apply_single_op(&key_guard, op, partition_id, None)
+                    .await?,
+            );
             let kind = if op.or_tag.is_some() {
                 "or_tag"
             } else {
@@ -1092,19 +1129,12 @@ impl CrdtService {
             };
             metrics::counter!(crate::service::expiry::METRIC_EXPIRY_REMOVED_TOTAL, "kind" => kind)
                 .increment(1);
-            broadcast_server_event(
-                &self.query_registry,
-                &self.connection_registry,
-                &event_payload,
+            self.query_registry.enqueue_fanout(
+                ticket,
+                Arc::clone(&event_payload),
                 None,
-            )?;
-            self.query_registry.deliver_mutation(
-                &self.connection_registry,
-                &event_payload.map_name,
-                &event_payload.key,
-                event_payload.record.as_ref(),
-                None,
-                || self.record_store_factory.now_ms(),
+                Arc::clone(&self.connection_registry),
+                Arc::clone(&self.record_store_factory),
             );
             // One stamp per event, as a client remove gets, so no expiry
             // DELETE falls back to the zero stamp.
@@ -2503,12 +2533,27 @@ impl BeforeAcquirePark {
             let _ = release.await;
         }
     }
+
+    /// Arms the park for the next caller of `(map, key)`.
+    fn arm(&self, map: &str, key: &str) -> BeforeAcquireParkHandle {
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((map.to_string(), key.to_string(), (parked_tx, release_rx)));
+        BeforeAcquireParkHandle {
+            parked: Some(parked_rx),
+            release: Some(release_tx),
+        }
+    }
 }
 
 #[cfg(test)]
 /// The test's side of the park in front of the writer acquire. Dropping it
 /// releases the parked op, so a failing test never leaves a task parked.
-struct BeforeAcquireParkHandle {
+pub(crate) struct BeforeAcquireParkHandle {
     parked: Option<tokio::sync::oneshot::Receiver<()>>,
     release: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -2517,7 +2562,7 @@ struct BeforeAcquireParkHandle {
 impl BeforeAcquireParkHandle {
     /// Waits until the op parks; panics after two seconds, which means the
     /// setup never reached the park point.
-    async fn wait_parked(&mut self) {
+    pub(crate) async fn wait_parked(&mut self) {
         let parked = self.parked.take().expect("wait_parked called once");
         tokio::time::timeout(std::time::Duration::from_secs(2), parked)
             .await
@@ -2525,7 +2570,7 @@ impl BeforeAcquireParkHandle {
             .expect("park dropped before parking");
     }
 
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         if let Some(release) = self.release.take() {
             let _ = release.send(());
         }
@@ -2538,18 +2583,20 @@ impl CrdtService {
     /// that op stops immediately before it asks for the key's writer, holding
     /// neither the writer nor a stamp.
     fn test_park_before_acquire(&self, map: &str, key: &str) -> BeforeAcquireParkHandle {
-        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self
-            .before_acquire_park
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((map.to_string(), key.to_string(), (parked_tx, release_rx)));
-        BeforeAcquireParkHandle {
-            parked: Some(parked_rx),
-            release: Some(release_tx),
-        }
+        self.before_acquire_park.arm(map, key)
+    }
+
+    /// Arms the park for the next client op of `(map, key)` on this service:
+    /// that op stops after its apply returned and before its fan-out enqueue,
+    /// holding the key's writer and its lane ticket.
+    pub(crate) fn test_park_after_apply(&self, map: &str, key: &str) -> BeforeAcquireParkHandle {
+        self.after_apply_park.arm(map, key)
+    }
+
+    /// Arms the park for the next client op of `(map, key)` on this service:
+    /// that op stops right after it released the key's writer.
+    fn test_park_after_release(&self, map: &str, key: &str) -> BeforeAcquireParkHandle {
+        self.after_release_park.arm(map, key)
     }
 }
 
@@ -5035,15 +5082,18 @@ mod tests {
     // Live-query delivery: writer exclusion and projection
     // ---------------------------------------------------------------------------
 
-    /// Helper: drain all QUERY_UPDATE messages from a connection receiver.
+    /// Helper: drain all QUERY_UPDATE messages from a connection receiver,
+    /// once the fan-out lanes have delivered every write applied before.
     /// Returns (change_type, key, value) triples.
-    fn drain_query_updates(
+    async fn drain_query_updates(
+        query_registry: &QueryRegistry,
         rx: &mut tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>,
     ) -> Vec<(
         topgun_core::messages::base::ChangeEventType,
         String,
         rmpv::Value,
     )> {
+        query_registry.fence_lanes().await;
         let mut updates = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let Some(bytes) = msg.payload() {
@@ -5104,7 +5154,7 @@ mod tests {
         // Then look specifically for QUERY_UPDATE messages
 
         // Writer should NOT have received any QueryUpdate
-        let writer_updates = drain_query_updates(&mut writer_rx);
+        let writer_updates = drain_query_updates(&query_registry, &mut writer_rx).await;
         assert!(
             writer_updates.is_empty(),
             "writer should not receive QUERY_UPDATE, got {} updates",
@@ -5112,7 +5162,7 @@ mod tests {
         );
 
         // Subscriber should have received a QueryUpdate with projected fields
-        let sub_updates = drain_query_updates(&mut sub_rx);
+        let sub_updates = drain_query_updates(&query_registry, &mut sub_rx).await;
         assert_eq!(
             sub_updates.len(),
             1,
@@ -10286,10 +10336,13 @@ mod tests {
     }
 
     /// Drains the broadcast ServerEvent messages from a connection receiver,
+    /// once the fan-out lanes have delivered every write applied before,
     /// returning the decoded payloads.
-    fn drain_server_events(
+    async fn drain_server_events(
+        query_registry: &QueryRegistry,
         rx: &mut tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>,
     ) -> Vec<ServerEventPayload> {
+        query_registry.fence_lanes().await;
         let mut events = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let Some(bytes) = msg.payload() {
@@ -10401,7 +10454,7 @@ mod tests {
         );
 
         // Broadcast ServerEventPayload carries the same re-stamped timestamp.
-        let events = drain_server_events(&mut listener);
+        let events = drain_server_events(&query_registry, &mut listener).await;
         let put_event = events
             .iter()
             .find(|e| e.event_type == ServerEventType::PUT)
@@ -10500,7 +10553,7 @@ mod tests {
         );
 
         // Broadcast ServerEventPayload carries the same re-stamped tag + timestamp.
-        let events = drain_server_events(&mut listener);
+        let events = drain_server_events(&query_registry, &mut listener).await;
         let add_event = events
             .iter()
             .find(|e| e.event_type == ServerEventType::OR_ADD)
@@ -10655,7 +10708,7 @@ mod tests {
             "anonymous HTTP write must NOT keep the forged u64::MAX millis"
         );
 
-        let events = drain_server_events(&mut listener);
+        let events = drain_server_events(&query_registry, &mut listener).await;
         let put_event = events
             .iter()
             .find(|e| e.event_type == ServerEventType::PUT)
@@ -15352,7 +15405,7 @@ mod tests {
                 .oneshot(ttl_op(ctx, map, key, Some(record), None))
                 .await
                 .expect("the PUT is applied");
-            let events = drain_server_events(&mut self.listener);
+            let events = drain_server_events(&self.svc.query_registry, &mut self.listener).await;
             assert_eq!(events.len(), 1, "one event per write, got {events:?}");
             events[0]
                 .record
@@ -15381,7 +15434,7 @@ mod tests {
                 .oneshot(ttl_op(ctx, map, key, None, Some(or_record)))
                 .await
                 .expect("the OR_ADD is applied");
-            let events = drain_server_events(&mut self.listener);
+            let events = drain_server_events(&self.svc.query_registry, &mut self.listener).await;
             assert_eq!(events.len(), 1, "one event per write, got {events:?}");
             events[0]
                 .or_record
@@ -15712,9 +15765,13 @@ mod tests {
             updates: Vec<(ChangeEventType, String)>,
         }
 
-        fn drain(
+        /// What `rx` received, once the fan-out lanes have delivered every
+        /// write applied before.
+        async fn drain(
+            query_registry: &QueryRegistry,
             rx: &mut tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>,
         ) -> Received {
+            query_registry.fence_lanes().await;
             let mut received = Received::default();
             while let Ok(msg) = rx.try_recv() {
                 if let Some(bytes) = msg.payload() {
@@ -16008,7 +16065,7 @@ mod tests {
                 rig.or_add("m", "k2", "u-exp", &now, Some(DAY)).await;
                 rig.or_add("m", "k2", "u-live", &now, None).await;
                 rig.clock.set(expired_now());
-                drain(&mut rx);
+                drain(&rig.query_registry, &mut rx).await;
 
                 rig.expire("m", "k", ExpiryExpectation::Or).await;
                 rig.expire("m", "k2", lww(&now)).await;
@@ -16024,7 +16081,8 @@ mod tests {
                     rig.or_tags("m", "k2").await,
                     (strings(&["u-live"]), strings(&["u-exp"]))
                 );
-                let mut removed_tags: Vec<(String, String)> = drain(&mut rx)
+                let mut removed_tags: Vec<(String, String)> = drain(&rig.query_registry, &mut rx)
+                    .await
                     .events
                     .into_iter()
                     .map(|e| {
@@ -16094,12 +16152,15 @@ mod tests {
                     .oneshot(or_remove_op("m", "k", "t-exp"))
                     .await
                     .expect("the client OR_REMOVE is applied");
-                drain(&mut rx);
+                drain(&rig.query_registry, &mut rx).await;
                 let journaled = rig.journal_of("k").len();
                 park.release();
                 expire.await.expect("join").expect("the expire is handled");
 
-                assert!(drain(&mut rx).events.is_empty(), "the expire emits nothing");
+                assert!(
+                    drain(&rig.query_registry, &mut rx).await.events.is_empty(),
+                    "the expire emits nothing"
+                );
                 assert_eq!(rig.journal_of("k").len(), journaled, "nor journals");
             });
             assert_eq!(skipped(&rendered, "not_expired"), Some(1), "{rendered}");
@@ -16114,7 +16175,7 @@ mod tests {
             let mut rx = rig.listen("m");
             let stamp = ts(wall(), 1);
             rig.put("m", "k", Some("v".into()), &stamp, Some(DAY)).await;
-            let before = drain(&mut rx);
+            let before = drain(&rig.query_registry, &mut rx).await;
             assert_eq!(
                 before.updates,
                 vec![(ChangeEventType::ENTER, "k".to_string())],
@@ -16124,7 +16185,7 @@ mod tests {
 
             rig.expire("m", "k", lww(&stamp)).await;
 
-            let after = drain(&mut rx);
+            let after = drain(&rig.query_registry, &mut rx).await;
             assert_eq!(after.events.len(), 1, "{:?}", after.events);
             assert_eq!(after.events[0].event_type, ServerEventType::REMOVE);
             assert_eq!(after.events[0].key, "k");
@@ -16276,12 +16337,12 @@ mod tests {
                     ),
                     "precondition: a tombstone with a TTL"
                 );
-                drain(&mut rx);
+                drain(&rig.query_registry, &mut rx).await;
                 let journaled = rig.journal_of("k").len();
                 rig.clock.set(expired_now());
 
                 rig.expire("m", "k", lww(&stamp)).await;
-                let first = drain(&mut rx);
+                let first = drain(&rig.query_registry, &mut rx).await;
                 assert_eq!(first.events.len(), 1, "{:?}", first.events);
                 assert_eq!(first.events[0].event_type, ServerEventType::REMOVE);
                 assert_eq!(rig.journal_of("k").len(), journaled + 1);
@@ -16289,7 +16350,10 @@ mod tests {
                 assert_eq!(rig.merkle.aggregate_lww_root_hash("m"), 0);
 
                 rig.expire("m", "k", lww(&stamp)).await;
-                assert!(drain(&mut rx).events.is_empty(), "nothing the second time");
+                assert!(
+                    drain(&rig.query_registry, &mut rx).await.events.is_empty(),
+                    "nothing the second time"
+                );
                 assert_eq!(rig.journal_of("k").len(), journaled + 1);
             });
             assert_eq!(removed(&rendered, "lww_record"), Some(1), "{rendered}");
@@ -16387,6 +16451,532 @@ mod tests {
                     .contains(&MAP.to_string()));
             });
             assert_eq!(skipped(&rendered, "absent"), Some(1), "{rendered}");
+        }
+
+        /// The removals of one key are admitted to the fan-out lane together:
+        /// one entry below the lane's bound, all three expired tags of `k` go;
+        /// at the bound, none of `k2`'s does, and the expire is refused as
+        /// `Overloaded`, which the sweep keeps and backs off on.
+        #[tokio::test]
+        async fn expire_admits_every_removal_of_a_key_at_once() {
+            let rig = rig();
+            let _rx = rig.listen("m");
+            let lanes = rig.query_registry.fanout_lanes();
+            let mates = lanes.keys_on_lane_of("m", "k", 2);
+            let stamp = ts(wall(), 1);
+            for key in ["k", mates[0].as_str()] {
+                for tag in ["t1", "t2", "t3"] {
+                    rig.or_add("m", key, tag, &stamp, Some(DAY)).await;
+                }
+            }
+            rig.query_registry.fence_lanes().await;
+            rig.clock.set(expired_now());
+            let lane = lanes.lane_of("m", "k");
+            lanes.set_entries_bound(2);
+            rig.query_registry.park_fanout_lanes();
+            rig.put("m", &mates[1], Some("v".into()), &stamp, None)
+                .await;
+            assert_eq!(lanes.entries(lane), 1, "one entry below the bound");
+
+            let resp = rig.expire("m", "k", ExpiryExpectation::Or).await;
+            assert!(matches!(resp, OperationResponse::Empty), "{resp:?}");
+            assert!(
+                rig.or_tags("m", "k").await.0.is_empty(),
+                "every expired tag is removed"
+            );
+            assert_eq!(lanes.entries(lane), 4, "the three removals are enqueued");
+
+            let refused = rig
+                .svc
+                .clone()
+                .oneshot(expire_record_op("m", &mates[0], ExpiryExpectation::Or))
+                .await;
+            assert!(
+                matches!(refused, Err(OperationError::Overloaded)),
+                "{refused:?}"
+            );
+            assert_eq!(
+                rig.or_tags("m", &mates[0]).await.0,
+                strings(&["t1", "t2", "t3"]),
+                "no tag is removed"
+            );
+            rig.query_registry.release_fanout_lanes();
+            rig.query_registry.fence_lanes().await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The fan-out lane (TG-FAN-001)
+    // -----------------------------------------------------------------------
+
+    mod fanout {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use super::*;
+        use crate::network::connection::OutboundMessage;
+        use crate::service::domain::fanout_lane::{FanoutLanes, RefusalBound, KEY_PENDING_BOUND};
+        use crate::service::operation::CallerOrigin;
+
+        type Rx = tokio::sync::mpsc::Receiver<OutboundMessage>;
+
+        struct Rig {
+            svc: Arc<CrdtService>,
+            factory: Arc<RecordStoreFactory>,
+            conns: Arc<ConnectionRegistry>,
+            registry: Arc<QueryRegistry>,
+            journal: Arc<JournalStore>,
+        }
+
+        fn rig_over(data_store: Arc<dyn MapDataStore>) -> Rig {
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                data_store,
+                Vec::new(),
+            ));
+            let conns = Arc::new(ConnectionRegistry::new());
+            let registry = Arc::new(QueryRegistry::new());
+            let journal = Arc::new(JournalStore::new(10_000));
+            let svc = Arc::new(
+                CrdtService::new(
+                    Arc::clone(&factory),
+                    Arc::clone(&conns),
+                    make_validator(),
+                    Arc::clone(&registry),
+                    Arc::new(SchemaService::new()),
+                )
+                .with_journal(Arc::clone(&journal)),
+            );
+            Rig {
+                svc,
+                factory,
+                conns,
+                registry,
+                journal,
+            }
+        }
+
+        fn rig() -> Rig {
+            rig_over(Arc::new(NullDataStore))
+        }
+
+        /// An LWW put of `key` = `n`, from `origin` (a trusted origin keeps the
+        /// stamp; `Anonymous` gets a server stamp).
+        fn put_op(map: &str, key: &str, n: i64, origin: CallerOrigin) -> Operation {
+            let mut ctx = make_ctx_for_key(key);
+            ctx.caller_origin = origin;
+            Operation::ClientOp {
+                ctx,
+                payload: topgun_core::messages::ClientOpMessage {
+                    payload: topgun_core::messages::base::ClientOp {
+                        map_name: map.to_string(),
+                        key: key.to_string(),
+                        record: Some(Some(topgun_core::LWWRecord {
+                            value: Some(rmpv::Value::from(n)),
+                            timestamp: make_timestamp(),
+                            ttl_ms: None,
+                        })),
+                        ..Default::default()
+                    },
+                },
+            }
+        }
+
+        impl Rig {
+            fn lanes(&self) -> &FanoutLanes {
+                self.registry.fanout_lanes()
+            }
+
+            /// A client connection holding a query over every value of `map`,
+            /// as query id `q-{map}`.
+            fn listen(&self, map: &str) -> (ConnectionId, Rx) {
+                let config = crate::network::config::ConnectionConfig::default();
+                let (handle, rx) = self.conns.register(ConnectionKind::Client, &config);
+                self.registry.register(QuerySubscription {
+                    query_id: format!("q-{map}"),
+                    connection_id: handle.id,
+                    map_name: map.to_string(),
+                    query: Query::default(),
+                    live_window: Arc::new(crate::query::window::LiveWindow::new(vec![], None)),
+                    fields: None,
+                    delta_buffer: Arc::new(DeltaBuffer::new(64)),
+                });
+                (handle.id, rx)
+            }
+
+            async fn put(&self, map: &str, key: &str, n: i64) -> Result<(), OperationError> {
+                self.svc
+                    .clone()
+                    .oneshot(put_op(map, key, n, CallerOrigin::Client))
+                    .await
+                    .map(|_| ())
+            }
+
+            async fn value(&self, map: &str, key: &str) -> Option<RecordValue> {
+                self.factory
+                    .get_or_create(map, hash_to_partition(key))
+                    .get(key, false)
+                    .await
+                    .expect("read")
+                    .map(|r| r.value)
+            }
+
+            fn journal_len(&self) -> usize {
+                self.journal.read(0, 10_000, None, None).0.len()
+            }
+        }
+
+        /// The SERVER_EVENTs on `rx`, and the `(key, value)` of its
+        /// QUERY_UPDATEs, once the lanes have delivered every earlier write.
+        async fn received(
+            registry: &QueryRegistry,
+            rx: &mut Rx,
+        ) -> (Vec<ServerEventPayload>, Vec<(String, rmpv::Value)>) {
+            registry.fence_lanes().await;
+            let (mut events, mut updates) = (Vec::new(), Vec::new());
+            while let Ok(frame) = rx.try_recv() {
+                let Some(bytes) = frame.payload() else {
+                    continue;
+                };
+                match rmp_serde::from_slice::<Message>(bytes) {
+                    Ok(Message::ServerEvent { payload }) => events.push(payload),
+                    Ok(Message::QueryUpdate { payload }) => {
+                        updates.push((payload.key, payload.value));
+                    }
+                    _ => {}
+                }
+            }
+            (events, updates)
+        }
+
+        /// Every file under `dir` with its bytes.
+        fn files(dir: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(path) = stack.pop() {
+                for entry in std::fs::read_dir(&path).expect("read_dir") {
+                    let path = entry.expect("entry").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).expect("read");
+                        out.insert(path, bytes);
+                    }
+                }
+            }
+            out
+        }
+
+        /// A write the lane refuses is refused before it changes anything: the
+        /// store, the WAL directory and the journal are as they were, and the
+        /// error is the transient `Overloaded`, sent to the client as 429.
+        #[tokio::test]
+        async fn a_write_refused_by_the_lane_leaves_store_wal_and_journal_unchanged() {
+            use crate::storage::datastores::{
+                WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
+            };
+            use crate::storage::wal::{Wal, WalFsyncPolicy, WalWriter};
+
+            let wal_dir = tempfile::tempdir().expect("tempdir");
+            let inner: Arc<dyn MapDataStore> = Arc::new(
+                crate::storage::map_data_store::WatermarkKeeping::new(NullDataStore),
+            );
+            let wal = WalWriter::open_over_store(
+                wal_dir.path().to_path_buf(),
+                WalFsyncPolicy::PerOp,
+                Arc::clone(&inner),
+            )
+            .expect("wal");
+            let store = WriteBehindDataStore::new_with_wal(
+                inner,
+                WriteBehindConfig {
+                    write_delay_ms: 60_000,
+                    flush_interval_ms: 60_000,
+                    shutdown_timeout_ms: 5_000,
+                    ..WriteBehindConfig::default()
+                },
+                Some(WalBootstrap {
+                    wal: Arc::clone(&wal) as Arc<dyn Wal>,
+                    sequence_start: 1,
+                }),
+            );
+            let rig = rig_over(Arc::clone(&store) as Arc<dyn MapDataStore>);
+            let (_s, _rx) = rig.listen("m");
+            rig.put("m", "k", 1)
+                .await
+                .expect("the first write is admitted");
+            rig.registry.fence_lanes().await;
+            rig.lanes().set_entries_bound(1);
+            rig.registry.park_fanout_lanes();
+            let mate = rig.lanes().keys_on_lane_of("m", "k", 1).remove(0);
+            rig.put("m", &mate, 1)
+                .await
+                .expect("admitted below the bound");
+            let lane = rig.lanes().lane_of("m", "k");
+            assert_eq!(rig.lanes().entries(lane), 1, "the lane is at its bound");
+
+            let before = (
+                rig.value("m", "k").await,
+                files(wal_dir.path()),
+                rig.journal_len(),
+            );
+            let refused = rig.put("m", "k", 2).await;
+            assert!(
+                matches!(refused, Err(OperationError::Overloaded)),
+                "{refused:?}"
+            );
+            assert_eq!(OperationError::Overloaded.wire_code(), 429);
+            assert_eq!(rig.lanes().refusals(lane, RefusalBound::Entries), 1);
+            let after = (
+                rig.value("m", "k").await,
+                files(wal_dir.path()),
+                rig.journal_len(),
+            );
+            assert_eq!(after, before, "the refused write changed nothing");
+            assert_eq!(rig.lanes().outstanding(lane), 1, "it took no ticket");
+            rig.registry.release_fanout_lanes();
+            rig.registry.fence_lanes().await;
+        }
+
+        /// Key `k` at its per-key bound is refused also after its map's last
+        /// subscription is gone, while another key on its lane is admitted.
+        #[tokio::test]
+        async fn a_key_at_its_bound_is_refused_after_the_last_unsubscribe() {
+            let rig = rig();
+            let (s, _rx) = rig.listen("m");
+            rig.registry.park_fanout_lanes();
+            for n in 0..i64::from(KEY_PENDING_BOUND) {
+                rig.put("m", "k", n).await.expect("below the key bound");
+            }
+            assert_eq!(rig.lanes().pending("m", "k"), KEY_PENDING_BOUND);
+            assert!(
+                rig.registry.unregister(s, "q-m"),
+                "the last subscription goes"
+            );
+
+            let stored = rig.value("m", "k").await;
+            let refused = rig.put("m", "k", -1).await;
+            assert!(
+                matches!(refused, Err(OperationError::Overloaded)),
+                "{refused:?}"
+            );
+            let lane = rig.lanes().lane_of("m", "k");
+            assert_eq!(rig.lanes().refusals(lane, RefusalBound::Key), 1);
+            assert_eq!(rig.value("m", "k").await, stored, "the store is unchanged");
+            let mate = rig.lanes().keys_on_lane_of("m", "k", 1).remove(0);
+            rig.put("m", &mate, 0)
+                .await
+                .expect("another key of the lane is admitted");
+            rig.registry.release_fanout_lanes();
+            rig.registry.fence_lanes().await;
+            assert_eq!(rig.lanes().pending("m", "k"), 0);
+        }
+
+        /// With `k` pending on a lane at its entries bound, a write of `k` is
+        /// refused also after the map's last subscription is gone; a key of the
+        /// map with nothing pending on that lane is admitted.
+        #[tokio::test]
+        async fn the_lane_bounds_hold_for_a_pending_key_after_the_last_unsubscribe() {
+            let rig = rig();
+            let (s, _rx) = rig.listen("m");
+            rig.lanes().set_entries_bound(4);
+            rig.registry.park_fanout_lanes();
+            let mates = rig.lanes().keys_on_lane_of("m", "k", 4);
+            rig.put("m", "k", 1).await.expect("admitted");
+            for mate in &mates[..3] {
+                rig.put("m", mate, 1).await.expect("admitted");
+            }
+            let lane = rig.lanes().lane_of("m", "k");
+            assert_eq!(rig.lanes().entries(lane), 4, "the lane is at its bound");
+            assert!(
+                rig.registry.unregister(s, "q-m"),
+                "the last subscription goes"
+            );
+
+            let stored = rig.value("m", "k").await;
+            let refused = rig.put("m", "k", 2).await;
+            assert!(
+                matches!(refused, Err(OperationError::Overloaded)),
+                "{refused:?}"
+            );
+            assert_eq!(rig.lanes().refusals(lane, RefusalBound::Entries), 1);
+            assert_eq!(rig.value("m", "k").await, stored, "the store is unchanged");
+            rig.put("m", &mates[3], 1)
+                .await
+                .expect("a key with nothing pending is admitted");
+            rig.registry.release_fanout_lanes();
+            rig.registry.fence_lanes().await;
+        }
+
+        /// A delivery that panics is contained: its ticket and counts are given
+        /// back, the map's query holders lose an owed event (`fanout_failed`),
+        /// and the lane delivers its next entry.
+        #[tokio::test]
+        async fn a_panicking_entry_is_contained_and_the_lane_goes_on() {
+            let rig = rig();
+            let (s, _rx) = rig.listen("m");
+            rig.lanes().panic_on("m", "k");
+            rig.put("m", "k", 1).await.expect("the write is applied");
+            tokio::time::timeout(Duration::from_secs(2), rig.registry.fence_lanes())
+                .await
+                .expect("the fence resolves after a panicking entry");
+            let lane = rig.lanes().lane_of("m", "k");
+            assert_eq!(rig.lanes().panics(lane), 1);
+            assert_eq!(rig.lanes().pending("m", "k"), 0);
+            assert_eq!(rig.lanes().entries(lane), 0);
+            assert!(
+                rig.conns.get(s).expect("s").owed_closed(),
+                "the map's query holder is disconnected"
+            );
+
+            let (_s2, mut rx2) = rig.listen("m");
+            rig.put("m", "k", 2)
+                .await
+                .expect("the next write is applied");
+            let next =
+                tokio::time::timeout(Duration::from_secs(2), received(&rig.registry, &mut rx2))
+                    .await
+                    .expect("the next entry is delivered");
+            assert_eq!(
+                next.0.len(),
+                1,
+                "the entry after the panic is delivered: {next:?}"
+            );
+        }
+
+        /// The consumers hold the registry only by `Weak`: dropping it ends
+        /// every one of them.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_lane_threads_end_once_the_registry_is_dropped() {
+            let rig = rig();
+            let (_s, _rx) = rig.listen("m");
+            rig.put("m", "k", 1).await.expect("enqueued");
+            let watch = rig.lanes().thread_watch();
+            assert_eq!(watch.live(), rig.lanes().lane_count(), "the consumers run");
+            drop(rig);
+            let live =
+                tokio::task::spawn_blocking(move || watch.wait_exited(Duration::from_secs(1)))
+                    .await
+                    .expect("join");
+            assert_eq!(live, 0, "every consumer ended within 1 s");
+        }
+
+        /// For one key, the frames every subscriber receives are in the order
+        /// the writes were applied: concurrent writers on up to eight keys, the
+        /// lanes parked and released at random points, and one writer stopped
+        /// right after it released the key's writer while another writes the
+        /// same key.
+        #[allow(clippy::needless_pass_by_value)]
+        fn per_key_order(ops: Vec<(usize, usize)>, parks: Vec<bool>, preempted: usize) {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async move {
+                let rig = Arc::new(rig());
+                let (_s, mut rx) = rig.listen("m");
+                let put = |rig: Arc<Rig>, key: String, n: i64| async move {
+                    rig.svc
+                        .clone()
+                        .oneshot(put_op("m", &key, n, CallerOrigin::Anonymous))
+                        .await
+                        .expect("applied");
+                };
+                let mut writes: HashMap<String, usize> = HashMap::new();
+                let mut n = 0i64;
+
+                // One writer stops after its release while another writes the key.
+                let key = format!("k{preempted}");
+                let mut park = rig.svc.test_park_after_release("m", &key);
+                let first = tokio::spawn(put(Arc::clone(&rig), key.clone(), n));
+                park.wait_parked().await;
+                put(Arc::clone(&rig), key.clone(), n + 1).await;
+                park.release();
+                first.await.expect("join");
+                n += 2;
+                *writes.entry(key).or_default() += 2;
+
+                let mut per_writer: BTreeMap<usize, Vec<(String, i64)>> = BTreeMap::new();
+                for (writer, key) in ops {
+                    let key = format!("k{key}");
+                    *writes.entry(key.clone()).or_default() += 1;
+                    per_writer.entry(writer).or_default().push((key, n));
+                    n += 1;
+                }
+                let writers: Vec<_> = per_writer
+                    .into_values()
+                    .map(|ops| {
+                        let rig = Arc::clone(&rig);
+                        tokio::spawn(async move {
+                            for (key, n) in ops {
+                                put(Arc::clone(&rig), key, n).await;
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                    })
+                    .collect();
+                for park in parks {
+                    if park {
+                        rig.registry.park_fanout_lanes();
+                    } else {
+                        rig.registry.release_fanout_lanes();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                for writer in writers {
+                    writer.await.expect("join");
+                }
+                rig.registry.release_fanout_lanes();
+
+                let (events, updates) = received(&rig.registry, &mut rx).await;
+                let mut stamps: HashMap<String, Vec<Timestamp>> = HashMap::new();
+                let mut event_values: HashMap<String, Vec<rmpv::Value>> = HashMap::new();
+                for event in events {
+                    let record = event.record.expect("a PUT carries its record");
+                    stamps
+                        .entry(event.key.clone())
+                        .or_default()
+                        .push(record.timestamp);
+                    event_values
+                        .entry(event.key)
+                        .or_default()
+                        .push(record.value.expect("a value"));
+                }
+                let mut update_values: HashMap<String, Vec<rmpv::Value>> = HashMap::new();
+                for (key, value) in updates {
+                    update_values.entry(key).or_default().push(value);
+                }
+                for (key, count) in &writes {
+                    let key_stamps = stamps.get(key).cloned().unwrap_or_default();
+                    assert_eq!(
+                        key_stamps.len(),
+                        *count,
+                        "every write of {key} is delivered"
+                    );
+                    assert!(
+                        key_stamps.windows(2).all(|w| w[0] < w[1]),
+                        "the SERVER_EVENTs of {key} are in apply order: {key_stamps:?}"
+                    );
+                    assert_eq!(
+                        update_values.get(key),
+                        event_values.get(key),
+                        "the QUERY_UPDATEs of {key} follow the same order"
+                    );
+                }
+            });
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+            #[test]
+            fn a_keys_frames_arrive_in_apply_order(
+                ops in prop::collection::vec((0usize..4, 0usize..8), 8..48),
+                parks in prop::collection::vec(any::<bool>(), 4..32),
+                preempted in 0usize..8,
+            ) {
+                per_key_order(ops, parks, preempted);
+            }
         }
     }
 }

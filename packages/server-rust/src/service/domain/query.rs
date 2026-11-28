@@ -3,8 +3,9 @@
 //! Manages an in-memory `QueryRegistry` of standing query subscriptions,
 //! evaluates queries against `RecordStore` contents, and pushes incremental
 //! `QUERY_UPDATE` messages (ENTER/UPDATE/LEAVE) to subscribers through
-//! [`QueryRegistry::deliver_mutation`], the one live-delivery path, which
-//! `CrdtService` calls under the key's writer for every applied write.
+//! [`QueryRegistry::deliver_mutation`], the one live-delivery path, which the
+//! registry's fan-out lanes run for every applied write `CrdtService` enqueues
+//! on them (TG-FAN-001).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -24,7 +25,7 @@ use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload, QueryResu
 use topgun_core::messages::vector::{
     VectorSearchPayload, VectorSearchRespPayload, VectorSearchResult,
 };
-use topgun_core::messages::Message;
+use topgun_core::messages::{Message, ServerEventPayload};
 use topgun_core::vector::distance::DistanceMetric;
 
 use crate::dag::coordinator::{run_dag_local, ClusterQueryCoordinator};
@@ -42,6 +43,7 @@ use crate::network::connection::{
     encode_query_update, BroadcastOutcome, ConnectionId, ConnectionRegistry, OutboundMessage,
     OwedLoss,
 };
+use crate::service::domain::fanout_lane::{FanoutLanes, LaneTicket};
 use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
@@ -194,15 +196,122 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 pub struct QueryRegistry {
     /// `map_name` -> { (`connection_id`, `query_id`) -> `QuerySubscription` }
     subscriptions: DashMap<String, DashMap<(ConnectionId, String), Arc<QuerySubscription>>>,
+    /// The lanes that deliver the writes of this registry's maps (TG-FAN-001).
+    lanes: FanoutLanes,
 }
 
 impl QueryRegistry {
-    /// Creates a new empty registry.
+    /// Creates a new empty registry, with every fan-out lane series registered
+    /// at zero.
     #[must_use]
     pub fn new() -> Self {
         Self {
             subscriptions: DashMap::new(),
+            lanes: FanoutLanes::new(),
         }
+    }
+
+    /// Whether `map_name` holds a query subscription: one shard read.
+    fn holds_subscription(&self, map_name: &str) -> bool {
+        self.subscriptions
+            .get(map_name)
+            .is_some_and(|inner| !inner.is_empty())
+    }
+
+    /// Admits one write of `(map_name, key)` to its fan-out lane and takes its
+    /// ticket, or refuses it with the transient `Overloaded` (TG-FAN-001). The
+    /// caller holds the key's writer and has neither stamped nor applied the
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// `OperationError::Overloaded` when the key or its lane is at a bound.
+    pub(crate) fn admit_fanout(
+        &self,
+        map_name: &str,
+        key: &str,
+    ) -> Result<LaneTicket, OperationError> {
+        let mut tickets = self.admit_fanout_many(map_name, key, 1)?;
+        tickets
+            .pop()
+            .ok_or_else(|| OperationError::Internal(anyhow::anyhow!("one ticket was admitted")))
+    }
+
+    /// Admits `n` writes of `(map_name, key)` together, as [`admit_fanout`]
+    /// does one: all of them or none.
+    ///
+    /// # Errors
+    ///
+    /// `OperationError::Overloaded` when the key or its lane is at a bound.
+    ///
+    /// [`admit_fanout`]: Self::admit_fanout
+    pub(crate) fn admit_fanout_many(
+        &self,
+        map_name: &str,
+        key: &str,
+        n: usize,
+    ) -> Result<Vec<LaneTicket>, OperationError> {
+        self.lanes
+            .admit(map_name, key, n, || self.holds_subscription(map_name))
+    }
+
+    /// Enqueues an applied write's fan-out on its lane, spending `ticket`, when
+    /// its key has a pending entry or its map holds a query subscription; else
+    /// gives the ticket back. The caller still holds the key's writer, so one
+    /// key's entries are enqueued in apply order. Returns whether it enqueued.
+    pub(crate) fn enqueue_fanout(
+        self: &Arc<Self>,
+        ticket: LaneTicket,
+        payload: Arc<ServerEventPayload>,
+        exclude: Option<ConnectionId>,
+        connections: Arc<ConnectionRegistry>,
+        clock: Arc<RecordStoreFactory>,
+    ) -> bool {
+        let map_name = payload.map_name.clone();
+        self.lanes
+            .enqueue(self, ticket, payload, exclude, connections, clock, || {
+                self.holds_subscription(&map_name)
+            })
+    }
+
+    /// Resolves once every fan-out ticket taken before the call has been given
+    /// back — its write delivered, or known not to be enqueued — and waits for
+    /// no ticket taken after it (TG-FAN-001). Once it resolves, every write
+    /// applied before the call has reached every receiver it is sent to.
+    pub async fn fence_lanes(&self) {
+        self.lanes.fence().await;
+    }
+
+    /// The fan-out lanes, for tests.
+    #[cfg(test)]
+    pub(crate) fn fanout_lanes(&self) -> &FanoutLanes {
+        &self.lanes
+    }
+
+    /// Stops the fan-out lanes from taking their next entry, so writes stay
+    /// queued until [`release_fanout_lanes`](Self::release_fanout_lanes).
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn park_fanout_lanes(&self) {
+        self.lanes.park();
+    }
+
+    /// Lets the fan-out lanes go on.
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn release_fanout_lanes(&self) {
+        self.lanes.release();
+    }
+
+    /// The fences begun on this registry's lanes so far.
+    #[cfg(any(test, feature = "simulation"))]
+    #[must_use]
+    pub fn fanout_fences_begun(&self) -> usize {
+        self.lanes.fences_begun()
+    }
+
+    /// Waits until `n` fences have begun on this registry's lanes.
+    #[cfg(any(test, feature = "simulation"))]
+    pub async fn wait_fanout_fences_begun(&self, n: usize) {
+        self.lanes.wait_fences_begun(n).await;
     }
 
     /// Registers a standing query subscription, replacing one of the same
@@ -282,8 +391,8 @@ impl QueryRegistry {
     }
 
     /// Delivers one applied write of `key` in `map_name` to every live query
-    /// of the map (TG-LIVE-001). The caller holds the key's writer, so one
-    /// key's writes are delivered in the order the store applied them.
+    /// of the map (TG-LIVE-001). It runs on the key's fan-out lane, which takes
+    /// one key's entries in the order the store applied them (TG-FAN-001).
     ///
     /// `new_record` is the write event's record: the stored record of an LWW
     /// put, else `None` or a value-less record (an LWW remove, an expiry
@@ -1209,6 +1318,12 @@ impl QueryService {
                 QueryRespMessage { payload: snapshot },
             ))));
         };
+
+        // Every write the scan read took its lane ticket before its apply: once
+        // the fence passes, each is delivered, and captured if its delivery ran
+        // while the buffer was open, so no queued older value of a key can be
+        // folded over a newer one the scan read (TG-LIVE-001, TG-FAN-001).
+        self.query_registry.fence_lanes().await;
 
         self.deliver_live_snapshot(snapshot, &page_cursor, &delta_buffer, &mut guard)
     }
@@ -4723,8 +4838,17 @@ mod tests {
 
     impl Live {
         /// Applies `op` as a client op of `conn` (its stamp is minted by the
-        /// server, and `conn` is the excluded writer).
+        /// server, and `conn` is the excluded writer), and waits until the
+        /// fan-out lanes have delivered it, so a receiver read next holds what
+        /// it was sent.
         async fn client(&self, conn: ConnectionId, op: ClientOp) {
+            self.client_queued(conn, op).await;
+            self.registry.fence_lanes().await;
+        }
+
+        /// Applies `op` as [`client`](Self::client) does, without waiting for
+        /// its delivery: with the lanes parked, it stays queued.
+        async fn client_queued(&self, conn: ConnectionId, op: ClientOp) {
             let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
             ctx.connection_id = Some(conn);
             ctx.partition_id = Some(topgun_core::hash_to_partition(&op.key));
@@ -4766,6 +4890,7 @@ mod tests {
                 })
                 .await
                 .expect("trusted op applies");
+            self.registry.fence_lanes().await;
         }
 
         /// The stored record of `key`.
@@ -6578,6 +6703,283 @@ mod tests {
         assert!(
             matches!(&frames[..], [Message::QueryUpdate { payload }] if payload.key == "k1"),
             "the QUERY_UPDATE after the shared SERVER_EVENT: {frames:?}"
+        );
+    }
+
+    // --- TG-FAN-001 / TG-LIVE-001: the snapshot under the fan-out lane ---
+
+    type Subscribe = tokio::task::JoinHandle<Result<OperationResponse, OperationError>>;
+
+    impl Live {
+        fn lanes(&self) -> &crate::service::domain::fanout_lane::FanoutLanes {
+            self.registry.fanout_lanes()
+        }
+
+        fn lane(&self, key: &str) -> usize {
+            self.lanes().lane_of(LIVE_MAP, key)
+        }
+
+        /// Spawns the live subscribe, with the count of fences begun before it.
+        fn spawn_counted(&self) -> (usize, Subscribe) {
+            let begun = self.lanes().fences_begun();
+            (begun, self.spawn_subscribe(None))
+        }
+
+        /// Waits until the subscribe begins its fence (`None`) or returns
+        /// without one.
+        async fn fence_or_return(
+            &self,
+            begun: usize,
+            task: &mut Subscribe,
+        ) -> Option<OperationResponse> {
+            tokio::select! {
+                () = self.lanes().wait_fences_begun(begun + 1) => None,
+                returned = task => Some(returned.expect("join").expect("subscribe")),
+            }
+        }
+
+        /// Releases the parked lanes once the subscribe fences (or has
+        /// returned), then returns the snapshot rows and the subscriber's view
+        /// once every frame it was sent is applied.
+        async fn release_and_view(
+            &mut self,
+            begun: usize,
+            mut task: Subscribe,
+        ) -> (BTreeMap<String, rmpv::Value>, BTreeMap<String, rmpv::Value>) {
+            let early = self.fence_or_return(begun, &mut task).await;
+            self.registry.release_fanout_lanes();
+            let returned = match early {
+                Some(returned) => returned,
+                None => task.await.expect("join").expect("subscribe"),
+            };
+            assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+            self.registry.fence_lanes().await;
+            let (snapshot, after) = snapshot_first(query_frames(&mut self.s_rx, LIVE_ID));
+            let mut view = snapshot.clone();
+            apply_updates(&mut view, after);
+            (snapshot, view)
+        }
+
+        /// Spawns a client put of `key` = `value` by `conn`.
+        fn spawn_client(
+            &self,
+            conn: ConnectionId,
+            key: &str,
+            value: rmpv::Value,
+        ) -> tokio::task::JoinHandle<()> {
+            let crdt = Arc::clone(&self.crdt);
+            let op = put(key, value);
+            tokio::spawn(async move {
+                let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
+                ctx.connection_id = Some(conn);
+                ctx.partition_id = Some(topgun_core::hash_to_partition(&op.key));
+                crdt.oneshot(Operation::ClientOp {
+                    ctx,
+                    payload: ClientOpMessage { payload: op },
+                })
+                .await
+                .expect("client op applies");
+            })
+        }
+    }
+
+    /// An older write of `k` is delivered, and captured, while the snapshot is
+    /// built; a newer write of `k`, which the scan read, is still queued when
+    /// the scan ends. The fence waits for it, so the fold ends on the newer
+    /// value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot() {
+        let mut fx = live();
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        fx.client_queued(fx.w, put("k", v(2))).await;
+        let lane = fx.lane("k");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        fx.lanes().allow(lane, 1);
+        fx.lanes().wait_entries_at_most(lane, 1).await;
+        hold.release();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the write the scan read"
+        );
+        assert_eq!(
+            view,
+            fx.fresh_rows(Query::default()).await,
+            "the view is a fresh query's"
+        );
+    }
+
+    /// Another connection's older write and the subscriber's own newer write
+    /// of `k` are both queued while the subscribe scans: the fence lets both be
+    /// captured, so the subscriber's own newer value, which the live path would
+    /// not send it, is in the snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_subscribers_own_queued_write_is_in_the_snapshot() {
+        let mut fx = live();
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        fx.client_queued(fx.s, put("k", v(2))).await;
+        let (begun, task) = fx.spawn_counted();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the own write"
+        );
+        assert_eq!(
+            view.get("k"),
+            Some(&v(2)),
+            "the view ends on the own newer write"
+        );
+        assert_eq!(view, fx.fresh_rows(Query::default()).await);
+    }
+
+    /// A newer write of `k` is applied, and read by the scan, while its writer
+    /// is parked before the enqueue; an older queued write of `k` is captured.
+    /// The newer write's ticket was taken at its admission, so the fence waits
+    /// for it and the snapshot ends on it.
+    async fn a_write_parked_between_apply_and_enqueue(own: bool) {
+        let mut fx = live();
+        let writer = if own { fx.s } else { fx.w };
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        let lane = fx.lane("k");
+        let mut park = fx.crdt.test_park_after_apply(LIVE_MAP, "k");
+        let newer = fx.spawn_client(writer, "k", v(2));
+        park.wait_parked().await;
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, mut task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        fx.registry.release_fanout_lanes();
+        fx.lanes().wait_entries_at_most(lane, 0).await;
+        hold.release();
+
+        let early = fx.fence_or_return(begun, &mut task).await;
+        assert!(early.is_none(), "the subscribe fences: {early:?}");
+        assert_eq!(
+            fx.lanes().outstanding(lane),
+            1,
+            "the parked write holds its ticket"
+        );
+        assert!(!task.is_finished(), "the fence waits for the parked write");
+        park.release();
+        newer.await.expect("the newer write");
+        let returned = task.await.expect("join").expect("subscribe");
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        fx.registry.fence_lanes().await;
+        let (snapshot, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        let mut view = snapshot.clone();
+        apply_updates(&mut view, after);
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the newer write"
+        );
+        assert_eq!(
+            view.get("k"),
+            Some(&v(2)),
+            "the view ends on the newer write"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_parked_between_apply_and_enqueue_holds_the_fence() {
+        a_write_parked_between_apply_and_enqueue(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_parked_between_apply_and_enqueue_holds_the_fence_for_the_subscribers_own_write(
+    ) {
+        a_write_parked_between_apply_and_enqueue(true).await;
+    }
+
+    /// The subscriber's own write lands while its buffer is open, after its
+    /// scan: it is captured although the live path excludes it, so the
+    /// snapshot carries it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_subscribers_own_write_is_captured_while_its_buffer_is_open() {
+        let mut fx = live();
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        fx.client(fx.s, put("k", v(1))).await;
+
+        let returned = release(hold, task).await;
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        let (snapshot, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(snapshot.get("k"), Some(&v(1)), "the own write is captured");
+        assert!(after.is_empty(), "and not sent again: {after:?}");
+    }
+
+    /// `W1(k)` is queued, the map's last subscription goes, and a newer `W2(k)`
+    /// is applied: it is enqueued behind `W1` because `k` has a pending entry,
+    /// so a new subscriber whose scan read `W2` ends on `W2`, not on `W1`.
+    async fn a_newer_write_after_the_last_unsubscribe(own: bool) {
+        let mut fx = live();
+        let old = Arc::clone(&fx.svc)
+            .oneshot(fx.subscribe_op("old", LIVE_MAP, None))
+            .await
+            .expect("the old subscribe");
+        assert!(matches!(old, OperationResponse::Empty), "{old:?}");
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        assert!(
+            fx.registry.unregister(fx.s, "old"),
+            "the last subscription goes"
+        );
+        let writer = if own { fx.s } else { fx.w };
+        fx.client_queued(writer, put("k", v(2))).await;
+        let (begun, task) = fx.spawn_counted();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(snapshot.get("k"), Some(&v(2)), "the snapshot holds W2");
+        assert_eq!(view.get("k"), Some(&v(2)), "the view ends on W2");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe() {
+        a_newer_write_after_the_last_unsubscribe(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_own_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe() {
+        a_newer_write_after_the_last_unsubscribe(true).await;
+    }
+
+    /// A SERVER_EVENT that cannot be encoded disconnects its target, and the
+    /// same entry's live-query delivery still runs: the subscriber's open
+    /// buffer captures the write, and its snapshot carries it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery() {
+        let mut fx = live();
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        fx.lanes().fail_next_server_event_encode();
+        fx.client(fx.w, put("k", v(1))).await;
+        let s = fx.conns.get(fx.s).expect("s registered");
+        assert!(
+            s.owed_closed(),
+            "the SERVER_EVENT that failed to encode disconnects S"
+        );
+        assert!(
+            !fx.lanes().take_server_event_encode_failure(),
+            "the armed failure was the write's"
+        );
+
+        let returned = release(hold, task).await;
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        let (snapshot, _) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(1)),
+            "the live-query delivery captured the write"
         );
     }
 }

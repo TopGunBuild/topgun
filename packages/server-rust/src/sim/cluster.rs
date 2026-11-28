@@ -2865,6 +2865,12 @@ mod tests {
                 .await
                 .expect("write");
         }
+        // Delivery runs on the fan-out lanes: wait until every write above is delivered.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         let deltas = drain_live_updates(&mut rx, query_id);
         assert!(
             deltas.is_empty(),
@@ -2981,6 +2987,12 @@ mod tests {
             .await
             .expect("write rec-c");
 
+        // Delivery runs on the fan-out lanes: wait until every write above is delivered.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         let deltas = drain_live_updates(&mut rx, query_id);
 
         // Loud failure if the delta channel produced nothing — a silent empty
@@ -3079,6 +3091,12 @@ mod tests {
             .expect("write rec-c");
 
         // Drain the displacement phase and assert the displacement deltas.
+        // Delivery runs on the fan-out lanes: wait until every write above is delivered.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         let phase1 = drain_live_updates(&mut rx, query_id);
         assert!(
             phase1
@@ -3109,9 +3127,21 @@ mod tests {
             .expect("re-write rec-c before delete");
         // Drain the redundant UPDATE from the re-write so it does not pollute the
         // promotion-phase assertions.
+        // Delivery runs on the fan-out lanes: wait until every write above is delivered.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         let _ = drain_live_updates(&mut rx, query_id);
         delete_record(&cluster.nodes[0], map_name, "rec-c").await;
 
+        // Delivery runs on the fan-out lanes: wait until every write above is delivered.
+        cluster.nodes[0]
+            .crdt_service
+            .query_registry()
+            .fence_lanes()
+            .await;
         let phase2 = drain_live_updates(&mut rx, query_id);
         assert!(
             phase2

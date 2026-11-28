@@ -137,6 +137,8 @@ pub enum OwedLoss {
     ChannelFull,
     /// The event could not be encoded.
     EncodeFailed,
+    /// The fan-out lane's delivery of the event panicked (TG-FAN-001).
+    FanoutFailed,
 }
 
 impl OwedLoss {
@@ -146,6 +148,7 @@ impl OwedLoss {
         match self {
             Self::ChannelFull => "channel_full",
             Self::EncodeFailed => "encode_failed",
+            Self::FanoutFailed => "fanout_failed",
         }
     }
 }
@@ -154,7 +157,7 @@ impl OwedLoss {
 /// owed, labeled by the cause (`TG-LIVE-003`).
 pub const LIVE_EVENT_LOSS_COUNTER: &str = "topgun_live_event_loss_disconnects_total";
 
-/// Describes the loss counter and registers both of its series at zero, so a
+/// Describes the loss counter and registers each of its series at zero, so a
 /// scrape shows them before the first loss.
 fn register_live_event_loss_metrics() {
     metrics::describe_counter!(
@@ -162,7 +165,11 @@ fn register_live_event_loss_metrics() {
         "Client connections disconnected because they lost a live event they were owed, \
          labeled by the cause"
     );
-    for cause in [OwedLoss::ChannelFull, OwedLoss::EncodeFailed] {
+    for cause in [
+        OwedLoss::ChannelFull,
+        OwedLoss::EncodeFailed,
+        OwedLoss::FanoutFailed,
+    ] {
         metrics::counter!(LIVE_EVENT_LOSS_COUNTER, "cause" => cause.as_str()).increment(0);
     }
 }
