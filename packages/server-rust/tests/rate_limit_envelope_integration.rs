@@ -145,6 +145,7 @@ async fn boot(refill: u32, burst: u32, with_recorder: bool) -> Booted {
     };
 
     let state = AppState {
+        op_budgets: AppState::op_budgets_for(&net_config),
         config: Arc::new(net_config),
         operation_service,
         dispatcher,

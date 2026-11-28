@@ -1160,6 +1160,66 @@ mod tests {
         );
     }
 
+    /// The table `NetworkModule` serves is built from the configuration it was
+    /// given: a budget of 3 refuses the second `OP_BATCH(3)`, which the default
+    /// budget of 40 000 would admit.
+    #[tokio::test]
+    async fn the_module_table_uses_the_configured_rate() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use topgun_core::messages::{ClientOp, Message, OpBatchMessage, OpBatchPayload};
+
+        let mut config = NetworkConfig {
+            host: "127.0.0.1".to_string(),
+            ..NetworkConfig::default()
+        };
+        config.connection.data_plane_max_ops_per_sec = 1;
+        config.connection.data_plane_ops_burst = 3;
+        let mut module = NetworkModule::new(config);
+        let port = module.start().await.expect("start should succeed");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            module
+                .serve(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve should not fail");
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+            .await
+            .expect("WS connect should succeed");
+        let batch = rmp_serde::to_vec_named(&Message::OpBatch(OpBatchMessage {
+            payload: OpBatchPayload {
+                ops: vec![ClientOp::default(); 3],
+                write_concern: None,
+                timeout: None,
+            },
+        }))
+        .expect("serializes");
+        for _ in 0..2 {
+            ws.send(WsMessage::Binary(batch.clone().into()))
+                .await
+                .expect("frame is sent");
+        }
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let WsMessage::Binary(bytes) = frame {
+                    if let Ok(Message::Error { payload }) = rmp_serde::from_slice::<Message>(&bytes) {
+                        if payload.code == 429 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(refused, Ok(true), "the configured burst of 3 refuses the second batch");
+        drop(shutdown_tx);
+    }
+
     // ── Test helper ───────────────────────────────────────────────────
 
     /// Starts a server on an OS-assigned port and returns the port,

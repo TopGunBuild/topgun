@@ -48,6 +48,9 @@ use crate::network::connection::{ConnectionHandle, ConnectionId};
 use crate::network::device_identity::{
     frontier_client_id, guest_credential_key, guest_present_or_mint, DeviceIdentityStore,
 };
+use crate::network::rate_limit::{
+    client_address, CallerKeys, Charge, METRIC_OP_RATE_REFUSALS_TOTAL,
+};
 use crate::network::{ConnectionKind, OutboundMessage};
 use crate::service::classify::OperationService;
 use crate::service::dispatch::PartitionDispatcher;
@@ -88,6 +91,15 @@ pub async fn ws_upgrade_handler(State(state): State<AppState>, mut request: Requ
         Err(rejection) => return rejection.into_response(),
     };
     let chunked = chunk_capability(request.uri().query());
+    // The peer address and the forwarding headers exist only on this request;
+    // only the client address resolved from them is kept for the connection,
+    // and only until its op budget is resolved (`TG-RATE-002`). Optional, so a
+    // router served without connect info still upgrades.
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let client_addr = client_address(peer, request.headers(), state.config.trust_forwarded_for);
     let config = ws_config(&state.config.connection);
     tokio::spawn(async move {
         let upgraded = match on_upgrade.await {
@@ -100,7 +112,7 @@ pub async fn ws_upgrade_handler(State(state): State<AppState>, mut request: Requ
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        handle_socket(socket, state, chunked).await;
+        handle_socket(socket, state, chunked, client_addr).await;
     });
 
     let mut response = Response::new(Body::empty());
@@ -217,7 +229,12 @@ fn ws_config(connection: &ConnectionConfig) -> WebSocketConfig {
 /// tasks complete before the connection handle (and its outbound sender)
 /// is dropped, allowing the outbound task to flush cleanly.
 #[allow(clippy::too_many_lines)]
-async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool) {
+async fn handle_socket(
+    mut socket: ServerSocket,
+    state: AppState,
+    chunked: bool,
+    client_addr: Option<std::net::IpAddr>,
+) {
     let (handle, rx) = state
         .registry
         .register(ConnectionKind::Client, &state.config.connection);
@@ -448,16 +465,16 @@ async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool)
         meta.principal.clone()
     };
 
-    // Per-connection inbound op-rate limiter (data-plane fairness). Aggregate
-    // load shedding (MAX_IN_FLIGHT + worker-inbox Overloaded) bounds total work
-    // but not a single abusive peer; this token bucket caps one connection's op
-    // rate so a flood is throttled (429 back-off) without starving others or
-    // tearing the connection down. Owned solely by this read loop — no locking.
-    let mut rate_limiter = crate::network::rate_limit::TokenBucket::new(
-        state.config.connection.data_plane_max_ops_per_sec,
-        state.config.connection.data_plane_ops_burst,
-        tokio::time::Instant::now(),
-    );
+    // Inbound op-rate budget (data-plane fairness). Aggregate load shedding
+    // (MAX_IN_FLIGHT + worker-inbox Overloaded) bounds total work but not a
+    // single abusive caller; the budget caps one caller's op rate across all
+    // of its connections, so a flood is throttled (429 back-off) without
+    // starving others or tearing the connection down (`TG-RATE-002`). Resolved
+    // once, from the principal the handshake fixed: a refresh never changes the
+    // principal, so it never changes the budget.
+    let budget = state
+        .op_budgets
+        .handle(&CallerKeys::for_caller(principal.as_ref(), client_addr));
 
     // The connection closes at its token's `exp` plus the leeway unless an
     // in-band refresh moves it (`TG-AUTH-001`). One timer for the connection's
@@ -560,9 +577,10 @@ async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool)
                     continue;
                 }
 
-                // Per-connection inbound op-rate limit. Cost = number of ops the
-                // frame carries (a batch counts as its op count) so one peer's
-                // flood is throttled fairly. On exceed we send a 429 back-off and
+                // Inbound op-rate limit, charged to the budget every connection
+                // of this caller shares. Cost = number of ops the frame carries
+                // (a batch counts as its op count) so one caller's flood is
+                // throttled fairly. On exceed we send a 429 back-off and
                 // drop the frame — the connection stays up and recovers as tokens
                 // refill (отбой, не падение).
                 //
@@ -577,12 +595,9 @@ async fn handle_socket(mut socket: ServerSocket, state: AppState, chunked: bool)
                     other => InboundFrame::Message(other),
                 };
                 let op_cost = frame.cost();
-                rate_limiter.refill_at(tokio::time::Instant::now());
-                let admitted = rate_limiter.covers(op_cost);
-                if admitted {
-                    rate_limiter.consume(op_cost);
-                }
-                if !admitted {
+                if let Charge::Refused { .. } = budget.charge(op_cost) {
+                    metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => "ws")
+                        .increment(1);
                     debug!(
                         "rate limit exceeded for {:?} (op_cost={}); backing off",
                         conn_id, op_cost
