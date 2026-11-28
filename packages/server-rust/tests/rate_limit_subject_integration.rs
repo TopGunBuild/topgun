@@ -21,6 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use topgun_core::messages::{AuthMessage, ClientOp, Message, OpBatchMessage, OpBatchPayload};
 use topgun_server::network::config::{ConnectionConfig, NetworkConfig};
@@ -48,8 +49,9 @@ struct Booted {
 
 /// Boots the upgrade handler with a budget of 100 refilled at 1 per second,
 /// served with connect info. `jwt` turns token verification on, with tenancy
-/// and the guest claim; without it the server is `NO_AUTH`.
-async fn boot(jwt: bool) -> Booted {
+/// and the guest claim; without it the server is `NO_AUTH`. `trust_forwarded_for`
+/// is the trusted-proxy setting.
+async fn boot_with(jwt: bool, trust_forwarded_for: bool) -> Booted {
     let config = NetworkConfig {
         connection: ConnectionConfig {
             data_plane_max_ops_per_sec: 1,
@@ -58,6 +60,7 @@ async fn boot(jwt: bool) -> Booted {
         },
         tenant_claim: jwt.then(|| TENANT_CLAIM.to_string()),
         guest_claim: jwt.then(|| GUEST_CLAIM.to_string()),
+        trust_forwarded_for,
         ..NetworkConfig::default()
     };
     let state = AppState {
@@ -96,6 +99,10 @@ async fn boot(jwt: bool) -> Booted {
     }
 }
 
+async fn boot(jwt: bool) -> Booted {
+    boot_with(jwt, false).await
+}
+
 /// A token for `sub`, with the tenant claim when `tenant` is set and the guest
 /// claim when `guest`.
 fn token(sub: &str, tenant: Option<&str>, guest: bool) -> String {
@@ -119,7 +126,20 @@ fn token(sub: &str, tenant: Option<&str>, guest: bool) -> String {
 }
 
 async fn connect(port: u16) -> Client {
-    let (ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
+    connect_forwarded(port, None).await
+}
+
+/// A connection whose upgrade request carries `X-Forwarded-For: xff` when set.
+async fn connect_forwarded(port: u16, xff: Option<&str>) -> Client {
+    let mut request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("a valid request");
+    if let Some(xff) = xff {
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", xff.parse().expect("a valid header"));
+    }
+    let (ws, _) = connect_async(request)
         .await
         .expect("WebSocket connect should succeed");
     ws
@@ -324,4 +344,39 @@ async fn an_in_band_refresh_is_charged_to_the_shared_budget() {
         1,
         "a batch larger than what refilled is still refused"
     );
+}
+
+#[tokio::test]
+async fn an_untrusted_forwarded_header_does_not_split_the_budget() {
+    let server = boot_with(false, false).await;
+    let mut a = connect_forwarded(server.port, Some("10.0.0.1")).await;
+    let mut b = connect_forwarded(server.port, Some("10.0.0.2")).await;
+    assert_eq!(batch_429s(&mut a, 60).await, 0);
+    assert_eq!(
+        batch_429s(&mut b, 60).await,
+        1,
+        "without a trusted proxy the header is ignored: both are the peer 127.0.0.1"
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_forwarded_header_is_the_client_address() {
+    // The forwarded address equal to the peer's is the same caller as a
+    // connection without the header, which is keyed by its peer.
+    let server = boot_with(false, true).await;
+    let mut a = connect_forwarded(server.port, Some("127.0.0.1")).await;
+    let mut b = connect_forwarded(server.port, None).await;
+    assert_eq!(batch_429s(&mut a, 60).await, 0);
+    assert_eq!(
+        batch_429s(&mut b, 60).await,
+        1,
+        "the forwarded 127.0.0.1 and the peer 127.0.0.1 share one budget"
+    );
+
+    // Control: another forwarded address is another caller.
+    let server = boot_with(false, true).await;
+    let mut b = connect_forwarded(server.port, None).await;
+    let mut a = connect_forwarded(server.port, Some("10.0.0.1")).await;
+    assert_eq!(batch_429s(&mut b, 60).await, 0);
+    assert_eq!(batch_429s(&mut a, 60).await, 0);
 }
