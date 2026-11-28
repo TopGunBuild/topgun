@@ -24,8 +24,8 @@
     "test:coverage": "jest --coverage"
   },
   "dependencies": {
-    "@topgunbuild/client": "workspace:*",
-    "@topgunbuild/core": "workspace:*",
+    "@topgunbuild/client": "workspace:^",
+    "@topgunbuild/core": "workspace:^",
     "better-auth": "^1.4.17"
   },
   "devDependencies": {

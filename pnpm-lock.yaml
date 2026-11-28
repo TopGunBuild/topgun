@@ -481,10 +481,10 @@ importers:
   packages/adapter-better-auth:
     dependencies:
       '@topgunbuild/client':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../client
       '@topgunbuild/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
       better-auth:
         specifier: ^1.4.17
@@ -506,10 +506,10 @@ importers:
   packages/adapters:
     dependencies:
       '@topgunbuild/client':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../client
       '@topgunbuild/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
       idb:
         specifier: ^7.1.1
@@ -534,7 +534,7 @@ importers:
   packages/cli:
     dependencies:
       '@topgunbuild/schema':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../schema
       chalk:
         specifier: ^4.1.2
@@ -577,7 +577,7 @@ importers:
   packages/client:
     dependencies:
       '@topgunbuild/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
       idb:
         specifier: ^8.0.3
@@ -655,10 +655,10 @@ importers:
         specifier: ^1.0.0
         version: 1.25.1(hono@4.11.3)(zod@4.1.13)
       '@topgunbuild/client':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../client
       '@topgunbuild/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
       pino:
         specifier: ^10.1.0
@@ -677,10 +677,10 @@ importers:
   packages/react:
     dependencies:
       '@topgunbuild/client':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../client
       '@topgunbuild/core':
-        specifier: workspace:*
+        specifier: workspace:^
         version: link:../core
     devDependencies:
       '@testing-library/react':

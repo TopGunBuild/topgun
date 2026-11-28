@@ -24,8 +24,8 @@
     "test:coverage": "jest --coverage"
   },
   "dependencies": {
-    "@topgunbuild/client": "workspace:*",
-    "@topgunbuild/core": "workspace:*",
+    "@topgunbuild/client": "workspace:^",
+    "@topgunbuild/core": "workspace:^",
     "idb": "^7.1.1"
   },
   "devDependencies": {
