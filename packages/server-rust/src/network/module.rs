@@ -28,8 +28,8 @@ use super::handlers::{
     refresh_handler, token_exchange_handler, ws_upgrade_handler, AppState,
 };
 use super::middleware::build_http_layers;
-use super::rate_limit::trusted_forwarded_ip;
 use super::openapi::openapi_json;
+use super::rate_limit::trusted_forwarded_ip;
 use super::shutdown::ShutdownController;
 use crate::cluster::state::ClusterState;
 use crate::service::config::ServerConfig;
@@ -1206,7 +1206,8 @@ mod tests {
         let refused = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(Ok(frame)) = ws.next().await {
                 if let WsMessage::Binary(bytes) = frame {
-                    if let Ok(Message::Error { payload }) = rmp_serde::from_slice::<Message>(&bytes) {
+                    if let Ok(Message::Error { payload }) = rmp_serde::from_slice::<Message>(&bytes)
+                    {
                         if payload.code == 429 {
                             return true;
                         }
@@ -1216,7 +1217,11 @@ mod tests {
             false
         })
         .await;
-        assert_eq!(refused, Ok(true), "the configured burst of 3 refuses the second batch");
+        assert_eq!(
+            refused,
+            Ok(true),
+            "the configured burst of 3 refuses the second batch"
+        );
         drop(shutdown_tx);
     }
 
@@ -1325,7 +1330,11 @@ ZKQYXFArbTBp3A/0f8Ddv2BNjvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Z
             .expect("client");
         let mut answer = None;
         for _ in 0..50 {
-            match client.get(format!("https://127.0.0.1:{port}/peer")).send().await {
+            match client
+                .get(format!("https://127.0.0.1:{port}/peer"))
+                .send()
+                .await
+            {
                 Ok(response) => {
                     answer = Some(response.text().await.expect("body"));
                     break;
@@ -1339,7 +1348,6 @@ ZKQYXFArbTBp3A/0f8Ddv2BNjvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Z
         assert_eq!(answer.as_deref(), Some("127.0.0.1"));
         let _ = stop_tx.send(());
     }
-
 
     #[test]
     fn set_registry_setters_store_provided_arcs() {

@@ -291,7 +291,9 @@ pub enum Charge {
     Allowed,
     /// `retry_after` is a hint: another holder of the same budget may spend
     /// the tokens first.
-    Refused { retry_after: Duration },
+    Refused {
+        retry_after: Duration,
+    },
 }
 
 type SharedBucket = Arc<Mutex<TokenBucket>>;
@@ -320,8 +322,7 @@ impl SubjectBudgets {
         let created = Instant::now();
         metrics::gauge!(METRIC_OP_RATE_SUBJECTS).set(0.0);
         for transport in ["ws", "http"] {
-            metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => transport)
-                .increment(0);
+            metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => transport).increment(0);
         }
         Self {
             buckets: DashMap::new(),
@@ -416,8 +417,8 @@ impl SubjectBudgets {
     /// Sweeps when `now` is at least [`SWEEP_INTERVAL`] after the last sweep;
     /// of concurrent callers only the one whose exchange succeeds sweeps.
     fn maybe_sweep(&self, now: Instant) {
-        let now_ns =
-            u64::try_from(now.saturating_duration_since(self.created).as_nanos()).unwrap_or(u64::MAX);
+        let now_ns = u64::try_from(now.saturating_duration_since(self.created).as_nanos())
+            .unwrap_or(u64::MAX);
         let last = self.last_sweep_ns.load(Ordering::Acquire);
         let interval_ns = u64::try_from(SWEEP_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
         if now_ns < last.saturating_add(interval_ns) {
@@ -688,7 +689,10 @@ mod tests {
             Some(LOCAL),
         );
         assert_eq!(u.guest_address, None);
-        assert_eq!(CallerKeys::for_caller(None, Some(LOCAL)).guest_address, None);
+        assert_eq!(
+            CallerKeys::for_caller(None, Some(LOCAL)).guest_address,
+            None
+        );
     }
 
     #[test]
@@ -883,11 +887,12 @@ mod tests {
         let t0 = Instant::now();
         let _known = table.handle_at(&CallerKeys::for_caller(None, Some(LOCAL)), t0);
         assert!(!table.unknown_address_warned.load(Ordering::Acquire));
-        let _first = table.handle_at(&CallerKeys::for_caller(None, None), t0);
+        let first = table.handle_at(&CallerKeys::for_caller(None, None), t0);
         assert!(table.unknown_address_warned.load(Ordering::Acquire));
-        drop(_first);
-        let _second = table.handle_at(&guest_without_address(), t0);
+        let second = table.handle_at(&CallerKeys::for_caller(None, None), t0);
+        let _guest = table.handle_at(&guest_without_address(), t0);
         assert!(table.unknown_address_warned.load(Ordering::Acquire));
+        drop((first, second));
     }
 
     fn guest_without_address() -> CallerKeys {
@@ -940,9 +945,13 @@ mod tests {
         let t0 = Instant::now();
         let sweep_at = t0 + SWEEP_INTERVAL;
         let charge = |keys: &CallerKeys, cost, at| {
-            assert_eq!(table.handle_at(keys, at).charge_at(cost, at), Charge::Allowed);
+            assert_eq!(
+                table.handle_at(keys, at).charge_at(cost, at),
+                Charge::Allowed
+            );
         };
-        let (drained, idle, half, held) = (user("drained"), user("idle"), user("half"), user("held"));
+        let (drained, idle, half, held) =
+            (user("drained"), user("idle"), user("half"), user("held"));
         charge(&idle, 10, t0);
         let _held = table.handle_at(&held, t0);
         charge(&half, 100, t0 + Duration::from_secs(5));
@@ -984,7 +993,12 @@ mod tests {
         let kept = SubjectBudgets::new(5, 20);
         let swept = SubjectBudgets::new(5, 20);
         let t0 = Instant::now();
-        let keys = [user("a"), user("b"), guest("t", "g", LOCAL), guest("t", "h", LOCAL)];
+        let keys = [
+            user("a"),
+            user("b"),
+            guest("t", "g", LOCAL),
+            guest("t", "h", LOCAL),
+        ];
         let mut answers = (Vec::new(), Vec::new());
         for step in 0u32..400 {
             let at = t0 + Duration::from_millis(u64::from(step) * 137);
@@ -994,7 +1008,10 @@ mod tests {
             answers.1.push(swept.handle_at(k, at).charge_at(cost, at));
             swept.sweep(at);
         }
-        assert!(answers.0.iter().any(|c| matches!(c, Charge::Refused { .. })));
+        assert!(answers
+            .0
+            .iter()
+            .any(|c| matches!(c, Charge::Refused { .. })));
         assert_eq!(answers.0, answers.1);
     }
 
@@ -1004,17 +1021,26 @@ mod tests {
         let t0 = Instant::now();
         drop(table.handle_at(&user("a"), t0));
         drop(table.handle_at(&user("b"), t0 + SWEEP_INTERVAL));
-        assert!(!holds(&table, &user("a")), "the first sweep, at one interval");
+        assert!(
+            !holds(&table, &user("a")),
+            "the first sweep, at one interval"
+        );
 
         drop(table.handle_at(&user("a"), t0 + SWEEP_INTERVAL));
         drop(table.handle_at(&user("c"), t0 + SWEEP_INTERVAL + Duration::from_secs(9)));
-        assert!(holds(&table, &user("a")), "no second sweep within the interval");
+        assert!(
+            holds(&table, &user("a")),
+            "no second sweep within the interval"
+        );
         // A caller whose clock reads behind the last sweep never sweeps.
         drop(table.handle_at(&user("d"), t0 + Duration::from_secs(1)));
         assert!(holds(&table, &user("a")));
 
         drop(table.handle_at(&user("e"), t0 + SWEEP_INTERVAL * 2));
-        assert!(!holds(&table, &user("a")), "the next sweep, one interval later");
+        assert!(
+            !holds(&table, &user("a")),
+            "the next sweep, one interval later"
+        );
         assert_eq!(table.len(), 1, "only the caller's own fresh entry");
     }
 

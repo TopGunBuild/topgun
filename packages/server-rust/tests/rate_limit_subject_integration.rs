@@ -48,7 +48,7 @@ struct Booted {
 
 /// Boots the upgrade handler with a budget of 100 refilled at 1 per second,
 /// served with connect info. `jwt` turns token verification on, with tenancy
-/// and the guest claim; without it the server is NO_AUTH.
+/// and the guest claim; without it the server is `NO_AUTH`.
 async fn boot(jwt: bool) -> Booted {
     let config = NetworkConfig {
         connection: ConnectionConfig {
@@ -300,9 +300,11 @@ async fn an_in_band_refresh_is_charged_to_the_shared_budget() {
     // operation, without waiting long enough for a token to refill.
     send(&mut a, &op_batch(100)).await;
     send(&mut a, &op_batch(1)).await;
-    read_until(&mut a, "the 429 after the drain", |m| {
-        matches!(m, Message::Error { payload } if payload.code == 429)
-    })
+    read_until(
+        &mut a,
+        "the 429 after the drain",
+        |m| matches!(m, Message::Error { payload } if payload.code == 429),
+    )
     .await;
 
     send(&mut b, &auth(&alice)).await;
