@@ -3557,18 +3557,26 @@ weaker than a test.
   `(map, key)`, taken from the one `KeyWriterRegistry` of the process. The writer of a key is the
   mutex of the key's stripe in a table of fixed size (`KEY_WRITER_STRIPES`); one key always maps
   to one stripe, two keys may share one, and a task holds at most one writer at a time. For a
-  client operation the writer is taken before the server stamp is minted and released after the
-  write-through has returned and the operation's journal entry and broadcasts are issued. For
-  stamps minted under the writer, stamp order = engine order = durable-queue order for one key.
+  client operation, the writer is taken before the server stamp is minted and before the fan-out
+  admission check and lane ticket (`TG-FAN-001`). It is released after these have happened: the
+  write-through has returned, the journal entry is recorded, and the operation's fan-out entry is
+  enqueued on its key's fan-out lane when `TG-FAN-001` enqueues it. `SERVER_EVENT` and live-query
+  delivery run on the lane after the writer is released, in the key's enqueue order.
+  `ORMapPushDiff` still sends its `SERVER_EVENT` under the writer, and the order between that event
+  and a lane-delivered `SERVER_EVENT` of the same key is not claimed (OR events commute on the
+  client). For stamps minted under the writer, stamp order = engine order = durable-queue order
+  for one key.
   That equality does not hold across an embedding write-back, and nothing here says what a
   restart recovers on a map with automatic embeddings — see "Not claimed".
 - **How it is enforced:** in two parts. That every production call PASSES a writer token of
   its key is enforced by the type and by the store (`TG-KEY-002`): a call of a `RecordStore`
   mutator without a token does not compile, and a token acquired for another key is refused.
-  That the token is taken EARLY ENOUGH — before the server stamp is minted and before the first
-  read the write depends on — and held until the fan-out is done still rests on the tests below
-  and on the position predicates: the number of acquire sites and their position relative to
-  the stamp, the store call and the fan-out, re-run when a writer is added. "One registry" is a
+  That the token is taken EARLY ENOUGH — before the fan-out admission and lane ticket, before the
+  server stamp is minted and before the first read the write depends on — and held until the
+  operation's fan-out entry is enqueued still rests on the tests below and on the position
+  predicates: the number of acquire sites, the position of the admission and ticket relative to
+  the stamp and the first store call, and the position of the enqueue relative to the store call
+  and `drop(key_guard)`, re-run when a writer is added. "One registry" is a
   wiring predicate on the server binary — the registry is constructed once and handed to every
   writer — not a property of a type: a service constructed without the shared registry gets a
   private one.
@@ -3592,7 +3600,8 @@ weaker than a test.
     returns costs is stated in the module doc of `key_writer.rs`.
 - **Maintaining code:** `storage/key_writer.rs` (`KeyWriterRegistry`, `acquire`), re-exported at the old path;
   `service/domain/crdt.rs` — `apply_op_under_writer`, the one caller of `apply_single_op`, and the
-  prune pass; `service/domain/sync.rs` — `handle_ormap_push_diff`;
+  prune pass; `service/domain/fanout_lane.rs` — the lane a client write's fan-out is enqueued on
+  under the writer and delivered from after it; `service/domain/sync.rs` — `handle_ormap_push_diff`;
   `service/domain/embedding/hook.rs` — `write_back_one_embedding`; `bin/topgun_server.rs`
   constructs the one registry and passes it to each of them.
 - **Enforcing test:** `crdt.rs::two_routes_writing_one_key_leave_engine_and_store_on_the_later_stamp`
@@ -3785,11 +3794,108 @@ weaker than a test.
 | `classify_refuses_an_op_batch` | classification returns `RequiresPartitionSplit` for an `OP_BATCH` | CI (`cargo test`) |
 | `tests/integration-rust/enveloped-op-batch.test.ts` | clause (a), envelope order — the only enforcer of it — against a real server binary: an enveloped `OP_BATCH` with one refused op is answered with the refusal and the acknowledgement of the accepted ops, ahead of the acknowledgement of a write placed after it in the same envelope. Shown red on the tree that dispatches the inner items last-to-first and on the tree that dispatches them all at once: nothing arrived ahead of the later write's acknowledgement | CI (`pnpm test:integration-rust`) |
 
+### TG-FAN-001: One key's fan-out is delivered in apply order off the writer, and a write is refused before it changes anything when its lane cannot take it
+
+- **Scope:** the fan-out of `CrdtService`'s two fan-out sites — `apply_op_under_writer` (every
+  client op) and `handle_expire_record` (the expiry removals) — on one node: the `SERVER_EVENT`
+  broadcast and the live-query delivery (`QueryRegistry::deliver_mutation`) of each applied write,
+  and `QueryRegistry::fence_lanes`. The journal entry stays under the writer and is not in scope.
+- **Statement:** for one `(map, key)`, fan-out entries are consumed in the order their writes were
+  applied. An applied write is enqueued for fan-out, under its key's writer, when after its apply
+  its key has a pending lane entry (one enqueued whose delivery has not returned) or its map holds
+  a query subscription; the pending entry is read first. No such write is left without fan-out,
+  except by a lane-consumer panic, which disconnects the map's query holders (`fanout_failed`). A
+  write is refused with the transient `429 Overloaded` before it changes anything when its key has
+  at least 1024 pending entries, or when, at its admission, its key has a pending entry or its map
+  holds a query subscription and its lane is at its entries or bytes bound (16 384 entries,
+  64 MiB). Every client write and expiry removal takes a lane ticket under its key's writer before
+  its stamp and its apply, and gives it back when its entry is consumed or when it is not enqueued.
+  `fence_lanes` resolves once every ticket taken before its call has been given back, and does not
+  wait for tickets taken after it. The expiry removals of one key are admitted or refused together.
+- **How it is enforced:** there are `clamp(available_parallelism, 1, 16)` lanes; the lane of a key
+  is its key-writer stripe (`storage/key_writer.rs::stripe_of`) modulo the lane count, so one key
+  always lands on one lane, and each lane is a FIFO with one consumer thread
+  (`topgun-fanout-{i}`). A lane's pending counts, entries, charge and outstanding tickets live
+  under one lane lock: the enqueue reads the key's pending count under it before it reads the
+  subscription registry, and the consumer lowers the count under it after the delivery's last
+  read of the registry. The fence's cut on a lane is the sequence the next ticket would get; it
+  passes once no outstanding ticket is below it. The consumers hold the registry only by `Weak`,
+  are signalled when it is dropped and are never joined. Each delivery runs under `catch_unwind`.
+  The position predicates of `TG-KEY-001` cover where the admission, the ticket and the enqueue
+  sit. The tests below.
+- **Not claimed:**
+  - A hard entries or bytes bound: both are soft by the writes between their admission and their
+    enqueue (at most one per held key writer; `n` entries for an expiry admission of `n`
+    removals), and a key reaches at most `1023 + n` pending entries through one expiry admission.
+    The node's lanes hold at most `L × 64 MiB` plus those writes' charges.
+  - Entries queued when the process stops: they are discarded (the writes are durable; their
+    subscribers reconnect).
+  - A per-map share of a lane: one subscribed map whose fan-out is slow can fill lane *i*, and
+    then every write on lane *i* to a map with a subscription, or to a key with a pending entry, is
+    refused — also on a map whose last subscription has just left.
+    `topgun_fanout_lane_refusals_total{lane}` shows which lane refuses.
+  - That only matching writes take lane entries: every write of a map that holds a subscription is
+    enqueued, so non-matching writes can fill a lane (a superset pre-check at admission is
+    TODO-1062).
+  - A subscribe's latency bounded by its own map's fan-out: `fence_lanes` waits on every lane,
+    so it includes the node-wide lane backlog (`topgun_fanout_lane_fence_wait_seconds`). A write
+    whose store call never returns (TODO-1039) holds its ticket, and every later live subscribe on
+    the node waits on it. While a subscribe waits on the fence its buffer stays open and captures
+    every delivered write of its map, so a backed-up lane makes its 4096-key overflow
+    (`TG-LIVE-001`(c)) likelier.
+  - That a write the store would refuse for good is answered with that refusal first: on a full
+    lane the lane admission, which runs before the store's own admissions, answers with the
+    transient 429, and the permanent refusal comes once the lane admits the resend.
+  - The order between a writer's `OP_ACK` and other subscribers' frames of its write: the ack can
+    precede them.
+  - That the earlier ops of a refused sub-batch are not applied twice: the client sends the whole
+    sub-batch again, and the ops applied before the refused one are applied again with new stamps,
+    as for every transient refusal.
+- **Maintaining code:** `service/domain/fanout_lane.rs` (`FanoutLanes`, `LaneTicket`, the
+  consumer, the fence); `service/domain/query.rs` — `QueryRegistry::admit_fanout`,
+  `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, and the fence in `handle_query_subscribe`;
+  `service/domain/crdt.rs` — `apply_op_under_writer` and `handle_expire_record`;
+  `storage/key_writer.rs` — `stripe_of`.
+- **Enforcing test:** `a_keys_frames_arrive_in_apply_order`,
+  `a_write_refused_by_the_lane_leaves_store_wal_and_journal_unchanged`,
+  `a_key_at_its_bound_is_refused_after_the_last_unsubscribe`,
+  `a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery`,
+  `a_panicking_entry_is_contained_and_the_lane_goes_on`,
+  `a_write_parked_between_apply_and_enqueue_holds_the_fence`,
+  `expire_admits_every_removal_of_a_key_at_once`,
+  `the_fence_resolves_under_hand_over_hand_writers_on_every_lane`,
+  `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`,
+  `the_lane_bounds_hold_for_a_pending_key_after_the_last_unsubscribe`,
+  `the_lane_threads_end_once_the_registry_is_dropped`,
+  `every_lane_series_is_registered_at_zero_and_a_fence_is_observed`. Each was shown red on the
+  mutant the table below names.
+- **Violation consequence:** a subscriber receives one key's changes out of order and ends on an
+  older value; a write is left without fan-out and its subscribers hold a stale row; a write
+  refused after it changed something is applied twice on the client's resend; or a live
+  subscribe's snapshot folds a queued older value over the newer one its scan read.
+- **Discovered by:** TODO-931 (fan-out ran under the key writer, so its cost blocked the writer
+  and its stripe); designed and catalogued by SPEC-433c.
+- **Status:** decided, **enforced**.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `a_keys_frames_arrive_in_apply_order` (`crdt.rs`, proptest) | per-key order: concurrent writers on up to eight keys, the lanes parked and released at random points, and one writer stopped right after it released its key's writer while another writes the key; every write is delivered and each key's `SERVER_EVENT`s and `QUERY_UPDATE`s follow apply order. Shown red on the tree that picks the lane round-robin and on the tree that enqueues after `drop(key_guard)` | CI (`cargo test`) |
+| `a_write_refused_by_the_lane_leaves_store_wal_and_journal_unchanged` (`crdt.rs`) | a refusal at the entries bound leaves the store value, every file of the WAL directory and the journal byte for byte as before, takes no ticket and is `Overloaded` (wire code 429). Shown red on the tree that admits after `apply_single_op` | CI (`cargo test`) |
+| `a_key_at_its_bound_is_refused_after_the_last_unsubscribe` (`crdt.rs`) | the per-key bound: with 1024 entries of `k` pending and the map's last subscription gone, a write of `k` is refused and a write of another key of the lane is admitted. Shown red on the tree that checks the bound only while the map holds a subscription, and on the tree without the bound | CI (`cargo test`) |
+| `the_lane_bounds_hold_for_a_pending_key_after_the_last_unsubscribe` (`crdt.rs`) | the entries bound under the enqueue condition: with `k` pending on a full lane and the last subscription gone, a write of `k` is refused (`bound="entries"`) and leaves the store unchanged; a key with nothing pending is admitted. Shown red on the tree that tests the lane bounds only while the map holds a subscription | CI (`cargo test`) |
+| `a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery` (`query.rs`) | a `SERVER_EVENT` encode failure disconnects its target and the entry's live-query delivery still runs: the subscriber's open buffer captures the write and its snapshot carries it. Shown red on the tree whose consumer returns on the encode error | CI (`cargo test`) |
+| `a_panicking_entry_is_contained_and_the_lane_goes_on` (`crdt.rs`) | a delivery panic is counted, gives back the entry's ticket and counts, disconnects the map's query holder, lets the fence resolve, and the lane delivers the next entry. Shown red on the tree without `catch_unwind` | CI (`cargo test`) |
+| `expire_admits_every_removal_of_a_key_at_once` (`crdt.rs`) | one entry below the entries bound, all three expired tags of a key are removed; at the bound none is and the expire returns `Overloaded`. Shown red on the tree that admits each removal on its own | CI (`cargo test`) |
+| `the_fence_resolves_under_hand_over_hand_writers_on_every_lane` (`fanout_lane.rs`) | a fence resolves while writers on every lane take a fresh ticket every millisecond and give the previous one back only after it, so no lane's outstanding count is ever zero. Shown red on the tree whose fence waits for the count to reach zero | CI (`cargo test`) |
+| `the_lane_threads_end_once_the_registry_is_dropped` (`crdt.rs`) | every consumer of a registry ends within 1 s of the registry's drop, counted per registry. Shown red on the tree whose consumers hold the registry by `Arc` | CI (`cargo test`) |
+| `every_lane_series_is_registered_at_zero_and_a_fence_is_observed` (`fanout_lane.rs`) | every lane gauge and counter, and the refusal counter for each `bound`, is on the first scrape at zero; one fence gives a histogram count of 1. Shown red on the tree that registers no series at construction | CI (`cargo test`) |
+| `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`) | the ticket and the pending-key enqueue, as `TG-LIVE-001` lists them | CI (`cargo test`) |
+
 ### TG-LIVE-001: A live query's snapshot carries the writes made during its scan and precedes every update of its subscription
 
 - **Scope:** a live (`snapshot_only = false`) query subscription served by one node: its
-  snapshot `QUERY_RESP`, the `QUERY_UPDATE`s of that registration, and the writes to its map whose
-  query fan-out runs (`CrdtService`'s two fan-out sites, under the key's writer, `TG-KEY-001`).
+  snapshot `QUERY_RESP`, the `QUERY_UPDATE`s of that registration, and the writes whose fan-out
+  entry is enqueued on the fan-out lane (`TG-FAN-001`) from `CrdtService`'s two fan-out sites.
 - **Statement:** for a live subscription served by one node:
   (a) its snapshot `QUERY_RESP` is enqueued on the connection before every `QUERY_UPDATE` of that
   registration;
@@ -3814,7 +3920,19 @@ weaker than a test.
   no stamp compared) instead of sending it; when the scan is done the handler closes the buffer
   under its lock, folds what was captured into the snapshot through the same window and
   projection as the live path, and enqueues the snapshot through a reserved channel slot before
-  the lock is released.
+  the lock is released. After the scan and the window seed, and before the close, the subscribe
+  awaits the lane fence. It resolves once every lane ticket taken before the fence call has been
+  given back (consumed or aborted). A write takes its ticket under its key's writer before its
+  apply, so every write whose apply completed before the scan read its key holds a ticket taken
+  before the fence call. After an apply that returned `Ok`, the write is enqueued when its key has
+  a pending lane entry (one enqueued whose delivery has not returned) or its map holds a query
+  subscription, the pending entry read first. If it is enqueued, its entry is consumed before the
+  close, after every older entry of its key, and it is captured if consumed while the buffer is
+  active. If it is not, no older entry of its key was pending and no subscription was registered
+  when it was checked, so no older entry of its key is captured after it. Capture ignores the
+  writer's exclusion; exclusion applies only on the live path. So the subscriber's own write is
+  captured as well, and a queued older value cannot be folded over a newer one the scan read whose
+  apply returned `Ok`. A `snapshot_only` query does not fence.
 - **Not claimed:**
   - Cross-node live delivery (TODO-276/277/471/494/850).
   - OR-Map entries as rows: an OR event is a non-match (TODO-993).
@@ -3844,12 +3962,19 @@ weaker than a test.
   - The overflow against a running server is shown by `query-snapshot-overflow.test.ts`; its
     resubscribed rows equal every key of the map only because the local scan returns more than
     4096 rows (TODO-1001).
+  - A write whose `apply_single_op` returned an error after its change became readable
+    (TODO-992) is not enqueued, even when its key has a pending entry. A scan that read it can
+    then have an older queued value of its key folded over it; the snapshot holds the older value
+    until the client's resend (≥ 10 s) is applied and delivered, and for the subscriber's own
+    resend, excluded on the live path, the server window holds it until the key's next write. The
+    write was not acknowledged, so it is not lost.
 - **Maintaining code:** `service/domain/query.rs` — `QueryRegistry::deliver_mutation`,
   `QueryRegistry::remove_if_same`, `QuerySubscription::apply_and_project`,
   `handle_query_subscribe` and `deliver_live_snapshot`, the subscribe guard and the fold;
   `query/delta_buffer.rs`; `query/window.rs` (`LiveWindow::apply_batch`, which the fold, the
   window's first load and each live write share); the two fan-out sites of `service/domain/crdt.rs`
-  (`apply_op_under_writer`, `handle_expire_record`). Lock order: a buffer lock may be taken before
+  (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
+  fan-out is delivered from, its tickets and the fence). Lock order: a buffer lock may be taken before
   a registry lock, never after. Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
@@ -3870,11 +3995,18 @@ weaker than a test.
   `a_captured_update_to_before_the_cursor_leaves_the_snapshot`,
   `a_captured_put_into_a_full_page_moves_its_cursor`,
   `a_captured_put_past_a_full_page_raises_has_more`,
-  `remove_if_same_drops_the_outer_entry_and_returns` (`query.rs`);
+  `remove_if_same_drops_the_outer_entry_and_returns`,
+  `a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot`,
+  `the_subscribers_own_queued_write_is_in_the_snapshot`,
+  `a_write_parked_between_apply_and_enqueue_holds_the_fence`,
+  `the_subscribers_own_write_is_captured_while_its_buffer_is_open`,
+  `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`);
   `the_bound_counts_distinct_keys_of_any_event_kind` (`delta_buffer.rs`);
   `a_batch_ends_where_its_mutations_one_by_one_end`,
-  `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`). Each but the disconnect
-  test was shown red on the mutant the table below names. The simulation smoke
+  `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`);
+  `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition`
+  (`tests/sim_fanout_lane.rs`). Each but the disconnect test was shown red on the mutant the table
+  below names. The simulation smoke
   `sim_live_subscribe_converges_under_concurrent_writes` is not an enforcer: nothing in it makes a
   write land during the scan. Against a running server (a `fault-injection` build that holds a
   live subscribe after its scan): `tests/integration-rust/query-snapshot-overflow.test.ts`, in the
@@ -3910,6 +4042,12 @@ weaker than a test.
 | `a_value_that_expires_before_the_fold_is_not_folded` | (e): a captured value that expired before the fold is not folded. Shown red on the tree without the TG-TTL-001 check at the fold | CI (`cargo test`) |
 | `remove_if_same_drops_the_outer_entry_and_returns` | `remove_if_same` removes only its own registration, drops the emptied outer entry and returns without deadlock. Shown red on three trees: the outer guard held across the outer remove; no outer remove; no buffer identity check | CI (`cargo test`) |
 | `the_bound_counts_distinct_keys_of_any_event_kind` (`delta_buffer.rs`) | (c), the bound counts distinct keys of any kind of event. Shown red on the tree that counts every route | CI (`cargo test`) |
+| `a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot` | the fence: an older write of a key is captured during the snapshot while a newer one, which the scan read, is still queued; the fence waits for it and the snapshot holds the newer value. Shown red on the tree without the fence | CI (`cargo test`) |
+| `the_subscribers_own_queued_write_is_in_the_snapshot` | the fence, own write: another connection's older write and the subscriber's own newer write of a key are both queued during the scan; both are captured and the subscriber's view ends on its own write. Shown red on the tree without the fence | CI (`cargo test`) |
+| `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `…_for_the_subscribers_own_write` | the ticket: a newer write parked between its apply and its enqueue, read by the scan, holds the fence while an older queued value is captured; the snapshot and the view end on the newer value, for another connection's write and for the subscriber's own. Shown red on the tree that takes the ticket at the enqueue | CI (`cargo test`) |
+| `the_subscribers_own_write_is_captured_while_its_buffer_is_open` | capture ignores exclusion: the subscriber's own write after its scan, with its buffer open, is in the snapshot. Shown red on the tree that tests the exclusion before `route` | CI (`cargo test`) |
+| `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`, `a_newer_own_write_…` | the pending-key enqueue: with `W1(k)` queued and the map's last subscription gone, a newer `W2(k)` (from another connection, or from the new subscriber's own) is enqueued, so a new subscriber whose scan read `W2` ends on `W2`. Shown red on the tree that enqueues only when the map holds a subscription | CI (`cargo test`) |
+| `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition` (`tests/sim_fanout_lane.rs`) | (a), (b) under a fault: on node 0 of three, with nodes 1–2 partitioned, another connection's older and the subscriber's own newer write of each key are queued on parked lanes while a live subscribe scans; the lanes are released while it waits on the fence; no update precedes the snapshot and the view ends at the stored rows. Shown red on the tree without the fence | CI (`pnpm test:sim`) |
 | `sim_live_subscribe_converges_under_concurrent_writes` | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes) that checks the replayed frames end at the stored rows; nothing in it makes a write land during the scan | CI (`pnpm test:sim`) |
 
 ### TG-LIVE-002: A live search's view converges to a fresh search, whatever the interleaving of its subscribe with writes
@@ -4050,7 +4188,9 @@ weaker than a test.
   `broadcast_server_event` (to the connections holding a query on the map), a `QUERY_UPDATE` sent
   by `QueryRegistry::deliver_mutation`, and a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by
   `search::send_to_connection`. A **loss** is an owed event that was not enqueued because the
-  connection's outbound queue was full or because it could not be encoded.
+  connection's outbound queue was full, because it could not be encoded, or because the fan-out
+  lane's delivery of its write panicked (`TG-FAN-001`; every connection holding a query on the
+  write's map loses it).
 - **Statement:**
   - (a) A loss cancels the client connection at the first loss, whatever the consecutive-drop count
     and `slow_consumer_drop_threshold` (also when it is `0`). The client reconnects, resubscribes
@@ -4062,8 +4202,8 @@ weaker than a test.
     reconnects and resyncs`, with `conn_id`, `cause`, `dropped_total`) and one
     `topgun_live_event_loss_disconnects_total{cause}` increment per connection (a `swap` on the
     connection's owed-loss flag); none for a connection cancelled before by another path. The
-    counter's two series (`channel_full`, `encode_failed`) are registered at zero when the
-    connection registry is built. An encoding error is also logged at `ERROR` with map and key.
+    counter's three series (`channel_full`, `encode_failed`, `fanout_failed`) are registered at zero
+    when the connection registry is built. An encoding error is also logged at `ERROR` with map and key.
   - (d) A cluster-peer connection is never cancelled by it.
   - (e) After the loss the owed sites encode and enqueue nothing more for that connection, except a
     send that read the flag before it was set. The flag is set only by `owed_event_lost`: a
@@ -5408,8 +5548,8 @@ weaker than a test.
   (`LWWMap.pruneExpired`, `SyncEngine`).
 - **Statement:** the sweep removes a record only if, under the key's writer, it is still expired
   (and, for LWW, still the record the sweep saw), and only through the ordinary REMOVE / OR_REMOVE
-  apply and fan-out: the same `apply_single_op`, `broadcast_server_event`,
-  `broadcast_query_updates` and journal path as a client remove, the journal event carrying
+  apply and fan-out: the same `apply_single_op`, fan-out lane (`TG-FAN-001`) and journal path as
+  a client remove, the journal event carrying
   `metadata.reason = "expired"`. `ExpireRecord` is built by the server, dispatched through the
   partition dispatcher with `System` origin and never classified from a client message
   (TG-AUTHZ-001). A client drops expired LWW records itself, without a tombstone or a message, on
@@ -5420,7 +5560,9 @@ weaker than a test.
   - deletion latency: a record is deleted at most one sweep interval
     (`TOPGUN_EXPIRY_SWEEP_INTERVAL_MS`) plus one sweep cycle after it expired; a cycle reads the
     stored rows at `TOPGUN_EXPIRY_SWEEP_ROWS_PER_SEC`, so its length grows with the store, and an
-    `Overloaded` back-off (at most 5 s) adds to it;
+    `Overloaded` back-off (at most 5 s) adds to it; it is unbounded while the fan-out lane refuses
+    the removal (`TG-FAN-001`): the sweep keeps the candidate and backs off for as long as the lane
+    is at a bound, and the record stays hidden from every read (`TG-TTL-001`);
   - on a store with no durable backend (`STORAGE_BACKEND=null`) a cycle visits each map once and
     takes at most 256 candidates from it; the rest wait for later cycles;
   - the sweep task's exit when the sender of its stop signal is lost, and a counter for failed
