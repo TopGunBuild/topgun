@@ -380,3 +380,31 @@ async fn a_trusted_forwarded_header_is_the_client_address() {
     assert_eq!(batch_429s(&mut b, 60).await, 0);
     assert_eq!(batch_429s(&mut a, 60).await, 0);
 }
+
+/// A refusal on the WebSocket path is counted under `transport="ws"`. The
+/// server and the client run on one current-thread runtime inside a local
+/// recorder, so every metric the server touches lands in it and no other
+/// test's refusals are counted.
+#[test]
+fn a_websocket_refusal_is_counted() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let render = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let server = boot(false).await;
+                let mut ws = connect(server.port).await;
+                send(&mut ws, &op_batch(100)).await;
+                send(&mut ws, &op_batch(1)).await;
+                assert_eq!(rate_limited(&quiet(&mut ws).await), 1);
+            });
+    });
+    let rendered = render.render();
+    assert!(
+        rendered.contains("topgun_op_rate_refusals_total{transport=\"ws\"} 1"),
+        "{rendered}"
+    );
+}
