@@ -4272,10 +4272,12 @@ weaker than a test.
   `ERROR` 429 `rate limit exceeded, slow down`, the frame dropped whole, the connection kept —
   and counted in `topgun_op_rate_refusals_total{transport="ws"}`.
   (e) *Eviction.* An entry is removed only when no connection holds it and its bucket would be
-  full, by a sweep on the lookup path at most once per 10 s, so a removal changes no answer the
-  table gives. The table holds the keys held by live connections plus the keys created or not
-  yet full within the last `burst / rate + 10 s`. Its entry count is the gauge
-  `topgun_op_rate_subjects` (approximate between updates; the table's own count is exact).
+  full, by a sweep that runs only inside a lookup (a connection's handshake), at most once per
+  10 s, so a removal changes no answer the table gives. As of the last lookup, the table holds
+  the keys held by live connections plus the keys created or not yet full within the last
+  `burst / rate + 10 s`; after the last lookup it keeps the entries it had, and it grows only by
+  a lookup. Its entry count is the gauge `topgun_op_rate_subjects` (approximate between updates;
+  the table's own count is exact).
 - **Not claimed:**
   - **HTTP `/sync`,** which is not charged by this budget. Tracker TODO-799.
   - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes
@@ -4292,9 +4294,10 @@ weaker than a test.
   - **Anonymous callers behind an untrusted proxy** all share the proxy's address budget, and
     **guests of one tenant behind one NAT** share one guest address budget; set
     `TOPGUN_TRUSTED_PROXY=1` behind a proxy that overwrites the header.
-  - **A forged `X-Forwarded-For`.** With `TOPGUN_TRUSTED_PROXY=1` and no proxy in front, a client
-    can forge the header, mint address keys and dodge the address and guest budgets — as with
-    the admin governor.
+  - **A forged `X-Forwarded-For`.** The trusted-proxy setting is one boolean, not a list of
+    proxy addresses: with `TOPGUN_TRUSTED_PROXY=1`, a client that reaches the port directly,
+    not through the proxy, can forge the header, mint address keys and dodge the address and
+    guest budgets — as with the admin governor. Tracker TODO-1075.
   - **IPv6 keying differs from the governor:** the budget keys IPv6 by its /64, the admin
     governor by the full address.
   - **No client address** (an embedder that serves the router itself without connect info):
@@ -4316,6 +4319,8 @@ weaker than a test.
   - **Contention among connections of one subject** (and among one tenant's guests from one
     address) is argued, not measured: no load-harness scenario shares a `sub` across connections
     without being throttled.
+  - **The sweep's cost** on the handshake that runs it (it visits every entry, one shard at a
+    time) is argued, not measured.
   - **A guest that becomes a user** is a new principal (the kind differs) and starts with a full
     subject budget; the guest's budgets are evicted once full and unheld. Its transient sum is at
     most two subject bursts.
