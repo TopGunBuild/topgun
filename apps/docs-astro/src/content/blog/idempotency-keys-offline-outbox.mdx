@@ -1,6 +1,6 @@
 ---
-title: "The Write Landed, the Reply Didn't: Making an Offline Queue Safe to Replay"
-excerpt: "A write reaches the server, the response is lost, the client retries and the effect happens twice. Op ids, server-side dedupe, one send per connection, and what a client can honestly call synced."
+title: "Idempotency Keys for an Offline Outbox: The Write Landed, the Reply Didn't"
+excerpt: "A write reaches the server, the response is lost, the client retries and the effect happens twice. Idempotency keys made on the device, server-side dedupe, one send per connection, and what a client can honestly call synced."
 date: "Dec 01, 2026"
 readTime: "6 min read"
 author: "Ivan Kalashnik"
@@ -28,7 +28,7 @@ All three end in a timeout or a dropped socket. The client can't tell the last c
 
 Some writes are harmless by construction. "Set the title of note 42 to X" applied twice leaves the same title, as long as nothing else wrote the title in between. "Add an expense" and "charge a card" are not. Those need an id.
 
-## Give each write an id before it leaves the device
+## Give each write an idempotency key before it leaves the device
 
 The id is created once, when the user acts, and stored in the same local transaction as the change. Every resend carries the same id, including one after an app restart.
 
