@@ -140,13 +140,17 @@ export class SingleServerProvider implements IConnectionProvider {
       return; // Already connected
     }
 
+    // A connect after close() reopens the provider: its network listeners come
+    // back, and so does reconnecting, before the offline check below, whose
+    // 'online' event is what retries the attempt.
+    this.isClosing = false;
+    if (this.onlineHandler === null) this.setupNetworkListeners();
+
     // Skip connection attempt when browser reports no network —
     // the 'online' event listener will trigger forceReconnect() when network returns
     if (typeof globalThis.navigator !== 'undefined' && globalThis.navigator.onLine === false) {
       throw new Error('Browser is offline — skipping connection attempt');
     }
-
-    this.isClosing = false;
 
     return new Promise((resolve, reject) => {
       // Store reject so close() can reject this Promise immediately if called
