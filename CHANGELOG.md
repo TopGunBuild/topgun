@@ -24,7 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never sends the refused token, or one whose `exp` is not later, again: with a provider it closes
   the connection and asks the provider again, after 1 s doubling to 30 s, before it opens a new
   one; without a provider it drops the token and calls `onAuthRequired`, as before. After `4409`
-  it keeps the token and reconnects. `ClusterClient` and the MCP server are unchanged.
+  it reconnects at once and asks the provider again. With a provider the handshake sends exactly
+  what the provider returns: a `null` no longer falls back to an earlier token, and
+  `setAuthTokenProvider` drops a static token set before it. `ClusterClient` and the MCP server are
+  unchanged.
+- **Fixed (client): the browser's `online` event reconnects again after `resetConnection()`.**
+  `SingleServerProvider.connect()` after `close()` now restores the provider's `online` / `offline`
+  listeners; before, `resetConnection()` removed them for good, so after it an offline browser did
+  not reconnect when the network returned.
 - **Changed (server): a WebSocket connection closes when its token expires (`TG-AUTH-001`).** At
   the token's `exp` plus the 60 s JWT leeway the server sends `AUTH_FAIL` with `code: 4401`, closes
   the connection and counts it in `topgun_ws_token_expiry_closes_total`; a handshake with an

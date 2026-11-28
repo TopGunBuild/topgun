@@ -859,9 +859,14 @@ export class SyncEngine {
     }
 
     // Only run if still in a pre-auth state — guard against races where
-    // AUTH_REQUIRED or disconnect arrived concurrently.
+    // AUTH_REQUIRED or disconnect arrived concurrently. A handshake AUTH already
+    // out (a token set inside the grace window) is answered by the server: its
+    // AUTH_ACK, not this path, admits the socket.
     const state = this.stateMachine.getState();
-    if (state !== SyncState.CONNECTING && state !== SyncState.AUTHENTICATING) {
+    if (
+      (state !== SyncState.CONNECTING && state !== SyncState.AUTHENTICATING) ||
+      this.handshakeAuth !== 'none'
+    ) {
       return;
     }
 
@@ -1947,6 +1952,8 @@ export class SyncEngine {
    * token also ends a wait for the next reconnect attempt.
    */
   private applyNewCredentials(reconnectWhenDown: boolean): void {
+    // A closed engine stays closed: new credentials open no connection.
+    if (this.closed) return;
     if (this.expiryRecoveryActive) {
       // The socket was closed after an expiry refusal and nothing reopens it on
       // its own.
@@ -2054,6 +2061,12 @@ export class SyncEngine {
     }
     this.handshakeAuth = 'sent';
     this.handshakeToken = token;
+    // The server answers this AUTH; the auth-optional grace window of a
+    // token-less open no longer applies.
+    if (this.authRequiredGraceTimer) {
+      clearTimeout(this.authRequiredGraceTimer);
+      this.authRequiredGraceTimer = null;
+    }
     this.sendMessage(authMessage);
   }
 
@@ -2144,7 +2157,8 @@ export class SyncEngine {
     // Clamped to the longest timer setTimeout keeps: a longer one fires at
     // once, and a token tens of days from its exp (or an exp written in
     // milliseconds) would ask the provider in a tight loop. A timer that fires
-    // early finds the same token and re-arms.
+    // early re-arms when the provider returns the same token, or refreshes
+    // early when it mints a new one.
     const delay = Math.min(
       MAX_TIMER_MS,
       Math.max(this.REFRESH_FLOOR_MS, remaining - Math.min(this.REFRESH_LEAD_MS, remaining / 2)),

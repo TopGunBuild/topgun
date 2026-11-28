@@ -710,4 +710,59 @@ describe('the expiry guard', () => {
     engine!.setTokenProvider(async () => jwt('u-provider', 900));
     expect(await engine!.getResolvedToken()).toBe(jwt('u-provider', 900));
   });
+
+  test('a closed engine opens no socket for new credentials', async () => {
+    await admitted(sequence(jwt('g1', 900)));
+    engine!.close();
+    engine!.setAuthToken(jwt('u1', 900));
+    engine!.setTokenProvider(async () => jwt('u1', 900));
+    await settle(10_000);
+    expect(sockets()).toHaveLength(1);
+  });
+
+  test('a closed engine opens no socket on an online event', async () => {
+    const net = browserNetwork();
+    try {
+      createEngine([], undefined, true).setTokenProvider(sequence(jwt('g1', 900)));
+      const ws = await opened();
+      ws.deliver({ type: 'AUTH_ACK' });
+      await settle(0);
+      engine!.close();
+      engine!.setAuthToken(jwt('u1', 900));
+      net.fire('offline');
+      net.fire('online');
+      await settle(10_000);
+      expect(sockets()).toHaveLength(1);
+    } finally {
+      net.restore();
+    }
+  });
+
+  test('a token set inside the auth-optional grace window is admitted by its own AUTH_ACK', async () => {
+    const eng = createEngine();
+    await settle(1);
+    const ws = last();
+    expect(ws.sent.map((m) => m.type)).toEqual(['DEVICE_HELLO']);
+    const provider = sequence(jwt('g1', -20), jwt('g1', 900));
+    eng.setTokenProvider(provider);
+    await settle(0);
+    expect(ws.auths()).toEqual([jwt('g1', -20)]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the grace timer is engine-private
+    expect((eng as any).authRequiredGraceTimer).toBeNull();
+
+    // Past the 500 ms window the client is still waiting for the server.
+    await settle(600);
+    expect(eng.getConnectionState()).toBe(SyncState.AUTHENTICATING);
+
+    ws.deliver({ type: 'AUTH_ACK', deviceId: 'dev-1', deviceToken: 'dev-1.token' });
+    await settle(0);
+    expect(eng.getConnectionState()).toBe(SyncState.CONNECTED);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the storage mock of this engine
+    const setMeta = (eng as any).storageAdapter.setMeta as jest.Mock;
+    expect(setMeta).toHaveBeenCalledWith('deviceToken', 'dev-1.token');
+    // The handshake ack armed the refresh: the provider is asked at the floor.
+    await settle(30_000);
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(ws.auths()).toEqual([jwt('g1', -20), jwt('g1', 900)]);
+  });
 });
