@@ -1,4 +1,4 @@
-//! Fan-out lanes: SERVER_EVENT and live-query delivery off the key writer
+//! Fan-out lanes: `SERVER_EVENT` and live-query delivery off the key writer
 //! (TG-FAN-001).
 //!
 //! A write's fan-out entry is pushed, under its key's writer, onto one of `L`
@@ -367,7 +367,7 @@ impl Lane {
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
-    /// The next SERVER_EVENT encode on this registry's lanes fails.
+    /// The next `SERVER_EVENT` encode on this registry's lanes fails.
     fail_server_event_encode: std::sync::atomic::AtomicBool,
     /// The delivery of the next entry of this `(map, key)` panics.
     panic_on: Mutex<Option<(String, String)>>,
@@ -396,6 +396,8 @@ struct Shared {
 }
 
 impl Shared {
+    // Reads the test override only in test builds.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn entries_bound(&self) -> usize {
         #[cfg(test)]
         {
@@ -664,8 +666,8 @@ fn consume(shared: &Shared, index: usize, registry: &Weak<QueryRegistry>) {
     shared.threads_exited.notify_all();
 }
 
-/// Delivers one entry as the writer used to: SERVER_EVENT, then the live
-/// queries. A SERVER_EVENT that cannot be encoded has already disconnected its
+/// Delivers one entry as the writer used to: `SERVER_EVENT`, then the live
+/// queries. A `SERVER_EVENT` that cannot be encoded has already disconnected its
 /// targets, and the live queries are still delivered. A panic is contained to
 /// the entry.
 fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneEntry) {
@@ -848,7 +850,7 @@ impl FanoutLanes {
         }
     }
 
-    /// Makes the next SERVER_EVENT encode of these lanes fail.
+    /// Makes the next `SERVER_EVENT` encode of these lanes fail.
     pub(crate) fn fail_next_server_event_encode(&self) {
         self.shared
             .hooks

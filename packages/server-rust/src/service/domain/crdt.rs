@@ -16904,7 +16904,7 @@ mod tests {
                     per_writer.entry(writer).or_default().push((key, n));
                     n += 1;
                 }
-                let writers: Vec<_> = per_writer
+                let tasks: Vec<_> = per_writer
                     .into_values()
                     .map(|ops| {
                         let rig = Arc::clone(&rig);
@@ -16924,8 +16924,8 @@ mod tests {
                     }
                     tokio::task::yield_now().await;
                 }
-                for writer in writers {
-                    writer.await.expect("join");
+                for task in tasks {
+                    task.await.expect("join");
                 }
                 rig.registry.release_fanout_lanes();
 
