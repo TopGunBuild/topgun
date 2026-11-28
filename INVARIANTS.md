@@ -3833,6 +3833,10 @@ weaker than a test.
     enqueue (at most one per held key writer; `n` entries for an expiry admission of `n`
     removals), and a key reaches at most `1023 + n` pending entries through one expiry admission.
     The node's lanes hold at most `L × 64 MiB` plus those writes' charges.
+  - An order across keys: writes of different keys — also from one connection in sequence, and
+    of one map — can reach a subscriber in another order than they were applied, since their
+    lanes deliver independently. One key's order and the converged state are kept, as across the
+    nodes of a cluster.
   - Entries queued when the process stops: they are discarded (the writes are durable; their
     subscribers reconnect).
   - A per-map share of a lane: one subscribed map whose fan-out is slow can fill lane *i*, and

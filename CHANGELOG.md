@@ -42,7 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writer. They are now queued, in the key's write order, on one of the node's fan-out lanes (one per
   CPU core, at most 16; the lane is chosen by the key) and delivered by that lane's own thread after
   the write returns, so a writer's acknowledgement can reach it before other subscribers get the
-  change. A write is now refused with the transient `429 Overloaded`, before it changes anything,
+  change. Writes of different keys — also from one connection in sequence, and of one map — can
+  now reach a subscriber in another order than they were applied; one key's changes keep their
+  order, and the subscriber still ends on the same state. A write is now refused with the transient `429 Overloaded`, before it changes anything,
   when its key already has 1024 deliveries pending, or when it would be queued (its map has a live
   subscription, or its key still has deliveries pending — so a map whose last subscription has
   just left can refuse too) and its lane holds 16 384 entries or 64 MiB. The client keeps a refused
