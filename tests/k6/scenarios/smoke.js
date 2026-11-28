@@ -1,3 +1,4 @@
+
 /**
  * Smoke Test Scenario for TopGun Server
  *
@@ -11,7 +12,7 @@
  *
  * With custom server:
  *   k6 run tests/k6/scenarios/smoke.js -e WS_URL=ws://localhost:3000
- *   k6 run tests/k6/scenarios/smoke.js -e JWT_TOKEN=<your-token>
+ *   k6 run tests/k6/scenarios/smoke.js -e JWT_SECRET=<secret>
  */
 
 import ws from 'k6/ws';
@@ -26,6 +27,7 @@ import {
   authSuccess,
   errors,
 } from '../lib/topgun-client.js';
+import { getAuthToken } from '../lib/config.js';
 
 // Test configuration
 export const options = {
@@ -50,54 +52,6 @@ const sessionDuration = new Trend('smoke_session_duration', true);
 
 // Configuration from environment
 const WS_URL = __ENV.WS_URL || 'ws://localhost:8080';
-const JWT_TOKEN = __ENV.JWT_TOKEN || null;
-
-/**
- * Generate a test JWT token
- * For real load testing, provide pre-generated tokens via JWT_TOKEN env var
- */
-function getAuthToken(vuId) {
-  if (JWT_TOKEN) {
-    return JWT_TOKEN;
-  }
-
-  // Fallback: This creates a mock token that won't work with real JWT verification
-  // For testing, configure server with matching secret or use pre-generated tokens
-  console.warn(`VU ${vuId}: Using mock token. Set JWT_TOKEN for production testing.`);
-
-  // Create a basic JWT structure (header.payload.signature)
-  // Server must be configured with 'test-k6-secret' or verification disabled
-  const header = JSON.stringify({ alg: 'HS256', typ: 'JWT' });
-  const payload = JSON.stringify({
-    userId: `k6-user-${vuId}`,
-    roles: ['USER', 'ADMIN'],
-    sub: `k6-user-${vuId}`,
-    iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + 3600,
-  });
-
-  // Base64URL encode (simplified)
-  const b64 = (s) => {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-    let result = '';
-    const bytes = [];
-    for (let i = 0; i < s.length; i++) {
-      bytes.push(s.charCodeAt(i));
-    }
-    for (let i = 0; i < bytes.length; i += 3) {
-      const b1 = bytes[i];
-      const b2 = bytes[i + 1] || 0;
-      const b3 = bytes[i + 2] || 0;
-      result += chars[b1 >> 2];
-      result += chars[((b1 & 3) << 4) | (b2 >> 4)];
-      result += i + 1 < bytes.length ? chars[((b2 & 15) << 2) | (b3 >> 6)] : '';
-      result += i + 2 < bytes.length ? chars[b3 & 63] : '';
-    }
-    return result;
-  };
-
-  return `${b64(header)}.${b64(payload)}.mock-signature-for-testing`;
-}
 
 /**
  * Main test function - runs for each VU
@@ -209,11 +163,6 @@ export default function () {
 export function setup() {
   console.log(`Starting smoke test against ${WS_URL}`);
   console.log(`VUs: ${options.vus}, Duration: ${options.duration}`);
-
-  if (!JWT_TOKEN) {
-    console.warn('No JWT_TOKEN provided. Using mock tokens.');
-    console.warn('For production testing, set: -e JWT_TOKEN=<your-jwt-token>');
-  }
 
   return {
     startTime: Date.now(),

@@ -7,7 +7,7 @@
  * - Verifies load distribution across nodes
  *
  * Run:
- *   k6 run tests/k6/scenarios/cluster-throughput.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/cluster-throughput.js -e JWT_SECRET=<secret>
  *
  * Or with pnpm:
  *   pnpm test:k6:cluster

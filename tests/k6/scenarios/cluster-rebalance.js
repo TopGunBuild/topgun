@@ -7,7 +7,7 @@
  * - Tracks rebalance completion time
  *
  * Run:
- *   k6 run tests/k6/scenarios/cluster-rebalance.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/cluster-rebalance.js -e JWT_SECRET=<secret>
  *
  * Or with pnpm:
  *   pnpm test:k6:cluster:rebalance

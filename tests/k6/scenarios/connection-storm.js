@@ -7,10 +7,10 @@
  * - Tests server's ability to handle connection spikes
  *
  * Run:
- *   k6 run tests/k6/scenarios/connection-storm.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/connection-storm.js -e JWT_SECRET=<secret>
  *
  * Debug mode (lower load):
- *   k6 run tests/k6/scenarios/connection-storm.js -e JWT_TOKEN=<token> --vus 10 --duration 30s
+ *   k6 run tests/k6/scenarios/connection-storm.js -e JWT_SECRET=<secret> --vus 10 --duration 30s
  */
 
 import ws from 'k6/ws';

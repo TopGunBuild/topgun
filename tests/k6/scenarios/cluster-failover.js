@@ -7,7 +7,7 @@
  * - Verifies client reconnection to healthy nodes
  *
  * Run:
- *   k6 run tests/k6/scenarios/cluster-failover.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/cluster-failover.js -e JWT_SECRET=<secret>
  *
  * Or with pnpm:
  *   pnpm test:k6:cluster:failover

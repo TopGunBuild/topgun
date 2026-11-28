@@ -8,10 +8,10 @@
  * - Tests end-to-end latency and sustained throughput
  *
  * Run:
- *   k6 run tests/k6/scenarios/mixed-workload.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/mixed-workload.js -e JWT_SECRET=<secret>
  *
  * Debug mode:
- *   k6 run tests/k6/scenarios/mixed-workload.js -e JWT_TOKEN=<token> --vus 15 --duration 1m
+ *   k6 run tests/k6/scenarios/mixed-workload.js -e JWT_SECRET=<secret> --vus 15 --duration 1m
  */
 
 import ws from 'k6/ws';
