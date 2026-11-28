@@ -92,6 +92,159 @@ impl TokenBucket {
     pub fn try_consume(&mut self, cost: u32) -> bool {
         self.try_consume_at(cost, Instant::now())
     }
+
+    /// Adds the tokens earned since the last refill, as of `now`.
+    pub fn refill_at(&mut self, now: tokio::time::Instant) {
+        let _ = now;
+        todo!()
+    }
+
+    /// Whether the bucket holds the clamped `cost`.
+    #[must_use]
+    pub fn covers(&self, cost: u32) -> bool {
+        let _ = cost;
+        todo!()
+    }
+
+    /// Takes the clamped `cost`.
+    pub fn consume(&mut self, cost: u32) {
+        let _ = cost;
+        todo!()
+    }
+
+    /// Seconds until the bucket holds the clamped `cost`.
+    #[must_use]
+    pub fn deficit_secs(&self, cost: u32) -> f64 {
+        let _ = cost;
+        todo!()
+    }
+}
+
+
+/// The key a budget is kept under (`TG-RATE-002`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BudgetKey {
+    /// A verified token: the triple a refresh may not change (roles excluded).
+    Principal {
+        tenant: Option<String>,
+        kind: KeyKind,
+        id: String,
+    },
+    /// No verified token: the client address, or `None` when the server was
+    /// served without peer addresses.
+    Address(Option<AddressKey>),
+    /// A guest's address within its tenant, a key space apart from `Address`.
+    GuestAddress {
+        tenant: Option<String>,
+        addr: Option<AddressKey>,
+    },
+}
+
+/// The kind of a principal, as a budget key holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyKind {
+    User,
+    Guest,
+}
+
+/// A client address as a budget key holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AddressKey {
+    V4(std::net::Ipv4Addr),
+    V6Prefix64([u8; 8]),
+}
+
+/// The budgets one caller is charged to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CallerKeys {
+    pub subject: BudgetKey,
+    pub guest_address: Option<BudgetKey>,
+}
+
+impl CallerKeys {
+    /// The keys of a caller with this principal (if any) from this address.
+    #[must_use]
+    pub fn for_caller(
+        principal: Option<&topgun_core::types::Principal>,
+        addr: Option<std::net::IpAddr>,
+    ) -> Self {
+        let _ = (principal, addr);
+        todo!()
+    }
+}
+
+/// The client address of a request.
+#[must_use]
+pub fn client_address(
+    peer: Option<std::net::SocketAddr>,
+    headers: &http::HeaderMap,
+    trust_forwarded_for: bool,
+) -> Option<std::net::IpAddr> {
+    let _ = (peer, headers, trust_forwarded_for);
+    todo!()
+}
+
+/// The answer to a charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    Allowed,
+    Refused { retry_after: std::time::Duration },
+}
+
+/// The node's op-rate budgets, one per key, shared by every holder of a handle.
+#[derive(Debug)]
+pub struct SubjectBudgets {
+    buckets: dashmap::DashMap<BudgetKey, std::sync::Arc<parking_lot::Mutex<TokenBucket>>>,
+    refill_per_sec: u32,
+    burst: u32,
+    created: tokio::time::Instant,
+    last_sweep_ns: std::sync::atomic::AtomicU64,
+    entries: std::sync::atomic::AtomicUsize,
+    unknown_address_warned: std::sync::atomic::AtomicBool,
+}
+
+impl SubjectBudgets {
+    #[must_use]
+    pub fn new(refill_per_sec: u32, burst: u32) -> Self {
+        let _ = (refill_per_sec, burst);
+        todo!()
+    }
+
+    #[must_use]
+    pub fn handle_at(&self, keys: &CallerKeys, now: tokio::time::Instant) -> BudgetHandle {
+        let _ = (keys, now);
+        todo!()
+    }
+
+    #[must_use]
+    pub fn handle(&self, keys: &CallerKeys) -> BudgetHandle {
+        self.handle_at(keys, tokio::time::Instant::now())
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        todo!()
+    }
+}
+
+/// One caller's hold on its budgets.
+#[derive(Debug)]
+pub struct BudgetHandle {
+    subject: Option<std::sync::Arc<parking_lot::Mutex<TokenBucket>>>,
+    guest_address: Option<std::sync::Arc<parking_lot::Mutex<TokenBucket>>>,
+}
+
+impl BudgetHandle {
+    #[must_use]
+    pub fn charge_at(&self, cost: u32, now: tokio::time::Instant) -> Charge {
+        let _ = (cost, now);
+        todo!()
+    }
+
+    #[must_use]
+    pub fn charge(&self, cost: u32) -> Charge {
+        self.charge_at(cost, tokio::time::Instant::now())
+    }
 }
 
 #[cfg(test)]
