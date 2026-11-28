@@ -4364,7 +4364,10 @@ weaker than a test.
 | `tests/rate_limit_envelope_integration.rs` :: `a_refused_envelope_hands_nothing_to_dispatch` | (d): a refused frame hands nothing to dispatch (`TG-RATE-001` (e)). Shown red on the mutant that dispatches the refused frame | CI (`cargo test`) |
 | `serve_tls_passes_the_peer_address` (`network/module.rs`) | `NetworkModule`'s TLS path serves with connect info and builds its TLS configuration: a handler sees `127.0.0.1`. Shown red on the mutant that serves without connect info and on the one without the crypto-provider install (rustls panics) | CI (`cargo test`) |
 | `the_module_table_uses_the_configured_rate` (`network/module.rs`) | `NetworkModule` builds its table from the configuration it was given. Shown red on the mutant that builds it from the default | CI (`cargo test`) |
-| eighteen one-change mutants | each turned red the tests named for it above | one shot, at landing; not a guard |
+| `an_unparsable_rightmost_entry_is_no_forwarded_address` | (a): behind a trusted proxy only the rightmost `X-Forwarded-For` entry is read; `1.2.3.4, unknown` and `1.2.3.4, 5.6.7.8:443` are the peer. Shown red on the mutant that walks left to the first entry that parses | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `an_untrusted_forwarded_header_does_not_split_the_budget`, `a_trusted_forwarded_header_is_the_client_address` | **(a) at the upgrade handler**, real sockets: without a trusted proxy two connections with different `X-Forwarded-For` are the one peer; with one, a forwarded address equal to the peer's shares its budget and another forwarded address does not. Shown red on the mutant that passes no peer and on the one that always trusts the header | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `a_websocket_refusal_is_counted` | (d): one refused frame renders `topgun_op_rate_refusals_total{transport="ws"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
+| twenty-two one-change mutants | each turned red the tests named for it above | one shot, at landing; not a guard |
 
 ### TG-ENG-001: A `KvEngine` write batch is atomic and ordered, also for a concurrent reader; `shutdown` keeps every returned batch
 
