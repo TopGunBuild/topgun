@@ -1,4 +1,3 @@
-
 /**
  * Smoke Test Scenario for TopGun Server
  *

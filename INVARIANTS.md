@@ -4199,9 +4199,10 @@ weaker than a test.
   - **What the bucket takes for the cost presented, and any bound on operations per frame.** The
     bucket charges `min(cost, capacity)` (`network/rate_limit.rs`, `TokenBucket::covers` /
     `TokenBucket::consume`): a frame whose cost is above the burst passes on a full bucket and is
-    charged the burst, top-level and enveloped alike. This entry is a statement per frame about the cost presented; what the
-    bucket then does with it, and the rate that results over time, are outside it. Tracker
-    TODO-797, which also holds the considered hard cap on operations per frame.
+    charged the burst, top-level and enveloped alike. This entry is a statement per frame about
+    the cost presented; what the bucket then does with it, and the rate that results over time,
+    are outside it. Tracker TODO-797, which also holds the considered hard cap on operations per
+    frame.
   - **A limiter configured with refill 0.** It answers yes and charges nothing
     (`network/rate_limit.rs`, `SubjectBudgets::handle_at` / `BudgetHandle::charge_at`). By
     configuration.
