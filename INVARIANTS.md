@@ -4337,10 +4337,11 @@ weaker than a test.
     `exp` plus the leeway with `4401` and the client reconnects.
   - **`topgun_op_rate_subjects` is approximate** between updates; the table's own count is exact.
   - **`Retry-After` is a hint,** not a reservation; the WebSocket 429 carries none; the TS client
-    does not read the header (TODO-1073). After a refused `/sync` the HTTP provider re-sends the
-    refused request's operations and queries on its next poll; a `SyncEngine` on it stays
-    `DISCONNECTED` after the recovery and does not send later writes, and a first request
-    answered 429 starts no polling, as after every non-OK status (TODO-743).
+    does not read the header and reports a refused `/sync` as a disconnect (TODO-1073). The HTTP
+    provider re-sends the refused request's operations first on its next poll, and a `SyncEngine`
+    on it re-establishes at the first answered request, also when the refused one was its first.
+    It then re-subscribes its queries, which with a budget of `rate × pollInterval ≤ 1` may be
+    refused again without end.
   - **Contention among connections of one subject** (and among one tenant's guests from one
     address) is argued, not measured: no load-harness scenario shares a `sub` across connections
     without being throttled.
@@ -4405,7 +4406,7 @@ weaker than a test.
 | `tests/rate_limit_subject_integration.rs` :: `a_guest_sync_request_is_charged_to_the_guest_address_budget` | **(c) at `/sync`**: a second guest `sub` of the tenant from the address is refused what the first spent on a socket. Shown red on the mutant that passes no address for a guest | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `a_sync_refusal_is_counted` | (d): one refused request renders `topgun_op_rate_refusals_total{transport="http"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
 | `op_rate_unset_is_the_default`, `op_rate_set_reaches_the_connection_settings`, `op_rate_unparseable_warns_and_falls_back`, `op_rate_zero_disables` (`bin/topgun_server.rs`) | the two variables: default, parse rule, `0`. The boot line's fields are in `the_boot_summary_carries_the_effective_stall_bound_and_delta_framing_switch`. Shown red on the mutants that ignore the variables (the second to fourth and the boot line), that fall back without a warning (the third), that read `0` as the default (the fourth), and that print the wrong value on the boot line | CI (`cargo test`) |
-| `tests/integration-rust/rate-limit-subject.test.ts` | the shipped binary with the two variables set: three connections of one `sub`, a `/sync` flood, `/sync` after a socket, a second `sub`, and the operations of a refused request of the HTTP client arriving after the refill. Shown red on the mutants that ignore the variables and that do not hand them to the server | CI (`pnpm test:integration-rust`) |
+| `tests/integration-rust/rate-limit-subject.test.ts` | the shipped binary with the two variables set: three connections of one `sub`, a `/sync` flood, `/sync` after a socket, a second `sub`, and the operations of a refused request of the HTTP client arriving after the refill, each in exactly one request that was not refused, with a write made after that recovery arriving too. Shown red on the mutants that ignore the variables and that do not hand them to the server | CI (`pnpm test:integration-rust`) |
 | twenty-three one-change mutants at the WebSocket landing, twenty at the `/sync` landing | each turned red the tests named for it above | one shot, at landing; not a guard |
 
 ### TG-ENG-001: A `KvEngine` write batch is atomic and ordered, also for a concurrent reader; `shutdown` keeps every returned batch

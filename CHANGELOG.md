@@ -10,6 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (client): the HTTP transport recovers by itself.** With `HttpSyncProvider`, directly or
+  through `AutoConnectionProvider`, one failed poll left the client disconnected for good: writes
+  made after it were never sent, and a failed first connect polled nothing. Now the next answered
+  poll connects it again, and each pending write is sent. `connect()` rejects when its request fails
+  **and** keeps polling: call `close()` to stop; Node stays alive until then. `connected` is emitted
+  on every establishment, exactly once, and `reconnected` follows it after a recovery. The engine no
+  longer waits 500 ms after connecting over HTTP, and runs no heartbeat there (it reconnected an idle
+  client about every 20 s). One request is in flight at a time, its timeout covers the response body,
+  and `close()` ends the session: no request, event or timer follows it, and a pending `connect()`
+  rejects; `forceReconnect()` after it does nothing. A response that cannot be processed in part
+  no longer re-sends operations it acknowledged. Direct users of the provider: queries queued or in
+  a failed request are dropped when the connection is lost (the engine subscribes its own again),
+  and a frame whose operations are all still held by the provider is not queued twice.
+  `AutoConnectionProvider` keeps one HTTP provider per session, `resetConnection()` no longer
+  orphans it, and `close()` ends a `connect()` that is still probing WebSocket. On every transport, a
+  refused write is not sent again while its removal from storage is in progress.
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
   authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address,
