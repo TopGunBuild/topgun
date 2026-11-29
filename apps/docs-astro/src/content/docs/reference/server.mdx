@@ -68,6 +68,8 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 |---|---|---|---|---|
 | `PORT` | u16 | `8080` | `bin/topgun_server.rs:168` (via `#[arg(env = "PORT")]`) | Client WebSocket port. Equivalent to `--port`. |
 | `TOPGUN_BIND_ADDR` | string | `"0.0.0.0"` | `bin/topgun_server.rs:203` | Bind address for the client WebSocket listener. Override to `127.0.0.1` for loopback-only deployments. |
+| `TOPGUN_OP_RATE_PER_SEC` | u32 | `20000` | `bin/topgun_server.rs` | Operations per second the op budget of each caller refills at; `0` disables the budgets. One budget per authenticated principal (tenant, `sub`, kind) or, without a token, per client address, shared by its WebSocket connections and `/sync` requests; a guest is also charged to a budget its tenant's guests from its address share. Per node. A value that does not parse warns and falls back to the default. |
+| `TOPGUN_OP_RATE_BURST` | u32 | `40000` | `bin/topgun_server.rs` | The most operations such a budget holds. With a non-zero rate, `0` counts as `1`. A value that does not parse warns and falls back to the default. |
 
 ### Authentication
 
@@ -226,6 +228,7 @@ The `/sync` endpoint is the stateless HTTP fallback for environments without Web
 - **URL:** `POST /sync`
 - **Content-Type:** `application/x-msgpack` (binary MsgPack)
 - **Response Content-Type:** `application/msgpack`
+- **When the caller's op budget is spent:** HTTP 429 with `Retry-After` in whole seconds and the JSON body `{"code":429,"message":"rate limit exceeded, slow down"}`. Nothing of the request is applied; send it again later. A request costs one per operation and per query it carries, at least one. See `TOPGUN_OP_RATE_PER_SEC` above.
 
 ### HttpSyncRequest
 

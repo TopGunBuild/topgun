@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
   authenticated principal (tenant, `sub`, kind) or, without a token, per client address, shared by
-  all of its WebSocket connections on a node; guests of one tenant from one address also share a
-  second budget. A client that relied on several connections for more throughput is now held to
-  one budget. `NetworkModule` serving TLS now passes the client address to handlers, as plain
+  all of its WebSocket connections and HTTP `/sync` requests on a node; guests of one tenant from
+  one address also share a second budget. A client that relied on several connections for more
+  throughput is now held to one budget. `/sync` answers 429 with `Retry-After` when the budget is
+  spent. Configure with `TOPGUN_OP_RATE_PER_SEC` / `TOPGUN_OP_RATE_BURST`. `NetworkModule` serving TLS now passes the client address to handlers, as plain
   serving does, and no longer panics while it builds its TLS configuration. With
   `TOPGUN_TRUSTED_PROXY=1`, the budget and the admin/login rate limiter read only the rightmost
   `X-Forwarded-For` entry: when it is not an IP address (`unknown`, an address with a port) the
