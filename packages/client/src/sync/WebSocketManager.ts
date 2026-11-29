@@ -423,6 +423,10 @@ export class WebSocketManager implements IWebSocketManager {
     this.lastInboundAt = Date.now();
     this.pingOutstanding = false;
 
+    // Over HTTP nothing answers a PING and an empty poll brings no message, so
+    // the rule would expire on a healthy connection. The poll is the probe there.
+    if (this.connectionProvider.transport === 'http') return;
+
     // Unref'd: the interval lives for as long as the connection does, so a
     // client that is never closed would otherwise hold the process open for ever.
     this.heartbeatInterval = unrefTimer(
