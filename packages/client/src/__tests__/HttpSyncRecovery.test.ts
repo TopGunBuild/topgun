@@ -313,9 +313,9 @@ describe('recovery of the HTTP transport', () => {
         else if (title.startsWith('a body')) {
           late.resolve(await lateAnswer().arrayBuffer());
         } else late.resolve(lateAnswer());
-        // Less than a poll, so nothing but the late result can move anything. An
+        // Before the next poll, so nothing but the late result can move anything. An
         // unhandled rejection fails the test by itself.
-        await advance(POLL_MS / 2);
+        await advance(POLL_MS / 10);
         expect(events).toEqual(before);
         expect(update).not.toHaveBeenCalled();
       });

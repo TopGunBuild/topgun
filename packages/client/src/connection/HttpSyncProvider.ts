@@ -57,6 +57,18 @@ export interface HttpSyncProviderConfig {
   fetchImpl?: typeof fetch;
 }
 
+/** From a `connect()` on a provider without one to the next `close()`. */
+interface Session {
+  closed: boolean;
+  /** Fails the request in flight at once, whatever its `fetch` does. */
+  endRequest?: (reason: Error) => void;
+}
+
+/** The ids of `ops`; an op without one is left out. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type; only the id is read
+const idsOf = (ops: any[]): string[] =>
+  ops.map((op) => op?.id).filter((id) => typeof id === 'string' && id.length > 0);
+
 /**
  * HTTP-based connection provider for serverless environments.
  *
@@ -68,6 +80,10 @@ export interface HttpSyncProviderConfig {
  * This provider is completely stateless on the server side -- each request
  * carries the client's HLC state and the server computes deltas without
  * maintaining per-client state.
+ *
+ * It recovers by itself: from `connect()` to `close()` it polls, whatever the
+ * polls give, and the first answered one after a failure establishes the
+ * connection again. Nothing but `close()` stops it.
  */
 export class HttpSyncProvider implements IConnectionProvider {
   /**
@@ -100,13 +116,22 @@ export class HttpSyncProvider implements IConnectionProvider {
   /** Queued one-shot queries to send on next poll */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query payload shape varies per query type; deserialized and dispatched at the handler layer
   private pendingQueries: any[] = [];
+  /**
+   * Ids of the ops queued here or in the request in flight. The engine flushes
+   * on every establishment and resends what stays unanswered, while the same op
+   * may still wait here behind a slow or failed request.
+   */
+  private heldOpIds: Set<string> = new Set();
 
   /** Per-map last sync timestamps for delta tracking */
   private lastSyncTimestamps: Map<string, Timestamp> = new Map();
 
+  private session: Session | null = null;
+  /** The request in flight; a session has at most one. */
+  private inFlight: Promise<void> | null = null;
   /** Whether the last HTTP request succeeded */
   private connected: boolean = false;
-  /** Whether we were previously connected (for reconnected event) */
+  /** Whether this session was connected before (for reconnected event) */
   private wasConnected: boolean = false;
 
   constructor(config: HttpSyncProviderConfig) {
@@ -121,19 +146,23 @@ export class HttpSyncProvider implements IConnectionProvider {
   }
 
   /**
-   * Connect by sending an initial sync request to verify auth and get state.
+   * Start polling and send a first request at once, or join the one in flight.
+   *
+   * Rejects when that request fails, but the polling goes on: the connection is
+   * established by the first answered poll. A caller that gives up after a
+   * rejection must call `close()`, which is also what lets a Node process exit.
+   *
+   * On a connected provider it establishes the connection anew, so that a
+   * listener attached since the last `connected` gets one of its own.
    */
   async connect(): Promise<void> {
+    const session = (this.session ??= { closed: false });
+    this.startPolling(session);
+    if (this.connected) this.loseConnection(session);
     try {
-      await this.doSyncRequest();
-      this.connected = true;
-      this.wasConnected = true;
-      this.emit('connected', 'http');
-      this.startPolling();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- caught error is typed as unknown; any is needed to access .message for re-emitting the error event
-    } catch (err: any) {
-      this.connected = false;
-      this.emit('error', err);
+      await this.request(session);
+    } catch (err) {
+      this.emit(session, 'error', err);
       throw err;
     }
   }
@@ -204,13 +233,13 @@ export class HttpSyncProvider implements IConnectionProvider {
       switch (message.type) {
         case 'OP_BATCH':
           if (message.payload?.ops?.length > 0) {
-            this.pendingFrames.push(message.payload.ops);
+            this.queueFrame(message.payload.ops);
           }
           break;
 
         case 'CLIENT_OP':
           if (message.payload) {
-            this.pendingFrames.push([message.payload]);
+            this.queueFrame([message.payload]);
           }
           break;
 
@@ -246,12 +275,26 @@ export class HttpSyncProvider implements IConnectionProvider {
   }
 
   /**
-   * Force reconnect by restarting the polling loop.
+   * Queue the ops of one engine frame, unless every one of them is held already.
+   * A frame held in part is queued whole: the ack of a frame cut down to its
+   * other ops would retire the engine's whole frame, and with it a held op that
+   * was meanwhile answered without a verdict.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type (PUT, REMOVE, OR_ADD, etc.)
+  private queueFrame(ops: any[]): void {
+    const ids = idsOf(ops);
+    if (ids.length === ops.length && ids.every((id) => this.heldOpIds.has(id))) return;
+    ids.forEach((id) => this.heldOpIds.add(id));
+    this.pendingFrames.push(ops);
+  }
+
+  /**
+   * Establish the connection anew. No-op without a session (before `connect()`
+   * and after `close()`). Neither the queued ops nor the request in flight are
+   * given up: the server may have applied that request already.
    */
   forceReconnect(): void {
-    this.stopPolling();
-    this.connected = false;
-    this.emit('disconnected', 'default');
+    if (!this.session) return;
     this.connect().catch((err) => {
       logger.error({ err }, 'HttpSyncProvider forceReconnect failed');
     });
@@ -259,13 +302,23 @@ export class HttpSyncProvider implements IConnectionProvider {
 
   /**
    * Close the HTTP sync provider.
-   * Stops the polling loop, clears queued operations, and sets disconnected state.
+   * Ends the session: no request, event or timer of it follows. Frames the server
+   * did not answer are dropped here; the engine's op log still holds their writes.
    */
   async close(): Promise<void> {
+    const session = this.session;
+    this.session = null;
+    this.inFlight = null;
     this.stopPolling();
     this.pendingFrames = [];
     this.pendingQueries = [];
+    this.heldOpIds.clear();
     this.connected = false;
+    this.wasConnected = false;
+    if (session) {
+      session.closed = true;
+      session.endRequest?.(new Error('HttpSyncProvider closed'));
+    }
     logger.info({ url: this.url }, 'HttpSyncProvider closed');
   }
 
@@ -276,10 +329,70 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.authToken = token;
   }
 
+  /** The request in flight, or a new one with everything queued. */
+  private request(session: Session): Promise<void> {
+    if (session.closed) return Promise.reject(new Error('HttpSyncProvider closed'));
+    return (this.inFlight ??= this.doSyncRequest(session));
+  }
+
   /**
    * Send an HTTP sync request with queued operations and receive deltas.
    */
-  private async doSyncRequest(): Promise<void> {
+  private async doSyncRequest(session: Session): Promise<void> {
+    // Drain queued operations and queries
+    const frames = this.pendingFrames.splice(0);
+    const operations = frames.flat();
+    const queries = this.pendingQueries.splice(0);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
+    let syncResponse: any;
+    try {
+      syncResponse = await this.exchange(session, operations, queries);
+    } catch (err) {
+      if (!session.closed) {
+        // The same ops go first in the next request. The server refuses a request
+        // over its budget without taking tokens, so repeating it whole is what
+        // gets it through; an empty probe in its place would spend them.
+        this.pendingFrames.unshift(...frames);
+        // Before the events, here and below: a connect() from one of their
+        // handlers must not join a request that is over.
+        this.inFlight = null;
+        this.loseConnection(session);
+      }
+      throw err;
+    }
+
+    if (!session.closed) {
+      // What was answered is the engine's again: an op the answer gives no
+      // verdict on is handed over once more when it is due.
+      this.heldOpIds = new Set(this.pendingFrames.flatMap(idsOf));
+      this.translate(session, syncResponse, frames, operations, queries);
+    }
+    if (session.closed) throw new Error('HttpSyncProvider closed');
+
+    this.inFlight = null;
+    if (!this.connected) {
+      const recovered = this.wasConnected;
+      this.connected = true;
+      this.wasConnected = true;
+      this.emit(session, 'connected', 'http');
+      if (recovered) this.emit(session, 'reconnected', 'http');
+    }
+  }
+
+  /**
+   * One request and its decoded answer. Everything else throws: a transport
+   * failure, a non-OK status, an undecodable body, no complete answer within
+   * `requestTimeoutMs`, `close()`.
+   */
+  private async exchange(
+    session: Session,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type
+    operations: any[],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
+    queries: any[],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
+  ): Promise<any> {
     // Build syncMaps with lastSyncTimestamp per map
     const syncMaps = this.syncMaps.map((mapName) => ({
       mapName,
@@ -289,11 +402,6 @@ export class HttpSyncProvider implements IConnectionProvider {
         nodeId: '',
       },
     }));
-
-    // Drain queued operations and queries
-    const frames = this.pendingFrames.splice(0);
-    const operations = frames.flat();
-    const queries = this.pendingQueries.splice(0);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- request body is a dynamic object assembled from optional fields; serialized to msgpack before sending
     const requestBody: any = {
@@ -317,9 +425,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     new Uint8Array(bodyBuffer).set(bodyBytes);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
-
-    try {
+    const answer = async () => {
       const response = await this.fetchImpl(`${this.url}/sync`, {
         method: 'POST',
         headers: {
@@ -329,22 +435,72 @@ export class HttpSyncProvider implements IConnectionProvider {
         body: bodyBuffer,
         signal: controller.signal,
       });
-
-      clearTimeout(timeoutId);
-
       if (!response.ok) {
         throw new Error(`HTTP sync request failed: ${response.status} ${response.statusText}`);
       }
+      const decoded = deserialize(new Uint8Array(await response.arrayBuffer()));
+      if (typeof decoded !== 'object' || decoded === null) {
+        throw new Error('HTTP sync response is not an object');
+      }
+      return decoded;
+    };
 
-      const responseBuffer = await response.arrayBuffer();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields; type is narrowed by checking each field below
-      const syncResponse = deserialize<any>(new Uint8Array(responseBuffer));
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    // Raced rather than left to the abort signal, which a fetch implementation may
+    // ignore, and covering the body: while this request is in flight no other is
+    // made, so one that never ended would end the polling. The race also takes
+    // the result, and the rejection, of an answer that comes after its end.
+    const ended = new Promise<never>((_resolve, reject) => {
+      const endRequest = (reason: Error) => {
+        reject(reason);
+        controller.abort();
+      };
+      session.endRequest = endRequest;
+      timeoutId = setTimeout(
+        () => endRequest(new Error('HTTP sync request timed out')),
+        this.requestTimeoutMs,
+      );
+    });
+    try {
+      return await Promise.race([answer(), ended]);
+    } finally {
+      clearTimeout(timeoutId);
+      session.endRequest = undefined;
+    }
+  }
 
-      // Update server HLC
+  /**
+   * Translate an answer into the messages the engine understands, in sections: an
+   * exception in one is logged and the others still run. The request was answered
+   * either way, and its acks in particular must not be lost to a bad record.
+   */
+  private translate(
+    session: Session,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields; type is narrowed by checking each field below
+    syncResponse: any,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type
+    frames: any[][],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type
+    operations: any[],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
+    queries: any[],
+  ): void {
+    const section = (name: string, run: () => void) => {
+      try {
+        run();
+      } catch (err) {
+        logger.error({ err, section: name }, 'HTTP sync: part of an answer was not processed');
+      }
+    };
+
+    // Update server HLC
+    section('serverHlc', () => {
       if (syncResponse.serverHlc) {
         this.hlc.update(syncResponse.serverHlc);
       }
+    });
 
+    section('errors', () => {
       // Per-op refusals, translated into the same OP_REJECTED frames the
       // WebSocket transport delivers, so SyncEngine sees ONE verdict model on both
       // transports and retirement needs no second code path.
@@ -370,11 +526,7 @@ export class HttpSyncProvider implements IConnectionProvider {
       // carrying refusals and no `ack` at all is normal, not a hang: the refusals
       // are then the whole exchange.
       if (Array.isArray(syncResponse.errors)) {
-        const sentOpIds = new Set<string>(
-          operations
-            .map((op) => op?.id)
-            .filter((id): id is string => typeof id === 'string' && id.length > 0),
-        );
+        const sentOpIds = new Set(idsOf(operations));
         const sentQueryIds = new Set<string>(
           queries
             .map((query) => query?.queryId)
@@ -401,10 +553,12 @@ export class HttpSyncProvider implements IConnectionProvider {
           if (typeof error.code === 'number') {
             payload.code = error.code;
           }
-          this.emit('message', 'http', serialize({ type: 'OP_REJECTED', payload }));
+          this.emit(session, 'message', 'http', serialize({ type: 'OP_REJECTED', payload }));
         }
       }
+    });
 
+    section('ack', () => {
       // Process operation acknowledgments. A results-less ack naming the request's
       // last op says the server accepted every op of the request (TG-SYNC-001), so
       // it is true of each engine frame the request carried, and is delivered as
@@ -420,6 +574,7 @@ export class HttpSyncProvider implements IConnectionProvider {
       ) {
         for (const frame of frames) {
           this.emit(
+            session,
             'message',
             'http',
             serialize({ type: 'OP_ACK', payload: { ...ack, lastId: frame[frame.length - 1]?.id } }),
@@ -427,6 +582,7 @@ export class HttpSyncProvider implements IConnectionProvider {
         }
       } else if (ack) {
         this.emit(
+          session,
           'message',
           'http',
           serialize({
@@ -435,83 +591,72 @@ export class HttpSyncProvider implements IConnectionProvider {
           }),
         );
       }
+    });
 
-      // Process deltas as server events
-      if (syncResponse.deltas) {
-        for (const delta of syncResponse.deltas) {
-          // Update lastSyncTimestamp for this map
-          this.lastSyncTimestamps.set(delta.mapName, delta.serverSyncTimestamp);
-
-          // Emit each record as a server event
-          for (const record of delta.records) {
-            this.emit(
-              'message',
-              'http',
-              serialize({
-                type: 'SERVER_EVENT',
-                payload: {
-                  mapName: delta.mapName,
-                  key: record.key,
-                  record: record.record,
-                  eventType: record.eventType,
-                },
-              }),
-            );
-          }
-        }
-      }
-
-      // Process query results
-      if (syncResponse.queryResults) {
-        for (const result of syncResponse.queryResults) {
+    // Process deltas as server events
+    for (const delta of Array.isArray(syncResponse.deltas) ? syncResponse.deltas : []) {
+      section('delta', () => {
+        // Emit each record as a server event
+        for (const record of delta.records) {
           this.emit(
+            session,
             'message',
             'http',
             serialize({
-              type: 'QUERY_RESP',
+              type: 'SERVER_EVENT',
               payload: {
-                requestId: result.queryId,
-                results: result.results,
-                hasMore: result.hasMore,
-                nextCursor: result.nextCursor,
+                mapName: delta.mapName,
+                key: record.key,
+                record: record.record,
+                eventType: record.eventType,
               },
             }),
           );
         }
-      }
-
-      // Handle connection state transitions
-      if (!this.connected) {
-        this.connected = true;
-        if (this.wasConnected) {
-          this.emit('reconnected', 'http');
-        } else {
-          this.wasConnected = true;
-          this.emit('connected', 'http');
+        // Only now: a delta that reached no listener is asked for again.
+        if (!session.closed) {
+          this.lastSyncTimestamps.set(delta.mapName, delta.serverSyncTimestamp);
         }
-      }
-    } catch (err) {
-      clearTimeout(timeoutId);
-
-      if (this.connected) {
-        this.connected = false;
-        this.emit('disconnected', 'http');
-      }
-
-      // Re-queue operations that weren't sent
-      this.pendingFrames.unshift(...frames);
-      if (queries.length > 0) {
-        this.pendingQueries.unshift(...queries);
-      }
-
-      throw err;
+      });
     }
+
+    // Process query results
+    section('queryResults', () => {
+      for (const result of syncResponse.queryResults ?? []) {
+        this.emit(
+          session,
+          'message',
+          'http',
+          serialize({
+            type: 'QUERY_RESP',
+            payload: {
+              requestId: result.queryId,
+              results: result.results,
+              hasMore: result.hasMore,
+              nextCursor: result.nextCursor,
+            },
+          }),
+        );
+      }
+    });
+  }
+
+  /**
+   * The connection is lost, and the queries with it: the engine subscribes every
+   * registered query again on the next establishment, so one sent again from here
+   * would travel beside its own re-subscription.
+   */
+  private loseConnection(session: Session): void {
+    this.pendingQueries = [];
+    if (!this.connected) return;
+    this.connected = false;
+    this.emit(session, 'disconnected', 'http');
   }
 
   /**
    * Start the polling loop.
    */
-  private startPolling(): void {
+  private startPolling(session: Session): void {
     if (this.pollTimer) return;
 
     // Deliberately ref'd. On this transport the polling interval is the only
@@ -520,12 +665,11 @@ export class HttpSyncProvider implements IConnectionProvider {
     // an open HTTP client has to hold it the same way, or a process that only
     // listens for changes would exit in the gap between two polls. close()
     // clears it (stopPolling), and then nothing of this provider is left.
-    this.pollTimer = setInterval(async () => {
-      try {
-        await this.doSyncRequest();
-      } catch (err) {
+    this.pollTimer = setInterval(() => {
+      if (this.inFlight) return;
+      this.request(session).catch((err) => {
         logger.debug({ err }, 'HTTP sync poll failed');
-      }
+      });
     }, this.pollIntervalMs);
   }
 
@@ -540,18 +684,18 @@ export class HttpSyncProvider implements IConnectionProvider {
   }
 
   /**
-   * Emit an event to all listeners.
+   * Emit an event to all listeners, for as long as it is true: a handler may close
+   * the provider, or make an announced connection obsolete, ahead of the others.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- emit spreads heterogeneous args per event type (connected/disconnected pass nodeId string; error passes Error); rest param accepts any
-  private emit(event: ConnectionProviderEvent, ...args: any[]): void {
-    const handlers = this.listeners.get(event);
-    if (handlers) {
-      for (const handler of handlers) {
-        try {
-          handler(...args);
-        } catch (err) {
-          logger.error({ err, event }, 'Error in HttpSyncProvider event handler');
-        }
+  private emit(session: Session, event: ConnectionProviderEvent, ...args: any[]): void {
+    const announces = event === 'connected' || event === 'reconnected';
+    for (const handler of this.listeners.get(event) ?? []) {
+      if (session.closed || (announces && !this.connected)) return;
+      try {
+        handler(...args);
+      } catch (err) {
+        logger.error({ err, event }, 'Error in HttpSyncProvider event handler');
       }
     }
   }
