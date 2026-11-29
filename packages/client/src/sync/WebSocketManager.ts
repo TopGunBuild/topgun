@@ -133,6 +133,9 @@ export class WebSocketManager implements IWebSocketManager {
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private lastInboundAt: number = Date.now();
   private pingOutstanding: boolean = false;
+
+  /** Raised by connect() and close(): the end of an earlier attempt says nothing of this one. */
+  private connectAttempt = 0;
   private lastRoundTripTime: number | null = null;
 
   // One CHUNK sequence per node: a cluster provider multiplexes several sockets.
@@ -218,8 +221,10 @@ export class WebSocketManager implements IWebSocketManager {
    * Start the connection process. Listeners are attached in the constructor.
    */
   connect(): void {
+    const attempt = ++this.connectAttempt;
     this.config.stateMachine.transition(SyncState.CONNECTING);
     this.connectionProvider.connect().catch((err) => {
+      if (attempt !== this.connectAttempt) return;
       logger.error({ err }, 'Failed to connect via ConnectionProvider');
       this.config.stateMachine.transition(SyncState.DISCONNECTED);
     });
@@ -349,6 +354,7 @@ export class WebSocketManager implements IWebSocketManager {
    * Close the connection and clean up resources.
    */
   close(): void {
+    this.connectAttempt += 1;
     this.stopHeartbeat();
 
     if (this.reconnectTimer) {

@@ -86,6 +86,7 @@ export class AutoConnectionProvider implements IConnectionProvider {
 
     // Try WebSocket first
     const closes = this.closes;
+    const installed = this.activeProvider;
     const wsUrl = this.toWsUrl(this.config.url);
     const reconnectDelayMs = this.config.reconnectDelayMs ?? 1000;
 
@@ -106,6 +107,7 @@ export class AutoConnectionProvider implements IConnectionProvider {
       try {
         await wsProvider.connect();
         this.assertNotClosedSince(closes);
+        if (this.activeProvider !== installed) throw new Error('another connect() was first');
 
         // WebSocket connected: promote the probe to a resilient persistent
         // connection so it survives drops (deploys, sleeps, server bounces)
@@ -127,6 +129,9 @@ export class AutoConnectionProvider implements IConnectionProvider {
           'AutoConnectionProvider: WebSocket attempt failed',
         );
         this.assertNotClosedSince(closes);
+        // An overlapping connect() installed a provider during the probe. A second
+        // one in its place would leave it running with nobody to close it.
+        if (this.activeProvider !== installed) return this.activeProvider?.connect();
       }
     }
 

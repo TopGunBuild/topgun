@@ -4331,7 +4331,9 @@ weaker than a test.
   - **The cost clamp:** a frame or request above the burst passes on a full bucket and is charged
     the burst (`TG-RATE-001`, TODO-797). One that costs the burst or more needs a full bucket, so
     other traffic of the subject can keep it refused for as long as that traffic lasts; the HTTP
-    client sends its whole queue as one request.
+    client sends its whole queue as one request. The same holds for any request costing more than
+    one while the subject's other traffic, empty polls of another of its clients included, takes
+    each token as it refills.
   - **An in-band refresh** is charged to the shared budget and can be refused because another
     connection or a `/sync` request of the same principal spent it; that connection then closes at
     `exp` plus the leeway with `4401` and the client reconnects.

@@ -59,7 +59,8 @@ export interface HttpSyncProviderConfig {
 
 /** From a `connect()` on a provider without one to the next `close()`. */
 interface Session {
-  closed: boolean;
+  /** The request in flight; a session has at most one. */
+  inFlight?: Promise<void>;
   /** Fails the request in flight at once, whatever its `fetch` does. */
   endRequest?: (reason: Error) => void;
 }
@@ -126,9 +127,8 @@ export class HttpSyncProvider implements IConnectionProvider {
   /** Per-map last sync timestamps for delta tracking */
   private lastSyncTimestamps: Map<string, Timestamp> = new Map();
 
+  /** The open session; one that is not this is over, and nothing of it may act. */
   private session: Session | null = null;
-  /** The request in flight; a session has at most one. */
-  private inFlight: Promise<void> | null = null;
   /** Whether the last HTTP request succeeded */
   private connected: boolean = false;
   /** Whether this session was connected before (for reconnected event) */
@@ -156,7 +156,7 @@ export class HttpSyncProvider implements IConnectionProvider {
    * listener attached since the last `connected` gets one of its own.
    */
   async connect(): Promise<void> {
-    const session = (this.session ??= { closed: false });
+    const session = (this.session ??= {});
     this.startPolling(session);
     if (this.connected) this.loseConnection(session);
     try {
@@ -308,17 +308,13 @@ export class HttpSyncProvider implements IConnectionProvider {
   async close(): Promise<void> {
     const session = this.session;
     this.session = null;
-    this.inFlight = null;
     this.stopPolling();
     this.pendingFrames = [];
     this.pendingQueries = [];
     this.heldOpIds.clear();
     this.connected = false;
     this.wasConnected = false;
-    if (session) {
-      session.closed = true;
-      session.endRequest?.(new Error('HttpSyncProvider closed'));
-    }
+    session?.endRequest?.(new Error('HttpSyncProvider closed'));
     logger.info({ url: this.url }, 'HttpSyncProvider closed');
   }
 
@@ -331,8 +327,8 @@ export class HttpSyncProvider implements IConnectionProvider {
 
   /** The request in flight, or a new one with everything queued. */
   private request(session: Session): Promise<void> {
-    if (session.closed) return Promise.reject(new Error('HttpSyncProvider closed'));
-    return (this.inFlight ??= this.doSyncRequest(session));
+    if (this.session !== session) return Promise.reject(new Error('HttpSyncProvider closed'));
+    return (session.inFlight ??= this.doSyncRequest(session));
   }
 
   /**
@@ -349,28 +345,28 @@ export class HttpSyncProvider implements IConnectionProvider {
     try {
       syncResponse = await this.exchange(session, operations, queries);
     } catch (err) {
-      if (!session.closed) {
+      if (this.session === session) {
         // The same ops go first in the next request. The server refuses a request
         // over its budget without taking tokens, so repeating it whole is what
         // gets it through; an empty probe in its place would spend them.
         this.pendingFrames.unshift(...frames);
         // Before the events, here and below: a connect() from one of their
         // handlers must not join a request that is over.
-        this.inFlight = null;
+        session.inFlight = undefined;
         this.loseConnection(session);
       }
       throw err;
     }
 
-    if (!session.closed) {
+    if (this.session === session) {
       // What was answered is the engine's again: an op the answer gives no
       // verdict on is handed over once more when it is due.
       this.heldOpIds = new Set(this.pendingFrames.flatMap(idsOf));
       this.translate(session, syncResponse, frames, operations, queries);
     }
-    if (session.closed) throw new Error('HttpSyncProvider closed');
+    if (this.session !== session) throw new Error('HttpSyncProvider closed');
 
-    this.inFlight = null;
+    session.inFlight = undefined;
     if (!this.connected) {
       const recovered = this.wasConnected;
       this.connected = true;
@@ -465,7 +461,6 @@ export class HttpSyncProvider implements IConnectionProvider {
       return await Promise.race([answer(), ended]);
     } finally {
       clearTimeout(timeoutId);
-      session.endRequest = undefined;
     }
   }
 
@@ -613,8 +608,8 @@ export class HttpSyncProvider implements IConnectionProvider {
             }),
           );
         }
-        // Only now: a delta that reached no listener is asked for again.
-        if (!session.closed) {
+        // Only now: a delta cut short by a broken record or a close() is asked for again.
+        if (this.session === session) {
           this.lastSyncTimestamps.set(delta.mapName, delta.serverSyncTimestamp);
         }
       });
@@ -666,7 +661,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     // listens for changes would exit in the gap between two polls. close()
     // clears it (stopPolling), and then nothing of this provider is left.
     this.pollTimer = setInterval(() => {
-      if (this.inFlight) return;
+      if (session.inFlight) return;
       this.request(session).catch((err) => {
         logger.debug({ err }, 'HTTP sync poll failed');
       });
@@ -691,7 +686,7 @@ export class HttpSyncProvider implements IConnectionProvider {
   private emit(session: Session, event: ConnectionProviderEvent, ...args: any[]): void {
     const announces = event === 'connected' || event === 'reconnected';
     for (const handler of this.listeners.get(event) ?? []) {
-      if (session.closed || (announces && !this.connected)) return;
+      if (this.session !== session || (announces && !this.connected)) return;
       try {
         handler(...args);
       } catch (err) {

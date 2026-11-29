@@ -19,12 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer waits 500 ms after connecting over HTTP, and runs no heartbeat there (it reconnected an idle
   client about every 20 s). One request is in flight at a time, its timeout covers the response body,
   and `close()` ends the session: no request, event or timer follows it, and a pending `connect()`
-  rejects; `forceReconnect()` after it does nothing. A response that cannot be processed in part
-  no longer re-sends operations it acknowledged. Direct users of the provider: queries queued or in
+  rejects; `forceReconnect()` after it does nothing. `connect()` and `forceReconnect()` on a
+  connected provider emit `disconnected` first, with node id `'http'` (`forceReconnect()` gave
+  `'default'`). When part of a response cannot be processed, the operations it acknowledged are not
+  sent again. The readiness and the missing heartbeat apply to every provider that declares
+  `transport: 'http'`: it must emit `connected` only once the server admitted the client, and detect
+  a lost connection itself. Direct users of the provider: queries queued or in
   a failed request are dropped when the connection is lost (the engine subscribes its own again),
   and a frame whose operations are all still held by the provider is not queued twice.
   `AutoConnectionProvider` keeps one HTTP provider per session, `resetConnection()` no longer
-  orphans it, and `close()` ends a `connect()` that is still probing WebSocket. On every transport, a
+  orphans it, `close()` ends a `connect()` that is still probing WebSocket, and of two overlapping
+  `connect()` calls the first to install a provider wins. The end of an earlier connection attempt
+  no longer changes the state of a later one. On every transport, a
   refused write is not sent again while its removal from storage is in progress.
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
