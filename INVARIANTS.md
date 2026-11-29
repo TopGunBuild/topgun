@@ -9,7 +9,8 @@ an explicit `NAKED` marker; the gate is "the NAKED count never grows silently", 
 Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW, MRK merkle,
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
-indexes, VEC vector indexes, TTL record expiry, LIVE live queries, QRY queries). Cite the ID
+indexes, VEC vector indexes, TTL record expiry, LIVE live queries, QRY queries,
+EPH ephemeral class). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
 `aspirational`. Precedent: omnigraph `docs/invariants.md` (structure) — improved here with the
@@ -5297,6 +5298,9 @@ weaker than a test.
   The read emits live rows only: after the merge decision, a row whose TTL has run out at the
   read's `now` (`factory.now_ms()`, read once per scan) is dropped, so an expired resident still
   shadows an older stored row and neither is emitted (TG-TTL-001).
+  "Stored" means stored by the map: for a map that resolves ephemeral (`TG-EPH-001`) the read emits
+  the resident records only and calls no backend, so rows a backend holds under that name are
+  deliberately not emitted.
 - **Precondition:** a key's HLC timestamps rise in write order (server-stamped writes).
 - **Stated limits:** an unsanitized write of a trusted origin with a lower timestamp than the stored
   row loses to that row between its engine put and its staging. Each data-store batch is its own
@@ -5313,6 +5317,7 @@ weaker than a test.
   `scan_merged_a_resident_or_slot_wins_over_the_stored_one`, `scan_merged_hides_expired_non_resident`,
   `scan_merged_expired_resident_still_shadows_stored`,
   `scan_merged_expired_tombstone_does_not_resurrect_stored` (`storage/factory.rs`, AC8);
+  `tg_eph_001_merged_scan_emits_residents_only` (`storage/factory.rs`);
   `tg_read_001_population_survives_a_dropped_search`,
   `tg_read_001_a_skipped_write_during_population_blocks_populated`,
   `tg_read_001_an_enqueued_write_during_population_blocks_populated` (`search/mod.rs`, AC18); also
@@ -6032,3 +6037,85 @@ weaker than a test.
   owed-loss disconnect and resends the snapshot (livelock).
 - **Discovered by:** TODO-1036 (SPEC-428 Audit v1).
 - **Status:** decided, **enforced**.
+
+### TG-EPH-001: A record store of an ephemeral map touches no durable surface
+
+- **Scope:** a record store `RecordStoreFactory` created while its map resolves ephemeral
+  (`TG-EPH-002`), and a whole-map merged read of such a map.
+- **Statement:**
+  - Such a store is built over a null data store, so `put` and `update_in_place` (`Client`,
+    `CrdtMerge`), `put_backup`, `get` of an absent key, `remove` and `remove_backup` call no method
+    of the durable backend: no WAL frame or sequence, no buffered entry, no write-behind bound, no
+    row, registry row, version row or watermark change. Rows the backend already holds under the
+    map's name are neither read nor changed.
+  - Its observers are exactly what the factories of `with_ephemeral` return for its
+    `(map, partition)`; neither the durable observer factories nor the static observers are
+    consulted. A durable store's observers are the static ones, then the durable factories'.
+  - `scan_merged` / `scan_merged_batches` of an ephemeral map emit its live residents and call no
+    backend (`TG-READ-001`).
+  - The eviction tick visits the stores created durable and no other, on every backend, so ephemeral
+    memory neither triggers eviction nor is evicted.
+  - A factory whose class list is empty builds every store as if there were no class.
+- **Stated limits:**
+  - a whole-map DAG read (`ScanProcessor`) of an ephemeral map still scans the durable backend until
+    step 959-5b;
+  - the scalar index and the Arrow cache attach to ephemeral stores when step 959-2 wires them;
+  - the Event Journal, an in-memory ring the CRDT service writes, still receives an ephemeral map's
+    events until step 959-5a;
+  - the statement is about the record store, not about which client path may write to the map
+    (step 959-5a); no configuration makes a map ephemeral yet (step 959-9);
+  - ephemeral memory has no bound of its own (step 959-8).
+- **Maintaining code:** `storage/factory.rs` — `with_ephemeral`, `data_store_of`, `data_store_for`,
+  `get_or_create`, `scan_merged_batches`, `evictable_stores`; `storage/eviction_orchestrator.rs` —
+  `tick`.
+- **Enforcing test:** `tg_eph_001_ephemeral_write_touches_no_durable_surface`,
+  `tg_eph_001_a_full_write_behind_does_not_refuse_it`,
+  `tg_eph_001_only_ephemeral_observers_attach`, `tg_eph_001_merged_scan_emits_residents_only`,
+  `tg_eph_001_null_backend_keeps_durable_maps_evictable`,
+  `tg_eph_001_default_config_changes_nothing`,
+  `tg_eph_001_with_ephemeral_refuses_a_factory_in_use` (`storage/factory.rs`),
+  `tg_eph_001_orchestrator_excludes_ephemeral_cost` (`storage/eviction_orchestrator.rs`).
+- **Violation consequence:** an in-memory update pays a WAL append and a store write, ephemeral data
+  reaches a durable tier, or ephemeral memory pushes durable records out.
+- **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
+- **Status:** decided, **enforced** (record store; no configuration reaches it yet).
+
+### TG-EPH-002: A map's storage class is a pure function of its name, the list and tenancy
+
+- **Scope:** `StorageClassResolver`.
+- **Statement:** a map is durable unless all of these hold: the pattern list is not empty; the store
+  would not refuse the name (`MapNameViolation::refused_by_store`; a name that is only too long
+  passes); the name is not reserved (`is_reserved_map_name`); with tenancy on, the name splits at its
+  first `.` into a valid tenant (`check_tenant`) and a non-empty rest that is not reserved; and some
+  pattern matches the name — with tenancy on, that rest — under the policy glob (`glob_matches`).
+  `matching_pattern` is the first match in sorted order. `parse` trims each comma-separated item and
+  refuses, naming it, an item that is empty, holds a brace or a control character, or is refused by
+  `validate_pattern`. `hash` is `None` without a pattern, else the first 16 bytes, in lowercase hex,
+  of SHA-256 over `"tg-storage-class-v1\n"` and the sorted, de-duplicated patterns joined by
+  `"\n"`.
+- **Stated limits:** no boot check exists yet: a list that matches existing durable maps, WAL frames
+  or vector maps is not refused (step 959-2), nor one set in cluster mode (step 959-9). The hash does
+  not cover the tenancy flag. A pattern that can never match is accepted.
+- **Maintaining code:** `storage/ephemeral.rs` — `StorageClassResolver`, `tenant_local_name`.
+- **Enforcing test:** `tg_eph_002_resolver_tenant_local_and_reserved`,
+  `tg_eph_002_names_the_store_refuses_are_durable`, `tg_eph_002_parse_refusals`,
+  `tg_eph_002_hash_is_order_independent` (`storage/ephemeral.rs`).
+- **Violation consequence:** a server map or a durable map of one tenant kept in memory only, or two
+  nodes that resolve one name differently.
+- **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
+- **Status:** decided, **enforced** (resolver).
+
+### TG-EPH-008: An ephemeral map is empty after a restart
+
+- **Scope:** one node, across a drained stop and a start over the same directories.
+- **Statement:** before the drain the WAL holds no frame of a map that resolves ephemeral; after it
+  the store's map registry does not name the map; and after the next start the map holds no record,
+  whether it still resolves ephemeral or is durable again.
+- **Stated limits:** a WAL or a store that already holds the name is not refused (step 959-2). The
+  cluster form lands with TODO-850.
+- **Maintaining code:** `storage/factory.rs` — `data_store_of`, `get_or_create`.
+- **Enforcing test:** `tg_eph_008_nothing_in_wal_or_store`, `tg_eph_008_empty_after_restart`
+  (`storage/ephemeral_tests.rs`, over RocksDB, the WAL and the write-behind store).
+- **Violation consequence:** state of a departed owner reappears after a restart.
+- **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
+- **Status:** decided, **enforced** (single node).
