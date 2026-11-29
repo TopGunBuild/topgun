@@ -3,8 +3,9 @@
 //! Manages an in-memory `QueryRegistry` of standing query subscriptions,
 //! evaluates queries against `RecordStore` contents, and pushes incremental
 //! `QUERY_UPDATE` messages (ENTER/UPDATE/LEAVE) to subscribers through
-//! [`QueryRegistry::deliver_mutation`], the one live-delivery path, which
-//! `CrdtService` calls under the key's writer for every applied write.
+//! [`QueryRegistry::deliver_mutation`], the one live-delivery path, which the
+//! registry's fan-out lanes run for every applied write `CrdtService` enqueues
+//! on them (TG-FAN-001).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -15,6 +16,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
+use parking_lot::RwLock;
 use tokio::sync::mpsc::error::TrySendError;
 use topgun_core::LWWRecord;
 use tower::Service;
@@ -24,7 +26,7 @@ use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload, QueryResu
 use topgun_core::messages::vector::{
     VectorSearchPayload, VectorSearchRespPayload, VectorSearchResult,
 };
-use topgun_core::messages::Message;
+use topgun_core::messages::{Message, ServerEventPayload};
 use topgun_core::vector::distance::DistanceMetric;
 
 use crate::dag::coordinator::{run_dag_local, ClusterQueryCoordinator};
@@ -42,6 +44,7 @@ use crate::network::connection::{
     encode_query_update, BroadcastOutcome, ConnectionId, ConnectionRegistry, OutboundMessage,
     OwedLoss,
 };
+use crate::service::domain::fanout_lane::{FanoutLanes, LaneTicket};
 use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
@@ -181,6 +184,68 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 // QueryRegistry
 // ---------------------------------------------------------------------------
 
+/// The subscriptions of one map as every delivery of the map shares them, and
+/// the connections that own them.
+#[derive(Default)]
+pub(crate) struct Subscribers {
+    pub(crate) list: Vec<Arc<QuerySubscription>>,
+    pub(crate) connection_ids: HashSet<ConnectionId>,
+}
+
+/// One map's subscriptions, by owning connection and `query_id`.
+#[derive(Default)]
+struct MapSubscriptions {
+    by_id: DashMap<(ConnectionId, String), Arc<QuerySubscription>>,
+    /// `by_id` as the deliveries read it, built at the first delivery after a
+    /// change. A delivery takes one shared handle: cloning every subscription's
+    /// `Arc` per write makes the lanes write the same refcounts, which costs
+    /// more than the delivery itself.
+    ///
+    /// Every change of `by_id` is followed by [`forget`](Self::forget) before
+    /// its mutator returns, and the list is built under the write lock, so a
+    /// list that misses a change is never left behind it.
+    subscribers: RwLock<Option<Arc<Subscribers>>>,
+}
+
+impl MapSubscriptions {
+    /// The shared list, built if a change forgot it.
+    fn subscribers(&self) -> Arc<Subscribers> {
+        if let Some(subscribers) = &*self.subscribers.read() {
+            return Arc::clone(subscribers);
+        }
+        let mut cached = self.subscribers.write();
+        if let Some(subscribers) = &*cached {
+            return Arc::clone(subscribers);
+        }
+        let list: Vec<_> = self.by_id.iter().map(|e| Arc::clone(e.value())).collect();
+        let connection_ids = list.iter().map(|sub| sub.connection_id).collect();
+        let subscribers = Arc::new(Subscribers {
+            list,
+            connection_ids,
+        });
+        *cached = Some(Arc::clone(&subscribers));
+        subscribers
+    }
+
+    /// Whether the map holds no subscription, read off the shared list when
+    /// there is one. It neither builds the list nor waits for a build: admission
+    /// asks under its lane's lock, and `by_id` is always the truth.
+    fn is_empty(&self) -> bool {
+        match self.subscribers.try_read().as_deref() {
+            Some(Some(subscribers)) => subscribers.list.is_empty(),
+            _ => self.by_id.is_empty(),
+        }
+    }
+
+    /// Takes the shared list out. The caller has changed `by_id` and holds none
+    /// of its shard guards; it drops the list once it holds no registry guard,
+    /// because freeing it writes every subscription's refcount.
+    #[must_use]
+    fn forget(&self) -> Option<Arc<Subscribers>> {
+        self.subscribers.write().take()
+    }
+}
+
 /// In-memory registry of standing query subscriptions.
 ///
 /// Thread-safe via `DashMap`. Keyed by `map_name` for efficient lookup
@@ -190,19 +255,129 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 ///
 /// Lock order (TG-LIVE-001): a subscription's buffer lock may be taken before a
 /// registry lock, never after. Nothing here holds a registry guard while it
-/// takes a buffer lock.
+/// takes a buffer lock. Within the registry the order is the outer guard, then
+/// the lock of the map's shared list, then an inner shard; no lane, buffer or
+/// window lock is taken under the list's lock. A fan-out lane lock may be taken
+/// before a registry read (admission reads the map's subscriptions under it),
+/// never a registry guard before a lane lock (TG-FAN-001).
 pub struct QueryRegistry {
-    /// `map_name` -> { (`connection_id`, `query_id`) -> `QuerySubscription` }
-    subscriptions: DashMap<String, DashMap<(ConnectionId, String), Arc<QuerySubscription>>>,
+    subscriptions: DashMap<String, MapSubscriptions>,
+    /// The lanes that deliver the writes of this registry's maps (TG-FAN-001).
+    lanes: FanoutLanes,
 }
 
 impl QueryRegistry {
-    /// Creates a new empty registry.
+    /// Creates a new empty registry, with every fan-out lane series registered
+    /// at zero.
     #[must_use]
     pub fn new() -> Self {
         Self {
             subscriptions: DashMap::new(),
+            lanes: FanoutLanes::new(),
         }
+    }
+
+    /// Whether `map_name` holds a query subscription.
+    fn holds_subscription(&self, map_name: &str) -> bool {
+        self.subscriptions
+            .get(map_name)
+            .is_some_and(|inner| !inner.is_empty())
+    }
+
+    /// Admits one write of `(map_name, key)` to its fan-out lane and takes its
+    /// ticket, or refuses it with the transient `Overloaded` (TG-FAN-001). The
+    /// caller holds the key's writer and has neither stamped nor applied the
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// `OperationError::Overloaded` when the key or its lane is at a bound.
+    pub(crate) fn admit_fanout(
+        &self,
+        map_name: &str,
+        key: &str,
+    ) -> Result<LaneTicket, OperationError> {
+        let mut tickets = self.admit_fanout_many(map_name, key, 1)?;
+        tickets.pop().ok_or_else(|| {
+            OperationError::Internal(anyhow::anyhow!("admission of one write returned no ticket"))
+        })
+    }
+
+    /// Admits `n` writes of `(map_name, key)` together, as [`admit_fanout`]
+    /// does one: all of them or none.
+    ///
+    /// # Errors
+    ///
+    /// `OperationError::Overloaded` when the key or its lane is at a bound.
+    ///
+    /// [`admit_fanout`]: Self::admit_fanout
+    pub(crate) fn admit_fanout_many(
+        &self,
+        map_name: &str,
+        key: &str,
+        n: usize,
+    ) -> Result<Vec<LaneTicket>, OperationError> {
+        self.lanes
+            .admit(map_name, key, n, || self.holds_subscription(map_name))
+    }
+
+    /// Enqueues an applied write's fan-out on its lane, spending `ticket`, when
+    /// its key has a pending entry or its map holds a query subscription; else
+    /// gives the ticket back. The caller still holds the key's writer, so one
+    /// key's entries are enqueued in apply order. Returns whether it enqueued.
+    pub(crate) fn enqueue_fanout(
+        self: &Arc<Self>,
+        ticket: LaneTicket,
+        payload: Arc<ServerEventPayload>,
+        exclude: Option<ConnectionId>,
+        connections: Arc<ConnectionRegistry>,
+        clock: Arc<RecordStoreFactory>,
+    ) -> bool {
+        let map_name = payload.map_name.clone();
+        self.lanes
+            .enqueue(self, ticket, payload, exclude, connections, clock, || {
+                self.holds_subscription(&map_name)
+            })
+    }
+
+    /// Resolves once every fan-out ticket taken before the call has been given
+    /// back — its write delivered, or known not to be enqueued — and waits for
+    /// no ticket taken after it (TG-FAN-001). Once it resolves, every write
+    /// applied before the call has reached every receiver it is sent to.
+    pub async fn fence_lanes(&self) {
+        self.lanes.fence().await;
+    }
+
+    /// The fan-out lanes, for tests.
+    #[cfg(test)]
+    pub(crate) fn fanout_lanes(&self) -> &FanoutLanes {
+        &self.lanes
+    }
+
+    /// Stops the fan-out lanes from taking their next entry, so writes stay
+    /// queued until [`release_fanout_lanes`](Self::release_fanout_lanes).
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn park_fanout_lanes(&self) {
+        self.lanes.park();
+    }
+
+    /// Lets the fan-out lanes go on.
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn release_fanout_lanes(&self) {
+        self.lanes.release();
+    }
+
+    /// The fences begun on this registry's lanes so far.
+    #[cfg(any(test, feature = "simulation"))]
+    #[must_use]
+    pub fn fanout_fences_begun(&self) -> usize {
+        self.lanes.fences_begun()
+    }
+
+    /// Waits until `n` fences have begun on this registry's lanes.
+    #[cfg(any(test, feature = "simulation"))]
+    pub async fn wait_fanout_fences_begun(&self, n: usize) {
+        self.lanes.wait_fences_begun(n).await;
     }
 
     /// Registers a standing query subscription, replacing one of the same
@@ -212,10 +387,12 @@ impl QueryRegistry {
         let key = (sub.connection_id, sub.query_id.clone());
         let sub = Arc::new(sub);
 
-        self.subscriptions
-            .entry(map_name)
-            .or_default()
-            .insert(key, sub);
+        let forgotten = {
+            let map = self.subscriptions.entry(map_name).or_default();
+            map.by_id.insert(key, sub);
+            map.forget()
+        };
+        drop(forgotten);
     }
 
     /// Removes `connection_id`'s subscription `query_id`. Returns `true` if
@@ -224,14 +401,17 @@ impl QueryRegistry {
     pub fn unregister(&self, connection_id: ConnectionId, query_id: &str) -> bool {
         let key = (connection_id, query_id.to_string());
         let mut found = false;
+        let mut forgotten = Vec::new();
         // Iterate all maps to find the subscription
         self.subscriptions.retain(|_, inner| {
-            if inner.remove(&key).is_some() {
+            if inner.by_id.remove(&key).is_some() {
                 found = true;
+                forgotten.extend(inner.forget());
             }
             // Remove the outer entry if the inner map is now empty
             !inner.is_empty()
         });
+        drop(forgotten);
         found
     }
 
@@ -251,14 +431,17 @@ impl QueryRegistry {
         // The outer read guard must be gone before the outer `remove_if` below,
         // which takes the write lock of the same shard: DashMap shard locks are
         // not reentrant.
-        let removed = {
+        let (removed, forgotten) = {
             let Some(inner) = self.subscriptions.get(map_name) else {
                 return false;
             };
-            inner
+            let removed = inner
+                .by_id
                 .remove_if(&key, |_, sub| Arc::ptr_eq(&sub.delta_buffer, buffer))
-                .is_some()
+                .is_some();
+            (removed, if removed { inner.forget() } else { None })
         };
+        drop(forgotten);
         self.subscriptions
             .remove_if(map_name, |_, inner| inner.is_empty());
         removed
@@ -266,24 +449,37 @@ impl QueryRegistry {
 
     /// Removes all subscriptions for a disconnected connection.
     pub fn unregister_by_connection(&self, conn_id: ConnectionId) {
+        let mut forgotten = Vec::new();
         self.subscriptions.retain(|_, inner| {
-            inner.retain(|_, sub| sub.connection_id != conn_id);
+            let mut removed = false;
+            inner.by_id.retain(|_, sub| {
+                let owned = sub.connection_id == conn_id;
+                removed |= owned;
+                !owned
+            });
+            if removed {
+                forgotten.extend(inner.forget());
+            }
             !inner.is_empty()
         });
+        drop(forgotten);
     }
 
-    /// Returns all subscriptions targeting a specific map.
+    /// The subscriptions of `map_name` and the connections that own them, as
+    /// one shared handle; no registry guard is held once it returns. It carries
+    /// every subscription whose `register` returned before the call and none
+    /// whose removal did.
     #[must_use]
-    pub fn get_subscriptions_for_map(&self, map_name: &str) -> Vec<Arc<QuerySubscription>> {
-        match self.subscriptions.get(map_name) {
-            Some(inner) => inner.iter().map(|entry| entry.value().clone()).collect(),
-            None => Vec::new(),
-        }
+    pub(crate) fn subscribers(&self, map_name: &str) -> Arc<Subscribers> {
+        self.subscriptions
+            .get(map_name)
+            .map(|inner| inner.subscribers())
+            .unwrap_or_default()
     }
 
     /// Delivers one applied write of `key` in `map_name` to every live query
-    /// of the map (TG-LIVE-001). The caller holds the key's writer, so one
-    /// key's writes are delivered in the order the store applied them.
+    /// of the map (TG-LIVE-001). It runs on the key's fan-out lane, which takes
+    /// one key's entries in the order the store applied them (TG-FAN-001).
     ///
     /// `new_record` is the write event's record: the stored record of an LWW
     /// put, else `None` or a value-less record (an LWW remove, an expiry
@@ -296,7 +492,7 @@ impl QueryRegistry {
     /// writer's own included, and the snapshot carries it. Otherwise the
     /// window's deltas are sent as `QUERY_UPDATE`s, except to `exclude`, the
     /// writing connection. Holds no registry guard while it takes a buffer
-    /// lock: it walks a cloned list of the map's subscriptions.
+    /// lock: it walks a shared list of the map's subscriptions.
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
@@ -306,8 +502,8 @@ impl QueryRegistry {
         exclude: Option<ConnectionId>,
         now: impl FnOnce() -> u64,
     ) {
-        let subs = self.get_subscriptions_for_map(map_name);
-        if subs.is_empty() {
+        let subscribers = self.subscribers(map_name);
+        if subscribers.list.is_empty() {
             return;
         }
         let now = now();
@@ -318,7 +514,7 @@ impl QueryRegistry {
         // subscription that sends it; `None` is a failed encode, which every one
         // of them loses (`TG-LIVE-003`).
         let mut written: HashMap<Option<&[String]>, Option<Bytes>> = HashMap::new();
-        for sub in &subs {
+        for sub in &subscribers.list {
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
             if sub.delta_buffer.route(key, new_record, matches) {
                 continue;
@@ -369,18 +565,6 @@ impl QueryRegistry {
         }
     }
 
-    /// Returns the set of unique connection IDs with active subscriptions for `map_name`.
-    ///
-    /// Used by `CrdtService` to target broadcast events only to subscribers
-    /// instead of all connected clients.
-    #[must_use]
-    pub fn get_subscribed_connection_ids(&self, map_name: &str) -> HashSet<ConnectionId> {
-        self.get_subscriptions_for_map(map_name)
-            .into_iter()
-            .map(|sub| sub.connection_id)
-            .collect()
-    }
-
     /// Looks up `connection_id`'s subscription `query_id` on `map_name`.
     #[must_use]
     pub fn get_subscription(
@@ -391,6 +575,7 @@ impl QueryRegistry {
     ) -> Option<Arc<QuerySubscription>> {
         self.subscriptions.get(map_name).and_then(|inner| {
             inner
+                .by_id
                 .get(&(connection_id, query_id.to_string()))
                 .map(|sub| Arc::clone(sub.value()))
         })
@@ -401,7 +586,7 @@ impl QueryRegistry {
     pub fn subscription_count(&self) -> usize {
         self.subscriptions
             .iter()
-            .map(|entry| entry.value().len())
+            .map(|entry| entry.value().by_id.len())
             .sum()
     }
 }
@@ -1209,6 +1394,12 @@ impl QueryService {
                 QueryRespMessage { payload: snapshot },
             ))));
         };
+
+        // Every write the scan read took its lane ticket before its apply: once
+        // the fence passes, each is delivered, and captured if its delivery ran
+        // while the buffer was open, so no queued older value of a key can be
+        // folded over a newer one the scan read (TG-LIVE-001, TG-FAN-001).
+        self.query_registry.fence_lanes().await;
 
         self.deliver_live_snapshot(snapshot, &page_cursor, &delta_buffer, &mut guard)
     }
@@ -2112,39 +2303,9 @@ mod tests {
         registry.unregister_by_connection(ConnectionId(1));
         assert_eq!(registry.subscription_count(), 1);
 
-        let subs = registry.get_subscriptions_for_map("users");
-        assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].query_id, "q-2");
-    }
-
-    #[test]
-    fn registry_get_subscriptions_for_map() {
-        let registry = QueryRegistry::new();
-        registry.register(QuerySubscription {
-            query_id: "q-1".to_string(),
-            connection_id: ConnectionId(1),
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query::default(),
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-        registry.register(QuerySubscription {
-            query_id: "q-2".to_string(),
-            connection_id: ConnectionId(1),
-            map_name: "orders".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query::default(),
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        let subs = registry.get_subscriptions_for_map("users");
-        assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].query_id, "q-1");
-
-        let subs = registry.get_subscriptions_for_map("nonexistent");
-        assert!(subs.is_empty());
+        let subs = registry.subscribers("users");
+        assert_eq!(subs.list.len(), 1);
+        assert_eq!(subs.list[0].query_id, "q-2");
     }
 
     // ---- QueryService tests ----
@@ -2940,66 +3101,17 @@ mod tests {
         assert_eq!(received_updates(&mut rx_b), update("shared", "k2"));
     }
 
-    // ---- get_subscribed_connection_ids tests (AC1, AC2) ----
+    // ---- Subscribed connection ids ----
 
     #[test]
-    fn get_subscribed_connection_ids_empty_when_no_subscriptions() {
+    fn subscribed_connection_ids_empty_when_no_subscriptions() {
         let registry = QueryRegistry::new();
-        let ids = registry.get_subscribed_connection_ids("users");
+        let ids = &registry.subscribers("users").connection_ids;
         assert!(ids.is_empty(), "expected empty set for unsubscribed map");
     }
 
     #[test]
-    fn get_subscribed_connection_ids_returns_subscribers() {
-        let registry = QueryRegistry::new();
-
-        let conn1 = ConnectionId(1);
-        let conn2 = ConnectionId(2);
-
-        registry.register(QuerySubscription {
-            query_id: "q-1".to_string(),
-            connection_id: conn1,
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query {
-                predicate: None,
-                r#where: None,
-                sort: None,
-                limit: None,
-                cursor: None,
-                group_by: None,
-                aggregations: None,
-            },
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        registry.register(QuerySubscription {
-            query_id: "q-2".to_string(),
-            connection_id: conn2,
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query {
-                predicate: None,
-                r#where: None,
-                sort: None,
-                limit: None,
-                cursor: None,
-                group_by: None,
-                aggregations: None,
-            },
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        let ids = registry.get_subscribed_connection_ids("users");
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&conn1));
-        assert!(ids.contains(&conn2));
-    }
-
-    #[test]
-    fn get_subscribed_connection_ids_deduplicates_same_connection() {
+    fn subscribed_connection_ids_deduplicates_same_connection() {
         let registry = QueryRegistry::new();
 
         let conn1 = ConnectionId(1);
@@ -3040,7 +3152,7 @@ mod tests {
             delta_buffer: inactive_buffer(),
         });
 
-        let ids = registry.get_subscribed_connection_ids("users");
+        let ids = &registry.subscribers("users").connection_ids;
         assert_eq!(ids.len(), 1, "same connection should appear only once");
         assert!(ids.contains(&conn1));
     }
@@ -4723,8 +4835,17 @@ mod tests {
 
     impl Live {
         /// Applies `op` as a client op of `conn` (its stamp is minted by the
-        /// server, and `conn` is the excluded writer).
+        /// server, and `conn` is the excluded writer), and waits until the
+        /// fan-out lanes have delivered it, so a receiver read next holds what
+        /// it was sent.
         async fn client(&self, conn: ConnectionId, op: ClientOp) {
+            self.client_queued(conn, op).await;
+            self.registry.fence_lanes().await;
+        }
+
+        /// Applies `op` as [`client`](Self::client) does, without waiting for
+        /// its delivery: with the lanes parked, it stays queued.
+        async fn client_queued(&self, conn: ConnectionId, op: ClientOp) {
             let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
             ctx.connection_id = Some(conn);
             ctx.partition_id = Some(topgun_core::hash_to_partition(&op.key));
@@ -4766,6 +4887,7 @@ mod tests {
                 })
                 .await
                 .expect("trusted op applies");
+            self.registry.fence_lanes().await;
         }
 
         /// The stored record of `key`.
@@ -5191,7 +5313,7 @@ mod tests {
                     rows == map,
                     "the resubscribe holds every row of the map with its value"
                 );
-                assert_eq!(fx.registry.get_subscriptions_for_map(LIVE_MAP).len(), 1);
+                assert_eq!(fx.registry.subscribers(LIVE_MAP).list.len(), 1);
             });
         });
         assert_eq!(
@@ -6244,6 +6366,310 @@ mod tests {
         assert_eq!(rows, fx.fresh_rows(by_v(3)).await);
     }
 
+    // ---- The shared subscriber list ----
+
+    /// A registry with two connections, whose live queries select every row.
+    struct SharedList {
+        registry: Arc<QueryRegistry>,
+        conns: Arc<ConnectionRegistry>,
+        a: ConnectionId,
+        a_rx: tokio::sync::mpsc::Receiver<OutboundMessage>,
+        b: ConnectionId,
+        b_rx: tokio::sync::mpsc::Receiver<OutboundMessage>,
+        writes: usize,
+    }
+
+    impl SharedList {
+        fn new() -> Self {
+            let conns = Arc::new(ConnectionRegistry::new());
+            let config = crate::network::ConnectionConfig::default();
+            let (a, a_rx) = conns.register(ConnectionKind::Client, &config);
+            let (b, b_rx) = conns.register(ConnectionKind::Client, &config);
+            Self {
+                registry: Arc::new(QueryRegistry::new()),
+                conns,
+                a: a.id,
+                a_rx,
+                b: b.id,
+                b_rx,
+                writes: 0,
+            }
+        }
+
+        /// Registers `id` on `map` and returns its buffer.
+        fn register(&self, conn: ConnectionId, id: &str, map: &str) -> Arc<DeltaBuffer> {
+            let buffer = inactive_buffer();
+            self.registry.register(all_rows(conn, id, map, &buffer));
+            buffer
+        }
+
+        /// Builds the map's shared list.
+        fn warm(&self, map: &str) -> Arc<Subscribers> {
+            let list = self.registry.subscribers(map);
+            assert!(self
+                .registry
+                .subscriptions
+                .get(map)
+                .is_some_and(|m| m.subscribers.read().is_some()));
+            list
+        }
+
+        /// Delivers a write of a fresh key of `map` and returns the query ids
+        /// each connection received it for, sorted.
+        fn deliver(&mut self, map: &str) -> (Vec<String>, Vec<String>) {
+            self.writes += 1;
+            let key = format!("k{}", self.writes);
+            let record = LWWRecord {
+                value: Some(rmpv::Value::from(1)),
+                timestamp: topgun_core::Timestamp {
+                    millis: 1,
+                    counter: 0,
+                    node_id: "n".to_string(),
+                },
+                ttl_ms: None,
+            };
+            self.registry
+                .deliver_mutation(&self.conns, map, &key, Some(&record), None, || 0);
+            let ids = |rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>| {
+                let mut ids: Vec<String> = received_updates(rx)
+                    .into_iter()
+                    .inspect(|(_, k)| assert_eq!(*k, key))
+                    .map(|(id, _)| id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            (ids(&mut self.a_rx), ids(&mut self.b_rx))
+        }
+    }
+
+    fn all_rows(
+        conn: ConnectionId,
+        id: &str,
+        map: &str,
+        buffer: &Arc<DeltaBuffer>,
+    ) -> QuerySubscription {
+        QuerySubscription {
+            query_id: id.to_string(),
+            connection_id: conn,
+            map_name: map.to_string(),
+            live_window: seeded_window(&Query::default(), &[]),
+            query: Query::default(),
+            fields: None,
+            delta_buffer: Arc::clone(buffer),
+        }
+    }
+
+    fn ids<const N: usize>(ids: [&str; N]) -> Vec<String> {
+        ids.map(str::to_string).to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_register_after_the_list_was_built_is_delivered_to() {
+        let mut t = SharedList::new();
+        t.register(t.a, "qa", "m");
+        t.warm("m");
+        t.register(t.b, "qb", "m");
+        assert_eq!(t.deliver("m"), (ids(["qa"]), ids(["qb"])));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a, t.b])
+        );
+
+        // A replacement under the same id: the new registration is delivered to.
+        t.warm("m");
+        let buffer = t.register(t.b, "qb", "m");
+        let list = t.registry.subscribers("m");
+        let replaced = list.list.iter().find(|sub| sub.connection_id == t.b);
+        assert!(replaced.is_some_and(|sub| Arc::ptr_eq(&sub.delta_buffer, &buffer)));
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_subscription_is_delivered_nothing_more() {
+        let mut t = SharedList::new();
+        t.register(t.a, "qa", "m");
+        t.register(t.b, "qb", "m");
+        t.warm("m");
+        assert!(t.registry.unregister(t.b, "qb"));
+        assert_eq!(t.deliver("m"), (ids(["qa"]), ids([])));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscription_removed_by_identity_is_delivered_nothing_more() {
+        let mut t = SharedList::new();
+        t.register(t.a, "qa", "m");
+        let buffer = t.register(t.b, "qb", "m");
+        t.warm("m");
+        assert!(t.registry.remove_if_same("m", t.b, "qb", &buffer));
+        assert_eq!(t.deliver("m"), (ids(["qa"]), ids([])));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_connections_subscriptions_are_delivered_nothing_more() {
+        let mut t = SharedList::new();
+        for map in ["m", "n"] {
+            t.register(t.a, "qa", map);
+            t.register(t.b, "qb", map);
+            t.register(t.b, "qb2", map);
+            t.warm(map);
+        }
+        t.registry.unregister_by_connection(t.b);
+        for map in ["m", "n"] {
+            assert_eq!(t.deliver(map), (ids(["qa"]), ids([])), "{map}");
+            assert_eq!(
+                t.registry.subscribers(map).connection_ids,
+                HashSet::from([t.a]),
+                "{map}"
+            );
+        }
+    }
+
+    /// One query id on two maps and on two connections: an unregister removes
+    /// the caller's on both maps and nobody else's, and leaves the list of a map
+    /// it removed nothing from as it was.
+    #[tokio::test]
+    async fn an_unregister_forgets_the_lists_of_exactly_the_maps_it_changed() {
+        let mut t = SharedList::new();
+        for map in ["m", "n"] {
+            t.register(t.a, "q", map);
+            t.register(t.b, "q", map);
+            t.warm(map);
+        }
+        t.register(t.b, "other", "o");
+        let untouched = t.warm("o");
+        assert!(t.registry.unregister(t.a, "q"));
+        for map in ["m", "n"] {
+            assert_eq!(t.deliver(map), (ids([]), ids(["q"])), "{map}");
+        }
+        assert!(Arc::ptr_eq(&untouched, &t.registry.subscribers("o")));
+        t.registry.unregister_by_connection(t.a);
+        assert!(Arc::ptr_eq(&untouched, &t.registry.subscribers("o")));
+        assert!(!t
+            .registry
+            .remove_if_same("o", t.b, "other", &inactive_buffer()));
+        assert!(Arc::ptr_eq(&untouched, &t.registry.subscribers("o")));
+        assert_eq!(t.deliver("o"), (ids([]), ids(["other"])));
+    }
+
+    /// The list goes with its map's last subscription: one registered later on
+    /// the map is the only one delivered to.
+    #[tokio::test]
+    async fn a_map_resubscribed_after_its_last_subscription_left_holds_no_stale_list() {
+        let mut t = SharedList::new();
+        t.register(t.a, "qa", "m");
+        t.warm("m");
+        assert!(t.registry.unregister(t.a, "qa"));
+        assert!(!t.registry.subscriptions.contains_key("m"));
+        assert!(!t.registry.holds_subscription("m"));
+        assert_eq!(t.deliver("m"), (ids([]), ids([])));
+        t.register(t.b, "qb", "m");
+        assert!(t.registry.holds_subscription("m"));
+        assert_eq!(t.deliver("m"), (ids([]), ids(["qb"])));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.b])
+        );
+    }
+
+    /// The list keeps no removed subscription alive: once the remover returned,
+    /// nothing holds it.
+    #[tokio::test]
+    async fn a_removed_subscription_is_freed_by_its_remover() {
+        type Remove = fn(&QueryRegistry, ConnectionId, &Arc<DeltaBuffer>);
+        let t = SharedList::new();
+        let removers: [(&str, Remove); 3] = [
+            ("unregister", |r, c, _| assert!(r.unregister(c, "q"))),
+            ("remove_if_same", |r, c, buffer| {
+                assert!(r.remove_if_same("m", c, "q", buffer));
+            }),
+            ("unregister_by_connection", |r, c, _| {
+                r.unregister_by_connection(c);
+            }),
+        ];
+        // Keeps the map's entry, and so its list, across the removal.
+        t.register(t.a, "stays", "m");
+        for (name, remove) in removers {
+            let buffer = t.register(t.b, "q", "m");
+            drop(t.warm("m"));
+            let sub = t.registry.get_subscription("m", t.b, "q");
+            let weak = Arc::downgrade(&sub.expect("registered"));
+            assert!(weak.upgrade().is_some(), "{name}");
+            remove(&t.registry, t.b, &buffer);
+            assert!(weak.upgrade().is_none(), "{name}");
+        }
+    }
+
+    /// Whether a map is subscribed is answered while its list is being built,
+    /// and correctly.
+    #[tokio::test]
+    async fn a_map_is_seen_subscribed_while_its_list_is_being_built() {
+        let t = SharedList::new();
+        t.register(t.a, "qa", "m");
+        let (tx, answer) = std::sync::mpsc::channel();
+        let map = t.registry.subscriptions.get("m").expect("subscribed");
+        let build = map.subscribers.write();
+        let registry = Arc::clone(&t.registry);
+        std::thread::spawn(move || tx.send(registry.holds_subscription("m")));
+        let answer = answer.recv_timeout(std::time::Duration::from_secs(2));
+        drop(build);
+        drop(map);
+        assert_eq!(answer, Ok(true), "answered during the build");
+    }
+
+    /// Threads that read the list without pause, against one thread that
+    /// registers and removes: whatever the interleaving, once `register`
+    /// returned the subscription is listed, and once its removal returned it is
+    /// not. The readers stop at the deadline too, so a host that lets them starve
+    /// the writer still ends the test.
+    #[tokio::test]
+    async fn every_list_read_after_a_register_returned_carries_it() {
+        const ROUNDS: usize = 20_000;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let t = SharedList::new();
+        t.register(t.a, "stays", "m");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (registry, stop) = (Arc::clone(&t.registry), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                        && std::time::Instant::now() < deadline
+                    {
+                        let _ = registry.subscribers("m");
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        let mut missed = None;
+        for round in 0..ROUNDS {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let buffer = t.register(t.b, "q", "m");
+            let listed = t.registry.subscribers("m").connection_ids.contains(&t.b);
+            assert!(t.registry.remove_if_same("m", t.b, "q", &buffer));
+            let gone = !t.registry.subscribers("m").connection_ids.contains(&t.b);
+            if !(listed && gone) {
+                missed = Some((round, listed, gone));
+                break;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("a reader ended");
+        }
+        assert_eq!(missed, None, "(round, listed, gone)");
+    }
+
     /// `remove_if_same` releases the outer read guard before it drops an empty
     /// map entry (it would deadlock otherwise), drops that entry, and never
     /// removes a newer registration of the same id.
@@ -6571,13 +6997,322 @@ mod tests {
             },
         })
         .expect("encodes");
-        connections.send_owed_to_connections(&[conn.id].into_iter().collect(), &event);
+        connections.send_owed_to_connections([conn.id], &event);
         write_m(&registry, &connections, "k1", Some(ab()), None);
 
         let frames = query_frames(&mut rx, "q");
         assert!(
             matches!(&frames[..], [Message::QueryUpdate { payload }] if payload.key == "k1"),
             "the QUERY_UPDATE after the shared SERVER_EVENT: {frames:?}"
+        );
+    }
+
+    // --- TG-FAN-001 / TG-LIVE-001: the snapshot under the fan-out lane ---
+
+    type Subscribe = tokio::task::JoinHandle<Result<OperationResponse, OperationError>>;
+
+    impl Live {
+        fn lanes(&self) -> &crate::service::domain::fanout_lane::FanoutLanes {
+            self.registry.fanout_lanes()
+        }
+
+        fn lane(&self, key: &str) -> usize {
+            self.lanes().lane_of(LIVE_MAP, key)
+        }
+
+        /// A live query of the map held by the writer `w`, so the map's writes
+        /// are queued on the lanes before `s` subscribes.
+        async fn watch_map(&self) {
+            let mut op = self.subscribe_op("watch", LIVE_MAP, None);
+            if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+                ctx.connection_id = Some(self.w);
+            }
+            let watched = Arc::clone(&self.svc).oneshot(op).await.expect("watch");
+            assert!(matches!(watched, OperationResponse::Empty), "{watched:?}");
+        }
+
+        /// Spawns the live subscribe, with the count of fences begun before it.
+        fn spawn_counted(&self) -> (usize, Subscribe) {
+            let begun = self.lanes().fences_begun();
+            (begun, self.spawn_subscribe(None))
+        }
+
+        /// Waits until the subscribe begins its fence (`None`) or returns
+        /// without one.
+        async fn fence_or_return(
+            &self,
+            begun: usize,
+            task: &mut Subscribe,
+        ) -> Option<OperationResponse> {
+            tokio::select! {
+                () = self.lanes().wait_fences_begun(begun + 1) => None,
+                returned = task => Some(returned.expect("join").expect("subscribe")),
+            }
+        }
+
+        /// Releases the parked lanes once the subscribe fences (or has
+        /// returned), then returns the snapshot rows and the subscriber's view
+        /// once every frame it was sent is applied.
+        async fn release_and_view(
+            &mut self,
+            begun: usize,
+            mut task: Subscribe,
+        ) -> (BTreeMap<String, rmpv::Value>, BTreeMap<String, rmpv::Value>) {
+            let early = self.fence_or_return(begun, &mut task).await;
+            self.registry.release_fanout_lanes();
+            let returned = match early {
+                Some(returned) => returned,
+                None => task.await.expect("join").expect("subscribe"),
+            };
+            assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+            self.registry.fence_lanes().await;
+            let (snapshot, after) = snapshot_first(query_frames(&mut self.s_rx, LIVE_ID));
+            let mut view = snapshot.clone();
+            apply_updates(&mut view, after);
+            (snapshot, view)
+        }
+
+        /// Spawns a client put of `key` = `value` by `conn`.
+        fn spawn_client(
+            &self,
+            conn: ConnectionId,
+            key: &str,
+            value: rmpv::Value,
+        ) -> tokio::task::JoinHandle<()> {
+            let crdt = Arc::clone(&self.crdt);
+            let op = put(key, value);
+            tokio::spawn(async move {
+                let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
+                ctx.connection_id = Some(conn);
+                ctx.partition_id = Some(topgun_core::hash_to_partition(&op.key));
+                crdt.oneshot(Operation::ClientOp {
+                    ctx,
+                    payload: ClientOpMessage { payload: op },
+                })
+                .await
+                .expect("client op applies");
+            })
+        }
+    }
+
+    /// An older write of `k` is delivered, and captured, while the snapshot is
+    /// built; a newer write of `k`, which the scan read, is still queued when
+    /// the scan ends. The fence waits for it, so the fold ends on the newer
+    /// value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot() {
+        let mut fx = live();
+        fx.watch_map().await;
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        fx.client_queued(fx.w, put("k", v(2))).await;
+        let lane = fx.lane("k");
+        assert_eq!(fx.lanes().entries(lane), 2, "both writes are queued");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        fx.lanes().allow(lane, 1);
+        fx.lanes().wait_entries_at_most(lane, 1).await;
+        hold.release();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the write the scan read"
+        );
+        assert_eq!(
+            view,
+            fx.fresh_rows(Query::default()).await,
+            "the view is a fresh query's"
+        );
+    }
+
+    /// Another connection's older write and the subscriber's own newer write
+    /// of `k` are both queued while the subscribe scans: the fence lets both be
+    /// captured, so the subscriber's own newer value, which the live path would
+    /// not send it, is in the snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_subscribers_own_queued_write_is_in_the_snapshot() {
+        let mut fx = live();
+        fx.watch_map().await;
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        fx.client_queued(fx.s, put("k", v(2))).await;
+        assert_eq!(
+            fx.lanes().entries(fx.lane("k")),
+            2,
+            "both writes are queued"
+        );
+        let (begun, task) = fx.spawn_counted();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the own write"
+        );
+        assert_eq!(
+            view.get("k"),
+            Some(&v(2)),
+            "the view ends on the own newer write"
+        );
+        assert_eq!(view, fx.fresh_rows(Query::default()).await);
+    }
+
+    /// A newer write of `k` is applied, and read by the scan, while its writer
+    /// is parked before the enqueue; an older queued write of `k` is captured.
+    /// The newer write's ticket was taken at its admission, so the fence waits
+    /// for it and the snapshot ends on it.
+    async fn a_write_parked_between_apply_and_enqueue(own: bool) {
+        let mut fx = live();
+        let writer = if own { fx.s } else { fx.w };
+        fx.watch_map().await;
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        let lane = fx.lane("k");
+        assert_eq!(fx.lanes().entries(lane), 1, "the older write is queued");
+        let mut park = fx.crdt.test_park_after_apply(LIVE_MAP, "k");
+        let newer = fx.spawn_client(writer, "k", v(2));
+        park.wait_parked().await;
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, mut task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        fx.registry.release_fanout_lanes();
+        fx.lanes().wait_entries_at_most(lane, 0).await;
+        hold.release();
+
+        let early = fx.fence_or_return(begun, &mut task).await;
+        assert!(early.is_none(), "the subscribe fences: {early:?}");
+        assert_eq!(
+            fx.lanes().outstanding(lane),
+            1,
+            "the parked write holds its ticket"
+        );
+        assert!(!task.is_finished(), "the fence waits for the parked write");
+        park.release();
+        newer.await.expect("the newer write");
+        let returned = task.await.expect("join").expect("subscribe");
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        fx.registry.fence_lanes().await;
+        let (snapshot, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        let mut view = snapshot.clone();
+        apply_updates(&mut view, after);
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(2)),
+            "the snapshot holds the newer write"
+        );
+        assert_eq!(
+            view.get("k"),
+            Some(&v(2)),
+            "the view ends on the newer write"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_parked_between_apply_and_enqueue_holds_the_fence() {
+        a_write_parked_between_apply_and_enqueue(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_parked_between_apply_and_enqueue_holds_the_fence_for_the_subscribers_own_write(
+    ) {
+        a_write_parked_between_apply_and_enqueue(true).await;
+    }
+
+    /// The subscriber's own write lands while its buffer is open, after its
+    /// scan: it is captured although the live path excludes it, so the
+    /// snapshot carries it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_subscribers_own_write_is_captured_while_its_buffer_is_open() {
+        let mut fx = live();
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        fx.client(fx.s, put("k", v(1))).await;
+
+        let returned = release(hold, task).await;
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        let (snapshot, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(snapshot.get("k"), Some(&v(1)), "the own write is captured");
+        assert!(after.is_empty(), "and not sent again: {after:?}");
+    }
+
+    /// `W1(k)` is queued, the map's last subscription goes, and a newer `W2(k)`
+    /// is applied: it is enqueued behind `W1` because `k` has a pending entry,
+    /// so a new subscriber whose scan read `W2` ends on `W2`, not on `W1`.
+    async fn a_newer_write_after_the_last_unsubscribe(own: bool) {
+        let mut fx = live();
+        let old = Arc::clone(&fx.svc)
+            .oneshot(fx.subscribe_op("old", LIVE_MAP, None))
+            .await
+            .expect("the old subscribe");
+        assert!(matches!(old, OperationResponse::Empty), "{old:?}");
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        assert!(
+            fx.registry.unregister(fx.s, "old"),
+            "the last subscription goes"
+        );
+        let writer = if own { fx.s } else { fx.w };
+        fx.client_queued(writer, put("k", v(2))).await;
+        assert_eq!(
+            fx.lanes().entries(fx.lane("k")),
+            2,
+            "W2 is queued behind W1"
+        );
+        let (begun, task) = fx.spawn_counted();
+
+        let (snapshot, view) = fx.release_and_view(begun, task).await;
+        assert_eq!(snapshot.get("k"), Some(&v(2)), "the snapshot holds W2");
+        assert_eq!(view.get("k"), Some(&v(2)), "the view ends on W2");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe() {
+        a_newer_write_after_the_last_unsubscribe(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_own_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe() {
+        a_newer_write_after_the_last_unsubscribe(true).await;
+    }
+
+    /// A SERVER_EVENT that cannot be encoded disconnects its target, and the
+    /// same entry's live-query delivery still runs: `w` watches the map and is
+    /// the event's one target; S, whose buffer is open, writes its own `k`, is
+    /// excluded from the event, stays connected, and gets a snapshot carrying
+    /// `k`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery() {
+        let mut fx = live();
+        fx.watch_map().await;
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        fx.lanes().fail_next_server_event_encode();
+        fx.client(fx.s, put("k", v(1))).await;
+        assert!(
+            !fx.lanes().take_server_event_encode_failure(),
+            "the armed failure was the write's"
+        );
+        let w = fx.conns.get(fx.w).expect("w registered");
+        assert!(
+            w.owed_closed(),
+            "the SERVER_EVENT that failed to encode disconnects its target"
+        );
+
+        let returned = release(hold, task).await;
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        let s = fx.conns.get(fx.s).expect("s registered");
+        assert!(!s.owed_closed(), "S, the excluded writer, stays connected");
+        assert!(!s.is_cancelled(), "S is not cancelled");
+        let (snapshot, _) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            snapshot.get("k"),
+            Some(&v(1)),
+            "the live-query delivery captured S's own write"
         );
     }
 }

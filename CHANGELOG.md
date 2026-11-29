@@ -36,6 +36,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update, an acknowledgement) written while an earlier one was unacknowledged waited for the
   client's ACK, which a Linux client typically delays by 40 ms. `NetworkModule`'s TLS connections
   are now tuned as plain ones are (`TCP_NOTSENT_LOWAT` on Linux included).
+- **Changed (server): map events and live-query updates are delivered off the write path, and a
+  write can now be refused with 429 when delivery falls behind (`TG-FAN-001`).** A write's
+  `SERVER_EVENT` and `QUERY_UPDATE`s used to be produced by the write itself while it held its key's
+  writer. They are now queued, in the key's write order, on one of the node's fan-out lanes (one per
+  CPU core, at most 16; the lane is chosen by the key) and delivered by that lane's own thread after
+  the write returns, so a writer's acknowledgement can reach it before other subscribers get the
+  change. Writes of different keys — also from one connection in sequence, and of one map — can
+  now reach a subscriber in another order than they were applied; one key's changes keep their
+  order, and the subscriber still ends on the same state. A write is now refused with the transient `429 Overloaded`, before it changes anything,
+  when its key already has 1024 deliveries pending, or when it would be queued (its map has a live
+  subscription, or its key still has deliveries pending — so a map whose last subscription has
+  just left can refuse too) and its lane holds 16 384 entries or 64 MiB. The client keeps a refused
+  write and sends it again 10 s after its send, then at 20 s, 40 s and every 60 s; the writes of a
+  refused batch that were applied before the refused one are applied again, with new timestamps.
+  The expiry sweep keeps a refused removal and backs off, so an expired record can stay stored
+  (hidden from every read) for as long as its lane refuses. A live subscribe now waits, before it
+  sends its first result, until every write applied before it is delivered, so its first result
+  carries writes still queued for delivery, the subscriber's own included (`TG-LIVE-001`). A
+  `SERVER_EVENT` that cannot be encoded no longer skips the live-query delivery of the same write
+  nor fails a write that took effect. New metrics, present at zero from the first scrape:
+  `topgun_fanout_lane_entries{lane}`, `topgun_fanout_lane_bytes{lane}`,
+  `topgun_fanout_lane_oldest_entry_age_seconds{lane}`, `topgun_fanout_lane_entries_total{lane}`,
+  `topgun_fanout_lane_refusals_total{lane, bound}` (`entries`, `bytes`, `key`) and
+  `topgun_fanout_lane_panics_total{lane}`; `topgun_fanout_lane_fence_wait_seconds` appears with the
+  first live subscribe. A delivery that panics disconnects the map's live subscribers, who reconnect
+  and resync, under the new `topgun_live_event_loss_disconnects_total{cause="fanout_failed"}`
+  (`TG-LIVE-003`).
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
   authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address,

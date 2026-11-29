@@ -137,6 +137,8 @@ pub enum OwedLoss {
     ChannelFull,
     /// The event could not be encoded.
     EncodeFailed,
+    /// The fan-out lane's delivery of the event panicked (TG-FAN-001).
+    FanoutFailed,
 }
 
 impl OwedLoss {
@@ -146,6 +148,7 @@ impl OwedLoss {
         match self {
             Self::ChannelFull => "channel_full",
             Self::EncodeFailed => "encode_failed",
+            Self::FanoutFailed => "fanout_failed",
         }
     }
 }
@@ -154,7 +157,7 @@ impl OwedLoss {
 /// owed, labeled by the cause (`TG-LIVE-003`).
 pub const LIVE_EVENT_LOSS_COUNTER: &str = "topgun_live_event_loss_disconnects_total";
 
-/// Describes the loss counter and registers both of its series at zero, so a
+/// Describes the loss counter and registers each of its series at zero, so a
 /// scrape shows them before the first loss.
 fn register_live_event_loss_metrics() {
     metrics::describe_counter!(
@@ -162,7 +165,11 @@ fn register_live_event_loss_metrics() {
         "Client connections disconnected because they lost a live event they were owed, \
          labeled by the cause"
     );
-    for cause in [OwedLoss::ChannelFull, OwedLoss::EncodeFailed] {
+    for cause in [
+        OwedLoss::ChannelFull,
+        OwedLoss::EncodeFailed,
+        OwedLoss::FanoutFailed,
+    ] {
         metrics::counter!(LIVE_EVENT_LOSS_COUNTER, "cause" => cause.as_str()).increment(0);
     }
 }
@@ -727,10 +734,14 @@ impl ConnectionRegistry {
     /// connections that already lost an owed event are skipped, and every other
     /// target gets [`try_send_owed`](ConnectionHandle::try_send_owed), so a
     /// target whose queue is full is disconnected at that loss.
-    pub fn send_owed_to_connections(&self, ids: &HashSet<ConnectionId>, msg_bytes: &[u8]) {
+    pub fn send_owed_to_connections(
+        &self,
+        ids: impl IntoIterator<Item = ConnectionId>,
+        msg_bytes: &[u8],
+    ) {
         let bytes = Bytes::copy_from_slice(msg_bytes);
         for id in ids {
-            if let Some(handle) = self.get(*id) {
+            if let Some(handle) = self.get(id) {
                 if !handle.owed_closed() {
                     handle.try_send_owed(OutboundMessage::Shared(bytes.clone()));
                 }
@@ -1399,7 +1410,7 @@ mod tests {
         flagged.owed_event_lost(OwedLoss::EncodeFailed);
 
         let ids: HashSet<ConnectionId> = [full.id, open.id, flagged.id].into_iter().collect();
-        registry.send_owed_to_connections(&ids, &[7, 7]);
+        registry.send_owed_to_connections(ids, &[7, 7]);
 
         assert!(full.is_cancelled(), "the full target is disconnected");
         assert!(!open.is_cancelled(), "the other target is not");
@@ -1830,7 +1841,7 @@ mod tests {
             frame_ptr(&mut b_rx),
             "send_to_connections"
         );
-        registry.send_owed_to_connections(&ids, &msg);
+        registry.send_owed_to_connections(ids, &msg);
         assert_eq!(
             frame_ptr(&mut a_rx),
             frame_ptr(&mut b_rx),

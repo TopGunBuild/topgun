@@ -129,9 +129,9 @@ fn stripe_index(map: &str, key: &str) -> usize {
     hash & (KEY_WRITER_STRIPES - 1)
 }
 
-#[cfg(test)]
-/// The stripe of `(map, key)`, for tests that need two keys on one stripe or
-/// on two different ones.
+/// The stripe of `(map, key)`: the fan-out lane of a key is chosen from it, so
+/// a key's writes and its fan-out share one order key, and tests use it to put
+/// two keys on one stripe or on two different ones.
 pub(crate) fn stripe_of(map: &str, key: &str) -> usize {
     stripe_index(map, key)
 }

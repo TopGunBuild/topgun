@@ -12,6 +12,8 @@ pub use coordination_lock::{LockError, LockOutcome, LockRegistry};
 pub mod crdt;
 pub use crdt::CrdtService;
 
+pub(crate) mod fanout_lane;
+
 pub mod key_writer;
 pub use key_writer::KeyWriterRegistry;
 

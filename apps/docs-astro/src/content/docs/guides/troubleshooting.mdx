@@ -387,6 +387,18 @@ Run the server under a supervisor that restarts it on a non-zero exit code (syst
 - Remove entries from an OR-Map key that large, or spread them over several keys.
 - Map ids: write into existing maps rather than creating one map per document; a store that has given out every id cannot create a new map.
 
+### A write is refused with 429 `server overloaded, try again later`
+
+**Symptom:** Writes to one or a few maps fail with the temporary error code 429 (`server overloaded, try again later`); the client keeps each write and sends it again 10 s after its send, then at 20 s, 40 s and every 60 s, until it is applied. `topgun_fanout_lane_refusals_total{lane, bound}` rises.
+
+**Cause:** The server delivers map events and live-query updates on a fixed set of fan-out lanes (one per CPU core, at most 16), and a key always uses the same lane. When the server's own delivery falls behind the write rate, it refuses a write before it changes anything instead of letting a lane grow without limit: when the key already has 1024 deliveries pending (`bound="key"`), or when the write would be queued for delivery and its lane already holds 16 384 entries (`bound="entries"`) or 64 MiB (`bound="bytes"`). A write is queued for delivery when its map has a live subscription, or when its key still has deliveries pending, so a map whose last subscriber has just left can refuse too until its pending deliveries are done. A slow client does not cause this: a lane falls behind only when delivery work on the node is slower than its writes. An expired record whose removal the lane refuses stays hidden from every read, and the expiry sweep tries it again later. When a refused batch is sent again, the writes of that batch that were applied before the refused one are applied again, with new timestamps.
+
+**Solutions:**
+- Watch `topgun_fanout_lane_entries{lane}`, `topgun_fanout_lane_bytes{lane}` and `topgun_fanout_lane_oldest_entry_age_seconds{lane}`: a lane that stays near its bound is behind. `topgun_fanout_lane_refusals_total{lane}` names the lane that refuses, and its `bound` label says which limit was reached.
+- Reduce what each delivery costs: fewer live subscriptions on a heavily written map, more selective queries, or smaller values.
+- Spread the writes of one very hot key over several keys; a single key is limited to 1024 pending deliveries whatever the lane holds.
+- `topgun_fanout_lane_fence_wait_seconds` shows how long a new live subscription waited for the lanes before its first result was sent; it grows with the lanes' backlog. `topgun_fanout_lane_panics_total` counts deliveries that failed; each one disconnects the map's live subscribers (`topgun_live_event_loss_disconnects_total{cause="fanout_failed"}`), and they reconnect and resync.
+
 ### Exit code 134: `WAL fail-stop`
 
 **Symptom:** The server aborts (signal `SIGABRT`: a shell reports exit code 134, systemd reports the signal `ABRT`) after logging `WAL fail-stop: unrecoverable condition, terminating process`, with `tier=B` and a `ctx` field that names what failed (for example `WAL fsync failed: …` or `WAL frame append failed: …`).

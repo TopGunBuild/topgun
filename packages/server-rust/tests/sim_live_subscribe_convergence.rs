@@ -195,6 +195,8 @@ async fn sim_live_subscribe_converges_under_concurrent_writes() {
         let response = subscribe(&mut cluster.nodes[0], handle.id, &map).await;
         writer.await.expect("writer");
         cluster.heal_partition();
+        // Delivery runs on the fan-out lanes: replay only once every write is delivered.
+        crdt.query_registry().fence_lanes().await;
 
         let mut rows = BTreeMap::new();
         match response {
