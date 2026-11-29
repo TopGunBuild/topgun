@@ -82,9 +82,12 @@ export interface IConnectionProvider {
    * Subscribe to connection events.
    *
    * Events:
-   * - 'connected': A connection was established (nodeId?: string)
+   * - 'connected': A connection was established, the first one or a recovered one
+   *   (nodeId?: string). Emitted on EVERY establishment, exactly once: the engine
+   *   becomes ready, and sends what is pending, on this event alone.
    * - 'disconnected': A connection was lost (nodeId?: string)
-   * - 'reconnected': A connection was re-established after disconnect (nodeId?: string)
+   * - 'reconnected': Informational. When emitted, it follows the 'connected' of a
+   *   recovered connection (nodeId?: string)
    * - 'message': A message was received (nodeId: string, data: any)
    * - 'partitionMapUpdated': Partition map was updated (cluster mode only)
    * - 'error': An error occurred (error: Error)
