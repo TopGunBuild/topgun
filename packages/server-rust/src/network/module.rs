@@ -41,7 +41,7 @@ use crate::storage::factory::RecordStoreFactory;
 use arc_swap::ArcSwap;
 use axum::routing::{delete, get, post};
 use axum::Router;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::key_extractor::{KeyExtractor, PeerIpKeyExtractor};
 use tower_governor::GovernorLayer;
@@ -939,9 +939,8 @@ async fn serve_plain(
 ) -> anyhow::Result<()> {
     info!("Serving plain HTTP/WS connections");
 
-    // Bound every client socket's unsent bytes, so a small message the writer
-    // passes ahead of a long answer does not wait behind it in the kernel
-    // (TG-WS-004).
+    // Keep a small message from waiting in the kernel, for an earlier one's
+    // acknowledgement or behind a long answer the writer passed (TG-WS-004).
     axum::serve(
         axum::serve::ListenerExt::tap_io(
             listener,
@@ -956,6 +955,23 @@ async fn serve_plain(
     Ok(())
 }
 
+/// Tunes the socket of a TLS connection, as `tap_io` tunes a plain one.
+/// axum-server's own `NoDelayAcceptor` would drop a connection whose socket
+/// refuses the option.
+#[derive(Clone, Copy)]
+struct TuningAcceptor;
+
+impl<S> axum_server::accept::Accept<TcpStream, S> for TuningAcceptor {
+    type Stream = TcpStream;
+    type Service = S;
+    type Future = std::future::Ready<std::io::Result<(TcpStream, S)>>;
+
+    fn accept(&self, mut stream: TcpStream, service: S) -> Self::Future {
+        crate::network::handlers::websocket::tune_client_socket(&mut stream);
+        std::future::ready(Ok((stream, service)))
+    }
+}
+
 /// Serves TLS connections using `axum-server` with rustls.
 ///
 /// Reuses the pre-bound TCP listener by converting it to a `std::net::TcpListener`.
@@ -967,7 +983,7 @@ async fn serve_tls(
     shutdown_ctrl: Arc<ShutdownController>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use axum_server::tls_rustls::RustlsConfig;
+    use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 
     // Both rustls crypto providers are compiled into this crate (axum-server's
     // `tls-rustls` enables aws-lc-rs, reqwest's `rustls-tls` enables ring), so
@@ -994,7 +1010,9 @@ async fn serve_tls(
 
     info!("Serving TLS connections on {}", addr);
 
-    axum_server::from_tcp_rustls(std_listener, rustls_config)
+    let acceptor = RustlsAcceptor::new(rustls_config).acceptor(TuningAcceptor);
+    axum_server::from_tcp(std_listener)
+        .acceptor(acceptor)
         .handle(handle)
         // With connect info, as plain serving does, so handlers that key by
         // the client address see the peer (`TG-RATE-002`).
@@ -1283,6 +1301,18 @@ APtu2n4ahnTBkJRSj8RGvPWknEmhRANCAAS4fTH60GidK6dAb+RsGqEu0FEfp8bC
 ZKQYXFArbTBp3A/0f8Ddv2BNjvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Z
 -----END PRIVATE KEY-----
 ";
+
+    #[tokio::test]
+    async fn the_tls_acceptor_tunes_the_socket() {
+        use axum_server::accept::Accept;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let _client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let (server, ()) = TuningAcceptor.accept(server, ()).await.expect("accepted");
+        assert!(server.nodelay().expect("read the option"));
+    }
 
     #[tokio::test]
     async fn serve_tls_passes_the_peer_address() {
