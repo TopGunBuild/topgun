@@ -37,7 +37,7 @@ use topgun_server::cluster::{
     run_cluster_dispatch_loop, ClusterDispatchContext, ClusterFormationService, HeartbeatService,
     MembershipReactor, PhiAccrualFailureDetector,
 };
-use topgun_server::network::config::NetworkConfig;
+use topgun_server::network::config::{ConnectionConfig, NetworkConfig};
 use topgun_server::network::shutdown::ShutdownController;
 use topgun_server::service::expiry::SweepConfig;
 use topgun_server::service::policy::{
@@ -648,6 +648,52 @@ fn close_on_token_expiry_from_env(raw: Option<std::ffi::OsString>) -> Result<boo
     }
 }
 
+/// The environment's op budget (`TG-RATE-002`): the tokens per second each
+/// subject's budget refills at, and the most it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpRate {
+    per_sec: u32,
+    burst: u32,
+}
+
+impl OpRate {
+    /// Reads `TOPGUN_OP_RATE_PER_SEC` and `TOPGUN_OP_RATE_BURST` through `var`.
+    /// A value that does not parse as a `u32`, the empty string included, warns
+    /// and takes the default. `0` per second disables the budget.
+    fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let read = |name: &str, default: u32| {
+            let Some(raw) = var(name) else {
+                return default;
+            };
+            raw.to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        name,
+                        value = %raw.to_string_lossy(),
+                        default,
+                        "op budget: the value does not parse as a whole number; using the default"
+                    );
+                    default
+                })
+        };
+        let default = ConnectionConfig::default();
+        Self {
+            per_sec: read("TOPGUN_OP_RATE_PER_SEC", default.data_plane_max_ops_per_sec),
+            burst: read("TOPGUN_OP_RATE_BURST", default.data_plane_ops_burst),
+        }
+    }
+
+    /// The connection settings with this budget.
+    fn connection_config(self) -> ConnectionConfig {
+        ConnectionConfig {
+            data_plane_max_ops_per_sec: self.per_sec,
+            data_plane_ops_burst: self.burst,
+            ..ConnectionConfig::default()
+        }
+    }
+}
+
 /// Emits the single operator-facing boot summary.
 ///
 /// Reads against this line are how an operator confirms the effective memory
@@ -668,6 +714,7 @@ fn log_boot_summary(
     tenant_claim: Option<&str>,
     guest_claim: Option<&str>,
     close_on_token_expiry: bool,
+    op_rate: OpRate,
     expiry_sweep: &SweepConfig,
     store_engine: &str,
     engine: &EngineSettings,
@@ -695,6 +742,8 @@ fn log_boot_summary(
         tenant_claim = %tenant_claim.map_or_else(|| "off".to_string(), |c| format!("{c:?}")),
         guest_claim = %guest_claim.map_or_else(|| "off".to_string(), |c| format!("{c:?}")),
         close_on_token_expiry,
+        op_rate_per_sec = op_rate.per_sec,
+        op_rate_burst = op_rate.burst,
         expiry_sweep_interval_ms = expiry_sweep.interval_ms,
         expiry_sweep_rows_per_sec = expiry_sweep.rows_per_sec,
         store_engine,
@@ -955,6 +1004,7 @@ async fn main() -> anyhow::Result<()> {
     let close_on_token_expiry =
         close_on_token_expiry_from_env(std::env::var_os("TOPGUN_CLOSE_ON_TOKEN_EXPIRY"))
             .unwrap_or_else(|fatal| exit_fatal(&fatal));
+    let op_rate = OpRate::from_env(|name| std::env::var_os(name));
 
     // Deliberate-exposure opt-out: when set to 1 or true, downgrade the
     // fail-closed refusal of a no-auth + non-loopback bind back to a loud warning
@@ -1380,6 +1430,7 @@ async fn main() -> anyhow::Result<()> {
         tenant_claim.as_deref(),
         guest_claim.as_deref(),
         close_on_token_expiry,
+        op_rate,
         &sweep_config,
         match backend {
             StorageBackend::Rocksdb => "rocksdb",
@@ -1479,6 +1530,7 @@ async fn main() -> anyhow::Result<()> {
                 tenant_claim,
                 guest_claim,
                 close_on_token_expiry,
+                connection: op_rate.connection_config(),
                 ..NetworkConfig::default()
             },
             jwt_secret,
@@ -2191,9 +2243,10 @@ mod tests {
 
     use super::{
         admin_bind_posture, close_on_token_expiry_from_env, guest_claim_from_env, log_boot_summary,
-        tenant_claim_from_env, BindPosture, SweepConfig,
+        tenant_claim_from_env, BindPosture, OpRate, SweepConfig,
     };
     use super::{EvictionConfig, WriteBehindConfig};
+    use std::ffi::{OsStr, OsString};
     use std::io;
     use std::sync::{Arc, Mutex};
 
@@ -2292,6 +2345,13 @@ mod tests {
         let guest_off = guest_claim_from_env(None, false, None).unwrap();
         let closing_off = close_on_token_expiry_from_env(Some("FALSE".into())).unwrap();
         let closing_on = close_on_token_expiry_from_env(None).unwrap();
+        // Read as the binary reads them: one set, one unset.
+        let op_rate_set = OpRate::from_env(|name| match name {
+            "TOPGUN_OP_RATE_PER_SEC" => Some("4321".into()),
+            "TOPGUN_OP_RATE_BURST" => Some("8765".into()),
+            _ => None,
+        });
+        let op_rate_unset = OpRate::from_env(|_| None);
         // Parsed as the binary parses them, to values neither default has.
         let sweep = SweepConfig::from_env_values(Some("12345"), Some("777"), 5000).unwrap();
         // Resolved as the binary resolves them: 192 is no default, and the
@@ -2300,9 +2360,15 @@ mod tests {
             super::EngineSettings::resolve(Some(std::ffi::OsStr::new("192"))).expect("192");
         let engine_unset = super::EngineSettings::resolve(None).expect("unset");
         tracing::subscriber::with_default(subscriber, || {
-            for (tenant_claim, guest_claim, closing, engine) in [
-                (&tenant_on, &guest_on, closing_off, &engine_set),
-                (&tenant_off, &guest_off, closing_on, &engine_unset),
+            for (tenant_claim, guest_claim, closing, op_rate, engine) in [
+                (&tenant_on, &guest_on, closing_off, op_rate_set, &engine_set),
+                (
+                    &tenant_off,
+                    &guest_off,
+                    closing_on,
+                    op_rate_unset,
+                    &engine_unset,
+                ),
             ] {
                 log_boot_summary(
                     &EvictionConfig::default(),
@@ -2314,6 +2380,7 @@ mod tests {
                     tenant_claim.as_deref(),
                     guest_claim.as_deref(),
                     closing,
+                    op_rate,
                     &sweep,
                     "rocksdb",
                     engine,
@@ -2363,6 +2430,12 @@ mod tests {
             rendered.contains("close_on_token_expiry=false")
                 && rendered.contains("close_on_token_expiry=true"),
             "the operator-facing boot line must carry the EFFECTIVE expiry closing; \
+             captured: {rendered}"
+        );
+        assert!(
+            rendered.contains("op_rate_per_sec=4321 op_rate_burst=8765")
+                && rendered.contains("op_rate_per_sec=20000 op_rate_burst=40000"),
+            "the operator-facing boot line must carry the EFFECTIVE op budget; \
              captured: {rendered}"
         );
         assert!(
@@ -2457,6 +2530,101 @@ mod tests {
             close_on_token_expiry_from_env(Some(std::ffi::OsString::from_vec(vec![b'1', 0xff]))),
             Err("auth: TOPGUN_CLOSE_ON_TOKEN_EXPIRY is not valid Unicode".to_string())
         );
+    }
+
+    /// The op budget of an environment with these two values, and what reading
+    /// it logged.
+    fn op_rate_of(per_sec: Option<&OsStr>, burst: Option<&OsStr>) -> (OpRate, String) {
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let op_rate = tracing::subscriber::with_default(subscriber, || {
+            OpRate::from_env(|name| match name {
+                "TOPGUN_OP_RATE_PER_SEC" => per_sec.map(OsStr::to_owned),
+                "TOPGUN_OP_RATE_BURST" => burst.map(OsStr::to_owned),
+                other => panic!("unexpected variable {other}"),
+            })
+        });
+        let log = captured
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (op_rate, String::from_utf8(log).expect("utf-8"))
+    }
+
+    const OP_RATE_DEFAULT: OpRate = OpRate {
+        per_sec: 20_000,
+        burst: 40_000,
+    };
+
+    #[test]
+    fn op_rate_unset_is_the_default() {
+        let (op_rate, log) = op_rate_of(None, None);
+        assert_eq!(op_rate, OP_RATE_DEFAULT);
+        assert!(log.is_empty(), "{log}");
+    }
+
+    #[test]
+    fn op_rate_set_reaches_the_connection_settings() {
+        let (op_rate, log) = op_rate_of(Some("17".as_ref()), Some(" 34 ".as_ref()));
+        assert!(log.is_empty(), "{log}");
+        let connection = op_rate.connection_config();
+        assert_eq!(connection.data_plane_max_ops_per_sec, 17);
+        assert_eq!(connection.data_plane_ops_burst, 34);
+    }
+
+    #[test]
+    fn op_rate_unparseable_warns_and_falls_back() {
+        use std::os::unix::ffi::OsStringExt;
+        for raw in [
+            OsString::new(),
+            "many".into(),
+            "-1".into(),
+            "1.5".into(),
+            "4294967296".into(),
+            OsString::from_vec(vec![b'1', 0xff]),
+        ] {
+            let (op_rate, log) = op_rate_of(Some(&raw), Some("34".as_ref()));
+            assert_eq!(op_rate.per_sec, OP_RATE_DEFAULT.per_sec, "{raw:?}");
+            assert_eq!(op_rate.burst, 34, "{raw:?}");
+            assert!(
+                log.contains("WARN") && log.contains("TOPGUN_OP_RATE_PER_SEC"),
+                "{raw:?}: {log}"
+            );
+            let (op_rate, log) = op_rate_of(Some("17".as_ref()), Some(&raw));
+            assert_eq!(op_rate.per_sec, 17, "{raw:?}");
+            assert_eq!(op_rate.burst, OP_RATE_DEFAULT.burst, "{raw:?}");
+            assert!(
+                log.contains("WARN") && log.contains("TOPGUN_OP_RATE_BURST"),
+                "{raw:?}: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn op_rate_zero_disables() {
+        use topgun_server::network::handlers::AppState;
+        use topgun_server::network::rate_limit::{CallerKeys, Charge};
+
+        let allowed = |per_sec: &str, burst: &str, charges: usize| {
+            let (op_rate, log) = op_rate_of(Some(per_sec.as_ref()), Some(burst.as_ref()));
+            assert!(log.is_empty(), "{log}");
+            let budgets = AppState::op_budgets_for(&topgun_server::network::NetworkConfig {
+                connection: op_rate.connection_config(),
+                ..Default::default()
+            });
+            let handle = budgets.handle(&CallerKeys::for_caller(None, None));
+            (0..charges)
+                .filter(|_| handle.charge(1) == Charge::Allowed)
+                .count()
+        };
+        assert_eq!(allowed("0", "1", 1_000), 1_000, "rate 0 bounds nothing");
+        // Burst 0 under a non-zero rate is floored to 1, not a wedge.
+        assert!((1..1_000).contains(&allowed("1", "0", 1_000)));
     }
 
     #[test]
