@@ -212,9 +212,8 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
     const WRITES = 10;
     const token = createTestToken('alice', ['ADMIN']);
     let opsRefused = 0;
-    let inFlight = 0;
-    let openGate = () => {};
-    let gate = Promise.resolve();
+    // The op ids of every request the server did not refuse.
+    const opsNotRefused: string[] = [];
     const hlc = new HLC('http-writer');
     const provider = new HttpSyncProvider({
       url: `http://127.0.0.1:${server.port}`,
@@ -223,18 +222,12 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       authToken: token,
       pollIntervalMs: 300,
       fetchImpl: async (input, init) => {
-        await gate;
-        inFlight += 1;
-        try {
-          const response = await fetch(input, init);
-          if (response.status === 429) {
-            const sent = deserialize<any>(new Uint8Array(init!.body as ArrayBuffer));
-            opsRefused += sent.operations?.length ?? 0;
-          }
-          return response;
-        } finally {
-          inFlight -= 1;
-        }
+        const response = await fetch(input, init);
+        const sent = deserialize<any>(new Uint8Array(init!.body as ArrayBuffer));
+        const ids = (sent.operations ?? []).map((op: { id: string }) => op.id);
+        if (response.status === 429) opsRefused += ids.length;
+        else opsNotRefused.push(...ids);
+        return response;
       },
     });
     const engine = new SyncEngine({
@@ -244,14 +237,7 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       heartbeat: { enabled: false },
     });
     try {
-      // The auth-optional grace admits the engine: on this transport the token
-      // travels in the Authorization header and no AUTH_ACK answers it.
       await waitUntil(() => engine.getConnectionState() === 'CONNECTED', WAIT_MS);
-
-      // Hold the polls until the writes are recorded: one refused before that
-      // would disconnect the engine, which then hands the provider no write.
-      gate = new Promise((resolve) => (openGate = resolve));
-      await waitUntil(() => inFlight === 0, WAIT_MS);
 
       // Spend what is left, whatever the polls so far have taken.
       let drained = false;
@@ -261,26 +247,35 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       }
       expect(drained).toBe(true);
 
-      for (let i = 0; i < WRITES; i++) {
+      const write = (key: string) => {
         const timestamp = hlc.now();
-        await engine.recordOperation('converge', 'PUT', `k-${i}`, {
-          record: { value: { i }, timestamp },
+        return engine.recordOperation('converge', 'PUT', key, {
+          record: { value: { key }, timestamp },
           timestamp,
         });
-      }
-      expect(engine.getPendingOpsCount()).toBe(WRITES);
+      };
+      // Polls are refused meanwhile, so some of these writes may be made while the
+      // engine is disconnected; they are flushed when it recovers.
+      const keys = Array.from({ length: WRITES }, (_, i) => `k-${i}`);
+      const ids: string[] = [];
+      for (const key of keys) ids.push(await write(key));
 
       // A refused request takes no tokens, so the budget refills to the cost of
       // the writes while the polls are refused.
-      openGate();
       await waitUntil(() => engine.getPendingOpsCount() === 0, 30_000);
       expect(opsRefused).toBeGreaterThan(0);
+
+      // A client whose polls are refused more often than not still sends what is
+      // written after a recovery.
+      ids.push(await write('later'));
+      await waitUntil(() => engine.getPendingOpsCount() === 0, 30_000);
+
       expect(await serverKeys(server.port, 'reader', 'converge')).toEqual(
-        Array.from({ length: WRITES }, (_, i) => `k-${i}`).sort(),
+        [...keys, 'later'].sort(),
       );
+      expect([...opsNotRefused].sort()).toEqual([...ids].sort());
       expect(await refusalsMetric(server.port, 'http')).toBeGreaterThan(0);
     } finally {
-      openGate();
       engine.close();
     }
   });

@@ -63,6 +63,8 @@ export class AutoConnectionProvider implements IConnectionProvider {
   private activeProvider: IConnectionProvider | null = null;
   /** Whether we're using HTTP mode */
   private isHttpMode: boolean;
+  /** Counts close() calls, so a connect() can tell that one came while it was waiting. */
+  private closes = 0;
 
   private listeners: Map<ConnectionProviderEvent, Set<ConnectionEventHandler>> = new Map();
 
@@ -83,6 +85,8 @@ export class AutoConnectionProvider implements IConnectionProvider {
     }
 
     // Try WebSocket first
+    const closes = this.closes;
+    const installed = this.activeProvider;
     const wsUrl = this.toWsUrl(this.config.url);
     const reconnectDelayMs = this.config.reconnectDelayMs ?? 1000;
 
@@ -102,6 +106,8 @@ export class AutoConnectionProvider implements IConnectionProvider {
 
       try {
         await wsProvider.connect();
+        this.assertNotClosedSince(closes);
+        if (this.activeProvider !== installed) throw new Error('another connect() was first');
 
         // WebSocket connected: promote the probe to a resilient persistent
         // connection so it survives drops (deploys, sleeps, server bounces)
@@ -122,6 +128,10 @@ export class AutoConnectionProvider implements IConnectionProvider {
           { attempt: attempt + 1, maxAttempts: this.maxWsAttempts, err: err.message },
           'AutoConnectionProvider: WebSocket attempt failed',
         );
+        this.assertNotClosedSince(closes);
+        // An overlapping connect() installed a provider during the probe. A second
+        // one in its place would leave it running with nobody to close it.
+        if (this.activeProvider !== installed) return this.activeProvider?.connect();
       }
     }
 
@@ -135,10 +145,20 @@ export class AutoConnectionProvider implements IConnectionProvider {
     await this.connectHttp();
   }
 
+  /** A close() during the probe ends the attempt: nothing may be started for it. */
+  private assertNotClosedSince(closes: number): void {
+    if (this.closes !== closes) throw new Error('AutoConnectionProvider closed');
+  }
+
   /**
-   * Connect using HTTP sync provider.
+   * Connect using HTTP sync provider. One that is active already polls by itself,
+   * also after a failed connect, so it is used again rather than joined by another.
    */
   private async connectHttp(): Promise<void> {
+    if (this.activeProvider?.transport === 'http') {
+      await this.activeProvider.connect();
+      return;
+    }
     const httpUrl = this.toHttpUrl(this.config.url);
     const httpProvider = new HttpSyncProvider({
       url: httpUrl,
@@ -221,10 +241,11 @@ export class AutoConnectionProvider implements IConnectionProvider {
    * Close the active underlying provider.
    */
   async close(): Promise<void> {
-    if (this.activeProvider) {
-      await this.activeProvider.close();
-      this.activeProvider = null;
-    }
+    this.closes += 1;
+    const closing = this.activeProvider;
+    // Cleared before the wait: a connect() made meanwhile installs its own.
+    this.activeProvider = null;
+    await closing?.close();
   }
 
   /**

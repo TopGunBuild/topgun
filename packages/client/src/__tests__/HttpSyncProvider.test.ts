@@ -1,6 +1,7 @@
 import { HLC, serialize, deserialize } from '@topgunbuild/core';
 import { HttpSyncProvider } from '../connection/HttpSyncProvider';
 import { SyncEngine, SyncEngineConfig } from '../SyncEngine';
+import { SyncState } from '../SyncState';
 import type { IStorageAdapter } from '../IStorageAdapter';
 // A msgpack frame as the provider emits it: a tagged message with a payload.
 interface WireFrame {
@@ -342,6 +343,7 @@ describe('HttpSyncProvider', () => {
     await provider.connect();
 
     expect(connectedHandler).toHaveBeenCalledWith('http');
+    expect(connectedHandler).toHaveBeenCalledTimes(1);
   });
 
   it('emits disconnected on request failure', async () => {
@@ -364,6 +366,9 @@ describe('HttpSyncProvider', () => {
     provider.on('reconnected', reconnectedHandler);
 
     await provider.connect();
+    const order: string[] = [];
+    provider.on('connected', () => order.push('connected'));
+    provider.on('reconnected', () => order.push('reconnected'));
 
     // Make request fail
     mockFetch.mockRejectedValueOnce(new Error('Network error'));
@@ -374,6 +379,7 @@ describe('HttpSyncProvider', () => {
     await new Promise((r) => setTimeout(r, 150));
 
     expect(reconnectedHandler).toHaveBeenCalledWith('http');
+    expect(order).toEqual(['connected', 'reconnected']);
   });
 
   it('isConnected() reflects last request status', async () => {
@@ -611,10 +617,9 @@ describe('HttpSyncProvider', () => {
     });
   });
 
-  it('the ops of a failed poll reach the next successful one, though the engine does not send them again', async () => {
-    // After a failed poll the engine is disconnected and, since the provider's
-    // recovery is only `reconnected`, not authenticated again: it sends nothing.
-    // The provider's re-queue is what delivers the failed request's ops.
+  it('each op of a failed poll is sent once after recovery', async () => {
+    // The provider's re-queue delivers the failed request's op, and its ack comes
+    // before `connected`, so the engine's flush on the recovery adds nothing.
     const requests: string[][] = [];
     let failNextWithOps = true;
     mockFetch.mockImplementation(async (_url: string, init: { body: ArrayBuffer }) => {
@@ -626,13 +631,17 @@ describe('HttpSyncProvider', () => {
         failNextWithOps = false;
         throw new Error('Network error');
       }
-      return createMockResponse(defaultSyncResponse());
+      return createMockResponse(
+        defaultSyncResponse(ops.length > 0 ? { ack: { lastId: ops[ops.length - 1] } } : {}),
+      );
     });
+    let nextId = 1;
     const storage = {
       getMeta: async (key: string) => (key === '__sys__:ormapBackfillDone' ? true : undefined),
       setMeta: jest.fn().mockResolvedValue(undefined),
-      appendOpLog: jest.fn().mockResolvedValue(1),
+      appendOpLog: jest.fn(async () => nextId++),
       getPendingOps: jest.fn().mockResolvedValue([]),
+      markOpsSynced: jest.fn().mockResolvedValue(undefined),
       getAllKeys: jest.fn().mockResolvedValue([]),
       getAllMetaKeys: jest.fn().mockResolvedValue([]),
     } as unknown as IStorageAdapter;
@@ -643,16 +652,25 @@ describe('HttpSyncProvider', () => {
       heartbeat: { enabled: false },
     });
     try {
-      // The auth-optional grace (500 ms) authenticates the engine.
-      await new Promise((r) => setTimeout(r, 800));
-      const timestamp = hlc.now();
-      await engine.recordOperation('users', 'PUT', 'user-1', {
-        record: { value: { name: 'Alice' }, timestamp },
-        timestamp,
-      });
+      await new Promise((r) => setTimeout(r, 50));
+      const write = (key: string) => {
+        const timestamp = hlc.now();
+        return engine.recordOperation('users', 'PUT', key, {
+          record: { value: { name: 'Alice' }, timestamp },
+          timestamp,
+        });
+      };
+      await write('user-1');
       await new Promise((r) => setTimeout(r, 500));
 
       expect(requests).toEqual([['1'], ['1']]);
+      expect(engine.getPendingOpsCount()).toBe(0);
+      expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
+
+      await write('user-2');
+      await new Promise((r) => setTimeout(r, 300));
+      expect(requests).toEqual([['1'], ['1'], ['2']]);
+      expect(engine.getPendingOpsCount()).toBe(0);
     } finally {
       engine.close();
     }

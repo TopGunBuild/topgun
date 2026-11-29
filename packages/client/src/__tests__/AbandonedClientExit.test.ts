@@ -125,6 +125,7 @@ describe("a client's background timers do not keep a Node process alive", () => 
     ['device-credential-grace', 'waiting for the device credential'],
     ['closed-before-open', 'closed before the socket reported open'],
     ['http-closed', 'HTTP transport, closed after polling was armed'],
+    ['http-refused-closed', 'HTTP transport, closed after its first connect was rejected'],
   ])('%s: %s', async (scenario) => {
     const outcome = await runScenario(scenario, EXIT_WITHIN_MS);
 

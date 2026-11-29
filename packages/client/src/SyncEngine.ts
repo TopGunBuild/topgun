@@ -806,6 +806,17 @@ export class SyncEngine {
       return;
     }
 
+    // Over HTTP the server has admitted this client already, with the answered
+    // request `connected` stands for, and it sends neither AUTH_REQUIRED nor
+    // DEVICE_ACK: waiting for them would only give the next failed poll the time
+    // to end the connection before anything was sent on it. Read here and not
+    // kept: a provider may choose its transport while connecting.
+    if (this.webSocketManager.getConnectionProvider().transport === 'http') {
+      this.stateMachine.transition(SyncState.AUTHENTICATING);
+      this.handleAuthAck();
+      return;
+    }
+
     // Token-less connect (no token, no provider). Present the device credential on a
     // dedicated DEVICE_HELLO frame — NOT an empty-token AUTH, which a real JWT server
     // treats as a JWT attempt, fails, and tears the connection down. DEVICE_HELLO is a
@@ -1598,7 +1609,11 @@ export class SyncEngine {
 
   private sendPendingFrames(): void {
     const now = performance.now();
-    const pending = this.opLog.filter((op) => !op.synced && !this.isOnWire(op, now));
+    // A refused op stays in the op log until storage has deleted it; sent in that
+    // window, it could be applied after its refusal was reported.
+    const pending = this.opLog.filter(
+      (op) => !op.synced && !this.isOnWire(op, now) && !this.retiringOps.has(op.id),
+    );
     if (pending.length === 0) return;
 
     logger.info({ count: pending.length }, 'Syncing pending operations');

@@ -84,6 +84,8 @@ For serverless environments where persistent WebSocket connections are unavailab
 
 Unlike WebSocket sync, which maintains a persistent connection for real-time push updates and Merkle tree delta exchange, HTTP sync uses a polling-based request-response model. The client accumulates operations locally and periodically sends them to the server along with sync timestamps. The server processes the operations, computes deltas from its in-memory LWWMap for records newer than the client's `lastSyncTimestamp` (using HLC comparison), and returns acknowledgments and delta records in a single response.
 
+A poll that fails — no network, a timeout, or a 401, 429 or 5xx answer — marks the client disconnected, and the next answered poll connects it again: the operations of the failed request go first in the next one, writes made meanwhile follow, and queries are subscribed again. A first connect that fails keeps trying in the same way until `close()`. Delivery is at least once: when an answer is lost, its operations are applied twice. Credentials are the provider's own (`authToken`, `setAuthToken()` on the provider). Under a server op budget of at most one operation per poll interval, writes are delivered if nothing else of the same caller spends the budget, but queries may be refused without end.
+
 Each request carries full client context -- `clientId`, `clientHlc`, and `syncMaps` with per-map timestamps -- so any server node behind a load balancer can handle any request without session affinity. Authentication is performed via an `Authorization: Bearer <token>` header on every request.
 
 <div className="p-6 border border-card-border rounded-xl mb-6 bg-neutral-50 dark:bg-neutral-900/50 not-prose">

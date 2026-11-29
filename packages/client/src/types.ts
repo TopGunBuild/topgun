@@ -82,9 +82,12 @@ export interface IConnectionProvider {
    * Subscribe to connection events.
    *
    * Events:
-   * - 'connected': A connection was established (nodeId?: string)
+   * - 'connected': A connection was established, the first one or a recovered one
+   *   (nodeId?: string). A provider must emit it on EVERY establishment, exactly
+   *   once: the engine becomes ready, and sends what is pending, on this event alone.
    * - 'disconnected': A connection was lost (nodeId?: string)
-   * - 'reconnected': A connection was re-established after disconnect (nodeId?: string)
+   * - 'reconnected': Informational. When emitted, it follows the 'connected' of a
+   *   recovered connection (nodeId?: string)
    * - 'message': A message was received (nodeId: string, data: any)
    * - 'partitionMapUpdated': Partition map was updated (cluster mode only)
    * - 'error': An error occurred (error: Error)
@@ -138,11 +141,18 @@ export interface IConnectionProvider {
    * when its `lastId` matches a sent batch; over HTTP the acknowledgement never
    * carries a level, so the match alone decides.
    *
+   * `'http'` also says that nothing answers a handshake or a PING: on `connected`
+   * the engine is ready at once, without `DEVICE_HELLO` or a wait for
+   * `AUTH_REQUIRED` (credentials set on the engine still make it wait for an
+   * `AUTH_ACK`), and it runs no heartbeat. Such a provider must emit `connected`
+   * only once the server admitted the client, and must detect a lost connection
+   * itself.
+   *
    * Optional. A provider that omits it gets the match-a-sent-batch rule alone:
    * it loses only the extra WebSocket protection, never the retirement of its
    * operations.
    *
-   * The engine reads it after `connect()`, on each acknowledgement, and never
+   * The engine reads it on each `connected` and on each acknowledgement, and never
    * keeps a copy. A provider that chooses its transport while connecting may
    * therefore return `undefined` before that.
    */

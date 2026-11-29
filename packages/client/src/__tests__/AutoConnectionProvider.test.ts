@@ -1,5 +1,7 @@
-import { HLC, serialize } from '@topgunbuild/core';
+import { HLC, serialize, deserialize } from '@topgunbuild/core';
 import { AutoConnectionProvider } from '../connection/AutoConnectionProvider';
+import { SyncEngine, SyncEngineConfig } from '../SyncEngine';
+import type { IStorageAdapter } from '../IStorageAdapter';
 
 // Mock SingleServerProvider to control WebSocket connection success/failure
 jest.mock('../connection/SingleServerProvider', () => {
@@ -325,5 +327,246 @@ describe('AutoConnectionProvider', () => {
     }).not.toThrow();
 
     await provider.close();
+  });
+
+  describe('one HTTP provider per session', () => {
+    const POLL_MS = 1_000;
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    const newProvider = (overrides: Record<string, unknown> = {}) =>
+      new AutoConnectionProvider({
+        url: 'http://localhost:8080',
+        clientId: 'c1',
+        hlc,
+        httpOnly: true,
+        authToken: 'token',
+        httpPollIntervalMs: POLL_MS,
+        fetchImpl: mockFetch,
+        ...overrides,
+      });
+
+    /** Answers every request as a server that accepts its ops; returns the ids received. */
+    function acceptOps(): string[] {
+      const sent: string[] = [];
+      mockFetch.mockImplementation(async (_url: string, init: { body: ArrayBuffer }) => {
+        const ops = deserialize<any>(new Uint8Array(init.body)).operations ?? [];
+        sent.push(...ops.map((op: { id: string }) => op.id));
+        return createMockResponse(
+          ops.length > 0 ? { ack: { lastId: ops[ops.length - 1].id } } : {},
+        );
+      });
+      return sent;
+    }
+
+    const newEngine = (provider: AutoConnectionProvider) =>
+      new SyncEngine({
+        nodeId: 'test-node',
+        connectionProvider: provider as unknown as SyncEngineConfig['connectionProvider'],
+        storageAdapter: {
+          getMeta: async (key: string) => (key === '__sys__:ormapBackfillDone' ? true : undefined),
+          setMeta: async () => {},
+          appendOpLog: async () => 1,
+          getPendingOps: async () => [],
+          markOpsSynced: async () => {},
+          getAllKeys: async () => [],
+          getAllMetaKeys: async () => [],
+        } as unknown as IStorageAdapter,
+        heartbeat: { enabled: false },
+      });
+
+    const write = (engine: SyncEngine) => {
+      const timestamp = hlc.now();
+      return engine.recordOperation('users', 'PUT', 'k', {
+        record: { value: 1, timestamp },
+        timestamp,
+      });
+    };
+
+    /** The next WebSocket probe stays pending until the test settles it. */
+    function pendingProbe() {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { SingleServerProvider } = require('../connection/SingleServerProvider');
+      const probe = {
+        open: () => {},
+        fail: () => {},
+        close: jest.fn().mockResolvedValue(undefined),
+      };
+      SingleServerProvider.mockImplementationOnce(() => ({
+        transport: 'websocket',
+        connect: () =>
+          new Promise<void>((resolve, reject) => {
+            probe.open = resolve;
+            probe.fail = () => reject(new Error('no WebSocket'));
+          }),
+        setMaxReconnectAttempts: jest.fn(),
+        close: probe.close,
+        isConnected: () => true,
+        on: jest.fn(),
+        off: jest.fn(),
+      }));
+      return probe;
+    }
+
+    it('a connect() after a failed one goes on with the same poller', async () => {
+      const provider = newProvider();
+      const connected = jest.fn();
+      provider.on('connected', connected);
+      mockFetch.mockRejectedValueOnce(new Error('down')).mockRejectedValueOnce(new Error('down'));
+
+      await expect(provider.connect()).rejects.toThrow('down');
+      await expect(provider.connect()).rejects.toThrow('down');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(5 * POLL_MS);
+
+      expect(mockFetch).toHaveBeenCalledTimes(2 + 5);
+      expect(connected).toHaveBeenCalledTimes(1);
+
+      await provider.close();
+      await jest.advanceTimersByTimeAsync(5 * POLL_MS);
+      expect(mockFetch).toHaveBeenCalledTimes(2 + 5);
+    });
+
+    it('resetConnection() leaves the new connection in place, and a write goes out on it', async () => {
+      const sent = acceptOps();
+      const provider = newProvider();
+      const engine = newEngine(provider);
+      try {
+        await jest.advanceTimersByTimeAsync(600);
+        engine.resetConnection();
+        await jest.advanceTimersByTimeAsync(600);
+        await write(engine);
+        await jest.advanceTimersByTimeAsync(2 * POLL_MS);
+
+        expect(sent).toEqual(['1']);
+        expect(engine.getPendingOpsCount()).toBe(0);
+      } finally {
+        engine.close();
+      }
+    });
+
+    it('close() while WebSocket is probed ends the attempt, whatever the probe gives', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { SingleServerProvider } = require('../connection/SingleServerProvider');
+      for (const opens of [true, false]) {
+        let settleProbe!: () => void;
+        const closeProbe = jest.fn().mockResolvedValue(undefined);
+        SingleServerProvider.mockImplementationOnce(() => ({
+          connect: () =>
+            new Promise<void>((resolve, reject) => {
+              settleProbe = () => (opens ? resolve() : reject(new Error('no WebSocket')));
+            }),
+          setMaxReconnectAttempts: jest.fn(),
+          close: closeProbe,
+          isConnected: () => true,
+          on: jest.fn(),
+          off: jest.fn(),
+        }));
+        const provider = newProvider({ httpOnly: false, maxWsAttempts: 1 });
+        const connecting = provider.connect().then(
+          () => 'resolved',
+          () => 'rejected',
+        );
+        await provider.close();
+        settleProbe();
+
+        expect(await connecting).toBe('rejected');
+        expect(closeProbe).toHaveBeenCalled();
+        expect(provider.isConnected()).toBe(false);
+        expect(provider.isUsingHttp()).toBe(false);
+        await jest.advanceTimersByTimeAsync(5 * POLL_MS);
+        expect(mockFetch).not.toHaveBeenCalled();
+      }
+    });
+
+    it('a connect() after such a close() is independent of the old attempt', async () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { SingleServerProvider } = require('../connection/SingleServerProvider');
+      let failOldProbe!: () => void;
+      SingleServerProvider.mockImplementationOnce(() => ({
+        connect: () =>
+          new Promise<void>((_resolve, reject) => {
+            failOldProbe = () => reject(new Error('no WebSocket'));
+          }),
+        close: jest.fn().mockResolvedValue(undefined),
+      }));
+      const provider = newProvider({ httpOnly: false, maxWsAttempts: 1 });
+      const old = provider.connect().then(
+        () => 'resolved',
+        () => 'rejected',
+      );
+      await provider.close();
+
+      await provider.connect();
+      expect(provider.isConnected()).toBe(true);
+      const requests = mockFetch.mock.calls.length;
+      failOldProbe();
+      expect(await old).toBe('rejected');
+      expect(provider.isConnected()).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(requests);
+      await provider.close();
+    });
+
+    it("the old attempt's end does not disconnect an engine that has connected since", async () => {
+      const sent = acceptOps();
+      const oldProbe = pendingProbe();
+      const provider = newProvider({ httpOnly: false, maxWsAttempts: 1 });
+      const engine = newEngine(provider);
+      try {
+        await jest.advanceTimersByTimeAsync(0);
+        engine.resetConnection();
+        await jest.advanceTimersByTimeAsync(600);
+        expect(engine.getConnectionState()).toBe('CONNECTED');
+
+        oldProbe.fail();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(engine.getConnectionState()).toBe('CONNECTED');
+        await write(engine);
+        await jest.advanceTimersByTimeAsync(2 * POLL_MS);
+        expect(sent).toEqual(['1']);
+        expect(engine.getPendingOpsCount()).toBe(0);
+      } finally {
+        engine.close();
+      }
+    });
+
+    it('of two overlapping connect() calls the first to install a provider wins (HTTP)', async () => {
+      const late = pendingProbe();
+      const provider = newProvider({ httpOnly: false, maxWsAttempts: 1 });
+      const first = provider.connect();
+      await provider.connect();
+      expect(provider.transport).toBe('http');
+
+      late.open();
+      await first;
+      expect(late.close).toHaveBeenCalled();
+      expect(provider.transport).toBe('http');
+
+      await provider.close();
+      const requests = mockFetch.mock.calls.length;
+      await jest.advanceTimersByTimeAsync(5 * POLL_MS);
+      expect(mockFetch).toHaveBeenCalledTimes(requests);
+    });
+
+    it('of two overlapping connect() calls the first to install a provider wins (WebSocket)', async () => {
+      const winner = pendingProbe();
+      const late = pendingProbe();
+      const provider = newProvider({ httpOnly: false, maxWsAttempts: 1 });
+      const first = provider.connect();
+      const second = provider.connect();
+      winner.open();
+      await first;
+      const settled = second.catch(() => {});
+      late.fail();
+      await jest.advanceTimersByTimeAsync(0);
+      winner.open();
+      await settled;
+
+      expect(provider.transport).toBe('websocket');
+      expect(mockFetch).not.toHaveBeenCalled();
+      await provider.close();
+      expect(winner.close).toHaveBeenCalled();
+    });
   });
 });

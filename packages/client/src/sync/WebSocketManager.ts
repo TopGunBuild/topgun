@@ -133,6 +133,9 @@ export class WebSocketManager implements IWebSocketManager {
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private lastInboundAt: number = Date.now();
   private pingOutstanding: boolean = false;
+
+  /** Raised by connect() and close(): the end of an earlier attempt says nothing of this one. */
+  private connectAttempt = 0;
   private lastRoundTripTime: number | null = null;
 
   // One CHUNK sequence per node: a cluster provider multiplexes several sockets.
@@ -218,8 +221,10 @@ export class WebSocketManager implements IWebSocketManager {
    * Start the connection process. Listeners are attached in the constructor.
    */
   connect(): void {
+    const attempt = ++this.connectAttempt;
     this.config.stateMachine.transition(SyncState.CONNECTING);
     this.connectionProvider.connect().catch((err) => {
+      if (attempt !== this.connectAttempt) return;
       logger.error({ err }, 'Failed to connect via ConnectionProvider');
       this.config.stateMachine.transition(SyncState.DISCONNECTED);
     });
@@ -349,6 +354,7 @@ export class WebSocketManager implements IWebSocketManager {
    * Close the connection and clean up resources.
    */
   close(): void {
+    this.connectAttempt += 1;
     this.stopHeartbeat();
 
     if (this.reconnectTimer) {
@@ -422,6 +428,10 @@ export class WebSocketManager implements IWebSocketManager {
     this.stopHeartbeat(); // Clear any existing interval
     this.lastInboundAt = Date.now();
     this.pingOutstanding = false;
+
+    // Over HTTP nothing answers a PING and an empty poll brings no message, so
+    // the rule would expire on a healthy connection. The poll is the probe there.
+    if (this.connectionProvider.transport === 'http') return;
 
     // Unref'd: the interval lives for as long as the connection does, so a
     // client that is never closed would otherwise hold the process open for ever.
