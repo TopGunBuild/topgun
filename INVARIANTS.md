@@ -4170,12 +4170,12 @@ weaker than a test.
 - **Discovered by:** TODO-1001; fixed by SPEC-420.
 - **Status:** decided, **enforced**.
 
-### TG-RATE-001: The cost a frame presents to its connection's limiter is not less than the number of client operations it hands to dispatch
+### TG-RATE-001: The cost a frame presents to the budget it is charged to is not less than the number of client operations it hands to dispatch
 
-- **Scope:** every inbound WebSocket frame that reaches the per-connection rate limiter in the
-  read loop (`network/handlers/websocket.rs`): a message sent on its own, and a `BATCH` envelope
-  with whatever it packs.
-- **Statement:** for every inbound frame, the cost presented to the connection's limiter is not
+- **Scope:** every inbound WebSocket frame that reaches the charge of the budget it is charged to
+  (`TG-RATE-002`) in the read loop (`network/handlers/websocket.rs`): a message sent on its own,
+  and a `BATCH` envelope with whatever it packs.
+- **Statement:** for every inbound frame, the cost presented to the budget it is charged to is not
   less than the number of client operations the frame hands to dispatch. A **client operation**
   is one `ClientOp` of an `OP_BATCH`, or one message that is not an `OP_BATCH`; it is counted
   once however many times dispatch is called with it. A frame the limiter refuses hands no
@@ -4197,13 +4197,15 @@ weaker than a test.
   the read loop; nothing of it reaches the dispatch task.
 - **Not claimed:**
   - **What the bucket takes for the cost presented, and any bound on operations per frame.** The
-    bucket charges `min(cost, capacity)` (`network/rate_limit.rs`, `try_consume_at`): a frame
-    whose cost is above the burst passes on a full bucket and is charged the burst, top-level and
-    enveloped alike. This entry is a statement per frame about the cost presented; what the
-    bucket then does with it, and the rate that results over time, are outside it. Tracker
-    TODO-797, which also holds the considered hard cap on operations per frame.
+    bucket charges `min(cost, capacity)` (`network/rate_limit.rs`, `TokenBucket::covers` /
+    `TokenBucket::consume`): a frame whose cost is above the burst passes on a full bucket and is
+    charged the burst, top-level and enveloped alike. This entry is a statement per frame about
+    the cost presented; what the bucket then does with it, and the rate that results over time,
+    are outside it. Tracker TODO-797, which also holds the considered hard cap on operations per
+    frame.
   - **A limiter configured with refill 0.** It answers yes and charges nothing
-    (`network/rate_limit.rs`, `try_consume_at`). By configuration.
+    (`network/rate_limit.rs`, `SubjectBudgets::handle_at` / `BudgetHandle::charge_at`). By
+    configuration.
   - **`ORMAP_PUSH_DIFF`.** A message with N entries is one client operation by the definition
     above and costs one.
   - **The number of dispatch calls.** The per-op fallback dispatches an operation of a
@@ -4211,12 +4213,13 @@ weaker than a test.
   - **HTTP `/sync`,** which this bucket does not charge. Tracker TODO-799.
   - **An undecodable top-level frame,** which is dropped before the charge, **and decode before
     refusal:** an envelope the bucket then refuses has already been decoded. Tracker TODO-798.
-  - **Any limit across connections,** per principal or per address; cost by bytes or CPU.
+  - **Cost by bytes or CPU.**
   - **An answer to a nested envelope or to an inner item that does not decode.** Still
     `TG-DISP-001`'s; tracker TODO-785.
 - **Maintaining code:** `network/handlers/websocket.rs` — `message_cost`,
   `UnpackedEnvelope::unpack` and `UnpackedEnvelope::cost`, `InboundFrame::cost`, the charge and
-  its `continue` in the read loop of `handle_socket`, `dispatch_envelope`. Citations are
+  its `continue` in the read loop of `handle_socket`, `dispatch_envelope`;
+  `network/rate_limit.rs` — `BudgetHandle::charge`. Citations are
   line-number-free, per `TG-OR-004`.
 - **Enforcing test:** `an_enveloped_op_batch_costs_its_operation_count` and the four other unit
   tests of the table below, in `websocket.rs`'s test module, for clauses (a)–(d); and
@@ -4246,6 +4249,125 @@ weaker than a test.
 | `tests/rate_limit_envelope_integration.rs` :: `an_enveloped_op_batch_drains_the_bucket_like_a_top_level_one` | **the cost the read loop presents**, through a real socket: an envelope holding one `OP_BATCH` of 100 drains a 100-token bucket, so both batches of 60 that follow are answered 429. Shown red, 20 of 20, on the tree before the fix (one 429), on the mutant where an inner `OP_BATCH` costs one, and — alone among all the tests — on the mutant where the read loop presents the framed item count instead of the unpacked value's cost. Control: `a_top_level_op_batch_drains_the_bucket` | CI (`cargo test`) |
 | `tests/rate_limit_envelope_integration.rs` :: `a_refused_envelope_hands_nothing_to_dispatch` | **clause (e)**, through a real socket with a recording service behind a one-worker dispatcher: an envelope of 70 writes the bucket does not cover gets one 429 and not one of its writes is recorded — neither by the time a write sent after it is, nor by the time the recorder has then been silent for one second. Shown red, 20 of 20, on the mutant where the read loop sends the 429 and moves the frame to dispatch anyway, and on the one where it dispatches the refused frame 200 ms later from a task of its own — the only test that is, on either. Control: `an_admitted_envelope_hands_every_operation_to_dispatch` records all 70 with no 429. The zero is read twice. The first read, when the later write arrives, orders a dispatched write ahead of it only on one worker and on the single-threaded test runtime polling tasks in spawn order; the second, after the quiet period, does not depend on task order. A late write can only turn the test red, never green; a write dispatched later than the quiet period is still not seen | CI (`cargo test`) |
 | nine one-change mutants, ten tests each | each mutant turned red exactly the tests named for it above and no other | one shot, at landing; not a guard |
+
+### TG-RATE-002: Every client op the node dispatches from a WebSocket frame is charged to one budget per subject (and, for a guest, also to its tenant's address budget)
+
+- **Scope:** the node's op-rate budget table (`network/rate_limit.rs`, `SubjectBudgets`) and its
+  charge in the WebSocket read loop (`network/handlers/websocket.rs`, `handle_socket`). The cost
+  of a frame is `TG-RATE-001`'s.
+- **Statement:**
+  (a) *Key.* A caller with a verified token is keyed by its principal's (tenant, kind, `sub`);
+  roles are not part of the key. A caller without one is keyed by its client address: the
+  socket peer, or the rightmost `X-Forwarded-For` / `X-Real-IP` when `TOPGUN_TRUSTED_PROXY` is
+  on; an IPv4-mapped IPv6 address is its IPv4 address, any other IPv6 address its /64. A guest
+  also has a second key, its tenant and its client address, a key space apart from the
+  anonymous callers'.
+  (b) *Sharing.* The node has one table; each key has one bucket, and every connection of the
+  key draws from it, so what one connection spends no other connection of the key can spend,
+  and a reconnect finds the budget as it was left. A connection resolves its budget once, after
+  the handshake, from the principal the handshake fixed; an in-band refresh, which cannot
+  change the principal (`TG-AUTH-001`), is charged to that budget like any frame.
+  (c) *Guest charge.* A guest's frame is charged to both of its budgets or to neither: a charge
+  one of them does not cover takes nothing from the other.
+  (d) *Refusal.* A frame its budget does not cover is answered as `TG-RATE-001` (e) says — one
+  `ERROR` 429 `rate limit exceeded, slow down`, the frame dropped whole, the connection kept —
+  and counted in `topgun_op_rate_refusals_total{transport="ws"}`.
+  (e) *Eviction.* An entry is removed only when no connection holds it and its bucket would be
+  full, by a sweep that runs only inside a lookup (a connection's handshake), at most once per
+  10 s, so a removal changes no answer the table gives. As of the last lookup, the table holds
+  the keys held by live connections plus the keys created or not yet full within the last
+  `burst / rate + 10 s`; after the last lookup it keeps the entries it had, and it grows only by
+  a lookup. Its entry count is the gauge `topgun_op_rate_subjects` (approximate between updates;
+  the table's own count is exact).
+- **Not claimed:**
+  - **HTTP `/sync`,** which is not charged by this budget. Tracker TODO-799.
+  - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes
+    gets up to k budgets. Cluster-wide budgets need the control plane (TODO-850).
+  - **A tenant-level ceiling,** and a bound on how many principals one tenant mints: an app
+    backend can mint any number of guest `sub`s; the guest address budget bounds them per
+    address, not per tenant. TODO-1042.
+  - **Per-address limits for users.** A user is keyed by its subject only; the address budget
+    applies to guests and anonymous callers. TODO-1042 keeps the per-IP connection caps.
+  - **A hard cap on table entries.** A caller who can present many distinct verified principals
+    or addresses within `burst / rate + 10 s` grows the table. Verified principals need the
+    signing secret; addresses need a TCP connection each. The window scales with `burst / rate`:
+    rate 1 with burst 40 000 keeps a drained key about 11 h.
+  - **Anonymous callers behind an untrusted proxy** all share the proxy's address budget, and
+    **guests of one tenant behind one NAT** share one guest address budget; set
+    `TOPGUN_TRUSTED_PROXY=1` behind a proxy that overwrites the header.
+  - **A forged `X-Forwarded-For`.** The trusted-proxy setting is one boolean, not a list of
+    proxy addresses: with `TOPGUN_TRUSTED_PROXY=1`, a client that reaches the port directly,
+    not through the proxy, can forge the header, mint address keys and dodge the address and
+    guest budgets — as with the admin governor. Tracker TODO-1075.
+  - **IPv6 keying differs from the governor:** the budget keys IPv6 by its /64, the admin
+    governor by the full address.
+  - **No client address** (an embedder that serves the router itself without connect info):
+    every anonymous caller shares one budget, and every guest of a tenant shares that tenant's;
+    one `WARN` per table says so. The shipped binary and both `NetworkModule` serve paths (plain
+    and TLS) serve with connect info.
+  - **Memory per connection and per subject** is argued from type sizes (about 150–220 B per
+    distinct live subject), not measured: no per-connection memory baseline exists.
+  - **Frames that are not charged:** Phase-1 frames before authentication (bounded by
+    `auth_timeout`), `DEVICE_HELLO`, an undecodable frame, cluster peer traffic, and
+    server-internal dispatch with no caller (the expiry sweep).
+  - **The cost clamp:** a frame above the burst passes on a full bucket and is charged the burst
+    (`TG-RATE-001`, TODO-797).
+  - **An in-band refresh** is charged to the shared budget and can be refused because another
+    connection of the same principal spent it; that connection then closes at `exp` plus the
+    leeway with `4401` and the client reconnects.
+  - **`topgun_op_rate_subjects` is approximate** between updates; the table's own count is exact.
+  - **The WebSocket 429 carries no retry hint.**
+  - **Contention among connections of one subject** (and among one tenant's guests from one
+    address) is argued, not measured: no load-harness scenario shares a `sub` across connections
+    without being throttled.
+  - **The sweep's cost** on the handshake that runs it (it visits every entry, one shard at a
+    time) is argued, not measured.
+  - **A guest that becomes a user** is a new principal (the kind differs) and starts with a full
+    subject budget; the guest's budgets are evicted once full and unheld. Its transient sum is at
+    most two subject bursts.
+  - **One MCP server process** uses one token, so all its tools share one budget.
+- **Maintaining code:** `network/rate_limit.rs` — `CallerKeys::for_caller`, `client_address`,
+  `SubjectBudgets::handle_at` and its sweep, `BudgetHandle::charge_at`, `TokenBucket::refill_at`;
+  `network/handlers/websocket.rs` — the client address resolved in `ws_upgrade_handler`, the
+  handle resolved after Phase 1 and the charge in the read loop of `handle_socket`;
+  `network/module.rs` — `serve_tls` and `serve_plain` serving with connect info;
+  `network/handlers/mod.rs` — `AppState::op_budgets`, `AppState::op_budgets_for`. Citations are
+  line-number-free, per `TG-OR-004`.
+- **Enforcing test:** the unit tests of `network/rate_limit.rs` for (a), (c) and (e) and the table
+  arithmetic, and `tests/rate_limit_subject_integration.rs`, through real sockets, for (b), (c)
+  and (d) on the read loop; `serve_tls_passes_the_peer_address` and
+  `the_module_table_uses_the_configured_rate` in `network/module.rs`. All run in CI
+  (`cargo test`).
+- **Violation consequence:** a caller multiplies its op rate by the number of connections it
+  opens, or by the guest `sub`s its app backend mints; or a reconnect refills a spent budget.
+- **Discovered by:** the per-connection limiter recorded in `TG-RATE-001`'s Not claimed and in
+  the tenant-placement research; landed by SPEC-434a.
+- **Status:** decided, **enforced** on the WebSocket path — by the tests below.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `a_principal_key_ignores_roles`, `tenant_kind_and_id_each_split_the_key` | (a): roles are not part of a key; tenant, kind and `sub` each split it. Shown red on the mutant that keys by roles | CI (`cargo test`) |
+| `a_guest_has_a_guest_address_key_and_a_user_none`, `a_guest_address_is_not_the_anonymous_address` | (a): a guest has a second key per tenant and address, apart from the anonymous address; a user has none. Shown red on the mutant that gives a guest no address key | CI (`cargo test`) |
+| `an_ipv6_host_is_keyed_by_its_64_prefix`, `a_mapped_ipv4_is_the_ipv4_key` | (a): IPv6 by its /64, a mapped IPv4 as IPv4. Shown red on the mutant that keys IPv6 by the full address | CI (`cargo test`) |
+| `forwarded_headers_count_only_when_trusted`, `no_peer_is_the_unknown_address` (`network/rate_limit.rs`) | (a): the client address — forwarding headers only when trusted, the rightmost entry; no peer is the unknown address | CI (`cargo test`) |
+| `crossing_instants_never_refill_twice` | a shared bucket's `last_refill` never moves back. Shown red on the mutant that assigns `last_refill = now` | CI (`cargo test`) |
+| `two_handles_of_one_key_share_one_bucket`, `distinct_keys_are_independent`, `a_disabled_table_allows_and_holds_nothing` | (b) on the table: handles of one key share one bucket; refill 0 allows every charge and holds no entry. Shown red on the mutant that creates a fresh bucket per handle | CI (`cargo test`) |
+| `concurrent_charges_never_overspend` | (b): 8 threads × 1 000 charges of 1 on one key with burst 1 000 at one instant are allowed exactly 1 000 times. Shown red on the mutant that reads and writes the bucket outside its lock | CI (`cargo test`) |
+| `a_guest_charge_is_all_or_nothing`, `guests_of_one_tenant_and_address_share_the_guest_budget` | (c): a charge the guest address budget refuses takes nothing from the subject budget; guests of one tenant and address share it, other tenants, users and anonymous callers do not. Shown red on the mutant that consumes the subject budget before the guest address one is checked | CI (`cargo test`) |
+| `retry_after_is_the_deficit_over_the_rate_rounded_up`, `retry_after_is_never_zero` | the refusal's retry hint: the deficit over the rate, rounded up, at least 1 s. Shown red on the mutant that rounds down | CI (`cargo test`) |
+| `a_sweep_removes_full_unheld_buckets_only`, `a_held_entry_is_never_evicted`, `eviction_is_unobservable`, `a_sweep_runs_at_most_once_per_interval` | (e): only full unheld buckets are removed, at most once per interval, and a table swept after every charge answers as one that is not. Shown red on the mutants that evict without the "would be full" test, without the holder test, and that never sweep | CI (`cargo test`) |
+| `the_subjects_gauge_follows_the_table`, `the_unknown_address_warns_once` | (e): the entry gauge and both refusal series render at zero from construction; the gauge follows inserts and sweeps; one `WARN` per table for an unknown address | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `two_connections_of_one_principal_share_one_budget`, `a_reconnect_does_not_refill_the_budget`, `no_auth_connections_from_one_address_share_one_budget` | **(b) through the read loop**, real sockets: two connections of one principal, a reconnect, two anonymous connections of one address each find the budget the other spent; control: another `sub` does not. Shown red on the mutant that keeps a budget per connection | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `tenant_and_kind_split_the_budget` | (a) through the read loop: one `sub` as a user of two tenants and as a guest gets three budgets. Shown red on the mutant that keys a principal by its `sub` only | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `guests_of_one_address_share_one_guest_budget` | **(c) through the read loop**: a second guest `sub` of the tenant from the address is refused; a guest of another tenant and a user are not. Shown red on the mutant that charges a guest on its subject only | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `an_in_band_refresh_is_charged_to_the_shared_budget` | (b): a refresh on a second connection is refused by the budget the first spent, not acknowledged, and the connection stays open; sent again after a refill it is acknowledged | CI (`cargo test`) |
+| `tests/rate_limit_envelope_integration.rs` :: `a_refused_envelope_hands_nothing_to_dispatch` | (d): a refused frame hands nothing to dispatch (`TG-RATE-001` (e)). Shown red on the mutant that dispatches the refused frame | CI (`cargo test`) |
+| `serve_tls_passes_the_peer_address` (`network/module.rs`) | `NetworkModule`'s TLS path serves with connect info and builds its TLS configuration: a handler sees `127.0.0.1`. Shown red on the mutant that serves without connect info and on the one without the crypto-provider install (rustls panics) | CI (`cargo test`) |
+| `the_module_table_uses_the_configured_rate` (`network/module.rs`) | `NetworkModule` builds its table from the configuration it was given. Shown red on the mutant that builds it from the default | CI (`cargo test`) |
+| `an_unparsable_rightmost_entry_is_no_forwarded_address` (`network/rate_limit.rs`) | (a): behind a trusted proxy only the rightmost `X-Forwarded-For` entry is read; `1.2.3.4, unknown` and `1.2.3.4, 5.6.7.8:443` are the peer, or `X-Real-IP` when it parses. Shown red on the mutant that walks left to the first entry that parses and on the one that ignores `X-Real-IP` when the header is present but its rightmost entry does not parse | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `an_untrusted_forwarded_header_does_not_split_the_budget`, `a_trusted_forwarded_header_is_the_client_address` | **(a) at the upgrade handler**, real sockets: without a trusted proxy two connections with different `X-Forwarded-For` are the one peer; with one, a forwarded address equal to the peer's shares its budget and another forwarded address does not. Shown red on the mutant that passes no peer and on the one that always trusts the header | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `a_websocket_refusal_is_counted` | (d): one refused frame renders `topgun_op_rate_refusals_total{transport="ws"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
+| twenty-three one-change mutants | each turned red the tests named for it above | one shot, at landing; not a guard |
 
 ### TG-ENG-001: A `KvEngine` write batch is atomic and ordered, also for a concurrent reader; `shutdown` keeps every returned batch
 

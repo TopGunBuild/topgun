@@ -8,10 +8,10 @@
  * - Measures subscription latency and update propagation time
  *
  * Run:
- *   k6 run tests/k6/scenarios/read-heavy.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/read-heavy.js -e JWT_SECRET=<secret>
  *
  * Debug mode:
- *   k6 run tests/k6/scenarios/read-heavy.js -e JWT_TOKEN=<token> --vus 20 --duration 30s
+ *   k6 run tests/k6/scenarios/read-heavy.js -e JWT_SECRET=<secret> --vus 20 --duration 30s
  */
 
 import ws from 'k6/ws';

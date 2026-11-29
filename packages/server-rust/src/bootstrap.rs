@@ -1059,6 +1059,7 @@ pub async fn start_background(
 /// Builds the server's state and router, and rebuilds the vector and scalar
 /// indexes from the stored records before it is served.
 pub async fn into_router(services: Services, params: AppParams) -> Built {
+    let op_budgets = AppState::op_budgets_for(&params.network_config);
     let state = AppState {
         registry: services.connection_registry,
         shutdown: params.shutdown,
@@ -1102,6 +1103,7 @@ pub async fn into_router(services: Services, params: AppParams) -> Built {
         // The caller resolves the vector-index sidecar path at the construction
         // boundary, so request handlers stay env-free.
         vector_index_path: params.vector_index_path,
+        op_budgets,
     };
 
     // Rebuild every vector index from the stored records before set_ready(),

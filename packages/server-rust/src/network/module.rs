@@ -29,6 +29,7 @@ use super::handlers::{
 };
 use super::middleware::build_http_layers;
 use super::openapi::openapi_json;
+use super::rate_limit::trusted_forwarded_ip;
 use super::shutdown::ShutdownController;
 use crate::cluster::state::ClusterState;
 use crate::service::config::ServerConfig;
@@ -521,40 +522,6 @@ struct AppServices {
     >,
 }
 
-/// Extracts the client IP a trusted proxy attributed to the request, reading
-/// the **rightmost** `X-Forwarded-For` entry (then `X-Real-IP`).
-///
-/// This is the security-critical detail. A reverse proxy that appends to XFF
-/// (nginx's `$proxy_add_x_forwarded_for`) produces
-/// `<client-forgeable values…>, <real peer the proxy saw>`: the entry the
-/// closest trusted proxy appended is the **last** one, and the client controls
-/// only the entries to its left. Reading the rightmost entry therefore bounds an
-/// attacker — they cannot move their own request into another IP's bucket or
-/// spin up fresh buckets by rotating a forged value, because anything they put
-/// in the header lands to the left of the proxy's appended IP and is ignored.
-/// (`tower_governor`'s `SmartIpKeyExtractor` reads the *leftmost* entry, which is
-/// exactly the forgeable position, so it is unsafe for rate-limit keying behind
-/// an appending proxy — hence this bespoke extractor.)
-///
-/// Returns `None` when no forwarding header carries a parseable IP, so the
-/// caller falls back to the socket peer address.
-fn trusted_forwarded_ip<T>(req: &http::Request<T>) -> Option<std::net::IpAddr> {
-    let headers = req.headers();
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        // rsplit → rightmost parseable entry (appended by the closest proxy).
-        .and_then(|s| s.rsplit(',').find_map(|p| p.trim().parse().ok()))
-        .or_else(|| {
-            // X-Real-IP is a single value the proxy overwrites, not a client-
-            // appendable list, so it is safe to take as-is when present.
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse().ok())
-        })
-}
-
 /// Governor rate-limit key extractor that is aware of reverse-proxy headers
 /// only when the operator asserts a trusted proxy sits in front.
 ///
@@ -564,8 +531,9 @@ fn trusted_forwarded_ip<T>(req: &http::Request<T>) -> Option<std::net::IpAddr> {
 /// rate bucket or exhaust someone else's. When `true` (operator-configured
 /// trusted proxy) it keys on the rightmost forwarded IP (see
 /// [`trusted_forwarded_ip`]), falling back to the peer address when no
-/// forwarding header is present, so each real client behind the proxy is
-/// bucketed independently instead of all sharing the proxy's IP.
+/// forwarding header is present or its rightmost entry does not parse, so each
+/// real client behind the proxy is bucketed independently instead of all
+/// sharing the proxy's IP.
 #[derive(Debug, Clone, Copy)]
 struct ProxyAwareIpKeyExtractor {
     trust_forwarded_for: bool,
@@ -579,7 +547,7 @@ impl KeyExtractor for ProxyAwareIpKeyExtractor {
         req: &http::Request<T>,
     ) -> Result<Self::Key, tower_governor::GovernorError> {
         if self.trust_forwarded_for {
-            if let Some(ip) = trusted_forwarded_ip(req) {
+            if let Some(ip) = trusted_forwarded_ip(req.headers()) {
                 return Ok(ip);
             }
         }
@@ -613,13 +581,13 @@ impl KeyExtractor for ProxyAwareIpKeyExtractor {
 ///   `/metrics`, `/api/status`, `/api/auth/status`, `OpenAPI`) is always mounted.
 /// - `trust_forwarded_for`: when `true`, the rate-limit key is derived from the
 ///   rightmost `X-Forwarded-For` entry (then `X-Real-IP`), falling back to the
-///   socket peer when absent, so clients behind a trusted reverse proxy are
-///   bucketed by their real IP instead of all sharing the proxy's. When `false`
-///   (the default) the socket peer address is used and forwarded headers are
-///   ignored — a client could otherwise spoof `X-Forwarded-For` to evade or
-///   poison another IP's rate bucket, so this must only be enabled when a
-///   trusted proxy that appends/overwrites the header sits in front of the
-///   server.
+///   socket peer when absent or its rightmost entry does not parse, so clients
+///   behind a trusted reverse proxy are bucketed by their real IP instead of
+///   all sharing the proxy's. When `false` (the default) the socket peer
+///   address is used and forwarded headers are ignored — a client could
+///   otherwise spoof `X-Forwarded-For` to evade or poison another IP's rate
+///   bucket, so this must only be enabled when a trusted proxy that
+///   appends/overwrites the header sits in front of the server.
 ///
 /// Neither rate-limit parameter has an internal default: callers pass the values
 /// they read from their own `NetworkConfig` so the production rate-limit policy is
@@ -900,6 +868,7 @@ fn build_app(
         ))
     });
 
+    let op_budgets = AppState::op_budgets_for(&config);
     let state = AppState {
         registry,
         shutdown,
@@ -935,6 +904,7 @@ fn build_app(
         // Resolve the vector-index sidecar path from env once here, at the
         // construction boundary, so request handlers stay env-free.
         vector_index_path: Some(crate::network::handlers::admin::vector_index_path_from_env()),
+        op_budgets,
     };
 
     // Delegate all route wiring to admin_routes() — the single source of truth
@@ -999,6 +969,13 @@ async fn serve_tls(
 ) -> anyhow::Result<()> {
     use axum_server::tls_rustls::RustlsConfig;
 
+    // Both rustls crypto providers are compiled into this crate (axum-server's
+    // `tls-rustls` enables aws-lc-rs, reqwest's `rustls-tls` enables ring), so
+    // rustls cannot pick one by itself and building the server configuration
+    // panics unless a process default is installed. Installing is idempotent:
+    // a provider already installed wins and this call is a no-op.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let rustls_config = RustlsConfig::from_pem_file(&tls_config.cert_path, &tls_config.key_path)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to load TLS certificates: {e}"))?;
@@ -1019,7 +996,9 @@ async fn serve_tls(
 
     axum_server::from_tcp_rustls(std_listener, rustls_config)
         .handle(handle)
-        .serve(router.into_make_service())
+        // With connect info, as plain serving does, so handlers that key by
+        // the client address see the peer (`TG-RATE-002`).
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
 
     drain_connections(registry, shutdown_ctrl).await;
@@ -1182,6 +1161,71 @@ mod tests {
         );
     }
 
+    /// The table `NetworkModule` serves is built from the configuration it was
+    /// given: a budget of 3 refuses the second `OP_BATCH(3)`, which the default
+    /// budget of 40 000 would admit.
+    #[tokio::test]
+    async fn the_module_table_uses_the_configured_rate() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use topgun_core::messages::{ClientOp, Message, OpBatchMessage, OpBatchPayload};
+
+        let mut config = NetworkConfig {
+            host: "127.0.0.1".to_string(),
+            ..NetworkConfig::default()
+        };
+        config.connection.data_plane_max_ops_per_sec = 1;
+        config.connection.data_plane_ops_burst = 3;
+        let mut module = NetworkModule::new(config);
+        let port = module.start().await.expect("start should succeed");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            module
+                .serve(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("serve should not fail");
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+            .await
+            .expect("WS connect should succeed");
+        let batch = rmp_serde::to_vec_named(&Message::OpBatch(OpBatchMessage {
+            payload: OpBatchPayload {
+                ops: vec![ClientOp::default(); 3],
+                write_concern: None,
+                timeout: None,
+            },
+        }))
+        .expect("serializes");
+        for _ in 0..2 {
+            ws.send(WsMessage::Binary(batch.clone().into()))
+                .await
+                .expect("frame is sent");
+        }
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let WsMessage::Binary(bytes) = frame {
+                    if let Ok(Message::Error { payload }) = rmp_serde::from_slice::<Message>(&bytes)
+                    {
+                        if payload.code == 429 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(
+            refused,
+            Ok(true),
+            "the configured burst of 3 refuses the second batch"
+        );
+        drop(shutdown_tx);
+    }
+
     // ── Test helper ───────────────────────────────────────────────────
 
     /// Starts a server on an OS-assigned port and returns the port,
@@ -1218,6 +1262,93 @@ mod tests {
     }
 
     // ── Unit tests ────────────────────────────────────────────────────
+
+    /// A self-signed certificate for `localhost` / `127.0.0.1` and its key, for
+    /// the TLS serve path. The client accepts any certificate, so its dates and
+    /// names never matter.
+    const TEST_CERT_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIBejCCASCgAwIBAgIUc5xSjHWpqTFu2kLrsViAN/tIF7UwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyODE2NDAyOVoYDzIxMjYxMTA0
+MTY0MDI5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAS4fTH60GidK6dAb+RsGqEu0FEfp8bCZKQYXFArbTBp3A/0f8Ddv2BN
+jvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Zo04wTDAdBgNVHQ4EFgQU2qoKhE5MYiKx
+pQSf4j62yvqEtXQwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgEvr8/Lt7An8yQsoyajj3HyweqThe
+CMUwyOP4TDbU72ICIQCDmIxDdbU93mriaKXRBUqdn8gDEvtL3RJXGmJkhlO/jQ==
+-----END CERTIFICATE-----
+";
+    const TEST_KEY_PEM: &str = r"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgplVH+k2N0q5TKIPv
+APtu2n4ahnTBkJRSj8RGvPWknEmhRANCAAS4fTH60GidK6dAb+RsGqEu0FEfp8bC
+ZKQYXFArbTBp3A/0f8Ddv2BNjvxNX1zwaQDTbpS7rPjozEfjXK2IDR7Z
+-----END PRIVATE KEY-----
+";
+
+    #[tokio::test]
+    async fn serve_tls_passes_the_peer_address() {
+        use axum::extract::ConnectInfo;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).expect("write cert");
+        std::fs::write(&key_path, TEST_KEY_PEM).expect("write key");
+        let tls = super::super::config::TlsConfig {
+            cert_path,
+            key_path,
+            ca_cert_path: None,
+        };
+
+        let router = Router::new().route(
+            "/peer",
+            get(|request: axum::extract::Request| async move {
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map_or_else(|| "absent".to_string(), |info| info.0.ip().to_string())
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            serve_tls(
+                listener,
+                router,
+                &tls,
+                Arc::new(ConnectionRegistry::new()),
+                Arc::new(ShutdownController::new()),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("client");
+        let mut answer = None;
+        for _ in 0..50 {
+            match client
+                .get(format!("https://127.0.0.1:{port}/peer"))
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    answer = Some(response.text().await.expect("body"));
+                    break;
+                }
+                Err(_) if !server.is_finished() => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("serve_tls ended: {e}; {:?}", server.await),
+            }
+        }
+        assert_eq!(answer.as_deref(), Some("127.0.0.1"));
+        let _ = stop_tx.send(());
+    }
 
     #[test]
     fn set_registry_setters_store_provided_arcs() {

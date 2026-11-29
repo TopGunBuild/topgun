@@ -28,13 +28,15 @@ Load testing suite for TopGun server using [k6](https://k6.io/).
 
 ## Quick Start
 
-**Important:** All k6 tests require a valid JWT token. Use the built-in npm scripts:
+**Important:** All k6 tests sign their tokens with the server's JWT secret, passed as `JWT_SECRET`
+(the npm scripts default it to `test-e2e-secret`). Each VU signs its own token with its own `sub`, so
+the server's per-subject op budget does not throttle the run. Use the built-in npm scripts:
 
 ```bash
 # 1. Start the server (in another terminal)
 pnpm start:server
 
-# 2. Run smoke test (auto-generates token)
+# 2. Run smoke test (signs one token per VU)
 pnpm test:k6:smoke
 
 # 3. Run write-heavy test
@@ -52,12 +54,12 @@ pnpm test:k6:scenarios
 ```bash
 # Write test with 200 VUs for 60 seconds
 k6 run tests/k6/scenarios/write-heavy.js \
-  -e JWT_TOKEN=$(pnpm test:k6:token) \
+  -e JWT_SECRET=test-e2e-secret \
   --vus 200 --duration 60s
 
 # Custom server URL
 k6 run tests/k6/scenarios/smoke.js \
-  -e JWT_TOKEN=$(pnpm test:k6:token) \
+  -e JWT_SECRET=test-e2e-secret \
   -e WS_URL=ws://localhost:3000
 ```
 
@@ -88,7 +90,7 @@ Basic connectivity and functionality test.
 - **Operations**: Connect → Authenticate → PUT → Disconnect
 
 ```bash
-k6 run tests/k6/scenarios/smoke.js -e JWT_TOKEN=<token>
+k6 run tests/k6/scenarios/smoke.js -e JWT_SECRET=<secret>
 ```
 
 #### Thresholds
@@ -112,10 +114,10 @@ Stress test for massive concurrent connections with ramping VUs.
 
 ```bash
 # Full test
-k6 run tests/k6/scenarios/connection-storm.js -e JWT_TOKEN=<token>
+k6 run tests/k6/scenarios/connection-storm.js -e JWT_SECRET=<secret>
 
 # Debug mode (lower load)
-k6 run tests/k6/scenarios/connection-storm.js -e JWT_TOKEN=<token> --vus 10 --duration 30s
+k6 run tests/k6/scenarios/connection-storm.js -e JWT_SECRET=<secret> --vus 10 --duration 30s
 ```
 
 #### Thresholds
@@ -151,10 +153,10 @@ Intensive write load test to measure PUT operation throughput.
 
 ```bash
 # Full test
-k6 run tests/k6/scenarios/write-heavy.js -e JWT_TOKEN=<token>
+k6 run tests/k6/scenarios/write-heavy.js -e JWT_SECRET=<secret>
 
 # Debug mode
-k6 run tests/k6/scenarios/write-heavy.js -e JWT_TOKEN=<token> --vus 10 --duration 30s
+k6 run tests/k6/scenarios/write-heavy.js -e JWT_SECRET=<secret> --vus 10 --duration 30s
 ```
 
 #### Thresholds
@@ -192,10 +194,10 @@ Test for massive subscriptions and update propagation.
 
 ```bash
 # Full test
-k6 run tests/k6/scenarios/read-heavy.js -e JWT_TOKEN=<token>
+k6 run tests/k6/scenarios/read-heavy.js -e JWT_SECRET=<secret>
 
 # Debug mode
-k6 run tests/k6/scenarios/read-heavy.js -e JWT_TOKEN=<token> --vus 20 --duration 30s
+k6 run tests/k6/scenarios/read-heavy.js -e JWT_SECRET=<secret> --vus 20 --duration 30s
 ```
 
 #### Thresholds
@@ -234,10 +236,10 @@ Realistic production-like load with mixed read/write operations.
 
 ```bash
 # Full test
-k6 run tests/k6/scenarios/mixed-workload.js -e JWT_TOKEN=<token>
+k6 run tests/k6/scenarios/mixed-workload.js -e JWT_SECRET=<secret>
 
 # Debug mode
-k6 run tests/k6/scenarios/mixed-workload.js -e JWT_TOKEN=<token> --vus 15 --duration 1m
+k6 run tests/k6/scenarios/mixed-workload.js -e JWT_SECRET=<secret> --vus 15 --duration 1m
 ```
 
 #### Thresholds
@@ -271,54 +273,28 @@ k6 run tests/k6/scenarios/mixed-workload.js -e JWT_TOKEN=<token> --vus 15 --dura
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `WS_URL` | `ws://localhost:8080` | WebSocket server URL |
-| `JWT_TOKEN` | (none) | Pre-generated JWT token |
+| `JWT_SECRET` | (none; `test-e2e-secret` in the npm scripts) | The server's JWT secret; each VU signs its own token with it |
 
-### Using Pre-generated JWT Tokens
+### JWT Tokens
 
-For load testing, you **must** provide a valid JWT token. Use the built-in token generator:
-
-```bash
-# Quick start (recommended) - generate token and run test in one command
-k6 run tests/k6/scenarios/smoke.js -e JWT_TOKEN=$(pnpm test:k6:token)
-
-# Or generate token separately
-pnpm test:k6:token
-# Output: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
-
-# Then use it
-k6 run tests/k6/scenarios/smoke.js -e JWT_TOKEN=<paste-token-here>
-```
-
-#### Token Generator Options
-
-```bash
-# Default: ADMIN role, 24h expiry, topgun-secret-dev
-pnpm test:k6:token
-
-# Custom options
-node scripts/generate-k6-token.js --userId=my-user --roles=USER,ADMIN --expires=1h
-
-# With custom secret (must match server's JWT_SECRET)
-node scripts/generate-k6-token.js --secret=my-production-secret
-
-# Verbose output (shows token info)
-node scripts/generate-k6-token.js --verbose
-```
+For load testing you **must** pass the secret the server verifies tokens with. Each VU signs an
+HS256 token valid for 24 hours, with `sub` = `k6-vu-<VU id>` (the prefix depends on the scenario),
+so every VU is its own subject and gets its own op budget.
 
 #### Running Load Tests
 
 ```bash
 # Smoke test (10 VUs, 30s)
-k6 run tests/k6/scenarios/smoke.js -e JWT_TOKEN=$(pnpm test:k6:token)
+k6 run tests/k6/scenarios/smoke.js -e JWT_SECRET=test-e2e-secret
 
 # Write-heavy test (custom VUs and duration)
-k6 run tests/k6/scenarios/write-heavy.js -e JWT_TOKEN=$(pnpm test:k6:token) --vus 100 --duration 60s
+k6 run tests/k6/scenarios/write-heavy.js -e JWT_SECRET=test-e2e-secret --vus 100 --duration 60s
 
 # Connection storm
-k6 run tests/k6/scenarios/connection-storm.js -e JWT_TOKEN=$(pnpm test:k6:token) --vus 200 --duration 30s
+k6 run tests/k6/scenarios/connection-storm.js -e JWT_SECRET=test-e2e-secret --vus 200 --duration 30s
 ```
 
-For production servers, set `JWT_SECRET` environment variable to match your server configuration.
+For other servers, set `JWT_SECRET` to the secret the server was started with.
 
 ## Custom Metrics
 
@@ -451,7 +427,7 @@ Ensure the TopGun server is running on the expected port.
 
 ### Authentication failures
 - Check that the JWT secret matches between k6 and server
-- Use pre-generated tokens with `-e JWT_TOKEN=...`
+- Pass the server's secret with `-e JWT_SECRET=...`
 
 ### Timeout errors
 - Server may be under heavy load

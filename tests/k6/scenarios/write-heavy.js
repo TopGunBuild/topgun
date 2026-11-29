@@ -7,10 +7,10 @@
  * - Tests server's write throughput and latency under load
  *
  * Run:
- *   k6 run tests/k6/scenarios/write-heavy.js -e JWT_TOKEN=<token>
+ *   k6 run tests/k6/scenarios/write-heavy.js -e JWT_SECRET=<secret>
  *
  * Custom duration (socket lifecycle adapts automatically):
- *   k6 run tests/k6/scenarios/write-heavy.js -e JWT_TOKEN=<token> --vus 200 --duration 60s
+ *   k6 run tests/k6/scenarios/write-heavy.js -e JWT_SECRET=<secret> --vus 200 --duration 60s
  */
 
 import ws from 'k6/ws';

@@ -4,6 +4,9 @@
  * This module provides shared defaults and utilities across all scenarios.
  */
 
+import { hmac } from 'k6/crypto';
+import encoding from 'k6/encoding';
+
 // Default configuration values
 export const defaults = {
   WS_URL: 'ws://localhost:8080',
@@ -47,14 +50,6 @@ export function getWsUrl() {
 }
 
 /**
- * Get JWT token from environment
- * @returns {string|null} JWT token or null if not provided
- */
-export function getJwtToken() {
-  return __ENV.JWT_TOKEN || null;
-}
-
-/**
  * Base64URL encode (for JWT-like tokens)
  * @param {string} str - String to encode
  * @returns {string} Base64URL encoded string
@@ -86,7 +81,8 @@ export function base64UrlEncode(str) {
  * Generate a mock JWT token for testing
  *
  * WARNING: This creates mock tokens that won't pass real JWT verification.
- * For production testing, use pre-generated tokens via JWT_TOKEN env var.
+ * For a server that verifies tokens, set JWT_SECRET to its secret and use
+ * getAuthToken, which signs real tokens.
  *
  * @param {string} userId - User ID
  * @param {string[]} roles - User roles
@@ -106,24 +102,34 @@ export function generateMockToken(userId, roles = ['USER']) {
 }
 
 /**
- * Get auth token - uses JWT_TOKEN env var
+ * Get an auth token for one VU, signed (HS256) with the JWT_SECRET env var
  *
- * @param {number} vuId - Virtual User ID (unused, kept for API compatibility)
- * @param {string} prefix - Prefix (unused, kept for API compatibility)
- * @param {string[]} roles - User roles (unused, kept for API compatibility)
- * @returns {string} JWT token
- * @throws {Error} if JWT_TOKEN is not provided
+ * Each VU gets its own `sub` (`${prefix}-vu-${vuId}`): the server keeps one op
+ * budget per subject, shared by all of that subject's connections, so VUs that
+ * shared one token would share one budget and throttle the run.
+ *
+ * @param {number} vuId - Virtual User ID
+ * @param {string} prefix - Prefix of the token's `sub`
+ * @param {string[]} roles - User roles
+ * @returns {string} JWT token, valid for 24 hours
+ * @throws {Error} if JWT_SECRET is not provided
  */
 export function getAuthToken(vuId, prefix = 'k6', roles = ['USER', 'ADMIN']) {
-  const token = getJwtToken();
-  if (!token) {
+  const secret = __ENV.JWT_SECRET;
+  if (!secret) {
     throw new Error(
-      'JWT_TOKEN environment variable is required.\n' +
-      'Generate token: pnpm test:k6:token\n' +
-      'Or run tests with: pnpm test:k6:smoke (auto-generates token)'
+      'JWT_SECRET environment variable is required: the secret of the server under test.\n' +
+      'Or run tests with: pnpm test:k6:smoke (uses JWT_SECRET, default test-e2e-secret)'
     );
   }
-  return token;
+  const now = Math.floor(Date.now() / 1000);
+  const header = encoding.b64encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'rawurl');
+  const payload = encoding.b64encode(
+    JSON.stringify({ sub: `${prefix}-vu-${vuId}`, roles: roles, iat: now, exp: now + 24 * 3600 }),
+    'rawurl'
+  );
+  const signature = hmac('sha256', secret, `${header}.${payload}`, 'base64rawurl');
+  return `${header}.${payload}.${signature}`;
 }
 
 /**
@@ -142,11 +148,6 @@ export function logTestHeader(testName, config = {}) {
   });
 
   console.log('');
-
-  if (!getJwtToken()) {
-    console.warn('WARNING: No JWT_TOKEN provided. Using mock tokens.');
-    console.warn('Run: pnpm test:k6:token');
-  }
 }
 
 /**
@@ -164,7 +165,6 @@ export default {
   defaults,
   getConfig,
   getWsUrl,
-  getJwtToken,
   getAuthToken,
   generateMockToken,
   base64UrlEncode,

@@ -38,6 +38,7 @@ use crate::cluster::state::ClusterState;
 use crate::network::handlers::admin_types::BackfillProgress;
 use crate::network::handlers::auth_provider::AuthProvider;
 use crate::network::handlers::auth_validator::AuthValidator;
+use crate::network::rate_limit::SubjectBudgets;
 use crate::service::classify::OperationService;
 use crate::service::config::ServerConfig;
 use crate::service::dispatch::PartitionDispatcher;
@@ -171,6 +172,10 @@ pub struct AppState {
     /// downstream by the prune wiring). `None` in network-only tests and until the
     /// storage layer is wired.
     pub frontier: Option<Arc<crate::tombstone_frontier_impl::TombstoneFrontier>>,
+    /// The node's op-rate budgets, one per caller (`TG-RATE-002`). One table
+    /// per node: every client transport charges this same instance, so a
+    /// caller's connections and requests draw from one budget.
+    pub op_budgets: Arc<SubjectBudgets>,
 }
 
 impl AppState {
@@ -232,6 +237,18 @@ impl AppState {
             // Wired in production alongside the storage layer; None in network-only
             // tests (ACK handling / rehydration then no-op).
             frontier: None,
+            op_budgets: Self::op_budgets_for(&NetworkConfig::default()),
         }
+    }
+
+    /// The op-rate budget table `config` configures. A state that replaces
+    /// `config` must build its table through this from the same config, so the
+    /// limits a test or a caller configures are the limits it is held to.
+    #[must_use]
+    pub fn op_budgets_for(config: &NetworkConfig) -> Arc<SubjectBudgets> {
+        Arc::new(SubjectBudgets::new(
+            config.connection.data_plane_max_ops_per_sec,
+            config.connection.data_plane_ops_burst,
+        ))
     }
 }
