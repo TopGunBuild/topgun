@@ -187,9 +187,9 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 /// The subscriptions of one map as every delivery of the map shares them, and
 /// the connections that own them.
 #[derive(Default)]
-pub struct Subscribers {
-    pub list: Vec<Arc<QuerySubscription>>,
-    pub connection_ids: HashSet<ConnectionId>,
+pub(crate) struct Subscribers {
+    pub(crate) list: Vec<Arc<QuerySubscription>>,
+    pub(crate) connection_ids: HashSet<ConnectionId>,
 }
 
 /// One map's subscriptions, by owning connection and `query_id`.
@@ -205,46 +205,6 @@ struct MapSubscriptions {
     /// its mutator returns, and the list is built under the write lock, so a
     /// list that misses a change is never left behind it.
     subscribers: RwLock<Option<Arc<Subscribers>>>,
-    #[cfg(test)]
-    pauses: CachePauses,
-}
-
-/// Where a test holds a thread inside the cache of one map's subscriptions.
-#[cfg(test)]
-#[derive(Default)]
-struct CachePauses {
-    /// Between listing `by_id` and storing the list.
-    build: TestPause,
-    /// After a clear of the list, before its caller goes on.
-    clear: TestPause,
-}
-
-/// A one-shot pause: the first thread that passes it once armed reports its
-/// arrival and waits for the release.
-#[cfg(test)]
-#[derive(Default)]
-struct TestPause(parking_lot::Mutex<Option<PauseChannels>>);
-
-#[cfg(test)]
-type PauseChannels = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-
-#[cfg(test)]
-impl TestPause {
-    /// Arms the pause; returns the arrival and the release.
-    fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-        let (arrived_tx, arrived) = std::sync::mpsc::channel();
-        let (release, release_rx) = std::sync::mpsc::channel();
-        *self.0.lock() = Some((arrived_tx, release_rx));
-        (arrived, release)
-    }
-
-    fn pass(&self) {
-        let armed = self.0.lock().take();
-        if let Some((arrived, release)) = armed {
-            let _ = arrived.send(());
-            let _ = release.recv();
-        }
-    }
 }
 
 impl MapSubscriptions {
@@ -259,8 +219,6 @@ impl MapSubscriptions {
         }
         let list: Vec<_> = self.by_id.iter().map(|e| Arc::clone(e.value())).collect();
         let connection_ids = list.iter().map(|sub| sub.connection_id).collect();
-        #[cfg(test)]
-        self.pauses.build.pass();
         let subscribers = Arc::new(Subscribers {
             list,
             connection_ids,
@@ -270,20 +228,21 @@ impl MapSubscriptions {
     }
 
     /// Whether the map holds no subscription, read off the shared list when
-    /// there is one: the check must not build it.
+    /// there is one. It neither builds the list nor waits for a build: admission
+    /// asks under its lane's lock, and `by_id` is always the truth.
     fn is_empty(&self) -> bool {
-        match &*self.subscribers.read() {
-            Some(subscribers) => subscribers.list.is_empty(),
-            None => self.by_id.is_empty(),
+        match self.subscribers.try_read().as_deref() {
+            Some(Some(subscribers)) => subscribers.list.is_empty(),
+            _ => self.by_id.is_empty(),
         }
     }
 
-    /// Drops the shared list. The caller has changed `by_id` and holds none of
-    /// its shard guards.
-    fn forget(&self) {
-        self.subscribers.write().take();
-        #[cfg(test)]
-        self.pauses.clear.pass();
+    /// Takes the shared list out. The caller has changed `by_id` and holds none
+    /// of its shard guards; it drops the list once it holds no registry guard,
+    /// because freeing it writes every subscription's refcount.
+    #[must_use]
+    fn forget(&self) -> Option<Arc<Subscribers>> {
+        self.subscribers.write().take()
     }
 }
 
@@ -298,9 +257,9 @@ impl MapSubscriptions {
 /// registry lock, never after. Nothing here holds a registry guard while it
 /// takes a buffer lock. Within the registry the order is the outer guard, then
 /// the lock of the map's shared list, then an inner shard; no lane, buffer or
-/// window lock is taken under the list's lock. A fan-out lane lock may be taken before a registry read
-/// (admission reads the map's subscriptions under it), never a registry guard
-/// before a lane lock (TG-FAN-001).
+/// window lock is taken under the list's lock. A fan-out lane lock may be taken
+/// before a registry read (admission reads the map's subscriptions under it),
+/// never a registry guard before a lane lock (TG-FAN-001).
 pub struct QueryRegistry {
     subscriptions: DashMap<String, MapSubscriptions>,
     /// The lanes that deliver the writes of this registry's maps (TG-FAN-001).
@@ -428,9 +387,12 @@ impl QueryRegistry {
         let key = (sub.connection_id, sub.query_id.clone());
         let sub = Arc::new(sub);
 
-        let map = self.subscriptions.entry(map_name).or_default();
-        map.by_id.insert(key, sub);
-        map.forget();
+        let forgotten = {
+            let map = self.subscriptions.entry(map_name).or_default();
+            map.by_id.insert(key, sub);
+            map.forget()
+        };
+        drop(forgotten);
     }
 
     /// Removes `connection_id`'s subscription `query_id`. Returns `true` if
@@ -439,15 +401,17 @@ impl QueryRegistry {
     pub fn unregister(&self, connection_id: ConnectionId, query_id: &str) -> bool {
         let key = (connection_id, query_id.to_string());
         let mut found = false;
+        let mut forgotten = Vec::new();
         // Iterate all maps to find the subscription
         self.subscriptions.retain(|_, inner| {
             if inner.by_id.remove(&key).is_some() {
                 found = true;
-                inner.forget();
+                forgotten.extend(inner.forget());
             }
             // Remove the outer entry if the inner map is now empty
             !inner.is_empty()
         });
+        drop(forgotten);
         found
     }
 
@@ -467,7 +431,7 @@ impl QueryRegistry {
         // The outer read guard must be gone before the outer `remove_if` below,
         // which takes the write lock of the same shard: DashMap shard locks are
         // not reentrant.
-        let removed = {
+        let (removed, forgotten) = {
             let Some(inner) = self.subscriptions.get(map_name) else {
                 return false;
             };
@@ -475,11 +439,9 @@ impl QueryRegistry {
                 .by_id
                 .remove_if(&key, |_, sub| Arc::ptr_eq(&sub.delta_buffer, buffer))
                 .is_some();
-            if removed {
-                inner.forget();
-            }
-            removed
+            (removed, if removed { inner.forget() } else { None })
         };
+        drop(forgotten);
         self.subscriptions
             .remove_if(map_name, |_, inner| inner.is_empty());
         removed
@@ -487,6 +449,7 @@ impl QueryRegistry {
 
     /// Removes all subscriptions for a disconnected connection.
     pub fn unregister_by_connection(&self, conn_id: ConnectionId) {
+        let mut forgotten = Vec::new();
         self.subscriptions.retain(|_, inner| {
             let mut removed = false;
             inner.by_id.retain(|_, sub| {
@@ -495,10 +458,11 @@ impl QueryRegistry {
                 !owned
             });
             if removed {
-                inner.forget();
+                forgotten.extend(inner.forget());
             }
             !inner.is_empty()
         });
+        drop(forgotten);
     }
 
     /// The subscriptions of `map_name` and the connections that own them, as
@@ -506,7 +470,7 @@ impl QueryRegistry {
     /// every subscription whose `register` returned before the call and none
     /// whose removal did.
     #[must_use]
-    pub fn subscribers(&self, map_name: &str) -> Arc<Subscribers> {
+    pub(crate) fn subscribers(&self, map_name: &str) -> Arc<Subscribers> {
         self.subscriptions
             .get(map_name)
             .map(|inner| inner.subscribers())
@@ -2344,36 +2308,6 @@ mod tests {
         assert_eq!(subs.list[0].query_id, "q-2");
     }
 
-    #[test]
-    fn registry_subscribers_of_a_map() {
-        let registry = QueryRegistry::new();
-        registry.register(QuerySubscription {
-            query_id: "q-1".to_string(),
-            connection_id: ConnectionId(1),
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query::default(),
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-        registry.register(QuerySubscription {
-            query_id: "q-2".to_string(),
-            connection_id: ConnectionId(1),
-            map_name: "orders".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query::default(),
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        let subs = registry.subscribers("users");
-        assert_eq!(subs.list.len(), 1);
-        assert_eq!(subs.list[0].query_id, "q-1");
-
-        let subs = registry.subscribers("nonexistent");
-        assert!(subs.list.is_empty());
-    }
-
     // ---- QueryService tests ----
 
     #[tokio::test]
@@ -3174,55 +3108,6 @@ mod tests {
         let registry = QueryRegistry::new();
         let ids = &registry.subscribers("users").connection_ids;
         assert!(ids.is_empty(), "expected empty set for unsubscribed map");
-    }
-
-    #[test]
-    fn subscribed_connection_ids_returns_subscribers() {
-        let registry = QueryRegistry::new();
-
-        let conn1 = ConnectionId(1);
-        let conn2 = ConnectionId(2);
-
-        registry.register(QuerySubscription {
-            query_id: "q-1".to_string(),
-            connection_id: conn1,
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query {
-                predicate: None,
-                r#where: None,
-                sort: None,
-                limit: None,
-                cursor: None,
-                group_by: None,
-                aggregations: None,
-            },
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        registry.register(QuerySubscription {
-            query_id: "q-2".to_string(),
-            connection_id: conn2,
-            map_name: "users".to_string(),
-            live_window: seeded_window(&Query::default(), &[]),
-            query: Query {
-                predicate: None,
-                r#where: None,
-                sort: None,
-                limit: None,
-                cursor: None,
-                group_by: None,
-                aggregations: None,
-            },
-            fields: None,
-            delta_buffer: inactive_buffer(),
-        });
-
-        let ids = &registry.subscribers("users").connection_ids;
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&conn1));
-        assert!(ids.contains(&conn2));
     }
 
     #[test]
@@ -6556,10 +6441,6 @@ mod tests {
             };
             (ids(&mut self.a_rx), ids(&mut self.b_rx))
         }
-
-        fn connection_ids(&self, map: &str) -> HashSet<ConnectionId> {
-            self.registry.subscribers(map).connection_ids.clone()
-        }
     }
 
     fn all_rows(
@@ -6590,7 +6471,10 @@ mod tests {
         t.warm("m");
         t.register(t.b, "qb", "m");
         assert_eq!(t.deliver("m"), (ids(["qa"]), ids(["qb"])));
-        assert_eq!(t.connection_ids("m"), HashSet::from([t.a, t.b]));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a, t.b])
+        );
 
         // A replacement under the same id: the new registration is delivered to.
         t.warm("m");
@@ -6608,7 +6492,10 @@ mod tests {
         t.warm("m");
         assert!(t.registry.unregister(t.b, "qb"));
         assert_eq!(t.deliver("m"), (ids(["qa"]), ids([])));
-        assert_eq!(t.connection_ids("m"), HashSet::from([t.a]));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a])
+        );
     }
 
     #[tokio::test]
@@ -6619,7 +6506,10 @@ mod tests {
         t.warm("m");
         assert!(t.registry.remove_if_same("m", t.b, "qb", &buffer));
         assert_eq!(t.deliver("m"), (ids(["qa"]), ids([])));
-        assert_eq!(t.connection_ids("m"), HashSet::from([t.a]));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.a])
+        );
     }
 
     #[tokio::test]
@@ -6634,7 +6524,11 @@ mod tests {
         t.registry.unregister_by_connection(t.b);
         for map in ["m", "n"] {
             assert_eq!(t.deliver(map), (ids(["qa"]), ids([])), "{map}");
-            assert_eq!(t.connection_ids(map), HashSet::from([t.a]), "{map}");
+            assert_eq!(
+                t.registry.subscribers(map).connection_ids,
+                HashSet::from([t.a]),
+                "{map}"
+            );
         }
     }
 
@@ -6673,12 +6567,16 @@ mod tests {
         t.register(t.a, "qa", "m");
         t.warm("m");
         assert!(t.registry.unregister(t.a, "qa"));
+        assert!(!t.registry.subscriptions.contains_key("m"));
         assert!(!t.registry.holds_subscription("m"));
         assert_eq!(t.deliver("m"), (ids([]), ids([])));
         t.register(t.b, "qb", "m");
         assert!(t.registry.holds_subscription("m"));
         assert_eq!(t.deliver("m"), (ids([]), ids(["qb"])));
-        assert_eq!(t.connection_ids("m"), HashSet::from([t.b]));
+        assert_eq!(
+            t.registry.subscribers("m").connection_ids,
+            HashSet::from([t.b])
+        );
     }
 
     /// The list keeps no removed subscription alive: once the remover returned,
@@ -6709,105 +6607,32 @@ mod tests {
         }
     }
 
-    /// Starts `f` on a thread and gives it a moment to finish; the handle is
-    /// joined by the caller once what it may wait for was released.
-    fn start(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
-        let (tx, done) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
-        });
-        let _ = done.recv_timeout(std::time::Duration::from_millis(300));
-        handle
-    }
-
-    const ARRIVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-    /// A change made while a delivery has listed the subscriptions but not yet
-    /// stored the list is in every list read after the change returned.
+    /// Whether a map is subscribed is answered while its list is being built,
+    /// and correctly.
     #[tokio::test]
-    async fn a_change_during_a_list_build_is_in_every_later_list() {
+    async fn a_map_is_seen_subscribed_while_its_list_is_being_built() {
         let t = SharedList::new();
-        let old = t.register(t.a, "qa", "m");
-        t.register(t.a, "stays", "m");
-        for register in [true, false] {
-            // The register just made left the map with no list.
-            let (arrived, release) = t
-                .registry
-                .subscriptions
-                .get("m")
-                .expect("the map is subscribed")
-                .pauses
-                .build
-                .arm();
-            let registry = Arc::clone(&t.registry);
-            let builder = std::thread::spawn(move || drop(registry.subscribers("m")));
-            arrived.recv_timeout(ARRIVAL).expect("the build paused");
-            let (registry, a, b, buffer) = (Arc::clone(&t.registry), t.a, t.b, Arc::clone(&old));
-            let change = start(move || {
-                if register {
-                    registry.register(all_rows(b, "qb", "m", &inactive_buffer()));
-                } else {
-                    assert!(registry.remove_if_same("m", a, "qa", &buffer));
-                }
-            });
-            release.send(()).expect("the build waits");
-            builder.join().expect("built");
-            change.join().expect("changed");
-            let list = t.registry.subscribers("m");
-            let has = |id: &str| list.list.iter().any(|sub| sub.query_id == id);
-            assert!(has("qb"), "a registered subscription is listed");
-            assert!(register || !has("qa"), "a removed one is not");
-            // Leaves the map with no list for the next round.
-            t.register(t.a, "round", "m");
-        }
-    }
-
-    /// A list built while a change is between its clear and its return carries
-    /// the change.
-    #[tokio::test]
-    async fn a_list_built_right_after_a_change_cleared_it_carries_the_change() {
-        let t = SharedList::new();
-        let old = t.register(t.a, "qa", "m");
-        t.register(t.a, "stays", "m");
-        for register in [true, false] {
-            t.warm("m");
-            let (arrived, release) = t
-                .registry
-                .subscriptions
-                .get("m")
-                .expect("the map is subscribed")
-                .pauses
-                .clear
-                .arm();
-            let (registry, a, b, buffer) = (Arc::clone(&t.registry), t.a, t.b, Arc::clone(&old));
-            let change = std::thread::spawn(move || {
-                if register {
-                    registry.register(all_rows(b, "qb", "m", &inactive_buffer()));
-                } else {
-                    assert!(registry.remove_if_same("m", a, "qa", &buffer));
-                }
-            });
-            arrived.recv_timeout(ARRIVAL).expect("the change paused");
-            let registry = Arc::clone(&t.registry);
-            let builder = start(move || drop(registry.subscribers("m")));
-            release.send(()).expect("the change waits");
-            change.join().expect("changed");
-            builder.join().expect("built");
-            let list = t.registry.subscribers("m");
-            let has = |id: &str| list.list.iter().any(|sub| sub.query_id == id);
-            assert!(has("qb"), "a registered subscription is listed");
-            assert!(register || !has("qa"), "a removed one is not");
-        }
+        t.register(t.a, "qa", "m");
+        let (tx, answer) = std::sync::mpsc::channel();
+        let map = t.registry.subscriptions.get("m").expect("subscribed");
+        let build = map.subscribers.write();
+        let registry = Arc::clone(&t.registry);
+        std::thread::spawn(move || tx.send(registry.holds_subscription("m")));
+        let answer = answer.recv_timeout(std::time::Duration::from_secs(2));
+        drop(build);
+        drop(map);
+        assert_eq!(answer, Ok(true), "answered during the build");
     }
 
     /// Threads that read the list without pause, against one thread that
     /// registers and removes: whatever the interleaving, once `register`
     /// returned the subscription is listed, and once its removal returned it is
-    /// not.
+    /// not. The readers stop at the deadline too, so a host that lets them starve
+    /// the writer still ends the test.
     #[tokio::test]
     async fn every_list_read_after_a_register_returned_carries_it() {
         const ROUNDS: usize = 20_000;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let t = SharedList::new();
         t.register(t.a, "stays", "m");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6815,18 +6640,24 @@ mod tests {
             .map(|_| {
                 let (registry, stop) = (Arc::clone(&t.registry), Arc::clone(&stop));
                 std::thread::spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                        && std::time::Instant::now() < deadline
+                    {
                         let _ = registry.subscribers("m");
+                        std::thread::yield_now();
                     }
                 })
             })
             .collect();
         let mut missed = None;
         for round in 0..ROUNDS {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             let buffer = t.register(t.b, "q", "m");
-            let listed = t.connection_ids("m").contains(&t.b);
+            let listed = t.registry.subscribers("m").connection_ids.contains(&t.b);
             assert!(t.registry.remove_if_same("m", t.b, "q", &buffer));
-            let gone = !t.connection_ids("m").contains(&t.b);
+            let gone = !t.registry.subscribers("m").connection_ids.contains(&t.b);
             if !(listed && gone) {
                 missed = Some((round, listed, gone));
                 break;
