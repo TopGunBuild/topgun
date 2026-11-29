@@ -322,6 +322,27 @@ describe('recovery of the HTTP transport', () => {
     }
   });
 
+  it('3. resetConnection() during a first connect is not undone by the rejection of the old one', async () => {
+    const provider = newProvider();
+    const pending = deferred<Response>();
+    server.next(
+      () => new Promise<Response>(() => {}),
+      () => pending.promise,
+    );
+    const engine = newEngine(provider);
+    await advance(0);
+    engine.resetConnection();
+    const states: SyncState[] = [];
+    engine.onConnectionStateChange(({ to }) => states.push(to));
+
+    await advance(POLL_MS / 10);
+    expect(states).toEqual([]);
+    pending.resolve(accepted(server.requests[1]));
+    await advance(0);
+    expect(states).not.toContain(SyncState.DISCONNECTED);
+    expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
+  });
+
   it('3. a failed first connect keeps polling and connects at the first answered poll', async () => {
     const provider = newProvider();
     const events = record(provider);
@@ -562,6 +583,36 @@ describe('recovery of the HTTP transport', () => {
       queueOp(provider, '1');
       server.next(networkError);
       await advance(POLL_MS);
+
+      expect(events).toEqual(['disconnected']);
+      await expectOver(provider, events);
+    });
+
+    it('inside fetch itself, before it returned: a later connect() makes its own requests', async () => {
+      let closing = true;
+      const provider: HttpSyncProvider = newProvider({
+        fetchImpl: ((url: string, init: RequestInit) => {
+          if (closing) void provider.close();
+          return server.fetch(url, init);
+        }) as typeof fetch,
+      });
+      await expect(provider.connect()).rejects.toThrow('closed');
+      closing = false;
+      const events = record(provider);
+
+      await provider.connect();
+      await advance(3 * POLL_MS);
+      expect(events).toEqual(['connected']);
+      expect(server.requests).toHaveLength(1 + 1 + 3);
+    });
+
+    it('inside a connected handler of a recovery: reconnected does not follow', async () => {
+      const provider = newProvider();
+      await provider.connect();
+      provider.on('connected', () => void provider.close());
+      const events = record(provider);
+      server.next(networkError);
+      await advance(2 * POLL_MS);
 
       expect(events).toEqual(['disconnected']);
       await expectOver(provider, events);
@@ -810,6 +861,28 @@ describe('recovery of the HTTP transport', () => {
     expect(engine.getPendingOpsCount()).toBe(0);
   });
 
+  it('13. a frame held in part is sent whole, so its ack retires nothing it did not carry', async () => {
+    const provider = newProvider();
+    await provider.connect();
+    const frame = (...ids: string[]) =>
+      provider.send(
+        serialize({
+          type: 'OP_BATCH',
+          payload: { ops: ids.map((id) => ({ id, mapName: 'users', key: id })) },
+        }),
+      );
+    const answer = deferred<Response>();
+    server.next(() => answer.promise);
+    frame('A');
+    await advance(POLL_MS);
+    frame('A', 'B');
+    // No verdict on A: only a request that carries it again can get one.
+    answer.resolve(response({ serverHlc: serverHlc(), errors: [{ code: 503, message: 'busy' }] }));
+
+    await advance(POLL_MS);
+    expect(server.opRequests()).toEqual([['A'], ['A', 'B']]);
+  });
+
   describe('14. connect() on a connected session', () => {
     it('serves an engine built on a provider that is already connected', async () => {
       const provider = newProvider();
@@ -852,6 +925,21 @@ describe('recovery of the HTTP transport', () => {
       expect(server.requests).toHaveLength(2);
       expect(events.filter((e) => e === 'connected')).toHaveLength(2);
       expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
+    });
+
+    it('from a connected handler, the listeners behind it are not told of the connection it gave up', async () => {
+      const provider = newProvider();
+      let forced = false;
+      provider.on('connected', () => {
+        if (forced) return;
+        forced = true;
+        provider.forceReconnect();
+      });
+      const events = record(provider);
+
+      await provider.connect();
+      await advance(0);
+      expect(events).toEqual(['disconnected', 'connected', 'reconnected']);
     });
   });
 });

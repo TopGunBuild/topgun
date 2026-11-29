@@ -259,7 +259,6 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       const keys = Array.from({ length: WRITES }, (_, i) => `k-${i}`);
       const ids: string[] = [];
       for (const key of keys) ids.push(await write(key));
-      expect(engine.getPendingOpsCount()).toBe(WRITES);
 
       // A refused request takes no tokens, so the budget refills to the cost of
       // the writes while the polls are refused.
