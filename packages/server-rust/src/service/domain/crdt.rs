@@ -53,14 +53,13 @@ pub(crate) fn broadcast_server_event(
     payload: &ServerEventPayload,
     exclude_connection_id: Option<ConnectionId>,
 ) -> Result<(), OperationError> {
-    let mut ids = query_registry.get_subscribed_connection_ids(&payload.map_name);
-
-    // Exclude the writing client so it does not receive its own event back
-    if let Some(exclude_id) = exclude_connection_id {
-        ids.remove(&exclude_id);
-    }
-
-    if ids.is_empty() {
+    let subscribers = query_registry.subscribers(&payload.map_name);
+    // Without the writing client, so it does not receive its own event back.
+    let targets = || {
+        let ids = subscribers.connection_ids.iter().copied();
+        ids.filter(|id| Some(*id) != exclude_connection_id)
+    };
+    if targets().next().is_none() {
         return Ok(());
     }
 
@@ -89,8 +88,8 @@ pub(crate) fn broadcast_server_event(
                 %error,
                 "a live event owed to subscribers could not be encoded; disconnecting them"
             );
-            for id in &ids {
-                if let Some(handle) = connection_registry.get(*id) {
+            for id in targets() {
+                if let Some(handle) = connection_registry.get(id) {
                     handle.owed_event_lost(OwedLoss::EncodeFailed);
                 }
             }
@@ -99,7 +98,7 @@ pub(crate) fn broadcast_server_event(
             )));
         }
     };
-    connection_registry.send_owed_to_connections(&ids, &bytes);
+    connection_registry.send_owed_to_connections(targets(), &bytes);
     Ok(())
 }
 

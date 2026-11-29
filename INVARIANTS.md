@@ -3819,7 +3819,12 @@ weaker than a test.
   under one lane lock: the enqueue reads the key's pending count under it before it reads the
   subscription registry, and the consumer lowers the count under it after the delivery's last
   read of the registry. Lock order: a lane lock may be taken before a registry read (admission
-  reads the map's subscriptions under it), never a registry guard before a lane lock. The fence's
+  reads the map's subscriptions under it), never a registry guard before a lane lock. A delivery
+  reads its map's subscriptions as one shared list, kept in the map's registry entry: it is built
+  under its own write lock, and every change of the map's subscriptions clears it before the change
+  returns, so a read after `register` returned carries the subscription and a read after a removal
+  returned does not. Within the registry the order is the outer guard, the list's lock, an inner
+  shard; no lane, buffer or window lock is taken under the list's lock. The fence's
   cut on a lane is the sequence the next ticket would get; it
   passes once no outstanding ticket is below it. The consumers hold the registry only by `Weak`,
   are signalled when it is dropped and are never joined; they are spawned once, at the first
@@ -3862,7 +3867,9 @@ weaker than a test.
     as for every transient refusal.
 - **Maintaining code:** `service/domain/fanout_lane.rs` (`FanoutLanes`, `LaneTicket`, the
   consumer, the fence); `service/domain/query.rs` — `QueryRegistry::admit_fanout`,
-  `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, and the fence in `handle_query_subscribe`;
+  `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, `subscribers` with the list's clear in
+  `register`, `unregister`, `remove_if_same` and `unregister_by_connection`, and the fence in
+  `handle_query_subscribe`;
   `service/domain/crdt.rs` — `apply_op_under_writer` and `handle_expire_record`;
   `storage/key_writer.rs` — `stripe_of`.
 - **Enforcing test:** `a_keys_frames_arrive_in_apply_order`,
@@ -3899,6 +3906,8 @@ weaker than a test.
 | `the_lane_threads_end_once_the_registry_is_dropped` (`crdt.rs`) | every consumer of a registry ends within 1 s of the registry's drop, counted per registry. Shown red on the tree whose consumers hold the registry by `Arc` | CI (`cargo test`) |
 | `a_failed_consumer_spawn_is_never_retried` (`fanout_lane.rs`) | a consumer whose spawn fails stops the start for good (in test builds its panic poisons the start; in production the process aborts): a second start spawns nothing, so no lane gets a second consumer. Shown red on the tree that retries the start | CI (`cargo test`) |
 | `every_lane_series_is_registered_at_zero_and_a_fence_is_observed` (`fanout_lane.rs`) | every lane gauge and counter, and the refusal counter for each `bound`, is on the first scrape at zero; one fence gives a histogram count of 1. Shown red on the tree that registers no series at construction | CI (`cargo test`) |
+| `a_register_after_the_list_was_built_is_delivered_to`, `an_unregistered_subscription_is_delivered_nothing_more`, `a_subscription_removed_by_identity_is_delivered_nothing_more`, `a_disconnected_connections_subscriptions_are_delivered_nothing_more`, `an_unregister_forgets_the_lists_of_exactly_the_maps_it_changed`, `a_map_resubscribed_after_its_last_subscription_left_holds_no_stale_list`, `a_removed_subscription_is_freed_by_its_remover` (`query.rs`) | the shared subscriber list follows every change of the map's subscriptions, on exactly the maps the change touched, and keeps no removed subscription alive. Each shown red on the tree that leaves out the clear it covers | CI (`cargo test`) |
+| `a_change_during_a_list_build_is_in_every_later_list`, `a_list_built_right_after_a_change_cleared_it_carries_the_change`, `every_list_read_after_a_register_returned_carries_it` (`query.rs`) | the races between a build of the list and a change: the first two hold the build, or the change, at a pause point. Shown red on the trees that build the list outside its lock and on the trees that clear it before the change | CI (`cargo test`) |
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`) | the ticket and the pending-key enqueue, as `TG-LIVE-001` lists them | CI (`cargo test`) |
 
 ### TG-LIVE-001: A live query's snapshot carries the writes made during its scan and precedes every update of its subscription

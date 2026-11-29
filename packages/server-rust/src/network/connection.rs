@@ -734,10 +734,14 @@ impl ConnectionRegistry {
     /// connections that already lost an owed event are skipped, and every other
     /// target gets [`try_send_owed`](ConnectionHandle::try_send_owed), so a
     /// target whose queue is full is disconnected at that loss.
-    pub fn send_owed_to_connections(&self, ids: &HashSet<ConnectionId>, msg_bytes: &[u8]) {
+    pub fn send_owed_to_connections(
+        &self,
+        ids: impl IntoIterator<Item = ConnectionId>,
+        msg_bytes: &[u8],
+    ) {
         let bytes = Bytes::copy_from_slice(msg_bytes);
         for id in ids {
-            if let Some(handle) = self.get(*id) {
+            if let Some(handle) = self.get(id) {
                 if !handle.owed_closed() {
                     handle.try_send_owed(OutboundMessage::Shared(bytes.clone()));
                 }
@@ -1406,7 +1410,7 @@ mod tests {
         flagged.owed_event_lost(OwedLoss::EncodeFailed);
 
         let ids: HashSet<ConnectionId> = [full.id, open.id, flagged.id].into_iter().collect();
-        registry.send_owed_to_connections(&ids, &[7, 7]);
+        registry.send_owed_to_connections(ids, &[7, 7]);
 
         assert!(full.is_cancelled(), "the full target is disconnected");
         assert!(!open.is_cancelled(), "the other target is not");
@@ -1837,7 +1841,7 @@ mod tests {
             frame_ptr(&mut b_rx),
             "send_to_connections"
         );
-        registry.send_owed_to_connections(&ids, &msg);
+        registry.send_owed_to_connections(ids, &msg);
         assert_eq!(
             frame_ptr(&mut a_rx),
             frame_ptr(&mut b_rx),

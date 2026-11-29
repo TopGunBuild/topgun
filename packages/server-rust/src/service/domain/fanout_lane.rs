@@ -739,8 +739,8 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
             key = %payload.key,
             "a fan-out entry's delivery panicked; disconnecting the map's query holders"
         );
-        for id in registry.get_subscribed_connection_ids(&payload.map_name) {
-            if let Some(handle) = entry.connections.get(id) {
+        for id in &registry.subscribers(&payload.map_name).connection_ids {
+            if let Some(handle) = entry.connections.get(*id) {
                 handle.owed_event_lost(OwedLoss::FanoutFailed);
             }
         }
