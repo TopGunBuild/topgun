@@ -4210,7 +4210,6 @@ weaker than a test.
     above and costs one.
   - **The number of dispatch calls.** The per-op fallback dispatches an operation of a
     permanently refused sub-batch a second time, as a singleton, for the one token it was charged.
-  - **HTTP `/sync`,** which this bucket does not charge. Tracker TODO-799.
   - **An undecodable top-level frame,** which is dropped before the charge, **and decode before
     refusal:** an envelope the bucket then refuses has already been decoded. Tracker TODO-798.
   - **Cost by bytes or CPU.**
@@ -4250,11 +4249,12 @@ weaker than a test.
 | `tests/rate_limit_envelope_integration.rs` :: `a_refused_envelope_hands_nothing_to_dispatch` | **clause (e)**, through a real socket with a recording service behind a one-worker dispatcher: an envelope of 70 writes the bucket does not cover gets one 429 and not one of its writes is recorded — neither by the time a write sent after it is, nor by the time the recorder has then been silent for one second. Shown red, 20 of 20, on the mutant where the read loop sends the 429 and moves the frame to dispatch anyway, and on the one where it dispatches the refused frame 200 ms later from a task of its own — the only test that is, on either. Control: `an_admitted_envelope_hands_every_operation_to_dispatch` records all 70 with no 429. The zero is read twice. The first read, when the later write arrives, orders a dispatched write ahead of it only on one worker and on the single-threaded test runtime polling tasks in spawn order; the second, after the quiet period, does not depend on task order. A late write can only turn the test red, never green; a write dispatched later than the quiet period is still not seen | CI (`cargo test`) |
 | nine one-change mutants, ten tests each | each mutant turned red exactly the tests named for it above and no other | one shot, at landing; not a guard |
 
-### TG-RATE-002: Every client op the node dispatches from a WebSocket frame is charged to one budget per subject (and, for a guest, also to its tenant's address budget)
+### TG-RATE-002: Every client op the node dispatches from a WebSocket frame or a `/sync` request is charged to one budget per subject (and, for a guest, also to its tenant's address budget)
 
-- **Scope:** the node's op-rate budget table (`network/rate_limit.rs`, `SubjectBudgets`) and its
-  charge in the WebSocket read loop (`network/handlers/websocket.rs`, `handle_socket`). The cost
-  of a frame is `TG-RATE-001`'s.
+- **Scope:** the node's op-rate budget table (`network/rate_limit.rs`, `SubjectBudgets`), its
+  charge in the WebSocket read loop (`network/handlers/websocket.rs`, `handle_socket`) and its
+  charge of a `/sync` request (`network/handlers/http_sync.rs`, `http_sync_handler`). The cost
+  of a frame is `TG-RATE-001`'s; the cost of a request is (f).
 - **Statement:**
   (a) *Key.* A caller with a verified token is keyed by its principal's (tenant, kind, `sub`);
   roles are not part of the key. A caller without one is keyed by its client address: the
@@ -4262,25 +4262,34 @@ weaker than a test.
   on; an IPv4-mapped IPv6 address is its IPv4 address, any other IPv6 address its /64. A guest
   also has a second key, its tenant and its client address, a key space apart from the
   anonymous callers'.
-  (b) *Sharing.* The node has one table; each key has one bucket, and every connection of the
-  key draws from it, so what one connection spends no other connection of the key can spend,
-  and a reconnect finds the budget as it was left. A connection resolves its budget once, after
-  the handshake, from the principal the handshake fixed; an in-band refresh, which cannot
-  change the principal (`TG-AUTH-001`), is charged to that budget like any frame.
-  (c) *Guest charge.* A guest's frame is charged to both of its budgets or to neither: a charge
-  one of them does not cover takes nothing from the other.
+  (b) *Sharing.* The node has one table; each key has one bucket, and every connection and every
+  `/sync` request of the key draws from it, so what one of them spends no other of the key can
+  spend, and a reconnect finds the budget as it was left. A connection resolves its budget once,
+  after the handshake, from the principal the handshake fixed; an in-band refresh, which cannot
+  change the principal (`TG-AUTH-001`), is charged to that budget like any frame. A `/sync`
+  request resolves its budget once, from the principal its token was verified to and its client
+  address; a request whose token is refused, on a server that does not require one, is a caller
+  without a token.
+  (c) *Guest charge.* A guest's frame or request is charged to both of its budgets or to neither:
+  a charge one of them does not cover takes nothing from the other.
   (d) *Refusal.* A frame its budget does not cover is answered as `TG-RATE-001` (e) says — one
   `ERROR` 429 `rate limit exceeded, slow down`, the frame dropped whole, the connection kept —
-  and counted in `topgun_op_rate_refusals_total{transport="ws"}`.
-  (e) *Eviction.* An entry is removed only when no connection holds it and its bucket would be
-  full, by a sweep that runs only inside a lookup (a connection's handshake), at most once per
-  10 s, so a removal changes no answer the table gives. As of the last lookup, the table holds
-  the keys held by live connections plus the keys created or not yet full within the last
-  `burst / rate + 10 s`; after the last lookup it keeps the entries it had, and it grows only by
-  a lookup. Its entry count is the gauge `topgun_op_rate_subjects` (approximate between updates;
-  the table's own count is exact).
+  and counted in `topgun_op_rate_refusals_total{transport="ws"}`. A `/sync` request its budget
+  does not cover is answered HTTP 429 with `Retry-After` in whole seconds (at least 1) and the
+  body `{"code":429,"message":"rate limit exceeded, slow down"}`, hands no operation and no query
+  to dispatch, and is counted in `topgun_op_rate_refusals_total{transport="http"}`. A request
+  refused 401 or 400 is not charged.
+  (e) *Eviction.* An entry is removed only when no handle on it is held and its bucket would be
+  full, by a sweep that runs only inside a lookup (a connection's handshake or a
+  `/sync` request), at most once per 10 s, so a removal changes no answer the table gives. As of
+  the last lookup, the table holds the keys held by live connections plus the keys created or not
+  yet full within the last `burst / rate + 10 s`; after the
+  last lookup it keeps the entries it had, and it grows only by a lookup. Its entry count is the
+  gauge `topgun_op_rate_subjects` (approximate between updates; the table's own count is exact).
+  (f) *Cost of a `/sync` request.* One for each operation and each query it carries, at least one,
+  saturating. `sync_maps` and `searches` are not dispatched by the handler and are not charged; a
+  change that dispatches them must charge them.
 - **Not claimed:**
-  - **HTTP `/sync`,** which is not charged by this budget. Tracker TODO-799.
   - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes
     gets up to k budgets. Cluster-wide budgets need the control plane (TODO-850).
   - **A tenant-level ceiling,** and a bound on how many principals one tenant mints: an app
@@ -4290,8 +4299,11 @@ weaker than a test.
     applies to guests and anonymous callers. TODO-1042 keeps the per-IP connection caps.
   - **A hard cap on table entries.** A caller who can present many distinct verified principals
     or addresses within `burst / rate + 10 s` grows the table. Verified principals need the
-    signing secret; addresses need a TCP connection each. The window scales with `burst / rate`:
-    rate 1 with burst 40 000 keeps a drained key about 11 h.
+    signing secret, but not a connection each: requests of many of them can share one kept-alive
+    connection. Addresses need a TCP connection from each, to the node or to the trusted proxy,
+    unless the header is forged (below): over one kept-alive connection each request can then
+    carry another forged address. The window scales with `burst / rate`: rate 1 with burst 40 000
+    keeps a drained key about 11 h.
   - **Anonymous callers behind an untrusted proxy** all share the proxy's address budget, and
     **guests of one tenant behind one NAT** share one guest address budget; set
     `TOPGUN_TRUSTED_PROXY=1` behind a proxy that overwrites the header.
@@ -4299,6 +4311,8 @@ weaker than a test.
     proxy addresses: with `TOPGUN_TRUSTED_PROXY=1`, a client that reaches the port directly,
     not through the proxy, can forge the header, mint address keys and dodge the address and
     guest budgets — as with the admin governor. Tracker TODO-1075.
+  - **One budget per person.** On a server that accepts requests without a verified token, a
+    caller may also draw on its address's budget, by sending none.
   - **IPv6 keying differs from the governor:** the budget keys IPv6 by its /64, the admin
     governor by the full address.
   - **No client address** (an embedder that serves the router itself without connect info):
@@ -4307,21 +4321,31 @@ weaker than a test.
     and TLS) serve with connect info.
   - **Memory per connection and per subject** is argued from type sizes (about 150–220 B per
     distinct live subject), not measured: no per-connection memory baseline exists.
-  - **Frames that are not charged:** Phase-1 frames before authentication (bounded by
-    `auth_timeout`), `DEVICE_HELLO`, an undecodable frame, cluster peer traffic, and
-    server-internal dispatch with no caller (the expiry sweep).
-  - **The cost clamp:** a frame above the burst passes on a full bucket and is charged the burst
-    (`TG-RATE-001`, TODO-797).
+  - **Frames and requests that are not charged:** Phase-1 frames before authentication (bounded
+    by `auth_timeout`), `DEVICE_HELLO` (handled before the charge), an undecodable frame or body,
+    `/sync` `sync_maps` and `searches` (not dispatched by the handler), cluster peer traffic
+    (`handle_socket` registers only `ConnectionKind::Client`), and server-internal dispatch with
+    no caller (the expiry sweep dispatches through the dispatcher directly).
+  - **Work before a refusal.** A `/sync` request's token verification, custom validator
+    included, and the decode of its body (at most 2 MiB) run before the charge can refuse it.
+  - **The cost clamp:** a frame or request above the burst passes on a full bucket and is charged
+    the burst (`TG-RATE-001`, TODO-797). One that costs the burst or more needs a full bucket, so
+    other traffic of the subject can keep it refused for as long as that traffic lasts; the HTTP
+    client sends its whole queue as one request.
   - **An in-band refresh** is charged to the shared budget and can be refused because another
-    connection of the same principal spent it; that connection then closes at `exp` plus the
-    leeway with `4401` and the client reconnects.
+    connection or a `/sync` request of the same principal spent it; that connection then closes at
+    `exp` plus the leeway with `4401` and the client reconnects.
   - **`topgun_op_rate_subjects` is approximate** between updates; the table's own count is exact.
-  - **The WebSocket 429 carries no retry hint.**
+  - **`Retry-After` is a hint,** not a reservation; the WebSocket 429 carries none; the TS client
+    does not read the header (TODO-1073). After a refused `/sync` the HTTP provider re-sends the
+    refused request's operations and queries on its next poll; a `SyncEngine` on it stays
+    `DISCONNECTED` after the recovery and does not send later writes, and a first request
+    answered 429 starts no polling, as after every non-OK status (TODO-743).
   - **Contention among connections of one subject** (and among one tenant's guests from one
     address) is argued, not measured: no load-harness scenario shares a `sub` across connections
     without being throttled.
-  - **The sweep's cost** on the handshake that runs it (it visits every entry, one shard at a
-    time) is argued, not measured.
+  - **The sweep's cost** on the handshake or `/sync` request that runs it (it visits every entry,
+    one shard at a time) is argued, not measured.
   - **A guest that becomes a user** is a new principal (the kind differs) and starts with a full
     subject budget; the guest's budgets are evicted once full and unheld. Its transient sum is at
     most two subject bursts.
@@ -4330,19 +4354,25 @@ weaker than a test.
   `SubjectBudgets::handle_at` and its sweep, `BudgetHandle::charge_at`, `TokenBucket::refill_at`;
   `network/handlers/websocket.rs` — the client address resolved in `ws_upgrade_handler`, the
   handle resolved after Phase 1 and the charge in the read loop of `handle_socket`;
-  `network/module.rs` — `serve_tls` and `serve_plain` serving with connect info;
-  `network/handlers/mod.rs` — `AppState::op_budgets`, `AppState::op_budgets_for`. Citations are
-  line-number-free, per `TG-OR-004`.
+  `network/handlers/http_sync.rs` — `sync_cost` and the charge in `http_sync_handler`;
+  `bin/topgun_server.rs` — `OpRate`; `network/module.rs` — `serve_tls` and `serve_plain` serving
+  with connect info; `network/handlers/mod.rs` — `AppState::op_budgets`,
+  `AppState::op_budgets_for`. Citations are line-number-free, per `TG-OR-004`.
 - **Enforcing test:** the unit tests of `network/rate_limit.rs` for (a), (c) and (e) and the table
   arithmetic, and `tests/rate_limit_subject_integration.rs`, through real sockets, for (b), (c)
-  and (d) on the read loop; `serve_tls_passes_the_peer_address` and
-  `the_module_table_uses_the_configured_rate` in `network/module.rs`. All run in CI
-  (`cargo test`).
+  and (d) on the read loop and on `/sync`; the unit tests of `network/handlers/http_sync.rs` for
+  (d) and (f) on `/sync`; `serve_tls_passes_the_peer_address` and
+  `the_module_table_uses_the_configured_rate` in `network/module.rs`; the `op_rate_*` tests
+  of `bin/topgun_server.rs` for the two variables. All run in CI (`cargo test`).
+  `tests/integration-rust/rate-limit-subject.test.ts` proves the shipped binary (CI,
+  `pnpm test:integration-rust`).
 - **Violation consequence:** a caller multiplies its op rate by the number of connections it
-  opens, or by the guest `sub`s its app backend mints; or a reconnect refills a spent budget.
+  opens, or by the guest `sub`s its app backend mints, or sends past it over `/sync`; or a
+  reconnect refills a spent budget.
 - **Discovered by:** the per-connection limiter recorded in `TG-RATE-001`'s Not claimed and in
-  the tenant-placement research; landed by SPEC-434a.
-- **Status:** decided, **enforced** on the WebSocket path — by the tests below.
+  the tenant-placement research; landed by SPEC-434a for the WebSocket path and by SPEC-434b for
+  `/sync`.
+- **Status:** decided, **enforced** on both paths — by the tests below.
 
 | Enforcer | What it covers | Where it runs |
 |----------|----------------|---------------|
@@ -4367,7 +4397,16 @@ weaker than a test.
 | `an_unparsable_rightmost_entry_is_no_forwarded_address` (`network/rate_limit.rs`) | (a): behind a trusted proxy only the rightmost `X-Forwarded-For` entry is read; `1.2.3.4, unknown` and `1.2.3.4, 5.6.7.8:443` are the peer, or `X-Real-IP` when it parses. Shown red on the mutant that walks left to the first entry that parses and on the one that ignores `X-Real-IP` when the header is present but its rightmost entry does not parse | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `an_untrusted_forwarded_header_does_not_split_the_budget`, `a_trusted_forwarded_header_is_the_client_address` | **(a) at the upgrade handler**, real sockets: without a trusted proxy two connections with different `X-Forwarded-For` are the one peer; with one, a forwarded address equal to the peer's shares its budget and another forwarded address does not. Shown red on the mutant that passes no peer and on the one that always trusts the header | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `a_websocket_refusal_is_counted` | (d): one refused frame renders `topgun_op_rate_refusals_total{transport="ws"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
-| twenty-three one-change mutants | each turned red the tests named for it above | one shot, at landing; not a guard |
+| `a_sync_request_costs_its_operations_and_queries`, `an_empty_poll_costs_one`, `a_huge_request_cost_saturates` (`network/handlers/http_sync.rs`) | (f): one per operation and per query, at least one, saturating; `sync_maps` and `searches` cost nothing. Shown red on the mutants that cost the operations only, that drop the floor, and that wrap instead of saturating, in that order | CI (`cargo test`) |
+| `a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing` (`network/handlers/http_sync.rs`) | **(d) on `/sync`**: 429, `Retry-After` of the deficit, the JSON body, no operation recorded and no store scanned, no token taken. Shown red on the mutants that charge after the operations' dispatch, after both dispatches, and that answer 200 with an in-body error | CI (`cargo test`) |
+| `require_auth_answers_401_before_any_charge`, `a_malformed_body_is_not_charged`, `a_router_without_connect_info_still_answers` (`network/handlers/http_sync.rs`) | (d): 401 and 400 are answered before the charge; a router served without connect info answers. Shown red on the mutants that charge before `enforce_auth`, that charge before the decode, and that make the peer address a mandatory extractor, in that order | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `websocket_and_sync_of_one_principal_share_one_budget`, `a_sync_flood_is_throttled` | **(b) across the transports**: `/sync` finds what the socket spent and the socket what `/sync` spent; another `sub` does not; a flood gets the burst plus the refill. Shown red on the mutant with a separate table for HTTP (the first) and on the one that answers 200 (both) | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `an_anonymous_sync_request_is_keyed_by_its_address`, `an_untrusted_forwarded_header_does_not_split_the_sync_budget`, `a_trusted_forwarded_header_is_the_sync_client_address` | **(a) at `/sync`**: an anonymous or refused-token request is its client address, the one an anonymous socket is; a forwarding header counts only when trusted. Shown red on the mutants that pass no peer, that always trust the header, and that never trust it, in that order | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `a_guest_sync_request_is_charged_to_the_guest_address_budget` | **(c) at `/sync`**: a second guest `sub` of the tenant from the address is refused what the first spent on a socket. Shown red on the mutant that passes no address for a guest | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `a_sync_refusal_is_counted` | (d): one refused request renders `topgun_op_rate_refusals_total{transport="http"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
+| `op_rate_unset_is_the_default`, `op_rate_set_reaches_the_connection_settings`, `op_rate_unparseable_warns_and_falls_back`, `op_rate_zero_disables` (`bin/topgun_server.rs`) | the two variables: default, parse rule, `0`. The boot line's fields are in `the_boot_summary_carries_the_effective_stall_bound_and_delta_framing_switch`. Shown red on the mutants that ignore the variables (the second to fourth and the boot line), that fall back without a warning (the third), that read `0` as the default (the fourth), and that print the wrong value on the boot line | CI (`cargo test`) |
+| `tests/integration-rust/rate-limit-subject.test.ts` | the shipped binary with the two variables set: three connections of one `sub`, a `/sync` flood, `/sync` after a socket, a second `sub`, and the operations of a refused request of the HTTP client arriving after the refill. Shown red on the mutants that ignore the variables and that do not hand them to the server | CI (`pnpm test:integration-rust`) |
+| twenty-three one-change mutants at the WebSocket landing, twenty at the `/sync` landing | each turned red the tests named for it above | one shot, at landing; not a guard |
 
 ### TG-ENG-001: A `KvEngine` write batch is atomic and ordered, also for a concurrent reader; `shutdown` keeps every returned batch
 

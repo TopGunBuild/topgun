@@ -5,12 +5,17 @@
 //! cannot maintain a WebSocket connection (e.g., behind restrictive proxies).
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::extract::ConnectInfo;
 use axum::extract::FromRequestParts;
 use axum::extract::OptionalFromRequestParts;
 use axum::extract::State;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use bytes::Bytes;
@@ -28,6 +33,9 @@ use super::websocket::{
     OpBatchDispatchContext, TransportKind,
 };
 use super::AppState;
+use crate::network::rate_limit::{
+    client_address, CallerKeys, Charge, METRIC_OP_RATE_REFUSALS_TOTAL,
+};
 use crate::query::cursor::{
     build_next_cursor, decode_cursor, is_after_cursor, validate_cursor_expiry,
 };
@@ -630,6 +638,40 @@ async fn dispatch_queries(
     }
 }
 
+/// What a `/sync` request costs the caller's op budget (`TG-RATE-002`): one for
+/// each operation and each query it carries, at least one, so a poll that
+/// carries neither is bounded too. `sync_maps` and `searches` are not
+/// dispatched, so they are not charged.
+fn sync_cost(request: &HttpSyncRequest) -> u32 {
+    saturating_cost(
+        request.operations.as_ref().map_or(0, Vec::len),
+        request.queries.as_ref().map_or(0, Vec::len),
+    )
+}
+
+fn saturating_cost(operations: usize, queries: usize) -> u32 {
+    u32::try_from(operations.saturating_add(queries))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+/// The answer to a request the caller's op budget does not cover.
+///
+/// A status, not an in-body error: a client puts the operations and the queries
+/// of a request back in its queues when the request fails, and an in-body error
+/// would leave the queries unanswered.
+fn rate_limited_response(retry_after: Duration) -> axum::response::Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [
+            (RETRY_AFTER, retry_after.as_secs().to_string()),
+            (CONTENT_TYPE, "application/json".to_string()),
+        ],
+        r#"{"code":429,"message":"rate limit exceeded, slow down"}"#,
+    )
+        .into_response()
+}
+
 /// Handles POST /sync requests with `MsgPack`-encoded bodies.
 ///
 /// Decodes the request body as `HttpSyncRequest`, dispatches operations through
@@ -643,12 +685,19 @@ async fn dispatch_queries(
 /// Returns HTTP 400 with a JSON error body when the request body is not valid
 /// `MsgPack` or cannot be decoded as `HttpSyncRequest`.
 ///
+/// Returns HTTP 429 with `Retry-After` when the caller's op budget, the one its
+/// WebSocket connections draw on, does not cover the request; nothing of the
+/// request is then dispatched (`TG-RATE-002`).
+///
 /// When `operation_service` or `dispatcher` is absent (test environments without
 /// service wiring), returns a minimal response with only `server_hlc` populated.
 pub async fn http_sync_handler(
     State(state): State<AppState>,
     claims: Option<ClientClaims>,
     axum::Extension(token_presence): axum::Extension<TokenPresence>,
+    headers: HeaderMap,
+    // Optional, so a router served without connect info still answers.
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> impl IntoResponse {
     // Read require_auth from server_config. Defaults to false when not configured.
@@ -698,6 +747,22 @@ pub async fn http_sync_handler(
             }
         }
     };
+
+    // After authentication, so an unauthenticated request is answered 401, and
+    // before every dispatch, so a refused request applies nothing.
+    let client_addr = client_address(
+        peer.map(|axum::Extension(info)| info.0),
+        &headers,
+        state.config.trust_forwarded_for,
+    );
+    if let Charge::Refused { retry_after } = state
+        .op_budgets
+        .handle(&CallerKeys::for_caller(principal.as_ref(), client_addr))
+        .charge(sync_cost(&request))
+    {
+        metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => "http").increment(1);
+        return rate_limited_response(retry_after);
+    }
 
     // When neither service is wired, return a minimal response with only server_hlc.
     let (Some(classify_svc), Some(dispatcher)) =
@@ -852,6 +917,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -872,6 +939,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -899,6 +968,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -928,6 +999,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -955,6 +1028,8 @@ mod tests {
             State(state),
             claims,
             axum::Extension(TokenPresence::Present),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -977,6 +1052,8 @@ mod tests {
             State(state),
             None, // token was present but invalid, so claims=None
             axum::Extension(TokenPresence::Present),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -1014,6 +1091,8 @@ mod tests {
             State(base_state),
             None,
             axum::Extension(TokenPresence::Present),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -1038,6 +1117,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -1066,6 +1147,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -1092,6 +1175,8 @@ mod tests {
             State(state),
             claims,
             axum::Extension(TokenPresence::Present),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -1399,6 +1484,8 @@ mod tests {
             State(state),
             None,
             axum::Extension(TokenPresence::Absent),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -2288,6 +2375,8 @@ mod tests {
             State(state.clone()),
             claims,
             axum::Extension(presence),
+            HeaderMap::new(),
+            None,
             body,
         )
         .await
@@ -2542,5 +2631,234 @@ mod tests {
             query_outcomes(factory, &["b.orders"], Some(&user), None, false).await,
             vec![("b.orders".to_string(), false, 0)]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Op budget (TG-RATE-002)
+    // -----------------------------------------------------------------------
+
+    /// `state` with a budget of `burst`, refilled at 1 per second.
+    fn limited(mut state: AppState, burst: u32) -> AppState {
+        let mut config = (*state.config).clone();
+        config.connection.data_plane_max_ops_per_sec = 1;
+        config.connection.data_plane_ops_burst = burst;
+        state.op_budgets = AppState::op_budgets_for(&config);
+        state.config = Arc::new(config);
+        state
+    }
+
+    /// Charges `cost` to the budget of the callers these tests make: anonymous,
+    /// with no peer address.
+    fn spend(state: &AppState, cost: u32) -> Charge {
+        state
+            .op_budgets
+            .handle(&CallerKeys::for_caller(None, None))
+            .charge(cost)
+    }
+
+    /// A request of `ops` writes to `HTTP_MAP` and `queries` queries of it.
+    fn sync_request(ops: usize, queries: usize) -> HttpSyncRequest {
+        HttpSyncRequest {
+            client_id: "c1".to_string(),
+            operations: Some(
+                (0..ops)
+                    .map(|i| put_op(&i.to_string(), &format!("k{i}"), allowed_fields("x")))
+                    .collect(),
+            ),
+            queries: Some(
+                (0..queries)
+                    .map(|i| QueryReq {
+                        query_id: format!("q{i}"),
+                        map_name: HTTP_MAP.to_string(),
+                        ..QueryReq::default()
+                    })
+                    .collect(),
+            ),
+            ..HttpSyncRequest::default()
+        }
+    }
+
+    async fn post_anonymous(
+        state: &AppState,
+        presence: TokenPresence,
+        body: Bytes,
+    ) -> axum::response::Response {
+        http_sync_handler(
+            State(state.clone()),
+            None,
+            axum::Extension(presence),
+            HeaderMap::new(),
+            None,
+            body,
+        )
+        .await
+        .into_response()
+    }
+
+    fn encoded(request: &HttpSyncRequest) -> Bytes {
+        Bytes::from(rmp_serde::to_vec_named(request).expect("encode request"))
+    }
+
+    #[test]
+    fn a_sync_request_costs_its_operations_and_queries() {
+        assert_eq!(sync_cost(&sync_request(3, 2)), 5);
+        assert_eq!(sync_cost(&sync_request(3, 0)), 3);
+        assert_eq!(sync_cost(&sync_request(0, 2)), 2);
+    }
+
+    #[test]
+    fn an_empty_poll_costs_one() {
+        assert_eq!(sync_cost(&HttpSyncRequest::default()), 1);
+        assert_eq!(sync_cost(&sync_request(0, 0)), 1);
+        // Not dispatched, so not charged.
+        let poll = HttpSyncRequest {
+            sync_maps: Some(vec![
+                topgun_core::messages::SyncMapEntry {
+                    map_name: HTTP_MAP.to_string(),
+                    last_sync_timestamp: Timestamp {
+                        millis: 0,
+                        counter: 0,
+                        node_id: String::new(),
+                    },
+                };
+                4
+            ]),
+            searches: Some(vec![
+                topgun_core::messages::HttpSearchRequest {
+                    search_id: "s".to_string(),
+                    map_name: HTTP_MAP.to_string(),
+                    query: "x".to_string(),
+                    options: None,
+                };
+                4
+            ]),
+            ..HttpSyncRequest::default()
+        };
+        assert_eq!(sync_cost(&poll), 1);
+    }
+
+    #[test]
+    fn a_huge_request_cost_saturates() {
+        assert_eq!(saturating_cost(usize::MAX, 1), u32::MAX);
+        assert_eq!(saturating_cost(u32::MAX as usize, 1), u32::MAX);
+        assert_eq!(saturating_cost(u32::MAX as usize - 1, 1), u32::MAX);
+    }
+
+    /// Paused time: no token refills while the test runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing() {
+        use crate::storage::factory::test_store::TestStore;
+
+        let (state, recorder) = tenant_state(false, None, None);
+        let store = Arc::new(TestStore::new(100));
+        let state = limited(
+            AppState {
+                store_factory: Some(Arc::new(RecordStoreFactory::new(
+                    StorageConfig::default(),
+                    Arc::clone(&store) as Arc<dyn crate::storage::map_data_store::MapDataStore>,
+                    Vec::new(),
+                ))),
+                ..state
+            },
+            10,
+        );
+        let body = encoded(&sync_request(2, 2));
+
+        // Control: a request the budget covers reaches both dispatches.
+        let response = post_anonymous(&state, TokenPresence::Absent, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // One dispatch per partition group: how the operations fall is the
+        // partition hash's business, that some were dispatched is not.
+        assert!(!recorder.0.lock().expect("recorder lock").is_empty());
+        let scans = store.scans(HTTP_MAP);
+        assert!(scans > 0, "the queries scanned the store");
+
+        // 10 − 4 − 5 leaves 1; the request costs 4, so 3 s are missing. A cost
+        // of the operations alone would miss 1 s.
+        assert_eq!(spend(&state, 5), Charge::Allowed);
+        recorder.0.lock().expect("recorder lock").clear();
+        let response = post_anonymous(&state, TokenPresence::Absent, body).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "3");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("body read must succeed");
+        assert_eq!(
+            bytes,
+            r#"{"code":429,"message":"rate limit exceeded, slow down"}"#
+        );
+        assert!(
+            recorder.0.lock().expect("recorder lock").is_empty(),
+            "no operation of the refused request is dispatched"
+        );
+        assert_eq!(
+            store.scans(HTTP_MAP),
+            scans,
+            "no query of the refused request is dispatched"
+        );
+
+        // The refusal took nothing: the one token that was left is still there.
+        assert_eq!(spend(&state, 1), Charge::Allowed);
+    }
+
+    #[tokio::test]
+    async fn require_auth_answers_401_before_any_charge() {
+        let state = limited(test_state_with_auth(true), 10);
+        assert_eq!(spend(&state, 10), Charge::Allowed);
+        for presence in [TokenPresence::Absent, TokenPresence::Present] {
+            let response = post_anonymous(&state, presence, Bytes::new()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presence:?}");
+        }
+
+        // And it takes nothing from a budget that has something to take.
+        let state = limited(test_state_with_auth(true), 10);
+        for _ in 0..10 {
+            let _ = post_anonymous(&state, TokenPresence::Absent, Bytes::new()).await;
+        }
+        assert_eq!(spend(&state, 10), Charge::Allowed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_body_is_not_charged() {
+        let state = limited(test_state(), 10);
+        for _ in 0..10 {
+            let response = post_anonymous(
+                &state,
+                TokenPresence::Absent,
+                Bytes::from_static(&[0xFF, 0xFF]),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(spend(&state, 10), Charge::Allowed, "nothing was charged");
+        // A drained budget does not change the answer either.
+        let response = post_anonymous(
+            &state,
+            TokenPresence::Absent,
+            Bytes::from_static(&[0xFF, 0xFF]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Through a router: only there does the extractor run, so only there would
+    /// a mandatory peer address refuse the request.
+    #[tokio::test]
+    async fn a_router_without_connect_info_still_answers() {
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .route("/sync", axum::routing::post(http_sync_handler))
+            .with_state(test_state());
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/sync")
+                    .body(axum::body::Body::from(encoded(&HttpSyncRequest::default())))
+                    .expect("a valid request"),
+            )
+            .await
+            .expect("the router is infallible");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

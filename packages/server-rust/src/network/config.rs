@@ -189,17 +189,18 @@ pub struct ConnectionConfig {
     /// disconnect (pure best-effort drop). Defaults to 256 (one full outbound
     /// buffer's worth of consecutive misses).
     pub slow_consumer_drop_threshold: u64,
-    /// Sustained inbound op-rate ceiling, in ops/second, applied per WebSocket
-    /// connection on the data plane (Phase-2 ops). Layered on top of aggregate
-    /// load shedding so a single abusive peer cannot saturate the in-flight
+    /// Sustained inbound op-rate ceiling, in ops/second, applied per subject on
+    /// the data plane: the WebSocket connections and the `/sync` requests of one
+    /// caller draw on one budget (`TG-RATE-002`). Layered on top of aggregate
+    /// load shedding so a single abusive caller cannot saturate the in-flight
     /// pipeline for everyone; over-rate ops get a 429 back-off without tearing
-    /// the connection down. 0 disables per-connection limiting. The default
-    /// (20 000) leaves large headroom over realistic client and benchmark
-    /// per-connection rates while still bounding a flood.
+    /// the connection down. 0 disables the budgets. The default (20 000) leaves
+    /// large headroom over realistic client and benchmark rates while still
+    /// bounding a flood.
     pub data_plane_max_ops_per_sec: u32,
-    /// Burst capacity for the per-connection inbound op-rate limiter (the most
-    /// ops acceptable instantaneously after an idle period). Defaults to 40 000
-    /// (2× the sustained rate).
+    /// Burst capacity of the per-subject op budget (the most ops acceptable
+    /// instantaneously after an idle period). Defaults to 40 000 (2× the
+    /// sustained rate).
     pub data_plane_ops_burst: u32,
     /// Longest `CHUNK` payload, in bytes, on a connection that opted in to
     /// chunked delivery with `tg_chunks=1` (`TG-WS-002`). There, a dequeued

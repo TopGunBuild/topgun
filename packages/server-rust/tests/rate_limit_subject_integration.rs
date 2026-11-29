@@ -1,11 +1,13 @@
-//! Integration test: the WebSocket read loop charges each frame to the budget
-//! every connection of one caller shares (TG-RATE-002).
+//! Integration test: the WebSocket read loop charges each frame, and `/sync`
+//! each request, to the budget every connection and request of one caller
+//! shares (TG-RATE-002).
 //!
-//! The budget table is reachable only through the read loop, so every test
-//! here boots `ws_upgrade_handler` behind axum, served with connect info as
-//! the shipped binary is, connects real WebSocket clients and observes the
-//! wire. No dispatcher is wired: a frame the budget admits is dropped silently,
-//! so the 429 frames a connection receives are the whole observation.
+//! The budget table is reachable only through the read loop and the `/sync`
+//! handler, so every test here boots both behind axum, served with connect info
+//! as the shipped binary is, connects real clients and observes the wire. No
+//! dispatcher is wired: a frame the budget admits is dropped silently and a
+//! request it admits is answered 200, so the 429s a client receives are the
+//! whole observation.
 //!
 //! Every server here refills one token per second up to a burst of 100, so an
 //! `OP_BATCH` of 60 fits a full budget once and the second one is refused.
@@ -23,7 +25,9 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use topgun_core::messages::{AuthMessage, ClientOp, Message, OpBatchMessage, OpBatchPayload};
+use topgun_core::messages::{
+    AuthMessage, ClientOp, HttpSyncRequest, Message, OpBatchMessage, OpBatchPayload,
+};
 use topgun_server::network::config::{ConnectionConfig, NetworkConfig};
 use topgun_server::network::handlers::AppState;
 
@@ -47,10 +51,10 @@ struct Booted {
     _shutdown_tx: tokio::sync::oneshot::Sender<()>,
 }
 
-/// Boots the upgrade handler with a budget of 100 refilled at 1 per second,
-/// served with connect info. `jwt` turns token verification on, with tenancy
-/// and the guest claim; without it the server is `NO_AUTH`. `trust_forwarded_for`
-/// is the trusted-proxy setting.
+/// Boots the upgrade and `/sync` handlers with a budget of 100 refilled at 1
+/// per second, served with connect info. `jwt` turns token verification on,
+/// with tenancy and the guest claim; without it the server is `NO_AUTH`.
+/// `trust_forwarded_for` is the trusted-proxy setting.
 async fn boot_with(jwt: bool, trust_forwarded_for: bool) -> Booted {
     let config = NetworkConfig {
         connection: ConnectionConfig {
@@ -79,6 +83,10 @@ async fn boot_with(jwt: bool, trust_forwarded_for: bool) -> Booted {
         .route(
             "/ws",
             axum::routing::get(topgun_server::network::handlers::ws_upgrade_handler),
+        )
+        .route(
+            "/sync",
+            axum::routing::post(topgun_server::network::handlers::http_sync_handler),
         )
         .with_state(state);
     tokio::spawn(async move {
@@ -224,6 +232,40 @@ fn op_batch(n: usize) -> Message {
 async fn batch_429s(ws: &mut Client, n: usize) -> usize {
     send(ws, &op_batch(n)).await;
     rate_limited(&quiet(ws).await)
+}
+
+/// `POST /sync` of `n` operations, with a bearer token and an
+/// `X-Forwarded-For` header when set.
+async fn post_sync(
+    port: u16,
+    n: usize,
+    bearer: Option<&str>,
+    xff: Option<&str>,
+) -> reqwest::Response {
+    let body = rmp_serde::to_vec_named(&HttpSyncRequest {
+        client_id: "sync-client".to_string(),
+        operations: Some(vec![ClientOp::default(); n]),
+        ..HttpSyncRequest::default()
+    })
+    .expect("request serializes");
+    let mut request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/sync"))
+        .body(body);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    if let Some(xff) = xff {
+        request = request.header("x-forwarded-for", xff);
+    }
+    tokio::time::timeout(GUARD, request.send())
+        .await
+        .expect("the answer arrives in time")
+        .expect("the request is answered")
+}
+
+/// The status of [`post_sync`].
+async fn sync_status(port: u16, n: usize, bearer: Option<&str>, xff: Option<&str>) -> u16 {
+    post_sync(port, n, bearer, xff).await.status().as_u16()
 }
 
 #[tokio::test]
@@ -405,6 +447,161 @@ fn a_websocket_refusal_is_counted() {
     let rendered = render.render();
     assert!(
         rendered.contains("topgun_op_rate_refusals_total{transport=\"ws\"} 1"),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn websocket_and_sync_of_one_principal_share_one_budget() {
+    let server = boot(true).await;
+    let alice = token("alice", Some("a"), false);
+    let mut ws = authed(server.port, &alice).await;
+    assert_eq!(batch_429s(&mut ws, 60).await, 0);
+    assert_eq!(
+        sync_status(server.port, 60, Some(&alice), None).await,
+        429,
+        "a `/sync` request draws on the budget the socket spent"
+    );
+    // Control: another `sub` does not.
+    let bob = token("bob", Some("a"), false);
+    assert_eq!(sync_status(server.port, 60, Some(&bob), None).await, 200);
+    // And the other way: the socket finds what `/sync` spent.
+    let mut ws = authed(server.port, &bob).await;
+    assert_eq!(batch_429s(&mut ws, 60).await, 1);
+}
+
+#[tokio::test]
+async fn a_sync_flood_is_throttled() {
+    let server = boot(true).await;
+    let alice = token("alice", Some("a"), false);
+    let started = std::time::Instant::now();
+    let mut accepted = 0_u64;
+    let mut refused = 0_u64;
+    for _ in 0..30 {
+        let response = post_sync(server.port, 10, Some(&alice), None).await;
+        match response.status().as_u16() {
+            200 => accepted += 1,
+            429 => {
+                refused += 1;
+                let retry_after: u64 = response.headers()["retry-after"]
+                    .to_str()
+                    .expect("a visible header")
+                    .parse()
+                    .expect("whole seconds");
+                assert!(retry_after >= 1, "{retry_after}");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let covered = ((100.0 + elapsed) / 10.0).floor() as u64;
+    assert!(
+        (10..=covered).contains(&accepted),
+        "accepted {accepted} of 30 in {elapsed} s, the budget covers {covered}"
+    );
+    assert_eq!(accepted + refused, 30);
+}
+
+#[tokio::test]
+async fn an_anonymous_sync_request_is_keyed_by_its_address() {
+    let server = boot(false).await;
+    let mut ws = connect(server.port).await;
+    assert_eq!(batch_429s(&mut ws, 60).await, 0);
+    assert_eq!(
+        sync_status(server.port, 60, None, None).await,
+        429,
+        "the anonymous request and the anonymous socket are one address"
+    );
+
+    // A refused token on a server that does not require one is anonymous too.
+    let server = boot(true).await;
+    assert_eq!(
+        sync_status(server.port, 60, Some("not-a-token"), None).await,
+        200
+    );
+    assert_eq!(sync_status(server.port, 60, None, None).await, 429);
+    // Control: a verified token from that address has a budget of its own.
+    let alice = token("alice", Some("a"), false);
+    assert_eq!(sync_status(server.port, 60, Some(&alice), None).await, 200);
+}
+
+#[tokio::test]
+async fn an_untrusted_forwarded_header_does_not_split_the_sync_budget() {
+    let server = boot_with(false, false).await;
+    assert_eq!(
+        sync_status(server.port, 60, None, Some("10.0.0.1")).await,
+        200
+    );
+    assert_eq!(
+        sync_status(server.port, 60, None, Some("10.0.0.2")).await,
+        429,
+        "without a trusted proxy the header is ignored: both are the peer 127.0.0.1"
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_forwarded_header_is_the_sync_client_address() {
+    let server = boot_with(false, true).await;
+    let mut ws = connect_forwarded(server.port, Some("10.0.0.1")).await;
+    assert_eq!(batch_429s(&mut ws, 60).await, 0);
+    assert_eq!(
+        sync_status(server.port, 60, None, Some("10.0.0.1")).await,
+        429,
+        "one forwarded address is one caller on both transports"
+    );
+    // Control: another forwarded address, and the peer itself, are others.
+    assert_eq!(
+        sync_status(server.port, 60, None, Some("10.0.0.2")).await,
+        200
+    );
+    assert_eq!(sync_status(server.port, 60, None, None).await, 200);
+}
+
+#[tokio::test]
+async fn a_guest_sync_request_is_charged_to_the_guest_address_budget() {
+    let server = boot(true).await;
+    let mut ws = authed(server.port, &token("visitor-1", Some("a"), true)).await;
+    assert_eq!(batch_429s(&mut ws, 60).await, 0);
+    let second = token("visitor-2", Some("a"), true);
+    assert_eq!(
+        sync_status(server.port, 60, Some(&second), None).await,
+        429,
+        "a fresh guest `sub` from the same address gets no fresh budget on `/sync`"
+    );
+    // Control: a guest of another tenant and a user are not held to it.
+    let other_tenant = token("visitor-3", Some("b"), true);
+    assert_eq!(
+        sync_status(server.port, 60, Some(&other_tenant), None).await,
+        200
+    );
+    let user = token("visitor-4", Some("a"), false);
+    assert_eq!(sync_status(server.port, 60, Some(&user), None).await, 200);
+}
+
+/// The `/sync` counterpart of [`a_websocket_refusal_is_counted`].
+#[test]
+fn a_sync_refusal_is_counted() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let render = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let server = boot(false).await;
+                assert_eq!(sync_status(server.port, 100, None, None).await, 200);
+                assert_eq!(sync_status(server.port, 100, None, None).await, 429);
+            });
+    });
+    let rendered = render.render();
+    assert!(
+        rendered.contains("topgun_op_rate_refusals_total{transport=\"http\"} 1"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("topgun_op_rate_refusals_total{transport=\"ws\"} 0"),
         "{rendered}"
     );
 }
