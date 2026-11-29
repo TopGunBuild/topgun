@@ -208,10 +208,13 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
     expect(await refusalsMetric(server.port, 'ws')).toBe(1);
   });
 
-  test('an HTTP client whose writes were refused converges once the budget refills', async () => {
+  test('the operations of a refused HTTP client request arrive once the budget refills', async () => {
     const WRITES = 10;
     const token = createTestToken('alice', ['ADMIN']);
-    const statuses: number[] = [];
+    let opsRefused = 0;
+    let inFlight = 0;
+    let openGate = () => {};
+    let gate = Promise.resolve();
     const hlc = new HLC('http-writer');
     const provider = new HttpSyncProvider({
       url: `http://127.0.0.1:${server.port}`,
@@ -220,9 +223,18 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       authToken: token,
       pollIntervalMs: 300,
       fetchImpl: async (input, init) => {
-        const response = await fetch(input, init);
-        statuses.push(response.status);
-        return response;
+        await gate;
+        inFlight += 1;
+        try {
+          const response = await fetch(input, init);
+          if (response.status === 429) {
+            const sent = deserialize<any>(new Uint8Array(init!.body as ArrayBuffer));
+            opsRefused += sent.operations?.length ?? 0;
+          }
+          return response;
+        } finally {
+          inFlight -= 1;
+        }
       },
     });
     const engine = new SyncEngine({
@@ -235,6 +247,11 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
       // The auth-optional grace admits the engine: on this transport the token
       // travels in the Authorization header and no AUTH_ACK answers it.
       await waitUntil(() => engine.getConnectionState() === 'CONNECTED', WAIT_MS);
+
+      // Hold the polls until the writes are recorded: one refused before that
+      // would disconnect the engine, which then hands the provider no write.
+      gate = new Promise((resolve) => (openGate = resolve));
+      await waitUntil(() => inFlight === 0, WAIT_MS);
 
       // Spend what is left, whatever the polls so far have taken.
       let drained = false;
@@ -255,14 +272,15 @@ describe('Integration: one op budget per subject (TG-RATE-002)', () => {
 
       // A refused request takes no tokens, so the budget refills to the cost of
       // the writes while the polls are refused.
-      const from = statuses.length;
+      openGate();
       await waitUntil(() => engine.getPendingOpsCount() === 0, 30_000);
-      expect(statuses.slice(from)).toContain(429);
+      expect(opsRefused).toBeGreaterThan(0);
       expect(await serverKeys(server.port, 'reader', 'converge')).toEqual(
         Array.from({ length: WRITES }, (_, i) => `k-${i}`).sort(),
       );
       expect(await refusalsMetric(server.port, 'http')).toBeGreaterThan(0);
     } finally {
+      openGate();
       engine.close();
     }
   });

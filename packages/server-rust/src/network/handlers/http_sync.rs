@@ -755,10 +755,11 @@ pub async fn http_sync_handler(
         &headers,
         state.config.trust_forwarded_for,
     );
-    let budget = state
+    if let Charge::Refused { retry_after } = state
         .op_budgets
-        .handle(&CallerKeys::for_caller(principal.as_ref(), client_addr));
-    if let Charge::Refused { retry_after } = budget.charge(sync_cost(&request)) {
+        .handle(&CallerKeys::for_caller(principal.as_ref(), client_addr))
+        .charge(sync_cost(&request))
+    {
         metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => "http").increment(1);
         return rate_limited_response(retry_after);
     }

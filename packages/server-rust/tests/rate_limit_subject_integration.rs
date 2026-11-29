@@ -51,10 +51,10 @@ struct Booted {
     _shutdown_tx: tokio::sync::oneshot::Sender<()>,
 }
 
-/// Boots the upgrade and `/sync` handlers with a budget of 100 refilled at 1 per second,
-/// served with connect info. `jwt` turns token verification on, with tenancy
-/// and the guest claim; without it the server is `NO_AUTH`. `trust_forwarded_for`
-/// is the trusted-proxy setting.
+/// Boots the upgrade and `/sync` handlers with a budget of 100 refilled at 1
+/// per second, served with connect info. `jwt` turns token verification on,
+/// with tenancy and the guest claim; without it the server is `NO_AUTH`.
+/// `trust_forwarded_for` is the trusted-proxy setting.
 async fn boot_with(jwt: bool, trust_forwarded_for: bool) -> Booted {
     let config = NetworkConfig {
         connection: ConnectionConfig {
