@@ -531,8 +531,9 @@ struct AppServices {
 /// rate bucket or exhaust someone else's. When `true` (operator-configured
 /// trusted proxy) it keys on the rightmost forwarded IP (see
 /// [`trusted_forwarded_ip`]), falling back to the peer address when no
-/// forwarding header is present, so each real client behind the proxy is
-/// bucketed independently instead of all sharing the proxy's IP.
+/// forwarding header is present or its rightmost entry does not parse, so each
+/// real client behind the proxy is bucketed independently instead of all
+/// sharing the proxy's IP.
 #[derive(Debug, Clone, Copy)]
 struct ProxyAwareIpKeyExtractor {
     trust_forwarded_for: bool,
@@ -580,13 +581,13 @@ impl KeyExtractor for ProxyAwareIpKeyExtractor {
 ///   `/metrics`, `/api/status`, `/api/auth/status`, `OpenAPI`) is always mounted.
 /// - `trust_forwarded_for`: when `true`, the rate-limit key is derived from the
 ///   rightmost `X-Forwarded-For` entry (then `X-Real-IP`), falling back to the
-///   socket peer when absent, so clients behind a trusted reverse proxy are
-///   bucketed by their real IP instead of all sharing the proxy's. When `false`
-///   (the default) the socket peer address is used and forwarded headers are
-///   ignored — a client could otherwise spoof `X-Forwarded-For` to evade or
-///   poison another IP's rate bucket, so this must only be enabled when a
-///   trusted proxy that appends/overwrites the header sits in front of the
-///   server.
+///   socket peer when absent or its rightmost entry does not parse, so clients
+///   behind a trusted reverse proxy are bucketed by their real IP instead of
+///   all sharing the proxy's. When `false` (the default) the socket peer
+///   address is used and forwarded headers are ignored — a client could
+///   otherwise spoof `X-Forwarded-For` to evade or poison another IP's rate
+///   bucket, so this must only be enabled when a trusted proxy that
+///   appends/overwrites the header sits in front of the server.
 ///
 /// Neither rate-limit parameter has an internal default: callers pass the values
 /// they read from their own `NetworkConfig` so the production rate-limit policy is

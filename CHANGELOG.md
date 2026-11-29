@@ -19,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serving does, and no longer panics while it builds its TLS configuration. With
   `TOPGUN_TRUSTED_PROXY=1`, the budget and the admin/login rate limiter read only the rightmost
   `X-Forwarded-For` entry: when it is not an IP address (`unknown`, an address with a port) the
-  header counts as absent, where before the next parseable entry to its left — one the client
-  wrote — was taken. The k6 scenarios sign one token per VU from `JWT_SECRET`; `JWT_TOKEN` and
-  `pnpm test:k6:token` are gone.
+  header counts as absent (then `X-Real-IP` is used, as when it is absent), where before the
+  next parseable entry to its left — one the client wrote — was taken. The k6 scenarios sign one
+  token per VU from `JWT_SECRET`; `JWT_TOKEN` and `pnpm test:k6:token` are gone.
 - **Changed (client): `setAuthToken` and `setAuthTokenProvider` on a connected client reconnect.**
   Called while the client is connected, or after its handshake `AUTH` went out, either one closes
   the connection and opens a new one with the new credentials, and pending writes are sent again

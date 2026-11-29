@@ -777,6 +777,20 @@ mod tests {
                 Some(peer.ip()),
                 "{value}: the client-written entry to the left is never read"
             );
+            // The header then counts as absent, so X-Real-IP is read as it is
+            // without one: taken when it parses, else the peer.
+            headers.insert("x-real-ip", "198.51.100.8".parse().expect("header"));
+            assert_eq!(
+                client_address(Some(peer), &headers, true),
+                Some("198.51.100.8".parse().expect("ip")),
+                "{value}: X-Real-IP is the fallback"
+            );
+            headers.insert("x-real-ip", "unknown".parse().expect("header"));
+            assert_eq!(
+                client_address(Some(peer), &headers, true),
+                Some(peer.ip()),
+                "{value}: an X-Real-IP that does not parse leaves the peer"
+            );
         }
     }
 
