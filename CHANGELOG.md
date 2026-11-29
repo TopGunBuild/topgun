@@ -33,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer changes the state of a later one. On every transport, a
   refused write is not sent again while its removal from storage is in progress.
 - **Changed (server): client sockets have `TCP_NODELAY` set.** Before, a small message (a live-query
-  update, an acknowledgement) written while an earlier one was not yet acknowledged could wait for
-  the client's delayed ACK, up to 40 ms on Linux. Plain and TLS connections alike.
+  update, an acknowledgement) written while an earlier one was unacknowledged waited for the
+  client's ACK, which a Linux client typically delays by 40 ms. `NetworkModule`'s TLS connections
+  are now tuned as plain ones are (`TCP_NOTSENT_LOWAT` on Linux included).
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
   authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address,

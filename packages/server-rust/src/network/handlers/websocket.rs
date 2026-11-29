@@ -2370,15 +2370,12 @@ where
 /// 16 KiB (131 µs at 1 Gbit/s).
 pub const CLIENT_NOTSENT_LOWAT: u32 = 16_384;
 
-/// Prepares an accepted client socket for small messages: each is sent when it
-/// is written (`TCP_NODELAY`), and on Linux the unsent bytes ahead of it are
+/// Prepares an accepted client socket for small messages: none is held back for
+/// the acknowledgement of an earlier one (`TCP_NODELAY`), which the peer may
+/// delay by tens of milliseconds, and on Linux the unsent bytes ahead of it are
 /// bounded by [`CLIENT_NOTSENT_LOWAT`], so a small message the writer passes
 /// ahead of a long answer is not queued behind the answer inside the kernel
 /// (`TG-WS-004`).
-///
-/// Without `TCP_NODELAY` a small message written while an earlier one is
-/// unacknowledged waits for that acknowledgement, which the peer may delay (on
-/// Linux by up to 40 ms).
 ///
 /// A failure is logged once per process and option, and the connection is
 /// served as before.

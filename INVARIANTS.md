@@ -5750,7 +5750,7 @@ weaker than a test.
 - **Scope:** `passable`, `PASSABLE_TYPES`, `outbound_task`, `interleaving_writer`,
   `MAX_WAITING_LARGE`, `CLIENT_NOTSENT_LOWAT`, `tune_client_socket`
   (`network/handlers/websocket.rs`) and its call sites (`bin/topgun_server.rs`, `network/module.rs`
-  `serve_plain`); `WebSocketManager.receive`; `QueryManager`'s wire ids and hold
+  `serve_plain` and `TuningAcceptor`); `WebSocketManager.receive`; `QueryManager`'s wire ids and hold
   (`packages/client/src/sync/QueryManager.ts`); the existing `SearchHandle` / `HybridSearchHandle`
   pre-response holds.
 - **Statement:**
@@ -5782,10 +5782,11 @@ weaker than a test.
     `QUERY_SNAPSHOT_OVERFLOW` answer that arrives first is held too; both are applied, in
     arrival order, right after that `QUERY_RESP`. The overflow resubscribe therefore starts only
     after the old snapshot arrived.
-  - (e) *Kernel bytes.* On Linux every accepted client socket gets `TCP_NOTSENT_LOWAT` =
+  - (e) *Kernel bytes.* Every accepted client socket gets `TCP_NODELAY`, so a small message is not
+    held back for an earlier one's acknowledgement. On Linux it also gets `TCP_NOTSENT_LOWAT` =
     `CLIENT_NOTSENT_LOWAT` (16 384 bytes), so the server's socket holds at most that plus one
     send's segment of unsent bytes ahead of a small message. A failed `setsockopt` logs one `WARN`
-    per process and the connection is served as before.
+    per process and option and the connection is served as before.
   - Arguments (stated, not tested separately): an `OP_ACK` passing a snapshot changes no row, since
     it carries no data and rows come only from `QUERY_RESP` / `QUERY_UPDATE`; a small `SYNC_RESP_*`
     passing a large `QUERY_RESP` is safe, since a `QUERY_RESP` does not touch a map's apply
@@ -5814,8 +5815,8 @@ weaker than a test.
     its 5 s default in 9 of 9 (it settled at ~1.63 of 4.17 MB), so on macOS a `queryOnce` during a
     transfer is not shown to settle within 5 s; the end-to-end predicates are asserted on Linux
     only;
-  - `NetworkModule`'s TLS serving path (`serve_tls`, through `axum_server`), which the binary does
-    not use;
+  - order and delay over `NetworkModule`'s TLS serving path (`serve_tls`, through `axum_server`),
+    which the binary does not use; its sockets are tuned as plain ones;
   - `queryOnce`'s 5 s default at 0.3 Mbit/s through the test proxy, whose derived bound is ~10.1 s;
   - an ordered large message (a large live event, a sync response, a topic or journal push) still
     holds every message behind it, so a large sync response during a reconnect on a slow link can
@@ -5845,7 +5846,8 @@ weaker than a test.
   `chunked_writer_answers_ping_between_the_chunks_of_an_answer` (S2);
   `the_writer_keeps_every_order_but_small_after_answer` (S3, a property test);
   `whole_message_writer_keeps_the_legacy_frames_for_an_answer` (S4);
-  `a_tuned_client_socket_carries_bytes_both_ways` (S5; reads the option on Linux). On the client,
+  `a_tuned_client_socket_carries_bytes_both_ways` (S5; reads `TCP_NODELAY`, and
+  on Linux `TCP_NOTSENT_LOWAT`); `the_tls_acceptor_tunes_the_socket` (`network/module.rs`). On the client,
   `packages/client/src/__tests__/QueryManager.test.ts` "pre-response hold and wire ids
   (TG-WS-004)" (Q1–Q11) and `ChunkReassembly.test.ts` (T7', T7'').
 - **Integration tests:** `tests/integration-rust/slow-link-overtake.test.ts` E (live writes at 7
