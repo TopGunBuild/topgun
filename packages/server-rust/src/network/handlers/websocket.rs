@@ -2370,30 +2370,36 @@ where
 /// 16 KiB (131 µs at 1 Gbit/s).
 pub const CLIENT_NOTSENT_LOWAT: u32 = 16_384;
 
-/// Bounds the unsent bytes of an accepted client socket by
-/// [`CLIENT_NOTSENT_LOWAT`], so a small message the writer passes ahead of a
-/// long answer is not queued behind the answer inside the kernel
+/// Prepares an accepted client socket for small messages: each is sent when it
+/// is written (`TCP_NODELAY`), and on Linux the unsent bytes ahead of it are
+/// bounded by [`CLIENT_NOTSENT_LOWAT`], so a small message the writer passes
+/// ahead of a long answer is not queued behind the answer inside the kernel
 /// (`TG-WS-004`).
 ///
-/// Linux only: elsewhere the option is not exposed by `socket2` and this does
-/// nothing. A failure is logged once per process and the connection is served
-/// as before.
-#[cfg(target_os = "linux")]
+/// Without `TCP_NODELAY` a small message written while an earlier one is
+/// unacknowledged waits for that acknowledgement, which the peer may delay (on
+/// Linux by up to 40 ms).
+///
+/// A failure is logged once per process and option, and the connection is
+/// served as before.
 pub fn tune_client_socket(stream: &mut tokio::net::TcpStream) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    if let Err(error) = socket2::SockRef::from(&*stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT)
-    {
-        WARNED.call_once(|| {
-            warn!(%error, "could not bound the unsent bytes of a client socket (TCP_NOTSENT_LOWAT); small messages may wait behind a large answer in the kernel");
+    static NODELAY_WARNED: std::sync::Once = std::sync::Once::new();
+    if let Err(error) = stream.set_nodelay(true) {
+        NODELAY_WARNED.call_once(|| {
+            warn!(%error, "could not set TCP_NODELAY on a client socket; small messages may wait for the peer's acknowledgement");
         });
     }
-}
-
-/// Bounds the unsent bytes of an accepted client socket on Linux; on this
-/// target the option is not exposed and nothing is done.
-#[cfg(not(target_os = "linux"))]
-pub fn tune_client_socket(stream: &mut tokio::net::TcpStream) {
-    let _ = stream;
+    #[cfg(target_os = "linux")]
+    {
+        static LOWAT_WARNED: std::sync::Once = std::sync::Once::new();
+        if let Err(error) =
+            socket2::SockRef::from(&*stream).set_tcp_notsent_lowat(CLIENT_NOTSENT_LOWAT)
+        {
+            LOWAT_WARNED.call_once(|| {
+                warn!(%error, "could not bound the unsent bytes of a client socket (TCP_NOTSENT_LOWAT); small messages may wait behind a large answer in the kernel");
+            });
+        }
+    }
 }
 
 /// Sends a single outbound message to the WebSocket sender.
@@ -6838,6 +6844,7 @@ mod writer_tests {
         let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (mut server, _) = listener.accept().await.expect("accept");
         tune_client_socket(&mut server);
+        assert!(server.nodelay().expect("read the option"));
         #[cfg(target_os = "linux")]
         assert_eq!(
             socket2::SockRef::from(&server)

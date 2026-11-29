@@ -967,7 +967,8 @@ async fn serve_tls(
     shutdown_ctrl: Arc<ShutdownController>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    use axum_server::tls_rustls::RustlsConfig;
+    use axum_server::accept::NoDelayAcceptor;
+    use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 
     // Both rustls crypto providers are compiled into this crate (axum-server's
     // `tls-rustls` enables aws-lc-rs, reqwest's `rustls-tls` enables ring), so
@@ -994,7 +995,10 @@ async fn serve_tls(
 
     info!("Serving TLS connections on {}", addr);
 
-    axum_server::from_tcp_rustls(std_listener, rustls_config)
+    // Small messages are sent when written, as on a plain connection.
+    let acceptor = RustlsAcceptor::new(rustls_config).acceptor(NoDelayAcceptor::new());
+    axum_server::from_tcp(std_listener)
+        .acceptor(acceptor)
         .handle(handle)
         // With connect info, as plain serving does, so handlers that key by
         // the client address see the peer (`TG-RATE-002`).
