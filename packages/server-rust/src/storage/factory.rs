@@ -16,6 +16,7 @@ use dashmap::DashMap;
 use topgun_core::hlc::{ClockSource, SystemClock, Timestamp};
 
 use crate::storage::engines::HashMapStorage;
+use crate::storage::ephemeral::{EphemeralConfig, StorageClass};
 use crate::storage::expiry::retain_live;
 use crate::storage::impls::{DefaultRecordStore, StorageConfig};
 use crate::storage::map_data_store::MapDataStore;
@@ -53,6 +54,9 @@ pub struct RecordStoreFactory {
     data_store: Arc<dyn MapDataStore>,
     observers: Vec<Arc<dyn MutationObserver>>,
     observer_factories: Vec<Arc<dyn ObserverFactory>>,
+    ephemeral: EphemeralConfig,
+    /// The only observer factories an ephemeral store consults.
+    ephemeral_observer_factories: Vec<Arc<dyn ObserverFactory>>,
     store_cache: DashMap<(String, u32), Arc<dyn RecordStore>>,
     /// The clock every expiry decision on a record of this factory reads
     /// (TG-TTL-001), so a test can decide expiry at an exact millisecond.
@@ -89,6 +93,8 @@ impl RecordStoreFactory {
             data_store,
             observers,
             observer_factories: Vec::new(),
+            ephemeral: EphemeralConfig::default(),
+            ephemeral_observer_factories: Vec::new(),
             store_cache: DashMap::new(),
             clock: Arc::new(SystemClock),
             ttl_writes: DashMap::new(),
@@ -135,6 +141,36 @@ impl RecordStoreFactory {
     pub fn with_observer_factories(mut self, factories: Vec<Arc<dyn ObserverFactory>>) -> Self {
         self.observer_factories = factories;
         self
+    }
+
+    /// Builder method that makes the maps `config` names ephemeral (TG-EPH-001):
+    /// their stores keep nothing durably and carry exactly the observers of
+    /// `observer_factories`, so an observer factory of the durable list is never
+    /// attached to them by omission.
+    ///
+    /// # Panics
+    ///
+    /// When this factory has already created a store: its class was decided
+    /// without `config` and would disagree with every later answer.
+    #[must_use]
+    pub fn with_ephemeral(
+        mut self,
+        config: EphemeralConfig,
+        observer_factories: Vec<Arc<dyn ObserverFactory>>,
+    ) -> Self {
+        self.ephemeral = config;
+        self.ephemeral_observer_factories = observer_factories;
+        self
+    }
+
+    /// The storage class of `map`.
+    pub(crate) fn storage_class(&self, map: &str) -> StorageClass {
+        self.ephemeral.classes.class_of(map)
+    }
+
+    /// The data store the records of `map` go to.
+    pub(crate) fn data_store_for(&self, _map: &str) -> Arc<dyn MapDataStore> {
+        self.data_store.clone()
     }
 
     /// Returns the cached [`RecordStore`] for the given map and partition,
@@ -390,6 +426,11 @@ impl RecordStoreFactory {
             .iter()
             .map(|entry| Arc::clone(entry.value()))
             .collect()
+    }
+
+    /// Returns a snapshot of the live stores memory pressure may evict from.
+    pub(crate) fn evictable_stores(&self) -> Vec<Arc<dyn RecordStore>> {
+        self.all_stores()
     }
 }
 

@@ -28,6 +28,7 @@ pub mod datastores;
 pub mod durable_merkle;
 pub mod engine;
 pub mod engines;
+pub mod ephemeral;
 pub mod eviction_config;
 pub mod eviction_orchestrator;
 pub mod expiry;

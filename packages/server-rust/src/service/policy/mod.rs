@@ -377,7 +377,7 @@ fn segments_match(pattern: &str, resolved: &[Segment], input: &str, sep: char) -
 ///   operator reaches for; single-segment `*` does NOT lock nested keys, so a deny
 ///   on `users.*` alone could be dodged by choosing a shallower/deeper map name.
 /// - Any other segment matches literally.
-fn glob_matches(pattern: &str, input: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, input: &str) -> bool {
     let mut unfilled = None;
     resolve_pattern(pattern, '.', None, true, &mut unfilled)
         .is_some_and(|resolved| segments_match(pattern, &resolved, input, '.'))
@@ -422,7 +422,7 @@ impl PolicyRefusal {
 /// Checks one pattern's grammar: each segment is a literal, `*`, `**` or a
 /// whole placeholder; a `{` or `}` anywhere else and a partial star are
 /// refused. With `tenancy` `Some(false)`, `{auth.tenant}` is refused too.
-fn validate_pattern(
+pub(crate) fn validate_pattern(
     pattern: &str,
     sep: char,
     field: &'static str,
