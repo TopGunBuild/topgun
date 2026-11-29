@@ -199,6 +199,24 @@ async function main(): Promise<void> {
       break;
     }
 
+    // A rejected first connect leaves the polling armed, so that it recovers;
+    // close() has to release the process here too.
+    case 'http-refused-closed': {
+      const provider = new HttpSyncProvider({
+        url: 'http://mock.invalid',
+        clientId: 'abandoned',
+        hlc: new HLC('abandoned'),
+        pollIntervalMs: 50,
+        fetchImpl: (async () => {
+          throw new Error('connection refused');
+        }) as typeof fetch,
+      });
+      await provider.connect().catch(() => {});
+      await sleep(200);
+      await provider.close();
+      break;
+    }
+
     // Negative control: a handle that IS ref'd must keep the process alive,
     // otherwise an exit in the scenarios above would prove nothing.
     case 'control-held': {
