@@ -564,7 +564,12 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   and applies a frame above it as before. So, above the horizon, replaying a frame again, or
   replaying a stale frame of `K` alone, changes no record and no version row, and a key's version
   never advances past a frame of it that replay left unapplied unless a written frame that
-  subsumes the key covers it. **Horizon:** the claim holds above each WAL partition's applied
+  subsumes the key covers it. **Exception, a map without an id:** a Remove committed (flushed or
+  replayed) while its map has no registry id stores no row, because the store holds no record of
+  the map. Its key then has no version, so its frames above `W(p)`, that Remove included, replay
+  forward in sequence order and leave the key absent; an older frame of it replayed alone would
+  apply. Once the map has an id, replaying that Remove, if it is still above `W(p)` and the newest
+  frame of its key, stores the row, and replays after that change nothing. **Horizon:** the claim holds above each WAL partition's applied
   watermark `W(p)`, the local replay horizon. No frame at or below `W(p)` is replayed (recovery
   refuses one, `TG-WAL-013`), and version rows at or below the durable `W(p)` are dropped, so a key
   with no row has version 0 and replays forward. The `max_version` row is at least every stored
@@ -579,7 +584,10 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
     (`record version regression refused: {map}/{key} holds {held}, the commit carries {seq}`);
     equal is a re-commit. `seq = 0` (a store with no WAL) writes neither a version row nor
     `max_version`; a Remove of a map with no registry id writes no version row and issues no id
-    (`TG-TEN-002`, `TG-ENG-005`). Every commit that stores a record at a non-zero sequence raises
+    (`TG-TEN-002`, `TG-ENG-005`). That is safe: no id means that no Put of any key of the map has
+    committed, or that a drop of the map made every frame of it durable first, so the store holds
+    nothing of the key and an older frame of it above `W(p)` is never replayed without that
+    Remove's frame after it. Every commit that stores a record at a non-zero sequence raises
     `max_version` to its highest such sequence, in the same batch, under the commit lock, and the
     in-memory copy is raised only after the engine write returned `Ok`. A flushed entry stores as
     its version the highest WAL sequence it resolves — its own frame's; the sequences carried onto
@@ -644,8 +652,9 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   `replay_version_gate_covers_or_crosskind_and_legacy_frames`,
   `replay_remove_deletes_above_the_version_and_is_discarded_at_or_below_it`; idempotence, the
   `replay_idempotence_tests` module (every frame kind replayed again and alone after a full
-  replay, each stale case named, `equal_version_add_does_not_reorder`, and the property over
-  random op sequences, flush points, watermark pins and crash points); the harness defect modes
+  replay, each stale case named, `equal_version_add_does_not_reorder`,
+  `a_remove_replayed_before_its_map_has_an_id_gains_its_version_at_the_next_replay`, and the
+  property over random op sequences, flush points, watermark pins and crash points); the harness defect modes
   `wal_harness::cases::ac4_5_replay_clobber_caught_by_value_equality_oracle` and
   `ac1_ac6_stale_remove_clobber_caught_by_o1_oracle` (gate off, caught by their oracles), and
   `ac12_out_of_stamp_order_writes_recover_to_the_last_arrival`; the seed,

@@ -1584,6 +1584,8 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                     // A map without an id stored no record of it, so no
                     // stale frame can overwrite anything, and issuing an id
                     // would bring a dropped map's name back (TG-TEN-002).
+                    // An older frame of a key removed here can still apply;
+                    // the Remove's own frame, replayed after it, removes it.
                     if let Some((map_id, _)) = plan.rows.get(map).copied().flatten() {
                         if row {
                             batch.put(
