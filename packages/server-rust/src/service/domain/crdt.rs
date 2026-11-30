@@ -4661,6 +4661,7 @@ mod tests {
         let op = make_lww_put_op(ctx, "users");
 
         let _resp = svc.oneshot(op).await.unwrap();
+        query_registry.fence_lanes().await;
 
         // conn1 subscribed to "users" => should receive the ServerEvent
         let msg1 = conn1_rx.try_recv();
@@ -4680,7 +4681,7 @@ mod tests {
     /// AC7: zero subscribers => no serialization, no bytes sent.
     #[tokio::test]
     async fn broadcast_skips_serialization_when_no_subscribers() {
-        let (svc, conn_registry, _query_registry) = make_broadcast_test_setup();
+        let (svc, conn_registry, query_registry) = make_broadcast_test_setup();
         let config = crate::network::config::ConnectionConfig::default();
 
         // Register a connection but do NOT subscribe it to any map
@@ -4690,6 +4691,7 @@ mod tests {
         let ctx = make_ctx();
         let op = make_lww_put_op(ctx, "orders");
         let _resp = svc.oneshot(op).await.unwrap();
+        query_registry.fence_lanes().await;
 
         // No connection should receive anything
         let msg = conn_rx.try_recv();
@@ -4730,6 +4732,7 @@ mod tests {
         let ctx = make_ctx();
         let op = make_lww_put_op(ctx, "users");
         let _resp = svc.oneshot(op).await.unwrap();
+        query_registry.fence_lanes().await;
 
         let msg = conn1_rx.try_recv();
         assert!(
