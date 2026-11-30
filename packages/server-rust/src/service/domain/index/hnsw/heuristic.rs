@@ -106,10 +106,8 @@ impl Default for DoublePriorityQueue {
 /// The heuristic controls whether the candidate set is expanded and whether
 /// pruned candidates fill remaining slots.
 ///
-/// # Panics
-///
-/// Does not panic in practice — `partial_cmp` on f64 returns `None` only for
-/// NaN, which distance functions should never produce.
+/// Distances are ordered totally, a `NaN` one (a client-written vector can give it)
+/// farthest, so no input makes the sort panic (TG-SORT-001).
 pub fn select_neighbors(
     candidates: &[(ElementId, f64)],
     m: usize,
@@ -151,7 +149,7 @@ pub fn select_neighbors(
         // Deduplicate by id — keep the entry with the smallest distance.
         working.sort_by(|a, b| {
             a.0.cmp(&b.0)
-                .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then(OrderedFloat(a.1).cmp(&OrderedFloat(b.1)))
         });
         working.dedup_by(|a, b| {
             if a.0 == b.0 {
@@ -166,7 +164,7 @@ pub fn select_neighbors(
     }
 
     // Sort ascending by distance.
-    working.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    working.sort_by_key(|&(_, distance)| OrderedFloat(distance));
 
     let mut result: Vec<ElementId> = Vec::with_capacity(m);
     let mut pruned: Vec<ElementId> = Vec::new();

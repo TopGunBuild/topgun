@@ -1,12 +1,13 @@
 /**
  * Integration: a live query's rows are in the server's order, on a real server.
  *
- * The client orders a live query by the server's sort-key order (booleans,
- * numbers, strings, then null and missing values; `desc` reverses a field; ties
- * by key). This file checks that order against what the server itself sends, for
- * the value kinds where the server's page order and its live window agree with
- * it: finite numbers, strings, `null` and absent values under `asc`, finite
- * numbers and strings under `desc` — each with and without a `limit`.
+ * Online, the client orders a live query by the server's sort-key order
+ * (TG-SORT-001): booleans, numbers (`NaN` last), strings, then everything else
+ * (null, absent, array, map, binary), which is missing; `desc` reverses a field;
+ * ties by key; the field `_key` is the record's key. This file checks that order
+ * against what the server itself sends, for every kind a client can write, under
+ * both directions, each with and without a `limit` — and that a map of such
+ * values leaves the node answering.
  *
  * Two clients: W writes through the TopGun client; S subscribes and its
  * inbound frames are recorded through the engine's generic message listener.
@@ -28,7 +29,7 @@ import type { QueryFilter, QueryHandle } from '@topgunbuild/client';
 
 import { spawnRustServer, createTestToken, MemoryStorageAdapter, SpawnedServer } from './helpers';
 
-type Value = { v?: unknown };
+type Value = { v?: unknown; _key?: string };
 type Write = [string, Value | null];
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -81,7 +82,7 @@ const ASC_WRITES: Write[] = [
   ['n1', { v: -2 }],
 ];
 
-/** Under `desc`: finite numbers and strings only. */
+/** Numbers and strings. */
 const DESC_SEED: Write[] = [
   ['n1', { v: 5 }],
   ['n2', { v: -1.5 }],
@@ -100,21 +101,150 @@ const DESC_WRITES: Write[] = [
   ['n2', { v: '\u{10000}' }],
 ];
 
-const CASES: { name: string; filter: QueryFilter; seed: Write[]; writes: Write[] }[] = [
-  { name: 'asc', filter: { sort: { v: 'asc' } }, seed: ASC_SEED, writes: ASC_WRITES },
-  {
-    name: 'asc, limit 4',
-    filter: { sort: { v: 'asc' }, limit: 4 },
-    seed: ASC_SEED,
-    writes: ASC_WRITES,
-  },
-  { name: 'desc', filter: { sort: { v: 'desc' } }, seed: DESC_SEED, writes: DESC_WRITES },
-  {
-    name: 'desc, limit 3',
-    filter: { sort: { v: 'desc' }, limit: 3 },
-    seed: DESC_SEED,
-    writes: DESC_WRITES,
-  },
+const BOOLEAN_SEED: Write[] = [
+  ['a', { v: true }],
+  ['b', { v: false }],
+  ['c', { v: true }],
+  ['d', { v: 1 }],
+  ['e', { v: -1 }],
+  ['f', { v: 'false' }],
+  ['g', { v: false }],
+];
+
+const BOOLEAN_WRITES: Write[] = [
+  ['d', { v: false }],
+  ['a', { v: false }],
+  ['b', { v: 'true' }],
+  ['h', { v: true }],
+  ['g', null],
+];
+
+const MISSING_SEED: Write[] = [
+  ['a', { v: 3 }],
+  ['b', { v: null }],
+  ['c', {}],
+  ['d', { v: 'x' }],
+  ['e', { v: null }],
+  ['f', { v: 7 }],
+];
+
+const MISSING_WRITES: Write[] = [
+  ['a', {}],
+  ['b', { v: 5 }],
+  ['0', { v: null }],
+  ['e', null],
+  ['a', { v: 9 }],
+];
+
+const NAN_SEED: Write[] = [
+  ['a', { v: NaN }],
+  ['b', { v: 5 }],
+  ['c', { v: Infinity }],
+  ['d', { v: NaN }],
+  ['e', { v: -Infinity }],
+  ['f', { v: 'x' }],
+  ['g', { v: -0 }],
+  ['h', { v: 0 }],
+];
+
+const NAN_WRITES: Write[] = [
+  ['b', { v: NaN }],
+  ['a', { v: 1 }],
+  ['0', { v: NaN }],
+  ['e', { v: NaN }],
+  ['d', { v: -Infinity }],
+];
+
+const COMPOSITE_SEED: Write[] = [
+  ['a', { v: [2] }],
+  ['b', { v: { x: 1 } }],
+  ['c', { v: [1] }],
+  ['d', { v: 4 }],
+  ['e', { v: new Uint8Array([255]) }],
+  ['f', { v: 'x' }],
+  ['g', {}],
+];
+
+const COMPOSITE_WRITES: Write[] = [
+  ['d', { v: [0] }],
+  ['a', { v: 1 }],
+  ['0', { v: { y: 2 } }],
+  ['c', { v: {} }],
+  ['b', null],
+];
+
+const MIXED_SEED: Write[] = [
+  ['a', { v: 'text' }],
+  ['b', { v: 2 }],
+  ['c', { v: true }],
+  ['d', { v: null }],
+  ['e', { v: NaN }],
+  ['f', { v: [1] }],
+  ['g', { v: '' }],
+  ['h', { v: false }],
+  ['i', { v: { x: 1 } }],
+  ['j', {}],
+  ['k', { v: 2 ** 53 }],
+  ['l', { v: -Infinity }],
+];
+
+const MIXED_WRITES: Write[] = [
+  ['b', { v: 'b' }],
+  ['a', { v: false }],
+  ['h', { v: NaN }],
+  ['e', { v: null }],
+  ['d', { v: true }],
+  ['m', { v: 0.5 }],
+  ['c', null],
+];
+
+/** Records that hold a field named like the key. */
+const KEY_SEED: Write[] = [
+  ['a', { _key: 'z', v: 1 }],
+  ['b', { v: 2 }],
+  ['c', { _key: 'y', v: 3 }],
+  ['d', { v: 1 }],
+];
+
+const KEY_WRITES: Write[] = [
+  ['e', { _key: '0', v: 1 }],
+  ['a', { _key: 'zz', v: 5 }],
+  ['c', null],
+  ['bb', { v: 0 }],
+];
+
+interface Case {
+  name: string;
+  filter: QueryFilter;
+  seed: Write[];
+  writes: Write[];
+}
+
+/** One case without a limit and one with. */
+const bothWays = (
+  name: string,
+  sort: QueryFilter['sort'],
+  limit: number,
+  seed: Write[],
+  writes: Write[],
+): Case[] => [
+  { name, filter: { sort }, seed, writes },
+  { name: `${name}, limit ${limit}`, filter: { sort, limit }, seed, writes },
+];
+
+const CASES: Case[] = [
+  ...bothWays('asc', { v: 'asc' }, 4, ASC_SEED, ASC_WRITES),
+  ...bothWays('desc', { v: 'desc' }, 3, DESC_SEED, DESC_WRITES),
+  ...bothWays('booleans asc', { v: 'asc' }, 3, BOOLEAN_SEED, BOOLEAN_WRITES),
+  ...bothWays('booleans desc', { v: 'desc' }, 4, BOOLEAN_SEED, BOOLEAN_WRITES),
+  ...bothWays('missing desc', { v: 'desc' }, 3, MISSING_SEED, MISSING_WRITES),
+  ...bothWays('NaN asc', { v: 'asc' }, 5, NAN_SEED, NAN_WRITES),
+  ...bothWays('NaN desc', { v: 'desc' }, 3, NAN_SEED, NAN_WRITES),
+  ...bothWays('arrays and maps asc', { v: 'asc' }, 4, COMPOSITE_SEED, COMPOSITE_WRITES),
+  ...bothWays('arrays and maps desc', { v: 'desc' }, 3, COMPOSITE_SEED, COMPOSITE_WRITES),
+  ...bothWays('mixed kinds asc', { v: 'asc' }, 6, MIXED_SEED, MIXED_WRITES),
+  ...bothWays('mixed kinds desc', { v: 'desc' }, 6, MIXED_SEED, MIXED_WRITES),
+  ...bothWays('by _key desc', { _key: 'desc' }, 2, KEY_SEED, KEY_WRITES),
 ];
 
 describe('Integration: live query order matches the server (client <-> Rust server)', () => {
@@ -269,4 +399,95 @@ describe('Integration: live query order matches the server (client <-> Rust serv
     },
     90_000,
   );
+});
+
+describe('Integration: a map of values that have no order leaves the node answering', () => {
+  let server: SpawnedServer | null = null;
+  let client: TopGunClient | null = null;
+
+  beforeAll(async () => {
+    server = await spawnRustServer();
+    client = makeClient(server.port, 'order-liveness');
+    await client.start();
+    await waitFor(
+      () => client!.getConnectionState() === SyncState.CONNECTED,
+      () => 'client connected',
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await client?.close().catch(() => {});
+    await server?.cleanup().catch(() => {});
+  });
+
+  test('a live subscribe and a filtered query sort NaN and arrays, and another map is answered', async () => {
+    const c = client!;
+    // A fixed sequence, so a failing run repeats.
+    let state = 437;
+    const random = () => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return state / 2 ** 32;
+    };
+    const value = (): unknown => {
+      const kind = random();
+      if (kind < 0.25) return NaN;
+      if (kind < 0.35) return [Math.floor(random() * 100)];
+      return Math.floor(random() * 1000);
+    };
+    type Row = { all: number; v?: unknown };
+    const fill = (mapName: string, n: number) => {
+      const map = c.getMap<string, Row>(mapName);
+      for (let i = 0; i < n; i++) map.set(`k${String(i).padStart(3, '0')}`, { all: 1, v: value() });
+    };
+    const stamp = Date.now();
+    const live = `order-live-${stamp}`;
+    const once = `order-once-${stamp}`;
+    const other = `order-other-${stamp}`;
+    fill(live, 64);
+    fill(once, 200);
+    c.getMap<string, Row>(other).set('k', { all: 1 });
+    await waitFor(
+      () => c.getPendingOpsCount() === 0,
+      () => 'writes acknowledged',
+    );
+    for (const [mapName, n] of [
+      [live, 64],
+      [once, 200],
+      [other, 1],
+    ] as const) {
+      const deadline = Date.now() + 20_000;
+      let rows = 0;
+      while (rows !== n && Date.now() < deadline) {
+        await sleep(100);
+        rows = (await c.queryOnce<Row>(mapName, {}, { timeoutMs: 5_000 }).catch(() => [])).length;
+      }
+      expect({ mapName, rows }).toEqual({ mapName, rows: n });
+    }
+
+    const handle = c.query<Row>(live, { sort: { v: 'asc' } });
+    const unsubscribe = handle.subscribe(() => {});
+    try {
+      const settled = waitFor(
+        () => handle.getSnapshotMeta().settled,
+        () => 'live query settled',
+      ).then(
+        () => 'answered',
+        () => 'not answered',
+      );
+      const ask = (mapName: string, filter: QueryFilter) =>
+        c.queryOnce<Row>(mapName, filter, { timeoutMs: 10_000 }).then(
+          (rows) => rows.length,
+          (error: Error) => error.message,
+        );
+      const filtered = await ask(once, { where: { all: 1 }, sort: { v: 'desc' } });
+      const answers = {
+        live: await settled,
+        filtered,
+        other: await ask(other, {}),
+      };
+      expect(answers).toEqual({ live: 'answered', filtered: 200, other: 1 });
+    } finally {
+      unsubscribe();
+    }
+  }, 120_000);
 });

@@ -1,0 +1,312 @@
+{
+  "version": 1,
+  "description": "The order of query rows (TG-SORT-001): rows are [key, MsgPack of the record as hex]; order is the keys as both the server and the client must sort them.",
+  "cases": [
+    {
+      "name": "booleans asc: false before true",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176c3"],
+        ["b", "81a176c2"],
+        ["c", "81a176c3"]
+      ],
+      "order": ["b", "a", "c"]
+    },
+    {
+      "name": "booleans desc, ties by key ascending",
+      "sort": [["v", "desc"]],
+      "rows": [
+        ["a", "81a176c2"],
+        ["c", "81a176c3"],
+        ["b", "81a176c3"]
+      ],
+      "order": ["b", "c", "a"]
+    },
+    {
+      "name": "kinds asc: booleans, numbers, strings, missing",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["miss", "80"],
+        ["text", "81a176a0"],
+        ["num", "81a176cbfff0000000000000"],
+        ["bool", "81a176c3"],
+        ["nan", "81a176cb7ff8000000000000"],
+        ["inf", "81a176cb7ff0000000000000"]
+      ],
+      "order": ["bool", "num", "inf", "nan", "text", "miss"]
+    },
+    {
+      "name": "kinds desc: the whole order reversed",
+      "sort": [["v", "desc"]],
+      "rows": [
+        ["miss", "80"],
+        ["text", "81a176a0"],
+        ["num", "81a176cbfff0000000000000"],
+        ["bool", "81a176c3"],
+        ["nan", "81a176cb7ff8000000000000"],
+        ["inf", "81a176cb7ff0000000000000"]
+      ],
+      "order": ["miss", "text", "nan", "inf", "num", "bool"]
+    },
+    {
+      "name": "strings that look like other kinds are strings",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176a474727565"],
+        ["b", "81a17663"],
+        ["c", "81a176a23130"],
+        ["d", "81a176c2"]
+      ],
+      "order": ["d", "b", "c", "a"]
+    },
+    {
+      "name": "integers of every encoding",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176ccc8"],
+        ["b", "81a176cd0100"],
+        ["c", "81a176d080"],
+        ["d", "81a176ff"],
+        ["e", "81a17600"],
+        ["f", "81a176d280000000"],
+        ["g", "81a176ceffffffff"]
+      ],
+      "order": ["f", "c", "d", "e", "a", "b", "g"]
+    },
+    {
+      "name": "integers and floats compare as one kind",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a17602"],
+        ["b", "81a176cb3ff8000000000000"],
+        ["c", "81a176cb4004000000000000"],
+        ["d", "81a176cb4000000000000000"]
+      ],
+      "order": ["b", "a", "d", "c"]
+    },
+    {
+      "name": "zeroes of either sign and integer zero tie",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176cb0000000000000000"],
+        ["b", "81a176cb8000000000000000"],
+        ["c", "81a17600"],
+        ["d", "81a176cb8000000000000001"],
+        ["e", "81a176cb0000000000000001"]
+      ],
+      "order": ["d", "a", "b", "c", "e"]
+    },
+    {
+      "name": "zeroes tie under desc too",
+      "sort": [["v", "desc"]],
+      "rows": [
+        ["b", "81a176cb0000000000000000"],
+        ["a", "81a176cb8000000000000000"],
+        ["c", "81a17600"]
+      ],
+      "order": ["a", "b", "c"]
+    },
+    {
+      "name": "infinities and NaN asc",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176cb7ff8000000000000"],
+        ["b", "81a176cb7ff0000000000000"],
+        ["c", "81a176cbfff0000000000000"],
+        ["d", "81a176cb7fefffffffffffff"],
+        ["e", "81a176a178"]
+      ],
+      "order": ["c", "d", "b", "a", "e"]
+    },
+    {
+      "name": "infinities and NaN desc",
+      "sort": [["v", "desc"]],
+      "rows": [
+        ["a", "81a176cb7ff8000000000000"],
+        ["b", "81a176cb7ff0000000000000"],
+        ["c", "81a176cbfff0000000000000"],
+        ["d", "81a17601"]
+      ],
+      "order": ["a", "b", "d", "c"]
+    },
+    {
+      "name": "every NaN is equal, ties by key",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["d", "81a176cb7ff8000000000000"],
+        ["c", "81a176cbfff8000000000000"],
+        ["b", "81a176cb7ff8000000000001"],
+        ["a", "81a176ca7fc00000"],
+        ["e", "81a176cb7ff0000000000000"]
+      ],
+      "order": ["e", "a", "b", "c", "d"]
+    },
+    {
+      "name": "integers that round to one double tie",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176cf0020000000000001"],
+        ["b", "81a176cf0020000000000000"],
+        ["c", "81a176cf0020000000000002"],
+        ["d", "81a176cf001fffffffffffff"]
+      ],
+      "order": ["d", "a", "b", "c"]
+    },
+    {
+      "name": "the 64-bit extremes",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176cfffffffffffffffff"],
+        ["b", "81a176d38000000000000000"],
+        ["c", "81a176cb43f0000000000000"],
+        ["d", "81a176cf7fffffffffffffff"]
+      ],
+      "order": ["b", "d", "a", "c"]
+    },
+    {
+      "name": "a 32-bit float is widened exactly",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176ca3dcccccd"],
+        ["b", "81a176cb3fb999999999999a"],
+        ["c", "81a176ca3f000000"],
+        ["d", "81a176cb3fe0000000000000"]
+      ],
+      "order": ["b", "a", "c", "d"]
+    },
+    {
+      "name": "strings by bytes",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176a162"],
+        ["b", "81a176a0"],
+        ["c", "81a176a142"],
+        ["d", "81a176a26261"],
+        ["e", "81a176a2c3a9"]
+      ],
+      "order": ["b", "c", "a", "d", "e"]
+    },
+    {
+      "name": "an astral string follows the private use area",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["a", "81a176a4f09f9880"],
+        ["b", "81a176a3efbfbd"],
+        ["c", "81a176a3ee8080"],
+        ["d", "81a176a3ed9fbf"]
+      ],
+      "order": ["d", "c", "b", "a"]
+    },
+    {
+      "name": "null, absent, array, map, binary and ext are missing and equal, asc",
+      "sort": [["v", "asc"]],
+      "rows": [
+        ["f", "81a176c0"],
+        ["e", "80"],
+        ["d", "81a176920102"],
+        ["c", "81a17681a17801"],
+        ["b", "81a176c401ff"],
+        ["a", "81a176d6ff00000001"],
+        ["s", "81a176a4f48fbfbf"]
+      ],
+      "order": ["s", "a", "b", "c", "d", "e", "f"]
+    },
+    {
+      "name": "missing comes first under desc",
+      "sort": [["v", "desc"]],
+      "rows": [
+        ["f", "81a176c0"],
+        ["e", "80"],
+        ["d", "81a176920102"],
+        ["c", "81a17681a17801"],
+        ["b", "81a176c401ff"],
+        ["a", "81a176d6ff00000001"],
+        ["s", "81a176a4f48fbfbf"]
+      ],
+      "order": ["a", "b", "c", "d", "e", "f", "s"]
+    },
+    {
+      "name": "two fields, the second decides ties in its own direction",
+      "sort": [
+        ["v", "asc"],
+        ["w", "desc"]
+      ],
+      "rows": [
+        ["a", "82a17601a177a178"],
+        ["b", "82a17601a177a179"],
+        ["c", "82a17600a177a179"],
+        ["d", "81a17601"]
+      ],
+      "order": ["c", "d", "b", "a"]
+    },
+    {
+      "name": "two fields, the first descending",
+      "sort": [
+        ["v", "desc"],
+        ["w", "asc"]
+      ],
+      "rows": [
+        ["a", "82a17601a177a178"],
+        ["b", "82a17601a177a179"],
+        ["c", "82a17600a177a179"],
+        ["d", "81a17601"]
+      ],
+      "order": ["a", "b", "d", "c"]
+    },
+    {
+      "name": "the field _key is the record key, desc",
+      "sort": [["_key", "desc"]],
+      "rows": [
+        ["b", "81a45f6b6579a131"],
+        ["a", "81a45f6b6579a132"],
+        ["c", "80"]
+      ],
+      "order": ["c", "b", "a"]
+    },
+    {
+      "name": "a field _key ahead of another decides alone",
+      "sort": [
+        ["_key", "asc"],
+        ["v", "desc"]
+      ],
+      "rows": [
+        ["b", "81a17609"],
+        ["a", "81a17601"]
+      ],
+      "order": ["a", "b"]
+    },
+    {
+      "name": "no sort is by key, in UTF-8 order",
+      "sort": [],
+      "rows": [
+        ["\ud83d\ude00", "80"],
+        ["\ufffd", "80"],
+        ["z", "80"],
+        ["Z", "80"]
+      ],
+      "order": ["Z", "z", "\ufffd", "\ud83d\ude00"]
+    },
+    {
+      "name": "a field name is literal, not a path",
+      "sort": [["a.b", "asc"]],
+      "rows": [
+        ["x", "81a16181a16201"],
+        ["y", "81a3612e6205"],
+        ["z", "81a3612e6202"]
+      ],
+      "order": ["z", "y", "x"]
+    },
+    {
+      "name": "a record that is not a map, and a field inherited in JavaScript, are missing",
+      "sort": [["constructor", "asc"]],
+      "rows": [
+        ["a", "01"],
+        ["b", "80"],
+        ["c", "a178"],
+        ["d", "81ab636f6e7374727563746f7201"],
+        ["e", "c0"]
+      ],
+      "order": ["d", "a", "b", "c", "e"]
+    }
+  ]
+}

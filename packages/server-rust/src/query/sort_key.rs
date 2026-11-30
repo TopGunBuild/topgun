@@ -1,96 +1,120 @@
-//! Comparison key for full-scan pagination with deterministic tie-breaking.
+//! The one order of query rows (TG-SORT-001).
 //!
-//! [`SortKey`] holds the user-supplied sort-field values for one record plus the
-//! record's own primary key (`_key`) as the FINAL mandatory tie-break dimension.
-//! Because record primary keys are unique, any two records that compare equal on
-//! every user-supplied sort field will still produce a total order that is stable
-//! across multiple runs, eviction cycles, and batch boundaries.
-//!
-//! The tie-break is embedded as a struct field rather than applied as a runtime
-//! patch so the [`Ord`] / [`PartialOrd`] implementations always include it — there
-//! is no call site that can accidentally forget to apply it.
+//! [`SortFieldValue`] is the value of one sort field and [`SortKey`] the position of
+//! one record: its sort-field values plus the record's own primary key (`_key`) as the
+//! FINAL mandatory tie-break. The bounded scan, the DAG sort, the page cursor and the
+//! live window all compare through these two types, so they cannot order the same rows
+//! differently, and the comparison is total whatever value a client wrote: `sort_by`
+//! may panic on an order that is not.
 
+use std::borrow::Cow;
+
+use ordered_float::OrderedFloat;
 use topgun_core::messages::base::SortDirection;
 
 // ---------------------------------------------------------------------------
 // SortFieldValue
 // ---------------------------------------------------------------------------
 
-/// The runtime-typed value of one sort field, extracted from an `rmpv::Value` map.
+/// The reserved sort field: the record's key, whatever the record holds under that name.
+const KEY_FIELD: &str = "_key";
+
+/// The JSON object entry that carries a number in a cursor, as its `f64` bits: a JSON
+/// number cannot hold `NaN` or an infinity and does not parse back exactly.
+const F64_TAG: &str = "f64";
+
+/// The value of one sort field, ascending in declaration order (TG-SORT-001).
 ///
-/// Only the primitive types that are meaningfully sortable across page boundaries are
-/// represented. Any value that cannot be decoded to one of these variants is treated as
-/// `Missing`, which sorts last (after all concrete values) in ascending order and first
-/// in descending order — consistent with SQL `NULL LAST` / `NULL FIRST` semantics.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SortFieldValue {
-    /// Numeric value (integer or float); stored as `f64` for uniform comparison.
-    Number(f64),
-    /// UTF-8 string value.
-    Text(String),
+/// The order is derived, so it is total by construction: variants compare in declaration
+/// order, numbers as [`OrderedFloat`] (`-0.0` equals `0.0`; every `NaN` is equal to every
+/// other and above `+Inf`), text by its UTF-8 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortFieldValue<'a> {
     /// Boolean value; `false` < `true`.
     Bool(bool),
-    /// Field is absent, `null`, or has a type that cannot participate in ordering.
+    /// Any number, compared as `f64`; integers are rounded to nearest.
+    Number(OrderedFloat<f64>),
+    /// UTF-8 string value.
+    Text(Cow<'a, str>),
+    /// Absent, null, or a kind that has no order (array, map, binary, ext).
     Missing,
 }
 
-impl SortFieldValue {
-    /// Extracts the sort value for `field` from an `rmpv::Value::Map` record.
+impl<'a> SortFieldValue<'a> {
+    /// The sort value of `field` in the record `record_key` → `record`.
     ///
-    /// Returns [`SortFieldValue::Missing`] when the record is not a map or when
-    /// the field is absent.
+    /// A field is a top-level entry of a map record, by its literal name; the first
+    /// matching entry counts.
     #[must_use]
-    pub fn extract(field: &str, record: &rmpv::Value) -> Self {
+    pub fn extract(field: &str, record: &'a rmpv::Value, record_key: &'a str) -> Self {
+        if field == KEY_FIELD {
+            return Self::Text(Cow::Borrowed(record_key));
+        }
         let rmpv::Value::Map(pairs) = record else {
             return Self::Missing;
         };
-
-        let val = pairs
+        pairs
             .iter()
             .find(|(k, _)| k.as_str() == Some(field))
-            .map(|(_, v)| v);
+            .map_or(Self::Missing, |(_, v)| Self::from_value(v))
+    }
 
-        match val {
-            Some(rmpv::Value::Boolean(b)) => Self::Bool(*b),
-            Some(rmpv::Value::Integer(i)) => Self::Number(i.as_f64().unwrap_or(f64::NAN)),
-            Some(rmpv::Value::F32(f)) => Self::Number(f64::from(*f)),
-            Some(rmpv::Value::F64(f)) => Self::Number(*f),
-            Some(rmpv::Value::String(s)) => Self::Text(s.as_str().unwrap_or("").to_string()),
-            // Absent, null, or complex types (map, array, binary, ext) are not sortable.
+    /// The sort value of one `MsgPack` value.
+    #[must_use]
+    pub fn from_value(value: &'a rmpv::Value) -> Self {
+        match value {
+            rmpv::Value::Boolean(b) => Self::Bool(*b),
+            rmpv::Value::Integer(i) => i.as_f64().map_or(Self::Missing, Self::number),
+            rmpv::Value::F32(f) => Self::number(f64::from(*f)),
+            rmpv::Value::F64(f) => Self::number(*f),
+            rmpv::Value::String(s) => s
+                .as_str()
+                .map_or(Self::Missing, |s| Self::Text(Cow::Borrowed(s))),
             _ => Self::Missing,
         }
     }
 
-    /// Returns a stable integer type-tag for cross-type ordering.
-    ///
-    /// Missing sorts last; all other types sort before Missing so that absent fields
-    /// act like SQL NULLs with NULLS LAST semantics in ascending order.
-    fn type_rank(&self) -> u8 {
-        match self {
-            Self::Bool(_) => 0,
-            Self::Number(_) => 1,
-            Self::Text(_) => 2,
-            Self::Missing => 3,
+    /// The sort value a cursor carries as `json`; a value no cursor encodes is missing.
+    /// A plain number is read too: that is how earlier servers encoded one.
+    #[must_use]
+    pub fn from_cursor_json(json: &'a serde_json::Value) -> Self {
+        match json {
+            serde_json::Value::Bool(b) => Self::Bool(*b),
+            serde_json::Value::Number(n) => n.as_f64().map_or(Self::Missing, Self::number),
+            serde_json::Value::String(s) => Self::Text(Cow::Borrowed(s)),
+            serde_json::Value::Object(entries) if entries.len() == 1 => entries
+                .get(F64_TAG)
+                .and_then(serde_json::Value::as_u64)
+                .map_or(Self::Missing, |bits| Self::number(f64::from_bits(bits))),
+            _ => Self::Missing,
         }
     }
 
-    /// Three-way comparison between two [`SortFieldValue`]s.
-    ///
-    /// Returns [`std::cmp::Ordering`] for use in `Ord` implementations.
+    /// The JSON form a cursor carries this value in; [`from_cursor_json`](Self::from_cursor_json)
+    /// reads it back exactly.
     #[must_use]
-    pub fn cmp_values(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-
-        match (self, other) {
-            (Self::Number(a), Self::Number(b)) => {
-                // NaN is treated as equal to NaN and sorts last among numbers.
-                a.partial_cmp(b).unwrap_or(Ordering::Equal)
-            }
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            // Cross-type or Missing: order by type-rank.
-            _ => self.type_rank().cmp(&other.type_rank()),
+    pub fn to_cursor_json(&self) -> serde_json::Value {
+        match self {
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Number(n) => serde_json::json!({ F64_TAG: n.to_bits() }),
+            Self::Text(s) => serde_json::Value::String(s.to_string()),
+            Self::Missing => serde_json::Value::Null,
         }
+    }
+
+    /// This value with its text owned.
+    #[must_use]
+    pub fn into_owned(self) -> SortFieldValue<'static> {
+        match self {
+            Self::Bool(b) => SortFieldValue::Bool(b),
+            Self::Number(n) => SortFieldValue::Number(n),
+            Self::Text(s) => SortFieldValue::Text(Cow::Owned(s.into_owned())),
+            Self::Missing => SortFieldValue::Missing,
+        }
+    }
+
+    fn number(n: f64) -> Self {
+        Self::Number(OrderedFloat(n))
     }
 }
 
@@ -116,14 +140,14 @@ impl SortFieldValue {
 /// The `_key` tie-break follows the same convention: among equal-valued rows the key with
 /// the lexicographically LARGEST value is the "worst" (furthest from the front of the
 /// page), so it is Greater and evicted first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortKey {
     /// Sort-field values aligned with the query's `sort` spec.
     ///
     /// Each entry is `(extracted_value, direction)`. The direction is stored here so
     /// `Ord` can apply ASC / DESC semantics without needing the original `Query.sort`
     /// list at comparison time.
-    pub fields: Vec<(SortFieldValue, SortDirection)>,
+    pub fields: Vec<(SortFieldValue<'static>, SortDirection)>,
 
     /// Primary key of the record; mandatory final tie-break dimension.
     ///
@@ -146,7 +170,10 @@ impl SortKey {
     ) -> Self {
         let fields = sort_spec
             .iter()
-            .map(|(field, dir)| (SortFieldValue::extract(field, record), dir.clone()))
+            .map(|(field, dir)| {
+                let value = SortFieldValue::extract(field, record, record_key);
+                (value.into_owned(), dir.clone())
+            })
             .collect();
 
         Self {
@@ -169,7 +196,7 @@ impl SortKey {
         use std::cmp::Ordering;
 
         for ((a_val, dir), (b_val, _)) in self.fields.iter().zip(other.fields.iter()) {
-            let field_cmp = a_val.cmp_values(b_val);
+            let field_cmp = a_val.cmp(b_val);
             if field_cmp == Ordering::Equal {
                 continue;
             }
@@ -202,11 +229,14 @@ impl PartialOrd for SortKey {
     }
 }
 
-impl Eq for SortKey {}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod agreement_tests;
+#[cfg(test)]
+mod order_tests;
 
 #[cfg(test)]
 #[allow(
@@ -306,7 +336,7 @@ mod tests {
         let mut page: Vec<i64> = Vec::new();
         while let Some(sk) = heap.pop() {
             if let SortFieldValue::Number(n) = &sk.fields[0].0 {
-                page.push(*n as i64);
+                page.push(n.0 as i64);
             }
         }
         page.reverse(); // heap gives worst-first; reverse to get best-first (page order)
@@ -345,14 +375,17 @@ mod tests {
     #[test]
     fn extract_missing_field_returns_missing() {
         let rec = int_record("other", 42);
-        assert_eq!(SortFieldValue::extract("v", &rec), SortFieldValue::Missing);
+        assert_eq!(
+            SortFieldValue::extract("v", &rec, "k1"),
+            SortFieldValue::Missing
+        );
     }
 
     /// `SortFieldValue::extract` handles non-map records gracefully.
     #[test]
     fn extract_from_non_map_record_returns_missing() {
         assert_eq!(
-            SortFieldValue::extract("v", &rmpv::Value::Nil),
+            SortFieldValue::extract("v", &rmpv::Value::Nil, "k1"),
             SortFieldValue::Missing
         );
     }

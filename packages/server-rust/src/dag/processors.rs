@@ -22,6 +22,7 @@ use topgun_core::messages::base::{AggFunc, Aggregation, PredicateNode, SortDirec
 
 use crate::dag::types::{Inbox, Outbox, Processor, ProcessorContext, ProcessorSupplier};
 use crate::query::full_scan_pager::FullScanPager;
+use crate::query::sort_key::SortKey;
 use crate::service::domain::predicate::{evaluate_predicate, EvalContext};
 use crate::storage::expiry::lww_is_live;
 use crate::storage::factory::RecordStoreFactory;
@@ -161,21 +162,6 @@ fn rmpv_to_f64(v: &rmpv::Value) -> Option<f64> {
     }
 }
 
-/// Renders a value as a plain string for the `SortProcessor`'s string-fallback
-/// comparison (used only when neither side is numeric). This is a lossy display
-/// form — not a grouping key; GROUP BY uses `tagged_key_part` instead.
-fn rmpv_to_key_part(v: &rmpv::Value) -> String {
-    match v {
-        rmpv::Value::String(s) => s.as_str().unwrap_or("").to_string(),
-        rmpv::Value::Integer(i) => i.to_string(),
-        rmpv::Value::Boolean(b) => b.to_string(),
-        rmpv::Value::F64(f) => format!("{f}"),
-        rmpv::Value::F32(f) => format!("{f}"),
-        rmpv::Value::Nil => String::new(),
-        _ => format!("{v:?}"),
-    }
-}
-
 /// Encodes one group-by field value into an unambiguous, self-delimiting key part.
 ///
 /// Each part carries a one-char type tag so values of different types (and the
@@ -218,9 +204,9 @@ fn group_key_string(item: &rmpv::Value, group_by: &[String]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Inject the record key as `_key` into an rmpv map value so downstream stages
-/// (`CursorProcessor`'s `last_key` tie-break, `SortProcessor` field access) can reach
-/// it without a separate key channel.
-fn inject_key(key: &str, rmpv_val: rmpv::Value) -> rmpv::Value {
+/// (`SortProcessor`, `CursorProcessor`) can reach it without a separate key channel;
+/// [`dag_row`] reads it back.
+pub(crate) fn inject_key(key: &str, rmpv_val: rmpv::Value) -> rmpv::Value {
     match rmpv_val {
         rmpv::Value::Map(mut pairs) => {
             pairs.push((
@@ -236,6 +222,31 @@ fn inject_key(key: &str, rmpv_val: rmpv::Value) -> rmpv::Value {
             ),
             (rmpv::Value::String("_value".into()), other),
         ]),
+    }
+}
+
+/// The record key and the record value of a DAG row, to sort and page it by.
+///
+/// The key is the last `_key` entry ([`inject_key`] appends it after the record's own
+/// fields), else an aggregate row's `__key`. A map keeps its injected key in the value: the
+/// sort field `_key` is reserved, so it is never read from there. A wrapped scalar has no
+/// fields, and its wrapper's are not the record's.
+fn dag_row(row: &rmpv::Value) -> (&str, &rmpv::Value) {
+    let rmpv::Value::Map(pairs) = row else {
+        return ("", row);
+    };
+    let last = |name: &str| {
+        pairs
+            .iter()
+            .rfind(|(k, _)| k.as_str() == Some(name))
+            .and_then(|(_, v)| v.as_str())
+    };
+    let key = last("_key").or_else(|| last("__key")).unwrap_or("");
+    match pairs.as_slice() {
+        [(k, _), (v, scalar)] if k.as_str() == Some("_key") && v.as_str() == Some("_value") => {
+            (key, scalar)
+        }
+        _ => (key, row),
     }
 }
 
@@ -291,7 +302,7 @@ impl ScanProcessor {
     }
 }
 
-/// A row of the scan with the timestamp the HLC-LWW merge compares and the
+/// A record value of the scan with the timestamp the HLC-LWW merge compares and the
 /// record's `ttl_ms`, against which the row is judged live (TG-TTL-001).
 type ScanRow = (rmpv::Value, Timestamp, Option<u64>);
 
@@ -315,8 +326,7 @@ impl ScanProcessor {
                     } = &record.value
                     {
                         let rmpv_val = crate::service::domain::predicate::value_to_rmpv(value);
-                        let row = inject_key(key, rmpv_val);
-                        resident.insert(key.to_string(), (row, timestamp.clone(), *ttl_ms));
+                        resident.insert(key.to_string(), (rmpv_val, timestamp.clone(), *ttl_ms));
                     }
                 },
                 false,
@@ -379,11 +389,8 @@ impl ScanProcessor {
                             if !lww_is_live(&timestamp, ttl_ms, now) {
                                 continue;
                             }
-                            let row = inject_key(
-                                &key,
-                                crate::service::domain::predicate::value_to_rmpv(&value),
-                            );
-                            pager.push(&key, &row);
+                            let rmpv_val = crate::service::domain::predicate::value_to_rmpv(&value);
+                            pager.push(&key, &rmpv_val);
                         }
                         let Some(cursor) = batch.next_cursor else {
                             break;
@@ -404,15 +411,15 @@ impl ScanProcessor {
             }
         }
         // Feed the surviving resident rows (resident-only, or resident-wins keys).
-        for (key, (row, timestamp, ttl_ms)) in resident {
+        for (key, (value, timestamp, ttl_ms)) in resident {
             if lww_is_live(&timestamp, ttl_ms, now) {
-                pager.push(&key, &row);
+                pager.push(&key, &value);
             }
         }
         pager
             .into_sorted_rows()
             .into_iter()
-            .map(|(_, row)| row)
+            .map(|(key, value)| inject_key(&key, value))
             .collect()
     }
 
@@ -445,14 +452,13 @@ impl ScanProcessor {
                                 continue;
                             };
                             let rmpv_val = crate::service::domain::predicate::value_to_rmpv(&value);
-                            let row = inject_key(&key, rmpv_val);
                             match resident.get(&key) {
                                 None => {
-                                    resident.insert(key, (row, timestamp, ttl_ms));
+                                    resident.insert(key, (rmpv_val, timestamp, ttl_ms));
                                 }
                                 Some((_, resident_ts, _)) => {
                                     if timestamp > *resident_ts {
-                                        resident.insert(key, (row, timestamp, ttl_ms));
+                                        resident.insert(key, (rmpv_val, timestamp, ttl_ms));
                                     }
                                 }
                             }
@@ -476,9 +482,9 @@ impl ScanProcessor {
             }
         }
         resident
-            .into_values()
-            .filter(|(_, timestamp, ttl_ms)| lww_is_live(timestamp, *ttl_ms, now))
-            .map(|(row, _, _)| row)
+            .into_iter()
+            .filter(|(_, (_, timestamp, ttl_ms))| lww_is_live(timestamp, *ttl_ms, now))
+            .map(|(key, (value, _, _))| inject_key(&key, value))
             .collect()
     }
 }
@@ -1178,10 +1184,7 @@ impl ProcessorSupplier for CollectorProcessorSupplier {
 
 /// Buffers all incoming items and sorts them on `complete()` by the given fields.
 ///
-/// Sort comparison is multi-field: for each `(field, direction)` pair in order,
-/// values are compared numerically when possible, falling back to lexicographic
-/// string comparison. Nil/missing field values sort last regardless of direction.
-/// Uses a stable sort to maintain deterministic ordering of equal elements.
+/// The order is [`SortKey`]'s (TG-SORT-001), one key built per row.
 pub struct SortProcessor {
     sort_fields: Vec<(String, SortDirection)>,
     buffer: Vec<rmpv::Value>,
@@ -1195,53 +1198,6 @@ impl SortProcessor {
             buffer: Vec::new(),
             done: false,
         }
-    }
-}
-
-/// Compare two rmpv values for sorting, with nil/missing sorting last.
-fn compare_sort_values(
-    a: Option<&rmpv::Value>,
-    b: Option<&rmpv::Value>,
-    direction: &SortDirection,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let a_nil = a.is_none() || matches!(a, Some(rmpv::Value::Nil));
-    let b_nil = b.is_none() || matches!(b, Some(rmpv::Value::Nil));
-
-    // Nil/missing values sort last regardless of direction
-    match (a_nil, b_nil) {
-        (true, true) => return Ordering::Equal,
-        (true, false) => return Ordering::Greater,
-        (false, true) => return Ordering::Less,
-        (false, false) => {}
-    }
-
-    let a_val = a.unwrap();
-    let b_val = b.unwrap();
-
-    // Try numeric comparison first
-    let a_num = rmpv_to_f64(a_val);
-    let b_num = rmpv_to_f64(b_val);
-
-    let cmp = match (a_num, b_num) {
-        (Some(af), Some(bf)) => af.partial_cmp(&bf).unwrap_or(Ordering::Equal),
-        (Some(_), None) => {
-            // Numeric values sort before string values in ascending order
-            Ordering::Less
-        }
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => {
-            // Fall back to string comparison
-            let a_str = rmpv_to_key_part(a_val);
-            let b_str = rmpv_to_key_part(b_val);
-            a_str.cmp(&b_str)
-        }
-    };
-
-    match direction {
-        SortDirection::Asc => cmp,
-        SortDirection::Desc => cmp.reverse(),
     }
 }
 
@@ -1269,22 +1225,9 @@ impl Processor for SortProcessor {
         }
 
         let sort_fields = &self.sort_fields;
-        self.buffer.sort_by(|a, b| {
-            for (field, direction) in sort_fields {
-                let a_val = get_field(a, field);
-                let b_val = get_field(b, field);
-                let cmp = compare_sort_values(a_val, b_val, direction);
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            // Mandatory total-order tie-break on the injected primary key, always
-            // ascending — matches the bounded scan pager's `_key` tie-break so the two
-            // sort paths cannot disagree on which equal-sort-field rows land at a
-            // top-N page boundary (set-determinism, SPEC-322c AC5).
-            let a_key = get_field(a, "_key").and_then(rmpv::Value::as_str);
-            let b_key = get_field(b, "_key").and_then(rmpv::Value::as_str);
-            a_key.cmp(&b_key)
+        self.buffer.sort_by_cached_key(|row| {
+            let (key, record) = dag_row(row);
+            SortKey::new(sort_fields, record, key)
         });
 
         for item in self.buffer.drain(..) {
@@ -1436,20 +1379,6 @@ impl CursorProcessor {
     }
 }
 
-/// Extract a string value for the given `key` from an rmpv map value.
-fn get_rmpv_key(record: &rmpv::Value) -> Option<&str> {
-    match record {
-        rmpv::Value::Map(pairs) => pairs.iter().find_map(|(k, v)| {
-            if k.as_str() == Some("_key") || k.as_str() == Some("key") {
-                v.as_str()
-            } else {
-                None
-            }
-        }),
-        _ => None,
-    }
-}
-
 impl Processor for CursorProcessor {
     fn init(&mut self, _context: &ProcessorContext) -> Result<()> {
         use crate::query::cursor::{decode_cursor, validate_cursor_expiry, validate_cursor_hashes};
@@ -1504,8 +1433,8 @@ impl Processor for CursorProcessor {
 
         // Forward only records that are strictly after the cursor position.
         inbox.drain(&mut |item| {
-            let key = get_rmpv_key(&item).unwrap_or("");
-            if is_after_cursor(key, &item, cursor) {
+            let (key, record) = dag_row(&item);
+            if is_after_cursor(key, record, cursor) {
                 outbox.offer(0, item);
             }
         });
@@ -2230,30 +2159,165 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sort_nil_fields_sort_last_even_with_desc() {
-        let mut proc = SortProcessor::new(vec![("score".to_string(), SortDirection::Desc)]);
-        let ctx = make_context();
-        proc.init(&ctx).unwrap();
-
+    /// The rows of one `SortProcessor` over `rows`, sorted by `field`.
+    fn sorted_by(
+        field: &str,
+        direction: SortDirection,
+        rows: Vec<rmpv::Value>,
+    ) -> Vec<rmpv::Value> {
+        let mut proc = SortProcessor::new(vec![(field.to_string(), direction)]);
+        proc.init(&make_context()).unwrap();
         let mut inbox = VecDequeInbox::new(16);
-        inbox.push(make_map_item(&[("score", rmpv::Value::Nil)]));
-        inbox.push(make_map_item(&[("score", rmpv::Value::Integer(5.into()))]));
-        inbox.push(make_map_item(&[("score", rmpv::Value::Integer(1.into()))]));
-
+        for row in rows {
+            inbox.push(row);
+        }
         let mut outbox = VecDequeOutbox::new(1, 16);
         proc.process(0, &mut inbox, &mut outbox).unwrap();
+        proc.complete(&mut outbox).unwrap();
+        outbox.drain_bucket(0).collect()
+    }
 
-        let mut emit_outbox = VecDequeOutbox::new(1, 16);
-        proc.complete(&mut emit_outbox).unwrap();
+    /// The keys of `rows` a client gets one page of one row at a time, sorted by `field`
+    /// ascending; stops after one row more than there are.
+    fn paged_one_by_one(field: &str, rows: &[rmpv::Value]) -> Vec<String> {
+        use crate::query::cursor::{build_next_cursor, SortValue};
 
-        let items: Vec<_> = emit_outbox.drain_bucket(0).collect();
-        assert_eq!(items.len(), 3);
+        let template = [SortValue {
+            field: field.to_string(),
+            value: serde_json::Value::Null,
+            direction: SortDirection::Asc,
+        }];
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut keys: Vec<String> = Vec::new();
+        let mut last: Option<rmpv::Value> = None;
+        while keys.len() <= rows.len() {
+            let after = match &last {
+                None => rows.to_vec(),
+                Some(row) => {
+                    let (key, record) = dag_row(row);
+                    let cursor = build_next_cursor(key, record, &template, 0, 0, now_ms);
+                    let mut proc = CursorProcessor::new(cursor, 0, 0);
+                    proc.init(&make_context()).unwrap();
+                    let mut inbox = VecDequeInbox::new(16);
+                    for row in rows {
+                        inbox.push(row.clone());
+                    }
+                    let mut outbox = VecDequeOutbox::new(1, 16);
+                    proc.process(0, &mut inbox, &mut outbox).unwrap();
+                    outbox.drain_bucket(0).collect()
+                }
+            };
+            let Some(row) = sorted_by(field, SortDirection::Asc, after)
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+            keys.push(dag_row(&row).0.to_string());
+            last = Some(row);
+        }
+        keys
+    }
 
-        // Desc: 5, 1, then nil last
-        assert_eq!(get_f64_field(&items[0], "score").unwrap() as i64, 5);
-        assert_eq!(get_f64_field(&items[1], "score").unwrap() as i64, 1);
-        assert_eq!(get_field(&items[2], "score"), Some(&rmpv::Value::Nil));
+    fn row_keys(rows: &[rmpv::Value]) -> Vec<&str> {
+        rows.iter().map(|row| dag_row(row).0).collect()
+    }
+
+    #[test]
+    fn missing_sorts_first_under_desc() {
+        let items = sorted_by(
+            "score",
+            SortDirection::Desc,
+            vec![
+                make_map_item(&[("score", rmpv::Value::Integer(1.into()))]),
+                make_map_item(&[("score", rmpv::Value::Nil)]),
+                make_map_item(&[("score", rmpv::Value::Integer(5.into()))]),
+            ],
+        );
+        let scores: Vec<_> = items
+            .iter()
+            .map(|i| get_field(i, "score").unwrap())
+            .collect();
+        assert_eq!(
+            scores,
+            [
+                &rmpv::Value::Nil,
+                &rmpv::Value::from(5),
+                &rmpv::Value::from(1)
+            ]
+        );
+    }
+
+    /// Three records that tie on `v` and hold fields named like a key, in the order
+    /// opposite to their keys'.
+    fn rows_with_their_own_key_fields() -> Vec<rmpv::Value> {
+        [("k1", "z"), ("k2", "y"), ("k3", "x")]
+            .into_iter()
+            .map(|(key, own)| {
+                let record = make_map_item(&[
+                    ("key", rmpv::Value::from(own)),
+                    ("_key", rmpv::Value::from(own)),
+                    ("v", rmpv::Value::from(1)),
+                ]);
+                inject_key(key, record)
+            })
+            .rev()
+            .collect()
+    }
+
+    #[test]
+    fn ties_use_the_record_key_not_a_field_named_key() {
+        let rows = rows_with_their_own_key_fields();
+        let sorted = sorted_by("v", SortDirection::Asc, rows.clone());
+        assert_eq!(row_keys(&sorted), ["k1", "k2", "k3"]);
+        let sorted = sorted_by("v", SortDirection::Desc, rows.clone());
+        assert_eq!(row_keys(&sorted), ["k1", "k2", "k3"]);
+        let sorted = sorted_by("_key", SortDirection::Desc, rows);
+        assert_eq!(row_keys(&sorted), ["k3", "k2", "k1"]);
+    }
+
+    #[test]
+    fn a_scalar_record_has_no_fields() {
+        let rows = [("c", 1), ("a", 2), ("b", 3)]
+            .map(|(key, n)| inject_key(key, rmpv::Value::from(n)))
+            .to_vec();
+        let sorted = sorted_by("_value", SortDirection::Desc, rows);
+        assert_eq!(row_keys(&sorted), ["a", "b", "c"]);
+    }
+
+    fn tied_groups() -> Vec<rmpv::Value> {
+        ["S1:c", "S1:a", "S1:b"]
+            .into_iter()
+            .map(|group| {
+                make_map_item(&[
+                    ("__count", rmpv::Value::from(2)),
+                    ("__key", rmpv::Value::from(group)),
+                ])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn aggregate_rows_tie_by_group_key() {
+        let sorted = sorted_by("__count", SortDirection::Desc, tied_groups());
+        assert_eq!(row_keys(&sorted), ["S1:a", "S1:b", "S1:c"]);
+    }
+
+    #[test]
+    fn paging_a_map_whose_records_hold_a_key_field_returns_each_row_once() {
+        let rows = rows_with_their_own_key_fields();
+        assert_eq!(paged_one_by_one("v", &rows), ["k1", "k2", "k3"]);
+    }
+
+    #[test]
+    fn paging_tied_groups_returns_each_group_once() {
+        assert_eq!(
+            paged_one_by_one("__count", &tied_groups()),
+            ["S1:a", "S1:b", "S1:c"]
+        );
     }
 
     // --- LimitProcessor ---
@@ -2470,7 +2534,7 @@ mod tests {
         resident.insert(
             "d3".to_string(),
             (
-                inject_key("d3", rmpv::Value::String("old".into())),
+                rmpv::Value::String("old".into()),
                 Timestamp {
                     millis: 1,
                     counter: 0,

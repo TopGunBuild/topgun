@@ -8,6 +8,8 @@
 use topgun_core::messages::base::{Query, SortDirection};
 use topgun_core::messages::query::CursorStatus;
 
+use crate::query::sort_key::SortFieldValue;
+
 // ---------------------------------------------------------------------------
 // CursorData
 // ---------------------------------------------------------------------------
@@ -56,9 +58,7 @@ pub struct SortValue {
     pub field: String,
     /// Last seen value for this field, encoded as JSON for cursor serialization.
     ///
-    /// `serde_json::Value` is the serialization-friendly representation; the store
-    /// returns `rmpv::Value` which is converted via [`rmpv_to_json_value`] before
-    /// storing in the cursor.
+    /// The encoding is [`SortFieldValue::to_cursor_json`]'s.
     pub value: serde_json::Value,
     /// Sort direction for this field.
     pub direction: SortDirection,
@@ -106,50 +106,20 @@ const CURSOR_TTL_MS: i64 = 10 * 60 * 1000;
 /// Returns `true` when `(key, record_value)` comes strictly **after** the cursor
 /// position, meaning it should appear on the next page.
 ///
-/// Multi-field keyset semantics:
-/// - Walk `cursor.sort_values` in order. For each field:
-///   - Extract the field's value from `record_value` (an `rmpv::Value::Map`).
-///   - Compare it to the cursor's stored `json_value` using `compare_rmpv_to_json`.
-///   - ASC: `record_val > cursor_val` → include; `record_val < cursor_val` → exclude;
-///     equal → continue to next field.
-///   - DESC: `record_val < cursor_val` → include; `record_val > cursor_val` → exclude;
-///     equal → continue to next field.
-/// - After all sort fields are equal, apply the `last_key` tie-break: include only
-///   when `key > cursor.last_key`.
-/// - When `sort_values` is empty (key-only ordering), only the tie-break applies.
+/// The cursor is a position in the order of [`SortKey`](crate::query::sort_key::SortKey)
+/// (TG-SORT-001): the sort fields decide left to right, each in its direction, then the
+/// key, ascending. Allocates nothing: both sides borrow their text.
 #[must_use]
 pub fn is_after_cursor(key: &str, record_value: &rmpv::Value, cursor: &CursorData) -> bool {
     for sv in &cursor.sort_values {
-        // Extract field value from the rmpv map record.
-        let field_val: &rmpv::Value = match record_value {
-            rmpv::Value::Map(pairs) => pairs
-                .iter()
-                .find(|(k, _)| k.as_str() == Some(sv.field.as_str()))
-                .map_or(&rmpv::Value::Nil, |(_, v)| v),
-            _ => &rmpv::Value::Nil,
+        let row = SortFieldValue::extract(&sv.field, record_value, key);
+        let cmp = row.cmp(&SortFieldValue::from_cursor_json(&sv.value));
+        let cmp = match sv.direction {
+            SortDirection::Asc => cmp,
+            SortDirection::Desc => cmp.reverse(),
         };
-
-        let cmp = compare_rmpv_to_json(field_val, &sv.value);
-
-        match sv.direction {
-            SortDirection::Asc => {
-                if cmp > 0 {
-                    return true; // strictly after on this field
-                }
-                if cmp < 0 {
-                    return false; // strictly before on this field
-                }
-                // Equal: continue to next field
-            }
-            SortDirection::Desc => {
-                if cmp < 0 {
-                    return true; // strictly after (lower value) in descending order
-                }
-                if cmp > 0 {
-                    return false; // strictly before (higher value) in descending order
-                }
-                // Equal: continue to next field
-            }
+        if cmp.is_ne() {
+            return cmp.is_gt();
         }
     }
 
@@ -260,21 +230,11 @@ pub fn build_next_cursor(
 ) -> String {
     let sort_values: Vec<SortValue> = sort_values_template
         .iter()
-        .map(|sv| {
-            let value = if let rmpv::Value::Map(ref pairs) = last_entry_value {
-                pairs
-                    .iter()
-                    .find(|(k, _)| k.as_str() == Some(sv.field.as_str()))
-                    .and_then(|(_, v)| rmpv_to_json_value(v))
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            };
-            SortValue {
-                field: sv.field.clone(),
-                value,
-                direction: sv.direction.clone(),
-            }
+        .map(|sv| SortValue {
+            field: sv.field.clone(),
+            value: SortFieldValue::extract(&sv.field, last_entry_value, last_entry_key)
+                .to_cursor_json(),
+            direction: sv.direction.clone(),
         })
         .collect();
 
@@ -290,114 +250,16 @@ pub fn build_next_cursor(
 }
 
 // ---------------------------------------------------------------------------
-// rmpv / JSON comparison helper
+// Cursor value encoding
 // ---------------------------------------------------------------------------
-
-/// Compares an `rmpv::Value` (from the record store) to a `serde_json::Value`
-/// (from cursor JSON).
-///
-/// Returns negative/zero/positive as a standard three-way comparison.
-/// `Nil`/`null` sorts last. Strings are compared lexicographically. Numbers are
-/// compared as `f64`. Mixed types compare by type-tag string for stable ordering.
-pub fn compare_rmpv_to_json(rmpv_val: &rmpv::Value, json_val: &serde_json::Value) -> i32 {
-    match (rmpv_val, json_val) {
-        (rmpv::Value::Nil, serde_json::Value::Null) => 0,
-        (rmpv::Value::Nil, _) => 1, // nil sorts after any non-null value
-        (_, serde_json::Value::Null) => -1, // any non-nil sorts before null
-
-        (rmpv::Value::String(s), serde_json::Value::String(js)) => {
-            s.as_str().unwrap_or("").cmp(js.as_str()).into_i32_sign()
-        }
-        (rmpv::Value::Integer(i), serde_json::Value::Number(n)) => {
-            let a = i.as_f64().unwrap_or(f64::NAN);
-            let b = n.as_f64().unwrap_or(f64::NAN);
-            a.partial_cmp(&b).map_or(0, OrderingExt::into_i32_sign)
-        }
-        (rmpv::Value::F32(a), serde_json::Value::Number(n)) => {
-            let b = n.as_f64().unwrap_or(f64::NAN);
-            f64::from(*a)
-                .partial_cmp(&b)
-                .map_or(0, OrderingExt::into_i32_sign)
-        }
-        (rmpv::Value::F64(a), serde_json::Value::Number(n)) => {
-            let b = n.as_f64().unwrap_or(f64::NAN);
-            a.partial_cmp(&b).map_or(0, OrderingExt::into_i32_sign)
-        }
-        // Type mismatch: compare by type-tag string for stable ordering across types.
-        _ => {
-            let a_tag = rmpv_type_tag(rmpv_val);
-            let b_tag = json_type_tag(json_val);
-            a_tag.cmp(b_tag).into_i32_sign()
-        }
-    }
-}
-
-fn rmpv_type_tag(v: &rmpv::Value) -> &'static str {
-    match v {
-        rmpv::Value::Nil => "nil",
-        rmpv::Value::Boolean(_) => "bool",
-        rmpv::Value::Integer(_) | rmpv::Value::F32(_) | rmpv::Value::F64(_) => "number",
-        rmpv::Value::String(_) => "string",
-        rmpv::Value::Binary(_) => "binary",
-        rmpv::Value::Array(_) => "array",
-        rmpv::Value::Map(_) => "map",
-        rmpv::Value::Ext(_, _) => "ext",
-    }
-}
-
-fn json_type_tag(v: &serde_json::Value) -> &'static str {
-    match v {
-        serde_json::Value::Null => "nil",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "map",
-    }
-}
 
 /// Converts an `rmpv::Value` to a `serde_json::Value` for cursor serialization.
 ///
-/// Only primitive types (nil, bool, integer, float, string) are converted. Complex
-/// types (map, array, binary, ext) return `None` because they are not meaningfully
-/// sortable as cursor positions.
+/// The encoding is the sort value's: a value that has no order is `null`, the position
+/// of a missing one.
+#[must_use]
 pub fn rmpv_to_json_value(v: &rmpv::Value) -> Option<serde_json::Value> {
-    match v {
-        rmpv::Value::Nil => Some(serde_json::Value::Null),
-        rmpv::Value::Boolean(b) => Some(serde_json::Value::Bool(*b)),
-        rmpv::Value::Integer(i) => {
-            if let Some(n) = i.as_i64() {
-                Some(serde_json::Value::Number(serde_json::Number::from(n)))
-            } else {
-                i.as_u64()
-                    .map(|n| serde_json::Value::Number(serde_json::Number::from(n)))
-            }
-        }
-        rmpv::Value::F32(f) => {
-            serde_json::Number::from_f64(f64::from(*f)).map(serde_json::Value::Number)
-        }
-        rmpv::Value::F64(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
-        rmpv::Value::String(s) => s.as_str().map(|s| serde_json::Value::String(s.to_owned())),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// OrderingExt helper
-// ---------------------------------------------------------------------------
-
-trait OrderingExt {
-    fn into_i32_sign(self) -> i32;
-}
-
-impl OrderingExt for std::cmp::Ordering {
-    fn into_i32_sign(self) -> i32 {
-        match self {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }
-    }
+    Some(SortFieldValue::from_value(v).to_cursor_json())
 }
 
 // ---------------------------------------------------------------------------
@@ -800,56 +662,6 @@ mod tests {
         assert_eq!(
             classify_cursor_status(Some(&cursor), now_ms, 42, 99),
             CursorStatus::Expired
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // compare_rmpv_to_json
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn compare_nil_null_equal() {
-        assert_eq!(
-            compare_rmpv_to_json(&rmpv::Value::Nil, &serde_json::Value::Null),
-            0
-        );
-    }
-
-    #[test]
-    fn compare_nil_sorts_after_non_null() {
-        // nil > any non-null
-        assert!(compare_rmpv_to_json(&rmpv::Value::Nil, &serde_json::json!(1)) > 0);
-    }
-
-    #[test]
-    fn compare_non_nil_sorts_before_null() {
-        // any non-nil < null
-        assert!(
-            compare_rmpv_to_json(&rmpv::Value::Integer(5.into()), &serde_json::Value::Null) < 0
-        );
-    }
-
-    #[test]
-    fn compare_integers() {
-        assert_eq!(
-            compare_rmpv_to_json(&rmpv::Value::Integer(10.into()), &serde_json::json!(10)),
-            0
-        );
-        assert!(compare_rmpv_to_json(&rmpv::Value::Integer(11.into()), &serde_json::json!(10)) > 0);
-        assert!(compare_rmpv_to_json(&rmpv::Value::Integer(9.into()), &serde_json::json!(10)) < 0);
-    }
-
-    #[test]
-    fn compare_strings() {
-        assert_eq!(
-            compare_rmpv_to_json(
-                &rmpv::Value::String("abc".into()),
-                &serde_json::json!("abc")
-            ),
-            0
-        );
-        assert!(
-            compare_rmpv_to_json(&rmpv::Value::String("b".into()), &serde_json::json!("a")) > 0
         );
     }
 }

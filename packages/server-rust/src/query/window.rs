@@ -6,17 +6,16 @@
 //! `ENTER` pushing the (limit+1)-th row out) and promotion `ENTER`s (a freed slot pulling
 //! a previously-displaced row back in).
 //!
-//! Ordering is delegated to the shared cursor comparator in [`crate::query::cursor`] so
-//! live ordering and keyset-cursor ordering cannot diverge: a row is encoded as a
-//! [`CursorData`] (its sort-field values plus its key as the tie-break) and rows are
-//! compared via [`is_after_cursor`].
+//! Each row carries its [`SortKey`], so the window orders rows as the scan, the DAG sort
+//! and the page cursor do (TG-SORT-001).
 
 use std::collections::HashMap;
 
 use parking_lot::Mutex;
-use topgun_core::messages::base::{ChangeEventType, SortField};
+use topgun_core::messages::base::{ChangeEventType, SortDirection, SortField};
 
-use crate::query::cursor::{is_after_cursor, rmpv_to_json_value, CursorData, SortValue};
+use crate::query::cursor::{is_after_cursor, CursorData};
+use crate::query::sort_key::SortKey;
 
 // ---------------------------------------------------------------------------
 // WindowDelta
@@ -48,8 +47,23 @@ pub struct WindowDelta {
 /// promotion-data bound on [`LiveWindow::apply_mutation`]).
 #[derive(Debug, Clone)]
 struct WindowRow {
-    key: String,
+    /// The row's place in the window's order, built from `value`; it holds the row's key.
+    sort_key: SortKey,
     value: rmpv::Value,
+}
+
+impl WindowRow {
+    fn new(sort: &[(String, SortDirection)], key: &str, value: &rmpv::Value) -> Self {
+        Self {
+            sort_key: SortKey::new(sort, value, key),
+            value: value.clone(),
+        }
+    }
+
+    #[allow(clippy::used_underscore_binding)]
+    fn key(&self) -> &str {
+        &self.sort_key._key
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -62,11 +76,11 @@ struct WindowRow {
 /// behind a [`Mutex`] and [`apply_mutation`](Self::apply_mutation) takes `&self`.
 pub struct LiveWindow {
     /// Sort spec aligned to `Query.sort` (empty = key-only ordering).
-    sort: Vec<SortField>,
+    sort: Vec<(String, SortDirection)>,
     /// Window size. `None` = unbounded: deltas pass through predicate-only with no
     /// displacement (behavior unchanged from a pre-windowed subscription).
     limit: Option<u32>,
-    /// All rows the window has seen and still tracks, ordered by the keyset comparator.
+    /// All rows the window has seen and still tracks, ordered by their sort keys.
     ///
     /// The first `limit` entries (by sort order) are the in-window rows; any trailing
     /// entries are retained out-of-window candidates available for promotion.
@@ -92,7 +106,10 @@ impl LiveWindow {
     #[must_use]
     pub fn new(sort: Vec<SortField>, limit: Option<u32>) -> Self {
         Self {
-            sort,
+            sort: sort
+                .into_iter()
+                .map(|sf| (sf.field, sf.direction))
+                .collect(),
             limit,
             state: Mutex::new(Vec::new()),
             hlc_seen: Mutex::new(HashMap::new()),
@@ -105,49 +122,6 @@ impl LiveWindow {
     pub fn after_cursor(mut self, cursor: CursorData) -> Self {
         self.page_cursor = Some(cursor);
         self
-    }
-
-    /// Encodes a row as a [`CursorData`] so [`is_after_cursor`] can order it against
-    /// other rows using the exact per-field ASC/DESC + `last_key` tie-break semantics the
-    /// keyset cursor uses.
-    fn row_cursor(&self, key: &str, value: &rmpv::Value) -> CursorData {
-        let sort_values: Vec<SortValue> = self
-            .sort
-            .iter()
-            .map(|sf| {
-                let field_val = match value {
-                    rmpv::Value::Map(pairs) => pairs
-                        .iter()
-                        .find(|(k, _)| k.as_str() == Some(sf.field.as_str()))
-                        .map_or(serde_json::Value::Null, |(_, v)| {
-                            rmpv_to_json_value(v).unwrap_or(serde_json::Value::Null)
-                        }),
-                    _ => serde_json::Value::Null,
-                };
-                SortValue {
-                    field: sf.field.clone(),
-                    value: field_val,
-                    direction: sf.direction.clone(),
-                }
-            })
-            .collect();
-
-        CursorData {
-            sort_values,
-            last_key: key.to_string(),
-            predicate_hash: 0,
-            sort_hash: 0,
-            timestamp: 0,
-        }
-    }
-
-    /// Returns `true` when row `a` sorts strictly BEFORE row `b` under the window order.
-    ///
-    /// Implemented as "b comes after a" via the shared cursor comparator so a single
-    /// ordering definition governs both pagination and live windowing.
-    fn row_before(&self, a: (&str, &rmpv::Value), b: (&str, &rmpv::Value)) -> bool {
-        let a_cursor = self.row_cursor(a.0, a.1);
-        is_after_cursor(b.0, b.1, &a_cursor)
     }
 
     /// Applies several mutations at once and returns every delta the subscriber
@@ -187,7 +161,7 @@ impl LiveWindow {
             .then(|| last.keys().next().copied())
             .flatten();
         let tracked = |row: &WindowRow| {
-            only.map_or_else(|| last.contains_key(row.key.as_str()), |key| row.key == key)
+            only.map_or_else(|| last.contains_key(row.key()), |key| row.key() == key)
         };
         if !adds && !state.iter().any(tracked) {
             return Vec::new();
@@ -197,18 +171,13 @@ impl LiveWindow {
         let mut rows: Vec<(WindowRow, bool, bool)> = Vec::with_capacity(state.len() + last.len());
         for (i, row) in state.drain(..).enumerate() {
             let was_in = i < window;
-            match last.remove(row.key.as_str()) {
+            match last.remove(row.key()) {
                 None => rows.push((row, was_in, false)),
-                Some(Some(value)) => rows.push((
-                    WindowRow {
-                        key: row.key,
-                        value: value.clone(),
-                    },
-                    was_in,
-                    true,
-                )),
+                Some(Some(value)) => {
+                    rows.push((WindowRow::new(&self.sort, row.key(), value), was_in, true));
+                }
                 Some(None) if was_in => leaves.push(WindowDelta {
-                    key: row.key,
+                    key: row.key().to_string(),
                     value: rmpv::Value::Nil,
                     event: ChangeEventType::LEAVE,
                 }),
@@ -217,32 +186,28 @@ impl LiveWindow {
         }
         for (key, value) in last {
             if let Some(value) = value {
-                let row = WindowRow {
-                    key: key.to_string(),
-                    value: value.clone(),
-                };
-                rows.push((row, false, true));
+                rows.push((WindowRow::new(&self.sort, key, value), false, true));
             }
         }
         // Removals keep the rows in order; only a new or changed value moves one.
         if adds {
-            rows.sort_by(|(a, ..), (b, ..)| self.compare((&a.key, &a.value), (&b.key, &b.value)));
+            rows.sort_by(|(a, ..), (b, ..)| a.sort_key.cmp(&b.sort_key));
         }
 
         for (i, (row, was_in, mutated)) in rows.iter().enumerate() {
             match (*was_in, i < window) {
                 (true, false) => leaves.push(WindowDelta {
-                    key: row.key.clone(),
+                    key: row.key().to_string(),
                     value: rmpv::Value::Nil,
                     event: ChangeEventType::LEAVE,
                 }),
                 (false, true) => enters.push(WindowDelta {
-                    key: row.key.clone(),
+                    key: row.key().to_string(),
                     value: row.value.clone(),
                     event: ChangeEventType::ENTER,
                 }),
                 (true, true) if *mutated => updates.push(WindowDelta {
-                    key: row.key.clone(),
+                    key: row.key().to_string(),
                     value: row.value.clone(),
                     event: ChangeEventType::UPDATE,
                 }),
@@ -268,27 +233,15 @@ impl LiveWindow {
             .is_some_and(|limit| self.state.lock().len() > limit as usize)
     }
 
-    /// Each tracked key's position in the window's order: the keyset
-    /// comparator over the unprojected values, the key breaking ties.
+    /// Each tracked key's position in the window's order, over the
+    /// unprojected values.
     pub fn ranks(&self) -> HashMap<String, usize> {
         self.state
             .lock()
             .iter()
             .enumerate()
-            .map(|(i, row)| (row.key.clone(), i))
+            .map(|(i, row)| (row.key().to_string(), i))
             .collect()
-    }
-
-    /// The window's order of two `(key, value)` rows: the keyset comparator over
-    /// its sort fields, the key breaking ties.
-    fn compare(&self, a: (&str, &rmpv::Value), b: (&str, &rmpv::Value)) -> std::cmp::Ordering {
-        if self.row_before(a, b) {
-            std::cmp::Ordering::Less
-        } else if self.row_before(b, a) {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
     }
 
     /// Applies one mutation and returns every delta the subscriber must receive.
@@ -481,7 +434,10 @@ mod tests {
     /// Returns the value the window currently holds for `key`, if any.
     fn value_of(w: &LiveWindow, key: &str) -> Option<rmpv::Value> {
         let state = w.state.lock();
-        state.iter().find(|r| r.key == key).map(|r| r.value.clone())
+        state
+            .iter()
+            .find(|r| r.key() == key)
+            .map(|r| r.value.clone())
     }
 
     /// AC7b(iii): a cross-batch value-skew (a stale value read in one batch while
@@ -538,7 +494,7 @@ mod tests {
         w.state
             .lock()
             .iter()
-            .map(|r| (r.key.clone(), r.value.clone()))
+            .map(|r| (r.key().to_string(), r.value.clone()))
             .collect()
     }
 
