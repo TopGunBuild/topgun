@@ -2772,7 +2772,8 @@ struct PartitionReplay {
 /// Called **before** the WebSocket listener accepts connections so clients never
 /// observe stale in-flight state. Idempotency rests on the record versions the
 /// store keeps (`TG-WAL-015`): a frame at or below its key's stored version
-/// writes nothing, so running recovery twice changes no row.
+/// writes nothing, so running recovery twice changes no record (and no version
+/// row but the late one of a Remove whose map had no id, `TG-WAL-015`).
 pub struct WalRecovery {
     wal: Arc<WalWriter>,
     /// Partition IDs to recover. If empty, all log files in `wal_dir` are used.
@@ -2916,8 +2917,8 @@ impl WalRecovery {
     /// version of each record it writes ahead of its partition's applied
     /// watermark, and `prepare_entry` discards a frame at or below its key's
     /// version. So a frame replayed twice, or replayed onto a store that
-    /// already holds a later write of its key, changes no row, whatever its
-    /// kind: an LWW or OR `WalOp::Store`, a `WalOp::Remove`, or a
+    /// already holds the version of a later write of its key, changes no row,
+    /// whatever its kind: an LWW or OR `WalOp::Store`, a `WalOp::Remove`, or a
     /// `WalOp::OrDelta`. A delta's fold through `crdt::apply_or_delta` is thus
     /// applied only forward, onto the value of the frames below it, and never
     /// again onto a value that already holds it (`TG-OR-003`). Forward replay
@@ -3702,7 +3703,8 @@ impl ReplayProgress {
         //
         // "Changes no row" is the record version for every frame kind: a
         // stored later success left its key's version at or above its own
-        // sequence, so the next boot discards it, a `WalOp::OrDelta` included,
+        // sequence (but for a Remove of a map without an id, which left its
+        // key absent and does so again), so the next boot discards it, a `WalOp::OrDelta` included,
         // whose fold through `crdt::apply_or_delta` is therefore never applied
         // twice. A frame whose key was held stays unapplied and replays
         // forward at the next boot.

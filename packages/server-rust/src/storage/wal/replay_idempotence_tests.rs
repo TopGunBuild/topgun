@@ -25,7 +25,7 @@ use super::store_mode_tests::{keys_in, lww, store_frame, wal_partition, Root, MA
 use super::tests::delta_frame;
 use super::{OrDelta, WalEntry, WalOp, WalRecovery, WalStorePayload};
 use crate::service::domain::crdt::{apply_or_delta, normalize_to_or_map};
-use crate::storage::datastores::engine_store::{KS_PRIMARY, KS_RECORD_VERSION};
+use crate::storage::datastores::engine_store::{KS_MAP_BY_NAME, KS_PRIMARY, KS_RECORD_VERSION};
 use crate::storage::map_data_store::{FlushCommit, KeyVersion, MapDataStore, PutValue, StoreWrite};
 use crate::storage::record::RecordValue;
 
@@ -576,9 +576,14 @@ async fn equal_version_add_does_not_reorder() {
 /// 2 take OR writes; any key can be removed whole.
 const GEN_MAPS: [&str; 2] = ["pa", "pb"];
 
+/// The index in [`GEN_MAPS`] of the map of generated key `i`.
+fn gen_map(i: usize) -> usize {
+    usize::from(i == 2)
+}
+
 /// `(map, key)` of generated key `i`, in partition `P`.
 fn gen_key(i: usize) -> (&'static str, String) {
-    let map = GEN_MAPS[usize::from(i == 2)];
+    let map = GEN_MAPS[gen_map(i)];
     let key = (0u64..10_000)
         .map(|n| format!("g{i}-{n}"))
         .find(|key| wal_partition(map, key) == P)
@@ -824,9 +829,23 @@ async fn gen_version(node: &FaultNode, k: usize) -> Option<KeyVersion> {
         .expect("a version read")
 }
 
+/// Whether the node's store has issued an id for `map`.
+fn has_map_id(node: &FaultNode, map: &str) -> bool {
+    let name_row: Vec<u8> = [&[KS_MAP_BY_NAME], map.as_bytes()].concat();
+    node.engine.dump().into_iter().any(|(k, _)| k == name_row)
+}
+
+/// Whether `version` is the version of a Remove that is the last frame of
+/// generated key `k`.
+fn is_the_last_remove(lived: &Lived, k: usize, version: KeyVersion) -> bool {
+    let last = lived.frames.iter().rev().find(|(fk, _)| *fk == k);
+    version.removed && last.is_some_and(|(_, f)| f.sequence == version.seq && f.op == WalOp::Remove)
+}
+
 /// Writes `history` as the live node would have before its crash, recovers,
-/// and checks the property; `Err` names what failed.
-async fn check_history(history: &History) -> Result<(), String> {
+/// and checks the property. `Ok` holds how many version rows the second
+/// recovery added; `Err` names what failed.
+async fn check_history(history: &History) -> Result<usize, String> {
     let lived = live_run(history);
     let (_, pin, _) = three_keys();
     let root = Root::new();
@@ -878,6 +897,7 @@ async fn check_history(history: &History) -> Result<(), String> {
         node.append(P, &pin_frame(&pin, lived.pin_seq)).await;
     }
     let node = restart(node, &root).await;
+    let had_id = GEN_MAPS.map(|map| has_map_id(&node, map));
     node.recover()
         .await
         .map_err(|e| format!("recovery failed: {e:#}"))?;
@@ -910,7 +930,11 @@ async fn check_history(history: &History) -> Result<(), String> {
         }
     }
 
-    let replayed = records_and_versions(&node);
+    let first = records_and_versions(&node);
+    let mut first_versions = Vec::new();
+    for k in 0..3 {
+        first_versions.push(gen_version(&node, k).await);
+    }
     let store = node.dyn_store();
     let above: Vec<&WalEntry> = {
         let replayable = node.replayable(P).await;
@@ -926,8 +950,37 @@ async fn check_history(history: &History) -> Result<(), String> {
     node.recover()
         .await
         .map_err(|e| format!("recovery again failed: {e:#}"))?;
-    if records_and_versions(&node) != replayed {
+    let replayed = records_and_versions(&node);
+    if first.iter().any(|(k, v)| replayed.get(k) != Some(v)) {
         return Err("a second recovery changed a row".to_string());
+    }
+    // The only row it may add is the version of a Remove the first recovery
+    // replayed while its map had no id.
+    let mut late_removes = 0;
+    for (k, before) in first_versions.iter().enumerate() {
+        let after = gen_version(&node, k).await;
+        if !had_id[gen_map(k)]
+            && before.is_none()
+            && after.is_some_and(|v| {
+                is_the_last_remove(&lived, k, v)
+                    && !above.iter().any(|f| {
+                        f.map == gen_key(k).0 && f.op != WalOp::Remove && f.sequence < v.seq
+                    })
+            })
+        {
+            late_removes += 1;
+        }
+    }
+    if replayed.len() != first.len() + late_removes {
+        return Err("a second recovery added a row".to_string());
+    }
+
+    // Every map a frame writes has its id now: a third one changes nothing.
+    node.recover()
+        .await
+        .map_err(|e| format!("a third recovery failed: {e:#}"))?;
+    if records_and_versions(&node) != replayed {
+        return Err("a third recovery changed a row".to_string());
     }
 
     // A suffix of the frames above the watermark, frame by frame.
@@ -967,14 +1020,33 @@ async fn check_history(history: &History) -> Result<(), String> {
     }
     drop(store);
     node.close().await;
-    Ok(())
+    Ok(late_removes)
+}
+
+/// A Remove replayed while its map has no id stores no version row and
+/// changes no record; once a later frame gave the map its id, the next replay
+/// adds that row, and the one after it changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remove_replayed_before_its_map_has_an_id_gains_its_version_at_the_next_replay() {
+    let history = History {
+        ops: vec![
+            GenOp::Remove { key: 1 },
+            GenOp::Put { millis: 1, text: 0 },
+            GenOp::Remove { key: 2 },
+        ],
+        flush_after: vec![false; 3],
+        pin_at: 0,
+        suffix: 0,
+    };
+    assert_eq!(check_history(&history).await, Ok(1));
 }
 
 /// Random histories over 3 keys of 2 maps — LWW puts and removes, OR adds,
 /// removes, prunes and snapshots — with random flush points, a random pin
 /// and a crash after the last op: recovery equals the crash-free live result,
 /// and replaying any suffix of the frames above the watermark, or any frame
-/// at or below its key's version, afterwards changes no row.
+/// at or below its key's version, afterwards changes no row, but for the
+/// version row of a Remove first replayed while its map had no id.
 #[test]
 fn recovery_equals_live_and_replaying_again_changes_no_row() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
