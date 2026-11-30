@@ -1346,6 +1346,7 @@ does not edit `INVARIANTS.md`, because rows without tests would grow the NAKED c
 `EPH` (ephemeral class) and 959-11 `AGG` (live aggregates) to the domain list (`INVARIANTS.md:9-12`). `TG-READ-001` is
 amended by 959-1 (a whole-map merged read of an ephemeral map emits its residents only) and no other existing row is:
 `TG-SYNC-001` and `TG-SYNC-003` hold unchanged (D2).
+For a row that has landed, `INVARIANTS.md` is authoritative.
 
 | ID | Scope | Statement | Stated limits | Maintaining code (planned) | Enforcing test (planned) | Violation consequence | Lands in |
 |---|---|---|---|---|---|---|---|

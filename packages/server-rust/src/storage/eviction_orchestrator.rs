@@ -28,7 +28,7 @@ use tokio::sync::watch;
 use crate::storage::eviction_config::EvictionConfig;
 use crate::storage::factory::RecordStoreFactory;
 
-/// Background task that drives cost-based LRU eviction across all live stores.
+/// Background task that drives cost-based LRU eviction across all live durable stores.
 ///
 /// Construct with [`EvictionOrchestrator::new`], then spawn via
 /// `tokio::spawn(orchestrator.run())`. The task terminates gracefully within
@@ -62,7 +62,7 @@ impl EvictionOrchestrator {
     /// Run the eviction loop until a shutdown signal is received.
     ///
     /// Loops indefinitely, waking every `config.interval_ms`. On each tick,
-    /// sums RAM cost across all live stores and evicts proportionally when the
+    /// sums RAM cost across all live durable stores and evicts proportionally when the
     /// high water threshold is exceeded.
     pub async fn run(mut self) {
         loop {
@@ -89,7 +89,7 @@ impl EvictionOrchestrator {
     fn tick(&self) {
         let stores = self.factory.evictable_stores();
 
-        // Step 1: Sum cost and record count across all live stores.
+        // Step 1: Sum cost and record count across all live durable stores.
         // size() returns usize; widen to u64 at call site to match current_ram width.
         // Do NOT modify the RecordStore trait — the trait surface is archived; cast to u64 at the orchestrator call site instead.
         let mut current_ram: u64 = 0;

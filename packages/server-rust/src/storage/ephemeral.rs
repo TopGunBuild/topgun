@@ -3,7 +3,7 @@
 //! [`StorageClassResolver`] decides a map's [`StorageClass`] from its name, the
 //! operator's pattern list and whether tenancy is on, and from nothing else
 //! (TG-EPH-002). The record store factory asks it once per store it creates
-//! and builds an ephemeral map's stores over a null data store (TG-EPH-001).
+//! and once per whole-map merged read, and builds an ephemeral map's stores over a null data store (TG-EPH-001).
 
 use sha2::{Digest, Sha256};
 

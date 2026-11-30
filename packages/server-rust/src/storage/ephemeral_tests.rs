@@ -1,5 +1,5 @@
 //! TG-EPH-008: an ephemeral map over a real RocksDB store, with the WAL and the
-//! write-behind store composed as the binary composes them.
+//! write-behind store stacked as in the binary, across a drained stop.
 
 use std::path::Path;
 use std::sync::Arc;
