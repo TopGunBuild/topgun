@@ -24,7 +24,7 @@
     "test:coverage": "jest --coverage"
   },
   "dependencies": {
-    "@topgunbuild/core": "workspace:*",
+    "@topgunbuild/core": "workspace:^",
     "idb": "^8.0.3",
     "pino": "^10.1.0"
   },

@@ -28,8 +28,8 @@
     "react-dom": ">=16.8.0"
   },
   "dependencies": {
-    "@topgunbuild/client": "workspace:*",
-    "@topgunbuild/core": "workspace:*"
+    "@topgunbuild/client": "workspace:^",
+    "@topgunbuild/core": "workspace:^"
   },
   "devDependencies": {
     "@testing-library/react": "^14.0.0",

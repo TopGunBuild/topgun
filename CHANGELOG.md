@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (packages): published packages depend on each other by caret range, not an exact
+  version.** Internal dependencies were declared `workspace:*`, which pnpm publishes as the exact
+  version current at publish time, so `@topgunbuild/react` 2.0.1 required `@topgunbuild/client`
+  2.0.1 and `@topgunbuild/adapters` 2.0.0 required 2.0.0. A fresh `create-topgun-app` project
+  therefore installed three copies of the client (2.0.0, 2.0.1, 2.0.2), and `npm run build` failed
+  with `TS2322` ("Types have separate declarations of a private property 'nodeId'"). They are now
+  `workspace:^` and publish as `^<version>`, so an app resolves one client. Takes effect with the
+  next npm release of every package that depends on another.
+- **Added (mcp-server): `mcpName` in `package.json`** (`io.github.TopGunBuild/topgun`), which the
+  official MCP registry requires to match a published npm package before it lists a server. Takes
+  effect with the next npm release of `@topgunbuild/mcp-server`.
 - **Fixed (client): the HTTP transport recovers by itself.** With `HttpSyncProvider`, directly or
   through `AutoConnectionProvider`, one failed poll left the client disconnected for good: writes
   made after it were never sent, and a failed first connect polled nothing. Now the next answered
