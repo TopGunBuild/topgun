@@ -48,6 +48,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `connect()` calls the first to install a provider wins. The end of an earlier connection attempt
   no longer changes the state of a later one. On every transport, a
   refused write is not sent again while its removal from storage is in progress.
+- **Fixed (server): a sort value a client writes can no longer panic a query or a live window, and
+  paging no longer loses rows.** A map that held `NaN`, array, map or binary values in a sort field
+  could panic the server's sort. On a fan-out lane that disconnected the map's live subscribers; in
+  a subscribe or a one-shot sorted query it ended the worker that serves every query, search and
+  sync start of the node, until a restart. Cursor paging skipped or repeated rows that tied on the
+  sort value when the records held a field named `key` or `_key`, dropped tied groups, and lost the
+  rows after a page that ended on `NaN` or an infinity. Neighbour selection of the vector index no
+  longer relies on its input being sorted.
+- **Changed (server): one sort order for every query (`TG-SORT-001`).** The page, the rows of a
+  filtered or unlimited query, cursor paging and the live window now use one total order: booleans <
+  numbers < strings < missing, `desc` reversing a field.
+  (1) Under `desc`, rows with a missing or null sort value come first in every query; they were last
+  in filtered or unlimited queries and in paging.
+  (2) Booleans sort `false < true` before numbers in every query and in live windows.
+  (3) Arrays, maps, binary and ext values sort as missing everywhere.
+  (4) `NaN` sorts after the other numbers everywhere.
+  (5) Ties are broken by the record key, not by a record field named `_key` or `key`; tied groups
+  page correctly.
+  (6) Sorting by `_key` sorts by the record key, in live queries and on the client too. A field
+  `_value` is no longer a way to sort a map of scalars (it worked in one plan only).
+  (7) Cursor contents changed; cursors stay opaque, and one issued by an older server is still read,
+  though one page boundary may skip or repeat rows whose position changed. After a rollback an older
+  server misreads a newer cursor (under `desc` the paging can end early): restart the query. Sorted
+  queries on a cluster are right once all its nodes run one version.
 - **Changed (server): client sockets have `TCP_NODELAY` set.** Before, a small message (a live-query
   update, an acknowledgement) written while an earlier one was unacknowledged waited for the
   client's ACK, which a Linux client typically delays by 40 ms. `NetworkModule`'s TLS connections
