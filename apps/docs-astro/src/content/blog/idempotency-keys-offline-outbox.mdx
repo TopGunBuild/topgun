@@ -1,7 +1,7 @@
 ---
 title: "Idempotency Keys for an Offline Outbox: The Write Landed, the Reply Didn't"
 excerpt: "A write reaches the server, the response is lost, the client retries and the effect happens twice. Idempotency keys made on the device, server-side dedupe, one send per connection, and what a client can honestly call synced."
-date: "Dec 01, 2026"
+date: "Nov 30, 2026"
 readTime: "6 min read"
 author: "Ivan Kalashnik"
 role: "Creator"
@@ -91,13 +91,13 @@ Only an ack that names the op makes it synced. A reconnect or a batch that went 
 
 ## TopGun as the worked example
 
-TopGun is an offline-first sync engine: TypeScript client, Rust server, Apache-2.0. This is where it stands on main as of Nov 28, 2026.
+TopGun is an offline-first sync engine: TypeScript client, Rust server, Apache-2.0. This is where it stands on main as of Nov 30, 2026 (commit `0353f191`, which the line numbers below refer to).
 
-- Ids: a local write and its op-log entry are committed to storage before the op reaches memory or the wire, and the op id is the id storage assigns (`packages/client/src/SyncEngine.ts:1435-1446`). After a reload, pending ops come back with the same ids.
-- One send per connection: commit `7359664e` (Nov 21) fixed a flush that put 1 + 2 + ... + n ops on the wire for n writes made before the first ack. A flush now skips ops already on the wire of this connection (`SyncEngine.ts:1520`), and an op with no verdict goes again after 10 s, 20 s, 40 s, then every 60 s (`SyncEngine.ts:321`). It is under Unreleased in the changelog, so no published release has it yet.
+- Ids: a local write and its op-log entry are committed to storage before the op reaches memory or the wire, and the op id is the id storage assigns (`packages/client/src/SyncEngine.ts:1527-1545`). After a reload, pending ops come back with the same ids.
+- One send per connection: commit `7359664e` (Nov 21) fixed a flush that put 1 + 2 + ... + n ops on the wire for n writes made before the first ack. A flush now skips ops already on the wire of this connection (`SyncEngine.ts:1615`), and an op with no verdict goes again after 10 s, 20 s, 40 s, then every 60 s (`SyncEngine.ts:329`). It is under Unreleased in the changelog, so no published release has it yet.
 - States: `RecordSyncState` has the four states above, with `conflicted` in place of `rejected` (`packages/client/src/RecordSyncState.ts:40-61`). It covers both a resolver rejection and a permanent refusal; `client.onWriteRejected()` gives the cause.
 
-Here's the catch. The server keeps no table of applied op ids; the id only addresses the verdict. A replay is safe only if the op itself is, and the project's invariants say so: re-applying an LWW write is idempotent, OR-Map re-apply is a known hazard, tracked as TODO-665 (`INVARIANTS.md:2811-2813`). The server mints a new HLC stamp for every client write (`packages/server-rust/src/service/domain/crdt.rs:281-288`) and rebuilds an OR-Map entry's tag from it (`crdt.rs:625-628`), while add dedupe matches by tag (`crdt.rs:1742`). So a replayed add whose first copy landed shows up as a second item. If the record has its own client-generated key in an LWW map, a replay rewrites that key instead. It rewrites it with a fresh stamp, though, so a late replay can still undo a newer write another device made in between.
+Here's the catch. The server keeps no table of applied op ids; the id only addresses the verdict. A replay is safe only if the op itself is, and the project's invariants say so: re-applying an LWW write is idempotent, OR-Map re-apply is a known hazard, tracked as TODO-665 (`INVARIANTS.md:2813-2814`). The server mints a new HLC stamp for every client write (`packages/server-rust/src/service/domain/crdt.rs:308-313`) and rebuilds an OR-Map entry's tag from it (`crdt.rs:656-657`), while add dedupe matches by tag (`crdt.rs:1773`). So a replayed add whose first copy landed shows up as a second item. If the record has its own client-generated key in an LWW map, a replay rewrites that key instead. It rewrites it with a fresh stamp, though, so a late replay can still undo a newer write another device made in between.
 
 A second limit is in the comment itself: after a page reload a refused record reads `synced` again, so `'synced'` "does not by itself guarantee the server accepted the write" (`RecordSyncState.ts:55-59`). The durable store that would close it is TODO-667.
 
