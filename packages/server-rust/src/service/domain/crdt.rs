@@ -2359,7 +2359,7 @@ impl Drop for PruneTaskLease {
 /// `panic!` with a literal yields a `&'static str` payload and a formatted one a `String`;
 /// anything else is a payload this process does not produce, and naming it is more useful than
 /// rendering nothing.
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
         message
     } else if let Some(message) = payload.downcast_ref::<String>() {
