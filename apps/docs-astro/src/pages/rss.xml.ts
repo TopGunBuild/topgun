@@ -13,6 +13,10 @@ export async function GET(context: APIContext) {
     description:
       'Latest news, technical deep dives, and tutorials about TopGun - the offline-first in-memory data grid.',
     site: context.site!,
+    // The site serves clean URLs (trailingSlash: 'never'); @astrojs/rss adds a
+    // trailing slash by default, which made feed readers and Google pick up
+    // /blog/<slug>/ duplicates that only 308-redirect.
+    trailingSlash: false,
     items: posts.map((post) => ({
       title: post.data.title,
       pubDate: new Date(post.data.date),
