@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (server): a panic in an operation's handler costs that operation only (`TG-DISP-002`).** It
+  used to end the worker task for good: a partition worker's writes were refused until a restart, and
+  with the global worker went queries, sync, search and the heartbeat of every client. The operation
+  is now answered with the transient `internal error: the operation's handler panicked` (a single
+  message still gets no frame), logged at `ERROR` and counted in `topgun_operation_panics_total`.
 - **Fixed (packages): published packages depend on each other by caret range, not an exact
   version.** Internal dependencies were declared `workspace:*`, which pnpm publishes as the exact
   version current at publish time, so `@topgunbuild/react` 2.0.1 required `@topgunbuild/client`

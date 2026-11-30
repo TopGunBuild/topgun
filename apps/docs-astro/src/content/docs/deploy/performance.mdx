@@ -245,6 +245,7 @@ Prometheus metrics are exposed at `GET /metrics`. All four metric names below ar
 | `topgun_operations_total` | Counter | service, outcome | Steady rate | Investigate spikes by service label |
 | `topgun_operation_duration_seconds` | Histogram | service | p99 &lt; 500ms | Profile slow service, check DB |
 | `topgun_operation_errors_total` | Counter | service, error | Near 0 | Investigate by error label |
+| `topgun_operation_panics_total` | Counter | — | 0 | A server bug: report the `ERROR` log line. These operations are in none of the three operation metrics above |
 
 ### Recommended alerts
 
