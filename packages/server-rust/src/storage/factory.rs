@@ -2,8 +2,9 @@
 //!
 //! [`RecordStoreFactory`] is the dependency injection point that creates
 //! [`DefaultRecordStore`] instances with all three layers connected:
-//! [`HashMapStorage`] (Layer 1), a shared [`MapDataStore`] (Layer 3),
-//! and a [`CompositeMutationObserver`] assembled from registered observers.
+//! [`HashMapStorage`] (Layer 1), a shared [`MapDataStore`] (Layer 3) chosen by
+//! the map's [`StorageClass`], and a [`CompositeMutationObserver`] assembled
+//! from that class's observers.
 //!
 //! Stores are cached by `(map_name, partition_id)` in a [`DashMap`] so that
 //! repeated lookups for the same pair return the same [`Arc<dyn RecordStore>`].
@@ -15,7 +16,9 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use topgun_core::hlc::{ClockSource, SystemClock, Timestamp};
 
+use crate::storage::datastores::NullDataStore;
 use crate::storage::engines::HashMapStorage;
+use crate::storage::ephemeral::{EphemeralConfig, StorageClass};
 use crate::storage::expiry::retain_live;
 use crate::storage::impls::{DefaultRecordStore, StorageConfig};
 use crate::storage::map_data_store::MapDataStore;
@@ -42,6 +45,12 @@ pub trait ObserverFactory: Send + Sync {
     ) -> Option<Arc<dyn MutationObserver>>;
 }
 
+/// A created store and the class it was created with.
+struct CachedStore {
+    class: StorageClass,
+    store: Arc<dyn RecordStore>,
+}
+
 /// Factory for creating fully-wired [`RecordStore`] instances.
 ///
 /// Holds shared configuration, the persistence backend, and a list of
@@ -53,7 +62,12 @@ pub struct RecordStoreFactory {
     data_store: Arc<dyn MapDataStore>,
     observers: Vec<Arc<dyn MutationObserver>>,
     observer_factories: Vec<Arc<dyn ObserverFactory>>,
-    store_cache: DashMap<(String, u32), Arc<dyn RecordStore>>,
+    ephemeral: EphemeralConfig,
+    /// The only observer factories an ephemeral store consults.
+    ephemeral_observer_factories: Vec<Arc<dyn ObserverFactory>>,
+    /// The data store of every ephemeral store.
+    null_store: Arc<NullDataStore>,
+    store_cache: DashMap<(String, u32), CachedStore>,
     /// The clock every expiry decision on a record of this factory reads
     /// (TG-TTL-001), so a test can decide expiry at an exact millisecond.
     clock: Arc<dyn ClockSource>,
@@ -89,6 +103,9 @@ impl RecordStoreFactory {
             data_store,
             observers,
             observer_factories: Vec::new(),
+            ephemeral: EphemeralConfig::default(),
+            ephemeral_observer_factories: Vec::new(),
+            null_store: Arc::new(NullDataStore),
             store_cache: DashMap::new(),
             clock: Arc::new(SystemClock),
             ttl_writes: DashMap::new(),
@@ -128,7 +145,7 @@ impl RecordStoreFactory {
     ///
     /// Each factory's [`create_observer()`](ObserverFactory::create_observer) is
     /// called on every first [`get_or_create()`](RecordStoreFactory::get_or_create)
-    /// invocation for a new `(map_name, partition_id)` pair, and the returned
+    /// invocation for a new `(map_name, partition_id)` pair of a durable map, and the returned
     /// observers are added to the per-store `CompositeMutationObserver`
     /// alongside the shared static observers from `new()`.
     #[must_use]
@@ -137,14 +154,59 @@ impl RecordStoreFactory {
         self
     }
 
+    /// Builder method that makes the maps `config` names ephemeral (TG-EPH-001):
+    /// their stores keep nothing durably and carry exactly the observers of
+    /// `observer_factories`, so an observer factory of the durable list is never
+    /// attached to them by omission.
+    ///
+    /// # Panics
+    ///
+    /// When this factory has already created a store: its class was decided
+    /// without `config` and would disagree with every later answer.
+    #[must_use]
+    pub fn with_ephemeral(
+        mut self,
+        config: EphemeralConfig,
+        observer_factories: Vec<Arc<dyn ObserverFactory>>,
+    ) -> Self {
+        assert!(
+            self.store_cache.is_empty(),
+            "with_ephemeral must run before the first store is created"
+        );
+        self.ephemeral = config;
+        self.ephemeral_observer_factories = observer_factories;
+        self
+    }
+
+    /// The storage class of `map`.
+    pub(crate) fn storage_class(&self, map: &str) -> StorageClass {
+        self.ephemeral.classes.class_of(map)
+    }
+
+    /// The data store the records of `map` go to.
+    pub(crate) fn data_store_for(&self, map: &str) -> Arc<dyn MapDataStore> {
+        self.data_store_of(self.storage_class(map))
+    }
+
+    /// The data store of a class: the only place that choice is made.
+    fn data_store_of(&self, class: StorageClass) -> Arc<dyn MapDataStore> {
+        match class {
+            StorageClass::Durable => self.data_store.clone(),
+            StorageClass::Ephemeral => self.null_store.clone(),
+        }
+    }
+
     /// Returns the cached [`RecordStore`] for the given map and partition,
     /// creating one if it does not exist yet.
     ///
-    /// On first call for a `(map_name, partition_id)` pair, assembles a fresh
-    /// [`HashMapStorage`] engine, clones the shared [`MapDataStore`] reference,
-    /// and builds a [`CompositeMutationObserver`] from both the static observer
-    /// list and any per-map observers returned by registered [`ObserverFactory`]
-    /// instances. The resulting store is cached and returned as an `Arc`.
+    /// On first call for a `(map_name, partition_id)` pair, resolves the map's
+    /// [`StorageClass`] once and assembles, from that one value, a fresh
+    /// [`HashMapStorage`] engine, the class's shared [`MapDataStore`] and a
+    /// [`CompositeMutationObserver`]: for a durable map the static observer list
+    /// and what the registered [`ObserverFactory`] instances return, for an
+    /// ephemeral map only what the factories of
+    /// [`with_ephemeral()`](RecordStoreFactory::with_ephemeral) return. The
+    /// resulting store is cached and returned as an `Arc`.
     ///
     /// On subsequent calls for the same pair, returns `Arc::clone()` of the
     /// cached store without invoking observer factories again: each factory is
@@ -157,7 +219,7 @@ impl RecordStoreFactory {
 
         // Fast path: return cached store.
         if let Some(entry) = self.store_cache.get(&key) {
-            return Arc::clone(entry.value());
+            return Arc::clone(&entry.store);
         }
 
         // Slow path: create a new store and cache it.
@@ -166,12 +228,17 @@ impl RecordStoreFactory {
             .entry(key)
             .or_insert_with(|| {
                 let engine = Box::new(HashMapStorage::new());
+                let class = self.storage_class(map_name);
 
-                // Start with the shared static observers.
-                let mut all_observers = self.observers.clone();
+                // Start with the shared static observers, which only a durable
+                // store has.
+                let (mut all_observers, factories) = match class {
+                    StorageClass::Durable => (self.observers.clone(), &self.observer_factories),
+                    StorageClass::Ephemeral => (Vec::new(), &self.ephemeral_observer_factories),
+                };
 
                 // Ask each factory for a per-map observer.
-                for factory in &self.observer_factories {
+                for factory in factories {
                     if let Some(obs) = factory.create_observer(map_name, partition_id) {
                         all_observers.push(obs);
                     }
@@ -182,13 +249,16 @@ impl RecordStoreFactory {
                     map_name.to_string(),
                     partition_id,
                     engine,
-                    self.data_store.clone(),
+                    self.data_store_of(class),
                     observer,
                     self.config.clone(),
                 );
-                Arc::new(record_store)
+                CachedStore {
+                    class,
+                    store: Arc::new(record_store),
+                }
             })
-            .value()
+            .store
             .clone()
     }
 
@@ -221,7 +291,7 @@ impl RecordStoreFactory {
         self.store_cache
             .iter()
             .filter(|entry| entry.key().0 == map_name)
-            .map(|entry| Arc::clone(entry.value()))
+            .map(|entry| Arc::clone(&entry.store))
             .collect()
     }
 
@@ -282,8 +352,9 @@ impl RecordStoreFactory {
     ///   is left.
     /// - **No engine writes**: no store is created, hydrated or read through
     ///   `get`; every store's `size()` is unchanged.
-    /// - **Null store**: with `data_store().is_null()` only the resident
-    ///   snapshot is emitted and the data store is not called.
+    /// - **Null store**: when the map's data store is null, as an ephemeral
+    ///   map's is (TG-EPH-001), only the resident snapshot is emitted and no
+    ///   data store is called.
     /// - **Memory**: the resident snapshot, one data-store batch and the batch
     ///   being handed to the step, plus what the step keeps. Each call holds its
     ///   own snapshot.
@@ -320,8 +391,8 @@ impl RecordStoreFactory {
             );
         }
 
-        if !self.data_store.is_null() {
-            let data_store = self.data_store();
+        let data_store = self.data_store_for(map_name);
+        if !data_store.is_null() {
             // 0 = the backend's default batch budget.
             let mut batch = data_store.scan_values(map_name, false, 0).await?;
             loop {
@@ -368,7 +439,8 @@ impl RecordStoreFactory {
         Ok(())
     }
 
-    /// Returns a reference to the shared persistence backend.
+    /// Returns a reference to the shared persistence backend, which keeps the
+    /// durable maps.
     ///
     /// Exposes the underlying [`MapDataStore`] so callers (e.g. the query scan
     /// path) can drive datastore-backed streaming scans without going through the
@@ -378,17 +450,29 @@ impl RecordStoreFactory {
         self.data_store.clone()
     }
 
-    /// Returns a snapshot of all live stores across all maps and partitions.
+    /// Returns a snapshot of all live stores across all maps and partitions,
+    /// of either class.
+    #[must_use]
+    pub fn all_stores(&self) -> Vec<Arc<dyn RecordStore>> {
+        self.store_cache
+            .iter()
+            .map(|entry| Arc::clone(&entry.store))
+            .collect()
+    }
+
+    /// Returns a snapshot of the live stores memory pressure may evict from:
+    /// those created durable. Their class decides, not whether their data store
+    /// is null, which on a null backend is true of every store (TG-EPH-001).
     ///
     /// Allocates a Vec + clones every Arc per call — O(N stores). Negligible at
     /// 1s eviction interval; becomes the hot path if `interval_ms` < ~50. A
     /// `for_each_store` callback variant would eliminate the alloc if profiling
     /// targets this.
-    #[must_use]
-    pub fn all_stores(&self) -> Vec<Arc<dyn RecordStore>> {
+    pub(crate) fn evictable_stores(&self) -> Vec<Arc<dyn RecordStore>> {
         self.store_cache
             .iter()
-            .map(|entry| Arc::clone(entry.value()))
+            .filter(|entry| entry.class == StorageClass::Durable)
+            .map(|entry| Arc::clone(&entry.store))
             .collect()
     }
 }
@@ -1555,6 +1639,429 @@ mod tests {
                     tombstones: vec!["t2".to_string()],
                 }
             );
+        }
+    }
+
+    // ── TG-EPH-001: ephemeral maps ───────────────────────────────────────
+
+    mod ephemeral_class_tests {
+        use std::sync::Arc;
+
+        use parking_lot::Mutex;
+        use topgun_core::hash_to_partition;
+
+        use super::super::test_store::TestStore;
+        use super::super::*;
+        use super::make_value;
+        use crate::storage::datastores::{
+            NullDataStore, WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
+        };
+        use crate::storage::ephemeral::StorageClassResolver;
+        use crate::storage::key_writer::KeyWriteToken;
+        use crate::storage::map_data_store::WatermarkKeeping;
+        use crate::storage::record::{Record, RecordMetadata};
+        use crate::storage::record_store::{CallerProvenance, MutateOutcome};
+        use crate::storage::wal::segment::inspect;
+        use crate::storage::wal::{Wal, WalFsyncPolicy, WalWriter};
+
+        const EPHEMERAL: &str = "presence";
+        const DURABLE: &str = "users";
+
+        fn config(list: &str) -> EphemeralConfig {
+            EphemeralConfig {
+                classes: StorageClassResolver::parse(list, false).expect("a valid list"),
+            }
+        }
+
+        fn factory_over(store: Arc<dyn MapDataStore>) -> RecordStoreFactory {
+            RecordStoreFactory::new(StorageConfig::default(), store, Vec::new())
+        }
+
+        /// A factory over `store` in which only [`EPHEMERAL`] is ephemeral.
+        fn ephemeral_over(store: Arc<dyn MapDataStore>) -> RecordStoreFactory {
+            factory_over(store).with_ephemeral(config(EPHEMERAL), Vec::new())
+        }
+
+        async fn put(store: &dyn RecordStore, key: &str) -> anyhow::Result<()> {
+            store
+                .put(
+                    &KeyWriteToken::for_test(store.name(), key),
+                    key,
+                    make_value("v"),
+                    CallerProvenance::Client,
+                )
+                .await
+                .map(drop)
+        }
+
+        /// The operations a record store offers that reach its data store.
+        #[derive(Debug, Clone, Copy)]
+        enum Op {
+            Put(CallerProvenance),
+            Update(CallerProvenance),
+            PutBackup,
+            GetAbsent,
+            Remove,
+            RemoveBackup,
+        }
+
+        async fn run(store: &dyn RecordStore, op: Op) {
+            let key = "k";
+            let token = KeyWriteToken::for_test(store.name(), key);
+            match op {
+                Op::Put(provenance) => {
+                    store
+                        .put(&token, key, make_value("v"), provenance)
+                        .await
+                        .unwrap();
+                }
+                Op::Update(provenance) => {
+                    let changed = store
+                        .update_in_place(
+                            &token,
+                            key,
+                            Some(make_value("v")),
+                            provenance,
+                            &mut |value| {
+                                *value = make_value("w");
+                                MutateOutcome {
+                                    changed: true,
+                                    witness: None,
+                                }
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert!(changed, "the update ran");
+                }
+                Op::PutBackup => {
+                    let record = Record {
+                        value: make_value("v"),
+                        metadata: RecordMetadata::new(1, 1),
+                    };
+                    store
+                        .put_backup(&token, key, record, CallerProvenance::Client)
+                        .await
+                        .unwrap();
+                }
+                Op::GetAbsent => {
+                    assert!(store.get("absent", true).await.unwrap().is_none());
+                }
+                Op::Remove => {
+                    let removed = store
+                        .remove(&token, key, CallerProvenance::Client)
+                        .await
+                        .unwrap();
+                    assert!(removed.is_some(), "there was a record to remove");
+                }
+                Op::RemoveBackup => {
+                    store
+                        .remove_backup(&token, key, CallerProvenance::Client)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn tg_eph_001_ephemeral_write_touches_no_durable_surface() {
+            // (a) No call of any method of the durable backend.
+            let backend = Arc::new(TestStore::new(100));
+            backend.put_row(EPHEMERAL, "k", make_value("stored"));
+            let factory = ephemeral_over(backend.clone());
+            for partition in [0, 7, 270] {
+                let ephemeral = factory.get_or_create(EPHEMERAL, partition);
+                let durable = factory.get_or_create(DURABLE, partition);
+                for op in [
+                    Op::Put(CallerProvenance::Client),
+                    Op::Put(CallerProvenance::CrdtMerge),
+                    Op::Update(CallerProvenance::Client),
+                    Op::Update(CallerProvenance::CrdtMerge),
+                    Op::PutBackup,
+                    Op::GetAbsent,
+                    Op::Remove,
+                    Op::RemoveBackup,
+                ] {
+                    let before = backend.calls();
+                    run(&*ephemeral, op).await;
+                    assert_eq!(backend.calls(), before, "{op:?} in partition {partition}");
+                    run(&*durable, op).await;
+                    assert!(
+                        backend.calls() > before,
+                        "control: {op:?} in partition {partition}"
+                    );
+                }
+            }
+            assert_eq!(
+                backend.row(EPHEMERAL, "k"),
+                Some(make_value("stored")),
+                "a row the backend held under the name is untouched"
+            );
+
+            // (b) No WAL frame and no buffered entry.
+            let dir = tempfile::tempdir().unwrap();
+            let inner: Arc<dyn MapDataStore> = Arc::new(WatermarkKeeping::new(TestStore::new(100)));
+            let wal = WalWriter::open_over_store(
+                dir.path().to_path_buf(),
+                WalFsyncPolicy::PerOp,
+                Arc::clone(&inner),
+            )
+            .unwrap();
+            let write_behind = WriteBehindDataStore::new_with_wal(
+                inner,
+                held_flush(),
+                Some(WalBootstrap {
+                    wal: wal as Arc<dyn Wal>,
+                    sequence_start: 1,
+                }),
+            );
+            let factory = ephemeral_over(write_behind.clone());
+            let surface = || {
+                (
+                    inspect::frames_on_disk(dir.path()).unwrap().len(),
+                    write_behind.pending_operation_count(),
+                )
+            };
+            let before = surface();
+            put(&*factory.get_or_create(EPHEMERAL, 7), "k")
+                .await
+                .unwrap();
+            assert_eq!(surface(), before, "(frames on disk, buffered entries)");
+            put(&*factory.get_or_create(DURABLE, 7), "k").await.unwrap();
+            assert_eq!(surface(), (before.0 + 1, before.1 + 1), "control");
+        }
+
+        /// A write-behind configuration under which no pass drains a write.
+        fn held_flush() -> WriteBehindConfig {
+            WriteBehindConfig {
+                write_delay_ms: 600_000,
+                flush_interval_ms: 600_000,
+                ..WriteBehindConfig::default()
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn tg_eph_001_a_full_write_behind_does_not_refuse_it() {
+            let write_behind = WriteBehindDataStore::new(
+                Arc::new(TestStore::new(100)) as Arc<dyn MapDataStore>,
+                WriteBehindConfig {
+                    capacity: 1,
+                    ..held_flush()
+                },
+            );
+            let factory = ephemeral_over(write_behind);
+            let durable = factory.get_or_create(DURABLE, 0);
+            put(&*durable, "first").await.unwrap();
+            assert!(
+                put(&*durable, "second").await.is_err(),
+                "control: the buffer is full"
+            );
+            put(&*factory.get_or_create(EPHEMERAL, 0), "second")
+                .await
+                .expect("an ephemeral write is not held to the buffer's bound");
+        }
+
+        type Log = Arc<Mutex<Vec<String>>>;
+
+        /// Logs every put it is notified of under its label.
+        struct Recorder {
+            label: &'static str,
+            log: Log,
+        }
+
+        impl MutationObserver for Recorder {
+            fn on_put(&self, _: &str, _: &Record, _: Option<&RecordValue>, _: bool) {
+                self.log.lock().push(self.label.to_string());
+            }
+            fn on_update(&self, _: &str, _: &Record, _: &RecordValue, _: &RecordValue, _: bool) {}
+            fn on_remove(&self, _: &str, _: &Record, _: bool) {}
+            fn on_evict(&self, _: &str, _: &Record, _: bool) {}
+            fn on_load(&self, _: &str, _: &Record, _: bool) {}
+            fn on_replication_put(&self, _: &str, _: &Record, _: bool) {}
+            fn on_clear(&self) {}
+            fn on_reset(&self) {}
+            fn on_destroy(&self, _: bool) {}
+        }
+
+        /// Logs every creation it is asked for and returns a [`Recorder`].
+        struct RecorderFactory {
+            label: &'static str,
+            log: Log,
+        }
+
+        impl ObserverFactory for RecorderFactory {
+            fn create_observer(
+                &self,
+                map_name: &str,
+                partition_id: u32,
+            ) -> Option<Arc<dyn MutationObserver>> {
+                self.log
+                    .lock()
+                    .push(format!("create {} {map_name}/{partition_id}", self.label));
+                Some(Arc::new(Recorder {
+                    label: self.label,
+                    log: Arc::clone(&self.log),
+                }))
+            }
+        }
+
+        /// A factory over `store` with one static recorder and one durable
+        /// recorder factory.
+        fn recorded_over(store: Arc<dyn MapDataStore>, log: &Log) -> RecordStoreFactory {
+            let observer = Arc::new(Recorder {
+                label: "static",
+                log: Arc::clone(log),
+            });
+            RecordStoreFactory::new(StorageConfig::default(), store, vec![observer])
+                .with_observer_factories(vec![recorder_factory("durable", log)])
+        }
+
+        fn recorder_factory(label: &'static str, log: &Log) -> Arc<dyn ObserverFactory> {
+            Arc::new(RecorderFactory {
+                label,
+                log: Arc::clone(log),
+            })
+        }
+
+        /// What creating the store of `(map, partition)` and putting one key
+        /// into it logs.
+        async fn logged_put(
+            factory: &RecordStoreFactory,
+            log: &Log,
+            map: &str,
+            partition: u32,
+        ) -> Vec<String> {
+            put(&*factory.get_or_create(map, partition), "k")
+                .await
+                .unwrap();
+            std::mem::take(&mut *log.lock())
+        }
+
+        #[tokio::test]
+        async fn tg_eph_001_only_ephemeral_observers_attach() {
+            let log = Log::default();
+            let factory = recorded_over(Arc::new(TestStore::new(100)), &log).with_ephemeral(
+                config(EPHEMERAL),
+                vec![
+                    recorder_factory("first", &log),
+                    recorder_factory("second", &log),
+                ],
+            );
+            assert_eq!(
+                logged_put(&factory, &log, EPHEMERAL, 7).await,
+                [
+                    "create first presence/7",
+                    "create second presence/7",
+                    "first",
+                    "second"
+                ]
+            );
+            assert_eq!(
+                logged_put(&factory, &log, DURABLE, 7).await,
+                ["create durable users/7", "static", "durable"]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn tg_eph_001_merged_scan_emits_residents_only() {
+            let backend = Arc::new(TestStore::new(100));
+            backend.put_row(EPHEMERAL, "stored", make_value("stored"));
+            backend.fail_scans(EPHEMERAL, true);
+            backend.fail_scans(DURABLE, true);
+            let factory = ephemeral_over(backend.clone());
+            for key in ["a", "b"] {
+                put(
+                    &*factory.get_or_create(EPHEMERAL, hash_to_partition(key)),
+                    key,
+                )
+                .await
+                .unwrap();
+            }
+            let calls = backend.calls();
+
+            let mut rows = Vec::new();
+            factory
+                .scan_merged(EPHEMERAL, &mut |key, value| {
+                    rows.push((key.to_string(), value.clone()));
+                })
+                .await
+                .expect("the failing backend is not scanned");
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                rows,
+                [
+                    ("a".to_string(), make_value("v")),
+                    ("b".to_string(), make_value("v"))
+                ]
+            );
+            assert_eq!(backend.calls(), calls, "the backend was called");
+
+            assert!(
+                factory.scan_merged(DURABLE, &mut |_, _| {}).await.is_err(),
+                "control: a durable map's read scans the backend"
+            );
+        }
+
+        #[test]
+        fn tg_eph_001_null_backend_keeps_durable_maps_evictable() {
+            let factory = ephemeral_over(Arc::new(NullDataStore));
+            let _ephemeral = factory.get_or_create(EPHEMERAL, 0);
+            let _durable = factory.get_or_create(DURABLE, 0);
+            let evictable: Vec<String> = factory
+                .evictable_stores()
+                .iter()
+                .map(|store| store.name().to_string())
+                .collect();
+            assert_eq!(evictable, [DURABLE]);
+        }
+
+        #[tokio::test]
+        async fn tg_eph_001_default_config_changes_nothing() {
+            let log = Log::default();
+            let without = recorded_over(Arc::new(TestStore::new(100)), &log);
+            let with_default = recorded_over(Arc::new(TestStore::new(100)), &log).with_ephemeral(
+                EphemeralConfig::default(),
+                vec![recorder_factory("ephemeral", &log)],
+            );
+            for factory in [without, with_default] {
+                for (map, partition) in [(EPHEMERAL, 0), (EPHEMERAL, 270), (DURABLE, 7)] {
+                    assert_eq!(
+                        logged_put(&factory, &log, map, partition).await,
+                        [
+                            format!("create durable {map}/{partition}").as_str(),
+                            "static",
+                            "durable"
+                        ]
+                    );
+                    let store = factory.get_or_create(map, partition);
+                    assert!(
+                        std::ptr::addr_eq(
+                            store.map_data_store(),
+                            Arc::as_ptr(&factory.data_store())
+                        ),
+                        "{map}/{partition} is over the backend itself"
+                    );
+                }
+                let names = |stores: Vec<Arc<dyn RecordStore>>| -> Vec<(String, u32)> {
+                    stores
+                        .iter()
+                        .map(|store| (store.name().to_string(), store.partition_id()))
+                        .collect()
+                };
+                assert_eq!(names(factory.all_stores()).len(), 3);
+                assert_eq!(
+                    names(factory.evictable_stores()),
+                    names(factory.all_stores())
+                );
+            }
+        }
+
+        #[test]
+        #[should_panic(expected = "with_ephemeral")]
+        fn tg_eph_001_with_ephemeral_refuses_a_factory_in_use() {
+            let factory = factory_over(Arc::new(NullDataStore));
+            let _store = factory.get_or_create(EPHEMERAL, 0);
+            let _ = factory.with_ephemeral(config(EPHEMERAL), Vec::new());
         }
     }
 }

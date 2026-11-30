@@ -24,10 +24,16 @@ mod eviction_cost_test;
 #[cfg(test)]
 mod or_inplace_mutate_proptest;
 
+/// An ephemeral map over the RocksDB store, the WAL and the write-behind store
+/// across a restart.
+#[cfg(all(test, feature = "redb", feature = "rocksdb"))]
+mod ephemeral_tests;
+
 pub mod datastores;
 pub mod durable_merkle;
 pub mod engine;
 pub mod engines;
+pub mod ephemeral;
 pub mod eviction_config;
 pub mod eviction_orchestrator;
 pub mod expiry;

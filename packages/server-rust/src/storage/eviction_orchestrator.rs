@@ -1,14 +1,17 @@
 // No wire-protocol types in this module — PROJECT.md serde rules (camelCase,
 // skip_serializing_if, etc.) do not apply here.
 
-//! Background task that drives memory-pressure-based LRU eviction across all
-//! [`RecordStore`] instances.
+//! Background task that drives memory-pressure-based LRU eviction across the
+//! [`RecordStore`] instances of durable maps.
 //!
 //! The orchestrator wakes at `interval_ms`, sums `owned_entry_cost()` across
-//! all live stores to compute `current_ram`, and compares it against the high
-//! water threshold derived from [`EvictionConfig`]. When over the threshold it
-//! calls [`RecordStore::evict_lru`] per store with a target count proportional
-//! to that store's cost share, driving RAM down toward the low water mark.
+//! all live durable stores to compute `current_ram`, and compares it against
+//! the high water threshold derived from [`EvictionConfig`]. When over the
+//! threshold it calls [`RecordStore::evict_lru`] per store with a target count
+//! proportional to that store's cost share, driving RAM down toward the low
+//! water mark. Ephemeral stores are not visited: evicting a record of theirs
+//! would lose it, so their cost must not press on the durable ones
+//! (TG-EPH-001).
 //!
 //! The orchestrator owns the **cost-based** eviction decision.
 //! `RecordStore::should_evict()` retains its existing entry-count semantics and
@@ -25,7 +28,7 @@ use tokio::sync::watch;
 use crate::storage::eviction_config::EvictionConfig;
 use crate::storage::factory::RecordStoreFactory;
 
-/// Background task that drives cost-based LRU eviction across all live stores.
+/// Background task that drives cost-based LRU eviction across all live durable stores.
 ///
 /// Construct with [`EvictionOrchestrator::new`], then spawn via
 /// `tokio::spawn(orchestrator.run())`. The task terminates gracefully within
@@ -40,8 +43,8 @@ impl EvictionOrchestrator {
     /// Create a new orchestrator.
     ///
     /// - `config` — water-mark thresholds and tick interval (from [`EvictionConfig::from_env`])
-    /// - `factory` — registry of all live stores; `all_stores()` is called each tick so
-    ///   stores created after construction are visible to eviction
+    /// - `factory` — registry of all live stores; `evictable_stores()` is called each tick
+    ///   so stores created after construction are visible to eviction
     /// - `shutdown` — send `true` to terminate the loop within one `interval_ms`
     #[must_use]
     pub fn new(
@@ -59,7 +62,7 @@ impl EvictionOrchestrator {
     /// Run the eviction loop until a shutdown signal is received.
     ///
     /// Loops indefinitely, waking every `config.interval_ms`. On each tick,
-    /// sums RAM cost across all live stores and evicts proportionally when the
+    /// sums RAM cost across all live durable stores and evicts proportionally when the
     /// high water threshold is exceeded.
     pub async fn run(mut self) {
         loop {
@@ -84,9 +87,9 @@ impl EvictionOrchestrator {
 
     /// Execute one eviction tick: evaluate RAM usage and evict if over threshold.
     fn tick(&self) {
-        let stores = self.factory.all_stores();
+        let stores = self.factory.evictable_stores();
 
-        // Step 1: Sum cost and record count across all live stores.
+        // Step 1: Sum cost and record count across all live durable stores.
         // size() returns usize; widen to u64 at call site to match current_ram width.
         // Do NOT modify the RecordStore trait — the trait surface is archived; cast to u64 at the orchestrator call site instead.
         let mut current_ram: u64 = 0;
@@ -405,7 +408,7 @@ mod tests {
     // ---------------------------------------------------------------------------
     // tick_with_stores: mirror of EvictionOrchestrator::tick with injected stores
     //
-    // The production orchestrator calls factory.all_stores() to get its list.
+    // The production orchestrator calls factory.evictable_stores() to get its list.
     // Since RecordStoreFactory is a concrete type and only creates
     // DefaultRecordStore instances, we cannot inject MockStore through it.
     // This helper mirrors the exact tick logic so tests assert on the same
@@ -819,7 +822,7 @@ mod tests {
         ));
 
         // Obtain the real store through the factory so the orchestrator sees
-        // the same Arc when it calls factory.all_stores() during tick().
+        // the same Arc when it calls factory.evictable_stores() during tick().
         let store = factory.get_or_create("eviction_test", 0);
 
         // Write enough records so the sum of per-record costs (serialized length +
@@ -907,6 +910,84 @@ mod tests {
              after={}",
             store.owned_entry_cost()
         );
+    }
+
+    /// Memory of an ephemeral map neither triggers eviction nor receives it,
+    /// although it alone is far above the high mark (TG-EPH-001).
+    #[tokio::test]
+    async fn tg_eph_001_orchestrator_excludes_ephemeral_cost() {
+        use topgun_core::hlc::Timestamp;
+        use topgun_core::types::Value;
+
+        use crate::storage::ephemeral::{EphemeralConfig, StorageClassResolver};
+        use crate::storage::factory::test_store::TestStore;
+        use crate::storage::record::RecordValue;
+
+        let config = EphemeralConfig {
+            classes: StorageClassResolver::parse("presence", false).expect("a valid list"),
+        };
+        let factory = Arc::new(
+            RecordStoreFactory::new(
+                StorageConfig::default(),
+                Arc::new(TestStore::new(100)),
+                Vec::new(),
+            )
+            .with_ephemeral(config, Vec::new()),
+        );
+        let ephemeral = factory.get_or_create("presence", 0);
+        let durable = factory.get_or_create("users", 0);
+        for (store, records) in [(&ephemeral, 50), (&durable, 5)] {
+            for i in 0..records {
+                let key = format!("k{i:03}");
+                let value = RecordValue::Lww {
+                    value: Value::String("a-presence-or-user-payload".to_string()),
+                    timestamp: Timestamp {
+                        millis: 1_000_000,
+                        counter: 0,
+                        node_id: "n".to_string(),
+                    },
+                    ttl_ms: None,
+                };
+                store
+                    .put(
+                        &KeyWriteToken::for_test(store.name(), &key),
+                        &key,
+                        value,
+                        CallerProvenance::Client,
+                    )
+                    .await
+                    .expect("put must succeed");
+            }
+        }
+        assert_eq!(durable.dirty_count(), 0, "the durable records may go");
+
+        // The durable records alone stay below the high mark; the ephemeral
+        // ones alone are above it.
+        let config = EvictionConfig {
+            max_ram_bytes: durable.owned_entry_cost() * 2,
+            high_water_pct: 80,
+            low_water_pct: 20,
+            interval_ms: 1000,
+        };
+        assert!(ephemeral.owned_entry_cost() > config.max_ram_bytes);
+        EvictionOrchestrator {
+            config,
+            factory: Arc::clone(&factory),
+            shutdown: watch::channel(false).1,
+        }
+        .tick();
+        assert_eq!(
+            (durable.size(), ephemeral.size()),
+            (5, 50),
+            "nothing is evicted"
+        );
+
+        let holds = |stores: &[Arc<dyn RecordStore>], store: &Arc<dyn RecordStore>| {
+            stores.iter().any(|s| Arc::ptr_eq(s, store))
+        };
+        let (all, evictable) = (factory.all_stores(), factory.evictable_stores());
+        assert!(holds(&all, &ephemeral) && holds(&all, &durable));
+        assert!(!holds(&evictable, &ephemeral) && holds(&evictable, &durable));
     }
 
     // -----------------------------------------------------------------------
