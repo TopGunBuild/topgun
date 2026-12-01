@@ -3902,15 +3902,25 @@ weaker than a test.
   (`topgun-fanout-{i}`). A lane's pending counts, entries, charge and outstanding tickets live
   under one lane lock: the enqueue reads the key's pending count under it before it reads the
   subscription registry, and the consumer lowers the count under it after the delivery's last
-  read of the registry. Lock order: a lane lock may be taken before a registry read (admission
-  reads the map's subscriptions under it), never a registry guard before a lane lock. A delivery
-  reads its map's subscriptions as one shared list, kept in the map's registry entry: it is built
-  under its own write lock, and every change of the map's subscriptions clears it before the change
-  returns, so a read after `register` returned carries the subscription and a read after a removal
-  returned does not. Admission never builds the list and never waits for a build: while one runs
-  it reads the subscriptions themselves. The change that clears a list drops it once it holds no
-  registry guard. Within the registry the order is the outer guard, the list's lock, an inner
-  shard; no lane, buffer or window lock is taken under the list's lock. The fence's
+  read of the registry. A delivery
+  takes its map's candidates (`TG-LIVE-005`) as shared handles and holds no guard after;
+  a `SERVER_EVENT`'s targets are the map's connections, kept as one shared set that a change clears
+  only when a connection's first query on the map comes or its last one goes. Both carry every
+  subscription whose `register` returned before the read and none whose removal did. Admission reads
+  one atomic, the map's count of subscriptions, and takes no lock of the map's index. **Lock
+  order**, of the lanes, the registry (`QueryRegistry`: the outer guard of its maps), a map's index
+  (`s`, its structure; `conns`, its connection set; `tracking`, the shards of its reverse index),
+  the windows and the snapshot buffers:
+  `lane < buffer < outer guard < s < conns`, and `outer guard < window < tracking shard`.
+  The `s`/`conns` branch and the `window`/`tracking` branch are never held together. Under a lane
+  lock only an outer read guard and the load of the count are taken; a delivery holds no lane lock.
+  Under a buffer lock the close takes the fold's window and shard locks and, after them, outer and
+  `s`. `register` and the removals hold the outer guard across the change of `s`; every other reader
+  or change of an index clones its handle and releases the outer guard first. `s` is never
+  read-locked twice on one thread; a fill of the connection set holds `s` for reading from the read
+  of the counts until the set is stored. What a removal takes out is dropped, and its windows are
+  detached from the reverse index, with no outer or `s` guard held; no subscription is upgraded or
+  freed under a window lock. The fence's
   cut on a lane is the sequence the next ticket would get; it
   passes once no outstanding ticket is below it. The consumers hold the registry only by `Weak`,
   are signalled when it is dropped and are never joined; they are spawned once, at the first
@@ -3953,9 +3963,10 @@ weaker than a test.
     as for every transient refusal.
 - **Maintaining code:** `service/domain/fanout_lane.rs` (`FanoutLanes`, `LaneTicket`, the
   consumer, the fence); `service/domain/query.rs` — `QueryRegistry::admit_fanout`,
-  `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, `subscribers` with the list's clear in
-  `register`, `unregister`, `remove_if_same` and `unregister_by_connection`, and the fence in
-  `handle_query_subscribe`;
+  `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, `holds_subscription`, `subscribers`,
+  `register`, `unregister`, `remove_if_same`, `unregister_by_connection`, and the fence in
+  `handle_query_subscribe`; `query/sub_index.rs` (`MapIndex`: the count, the connection set, the
+  candidates, the removals);
   `service/domain/crdt.rs` — `apply_op_under_writer` and `handle_expire_record`;
   `storage/key_writer.rs` — `stripe_of`.
 - **Enforcing test:** `a_keys_frames_arrive_in_apply_order`,
@@ -3992,11 +4003,13 @@ weaker than a test.
 | `the_lane_threads_end_once_the_registry_is_dropped` (`crdt.rs`) | every consumer of a registry ends within 1 s of the registry's drop, counted per registry. Shown red on the tree whose consumers hold the registry by `Arc` | CI (`cargo test`) |
 | `a_failed_consumer_spawn_is_never_retried` (`fanout_lane.rs`) | a consumer whose spawn fails stops the start for good (in test builds its panic poisons the start; in production the process aborts): a second start spawns nothing, so no lane gets a second consumer. Shown red on the tree that retries the start | CI (`cargo test`) |
 | `every_lane_series_is_registered_at_zero_and_a_fence_is_observed` (`fanout_lane.rs`) | every lane gauge and counter, and the refusal counter for each `bound`, is on the first scrape at zero; one fence gives a histogram count of 1. Shown red on the tree that registers no series at construction | CI (`cargo test`) |
-| `a_register_after_the_list_was_built_is_delivered_to`, `an_unregistered_subscription_is_delivered_nothing_more`, `a_subscription_removed_by_identity_is_delivered_nothing_more`, `a_disconnected_connections_subscriptions_are_delivered_nothing_more`, `a_removed_subscription_is_freed_by_its_remover` (`query.rs`) | the shared subscriber list follows every change of the map's subscriptions and keeps no removed subscription alive. The first four each shown red on the tree that leaves out the clear of its mutator (`register`, `unregister`, `remove_if_same`, `unregister_by_connection`), the last on the three trees that leave out a remover's clear and on the one that leaks the list `unregister` took | CI (`cargo test`) |
-| `an_unregister_forgets_the_lists_of_exactly_the_maps_it_changed` (`query.rs`) | an unregister clears the list of every map it changed and of no other. Shown red on the tree that clears the first map only and on the one that clears every map | CI (`cargo test`) |
-| `a_map_resubscribed_after_its_last_subscription_left_holds_no_stale_list` (`query.rs`) | the list goes with the map's last subscription. Shown red on the tree whose `unregister` clears nothing and keeps the emptied entry, on the one that asks whether the map is empty before the clear, and on the one that clears to an empty list instead of none | CI (`cargo test`) |
-| `a_map_is_seen_subscribed_while_its_list_is_being_built` (`query.rs`) | admission's check neither waits for a list build nor answers wrongly during one. Shown red on the tree that waits for the build and on the one that answers "empty" without a list | CI (`cargo test`) |
-| `every_list_read_after_a_register_returned_carries_it` (`query.rs`) | the races between a build of the list and a change. Shown red, 20 runs of 20 each, on the trees that build the list outside its lock, that clear it before `remove_if_same` removes, that build it outside every registry guard, and that clear it in `register` under another guard than the insert's; `register` alone with the list built outside its lock, or cleared before the insert under one guard, is the same program, because its outer write guard excludes every reader (likewise `unregister` and `unregister_by_connection`) | CI (`cargo test`) |
+| `a_register_after_the_set_was_cached_is_delivered_to`, `an_unregistered_subscription_is_delivered_nothing_more`, `a_subscription_removed_by_identity_is_delivered_nothing_more`, `a_disconnected_connections_subscriptions_are_delivered_nothing_more`, `a_removed_subscription_is_freed_by_its_remover` (`query.rs`) | the index and the connection set follow every change of the map's subscriptions and keep no removed subscription alive. The first four each shown red on the tree whose mutator leaves its subscription in, or out of, the connection set (`register`, `unregister`, `remove_if_same`, `unregister_by_connection`); the last on the tree whose removal leaves the subscription in the `always` list | CI (`cargo test`) |
+| `an_unregister_forgets_the_sets_of_exactly_the_maps_it_changed` (`query.rs`) | an unregister clears the connection set of every map it changed and of no other. Shown red on the tree that changes the first map only and on the one that clears every map's set | CI (`cargo test`) |
+| `a_map_resubscribed_after_its_last_subscription_left_holds_nothing_stale` (`query.rs`) | the index goes with the map's last subscription. Shown red on the tree whose `unregister` keeps the emptied entry | CI (`cargo test`) |
+| `admission_does_not_wait_for_the_index` (`query.rs`) | admission answers, correctly, while the index is being changed. Shown red on the tree that reads the structure and on the one that answers "empty" | CI (`cargo test`) |
+| `the_first_write_after_a_register_is_delivered` (`query.rs`) | the count admission reads follows `register`. Shown red on the tree whose `register` leaves the count | CI (`cargo test`) |
+| `a_connection_is_a_target_while_it_holds_a_query` (`query.rs`) | the `SERVER_EVENT` targets through a connection's first and last query, by every removal and a replacement. Shown red on the trees whose `unregister` does not lower the count, that keep the set at a connection's last query, and that keep it at its first | CI (`cargo test`) |
+| `every_set_read_after_a_register_returned_carries_it` (`query.rs`) | the races between a fill of the connection set and a change. Shown red on the tree whose fill stores the set after it released the structure | CI (`cargo test`) |
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`) | the ticket and the pending-key enqueue, as `TG-LIVE-001` lists them | CI (`cargo test`) |
 
 ### TG-LIVE-001: A live query's snapshot carries the writes made during its scan and precedes every update of its subscription
@@ -4081,10 +4094,11 @@ weaker than a test.
   `QueryRegistry::remove_if_same`, `QuerySubscription::apply_and_project`,
   `handle_query_subscribe` and `deliver_live_snapshot`, the subscribe guard and the fold;
   `query/delta_buffer.rs`; `query/window.rs` (`LiveWindow::apply_batch`, which the fold, the
-  window's first load and each live write share); the two fan-out sites of `service/domain/crdt.rs`
+  window's first load and each live write share); `query/sub_index.rs` (a capturing subscription
+  is a candidate of every write, `TG-LIVE-005`); the two fan-out sites of `service/domain/crdt.rs`
   (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
-  fan-out is delivered from, its tickets and the fence). Lock order: a buffer lock may be taken before
-  a registry lock, never after. Citations are line-number-free.
+  fan-out is delivered from, its tickets and the fence). Lock order: as `TG-FAN-001` states it.
+  Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
   `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow`,
@@ -4109,7 +4123,10 @@ weaker than a test.
   `the_subscribers_own_queued_write_is_in_the_snapshot`,
   `a_write_parked_between_apply_and_enqueue_holds_the_fence`,
   `the_subscribers_own_write_is_captured_while_its_buffer_is_open`,
-  `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`);
+  `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`,
+  `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot`,
+  `a_write_collected_inside_the_close_is_delivered`,
+  `a_delivery_parked_between_its_reads_across_the_close_is_delivered` (`query.rs`);
   `the_bound_counts_distinct_keys_of_any_event_kind` (`delta_buffer.rs`);
   `a_batch_ends_where_its_mutations_one_by_one_end`,
   `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`);
@@ -4156,6 +4173,8 @@ weaker than a test.
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `…_for_the_subscribers_own_write` | the ticket: a newer write parked between its apply and its enqueue, read by the scan, holds the fence while an older queued value is captured; the snapshot and the view end on the newer value, for another connection's write and for the subscriber's own. Shown red on the tree that takes the ticket at the enqueue | CI (`cargo test`) |
 | `the_subscribers_own_write_is_captured_while_its_buffer_is_open` | capture ignores exclusion: the subscriber's own write after its scan, with its buffer open, is in the snapshot. Shown red on the tree that tests the exclusion before `route` | CI (`cargo test`) |
 | `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`, `a_newer_own_write_…` | the pending-key enqueue: with `W1(k)` queued and the map's last subscription gone, a newer `W2(k)` (from another connection, or from the new subscriber's own) is enqueued, so a new subscriber whose scan read `W2` ends on `W2`. Shown red on the tree that enqueues only when the map holds a subscription | CI (`cargo test`) |
+| `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot` | (b): a write during the scan to a value the filter excludes is captured, so the row the scan read is not in the snapshot. Shown red on the tree whose candidates leave the capturing subscriptions out | CI (`cargo test`) |
+| `a_write_collected_inside_the_close_is_delivered`, `a_delivery_parked_between_its_reads_across_the_close_is_delivered` | (b) across the close, as `TG-LIVE-005` lists them | CI (`cargo test`) |
 | `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition` (`tests/sim_fanout_lane.rs`) | (a), (b) under a fault: on node 0 of three, with nodes 1–2 partitioned, another connection's older and the subscriber's own newer write of each key are queued on parked lanes while a live subscribe scans; the lanes are released while it waits on the fence; no update precedes the snapshot and the view ends at the stored rows. Shown red on the tree without the fence | CI (`pnpm test:sim`) |
 | `sim_live_subscribe_converges_under_concurrent_writes` | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes) that checks the replayed frames end at the stored rows; nothing in it makes a write land during the scan | CI (`pnpm test:sim`) |
 
@@ -4382,6 +4401,59 @@ weaker than a test.
 | `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e). Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
 | `an_owed_success_resets_the_broadcast_drop_streak`, `a_draining_subscriber_is_never_disconnected_by_owed_events`, `the_writer_is_not_disconnected_by_its_own_full_queue`, `send_owed_to_connections_disconnects_only_the_full_target` | the best-effort pushes keep their streak; a draining subscriber and the writer are never disconnected; only the full target is. The streak test was shown red on the tree whose owed success does not reset the streak | CI (`cargo test`) |
 | `live-event-loss` (`tests/integration-rust`) | end to end: a blocked `TopGunClient` subscriber misses events, is disconnected, reconnects and ends with a fresh query's rows and a fresh search's key set; on the build before this invariant the same test, with an intermittently draining subscriber, ended with a query view unlike a fresh query in 5 of 10 runs, with no disconnect | CI (`pnpm test:integration-rust`) |
+
+### TG-LIVE-005: The candidates of a write contain every live query it can concern
+
+- **Scope:** the query subscriptions of one map on one node (`MapIndex`, `query/sub_index.rs`), and
+  the writes `QueryRegistry::deliver_mutation` delivers to them.
+- **Statement:** the candidates of a write contain every subscription of the map, registered when
+  they are read, whose predicate accepts the new value, whose window holds the key, or whose delta
+  buffer is active. A subscription placed in `always` is a candidate of every write. At a close, the
+  fold's reverse-index inserts are published before the subscription leaves the capturing list, and
+  a candidate reader reads the capturing list before the reverse index. A removed subscription
+  leaves no entry in any index structure.
+- **How it is enforced:** a subscription is placed once, at `register`, under one conjunct every
+  record its filter accepts satisfies (an `Eq`, an `In`, a range bound), or in `always` when it has
+  none the index can hold. A field is resolved, and a number normalized, by the evaluator's own
+  functions (`predicate.rs`), and the whole filter is evaluated per candidate, so the index may say
+  more than the filter and never less. The placement and the capturing list are read in one critical
+  section. A window changes its keys in the reverse index under its own lock, together with its rows,
+  and the key's own lane, the seed, the fold and a reset are the only ones to add a key; the last
+  three end before the subscription leaves the capturing list. A removal takes the registration out
+  of every list in one critical section and then detaches its window, for good.
+- **Not claimed:** that a candidate is concerned (a two-sided range is listed at its lower bound; a
+  filter with `Or`, `Not`, `Like`, `Neq` and the like is a candidate of every write); that a delivery
+  that read its candidates before a removal does not deliver to it.
+- **Maintaining code:** `query/sub_index.rs`; `query/window.rs` (`apply_batch`, `attach`, `detach`,
+  `reset`); `service/domain/predicate.rs` (`resolve_dot_path`, `find_field_in_map`, `as_f64`);
+  `service/domain/query.rs` — `deliver_mutation`, the registry's `register` and removals, and the
+  close in `deliver_live_snapshot`. Lock order: as `TG-FAN-001` states it.
+- **Enforcing test:** `the_candidates_contain_every_subscription_a_write_concerns` (`sub_index.rs`);
+  `the_reverse_index_follows_the_placed_windows`, `a_removed_subscription_leaves_no_entry`,
+  `a_delivery_parked_across_a_removal_inserts_nothing`, `a_seed_after_an_unsubscribe_inserts_nothing`,
+  `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot`,
+  `a_write_collected_inside_the_close_is_delivered`,
+  `a_delivery_parked_between_its_reads_across_the_close_is_delivered`,
+  `a_close_ends_the_capturing` (`query.rs`). Each was shown red on the trees the table names.
+- **Violation consequence:** a live query misses a write for good: its client holds a row that left
+  the query, or lacks one that entered it, until the key is written again; or the index keeps entries
+  of subscriptions that are gone.
+- **Discovered by:** TODO-931 (a write visited every live query of its map); designed and catalogued
+  by SPEC-433d.
+- **Status:** decided, **enforced**.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `the_candidates_contain_every_subscription_a_write_concerns` (`sub_index.rs`, proptest, 10 000 cases) | the superset over arbitrary filters and values from a small, colliding domain, each candidate once, and no dangling entry after replacements and removals. Shown red on eight trees: an integer and its float apart; integers keyed unrounded; `where` names read as paths; `In` listed under its first element only; a `gte` bound treated as strict; a `value_ref` leaf listed under its `value`; an `Or` child taken as a conjunct; a nil `where` constant placed as a miss | CI (`cargo test`) |
+| `a_write_a_conjunct_excludes_has_no_candidate`, `the_placement_is_the_most_selective_conjunct` (`sub_index.rs`) | the index filters, and which conjunct it chooses | CI (`cargo test`) |
+| `the_reverse_index_follows_the_placed_windows` (`query.rs`) | the reverse index is exactly the placed windows' keys. Shown red on four trees: an entered key is not inserted; the trim does not remove; a LEAVE does not remove; an emptied key stays | CI (`cargo test`) |
+| `a_removed_subscription_leaves_no_entry` (`query.rs`) | a replacement and a disconnect. Shown red on the tree whose disconnect leaves the `Eq` entry and on the one whose `register` leaves the replaced one's | CI (`cargo test`) |
+| `a_delivery_parked_across_a_removal_inserts_nothing`, `a_seed_after_an_unsubscribe_inserts_nothing` (`query.rs`) | a window change that runs after the removal. Both shown red on the tree whose windows do not stay detached | CI (`cargo test`) |
+| `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot` (`query.rs`) | the capturing list. Shown red on the tree whose candidates leave it out | CI (`cargo test`) |
+| `a_write_collected_inside_the_close_is_delivered` (`query.rs`) | the close's order. Shown red on the tree that ends the capturing before the fold | CI (`cargo test`) |
+| `a_delivery_parked_between_its_reads_across_the_close_is_delivered` (`query.rs`) | the reader's order. Shown red on the tree that reads the reverse index first | CI (`cargo test`) |
+| `a_close_ends_the_capturing` (`query.rs`) | the close ends the capturing, also with nothing captured. Shown red on the tree that ends it only after a fold | CI (`cargo test`) |
+| `a_window_is_the_oracle_over_any_sequence` (`window.rs`, proptest, 4 000 cases) | the window's deltas, keys and ranks are those of the algorithm that sorted every row per write. Shown red on four trees: the old place searched with the new value's key; no ENTER for the row a removal lets in; an unlimited window's ranks in arbitrary order; a trimmed row kept in the membership set | CI (`cargo test`) |
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
