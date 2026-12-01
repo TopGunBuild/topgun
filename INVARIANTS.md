@@ -5745,6 +5745,8 @@ weaker than a test.
     `Overloaded` back-off (at most 5 s) adds to it; it is unbounded while the fan-out lane refuses
     the removal (`TG-FAN-001`): the sweep keeps the candidate and backs off for as long as the lane
     is at a bound, and the record stays hidden from every read (`TG-TTL-001`);
+  - the sweep visits no map that resolves ephemeral (`TG-EPH-001`), so the bound above does not hold
+    for one;
   - on a store with no durable backend (`STORAGE_BACKEND=null`) a cycle visits each map once and
     takes at most 256 candidates from it; the rest wait for later cycles;
   - the sweep task's exit when the sender of its stop signal is lost, and a counter for failed
@@ -6206,13 +6208,17 @@ weaker than a test.
     consulted. A durable store's observers are the static ones, then the durable factories'.
   - `scan_merged` / `scan_merged_batches` of an ephemeral map emit its live residents and call no
     backend (`TG-READ-001`).
+  - In the production wiring (`build_services`) those factories are the scalar index's and, under the
+    `datafusion` feature, the Arrow cache's, in that order: never the search, Merkle or embedding
+    factory.
   - The eviction tick visits the stores created durable and no other, on every backend, so ephemeral
     memory neither triggers eviction nor is evicted.
+  - The expiry sweep visits no map that resolves ephemeral, on either backend: no scan, no resident
+    visit, no row of its budget (`TG-TTL-002`).
   - A factory whose class list is empty builds every store as if there were no class.
 - **Stated limits:**
   - a whole-map DAG read (`ScanProcessor`) of an ephemeral map still scans the durable backend until
     step 959-5b;
-  - the scalar index and the Arrow cache attach to ephemeral stores when step 959-2 wires them;
   - the Event Journal, an in-memory ring the CRDT service writes, still receives an ephemeral map's
     events until step 959-5a;
   - the statement is about the record store, not about which client path may write to the map
@@ -6220,23 +6226,26 @@ weaker than a test.
   - ephemeral memory has no bound of its own (step 959-8).
 - **Maintaining code:** `storage/factory.rs` — `with_ephemeral`, `data_store_of`, `data_store_for`,
   `get_or_create`, `scan_merged_batches`, `evictable_stores`; `storage/eviction_orchestrator.rs` —
-  `tick`.
+  `tick`; `bootstrap.rs` — `ephemeral_observer_factories`, `build_services`; `service/expiry.rs` —
+  `begin_cycle`.
 - **Enforcing test:** `tg_eph_001_ephemeral_write_touches_no_durable_surface`,
   `tg_eph_001_a_full_write_behind_does_not_refuse_it`,
   `tg_eph_001_only_ephemeral_observers_attach`, `tg_eph_001_merged_scan_emits_residents_only`,
   `tg_eph_001_null_backend_keeps_durable_maps_evictable`,
   `tg_eph_001_default_config_changes_nothing`,
   `tg_eph_001_with_ephemeral_refuses_a_factory_in_use` (`storage/factory.rs`),
-  `tg_eph_001_orchestrator_excludes_ephemeral_cost` (`storage/eviction_orchestrator.rs`).
+  `tg_eph_001_orchestrator_excludes_ephemeral_cost` (`storage/eviction_orchestrator.rs`),
+  `tg_eph_001_production_observer_list` (`bootstrap.rs`),
+  `tg_eph_001_sweep_passes_over_ephemeral_maps` (`service/expiry.rs`).
 - **Violation consequence:** an in-memory update pays a WAL append and a store write, ephemeral data
   reaches a durable tier, or ephemeral memory pushes durable records out.
 - **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
 - **Status:** decided, **enforced** (record store; no configuration reaches it yet).
 
-### TG-EPH-002: A map's storage class is a pure function of its name, the list and tenancy
+### TG-EPH-002: A map's storage class is a pure function of its name, the list and tenancy, and a start that would make a durable map ephemeral is refused
 
-- **Scope:** `StorageClassResolver`.
-- **Statement:** a map is durable unless all of these hold: the pattern list is not empty; the store
+- **Scope:** `StorageClassResolver`, and the start of a node that is given a class list.
+- **Statement (class):** a map is durable unless all of these hold: the pattern list is not empty; the store
   would not refuse the name (`MapNameViolation::refused_by_store`; a name that is only too long
   passes); the name is not reserved (`is_reserved_map_name`); with tenancy on, the name splits at its
   first `.` into a valid tenant (`check_tenant`) and a non-empty rest that is not reserved; and some
@@ -6246,17 +6255,61 @@ weaker than a test.
   `validate_pattern`. `hash` is `None` without a pattern, else the first 16 bytes, in lowercase hex,
   of SHA-256 over `"tg-storage-class-v1\n"` and the sorted, de-duplicated patterns joined by
   `"\n"`.
-- **Stated limits:** no boot check exists yet: a list that matches existing durable maps, WAL frames
-  or vector maps is not refused (step 959-2), nor one set in cluster mode (step 959-9). The hash does
-  not cover the tenancy flag. A pattern that can never match is accepted.
-- **Maintaining code:** `storage/ephemeral.rs` — `StorageClassResolver`, `tenant_local_name`.
+- **Statement (start):** with a non-empty list the start is refused when a name below resolves
+  ephemeral. It exits 1 before it accepts a connection, with one `ERROR` log line and one stderr line,
+  `Error: storage class: refusing to start: …`, that names the map and its pattern
+  (`StorageClassRefusal`):
+  - before the WAL is opened or its directory touched: a map the durable store lists (the smallest
+    by bytes; a registry that cannot be listed refuses too), then a map of a persisted vector index
+    descriptor;
+  - between the WAL open and the recovery: the map of an un-applied WAL frame of any kind, put, remove
+    or OR delta. No frame of any map has been replayed and no watermark moved. A frame at or below its
+    partition's watermark does not refuse;
+  - before any service is spawned: a map of `TOPGUN_VECTOR_MAPS` while an embedding provider is
+    configured.
+
+  After any refusal a start without the pattern serves every durable write the node held. With an
+  empty list none of these reads is made.
+- **Stated limits:**
+  - no configuration reaches it: the binary gives its start-up code no list (step 959-9), so the
+    refusals are shown on that code in the test build of the same crate; a list in cluster mode is
+    not refused yet (step 959-9);
+  - the client listener is bound before all of them. The store open has run before the first — it may
+    have created the data directory and the marker file, migrated an older store, re-wrapped the
+    keyring or run a seal or unseal pass, and RocksDB writes at every open — and
+    `WalWriter::open_over_store` before the WAL check (the watermark import, `wal-collected`, the
+    sidecars, a torn tail, the log stream, the collection task);
+  - a map that holds only backup rows is not listed, so it is accepted; its rows are left alone
+    (`TG-EPH-001`);
+  - the registry forgets no single map (`TG-ENG-005`), so a name is freed only by a tenant drop. Ways
+    out: for a listed map another name or pattern; for a WAL frame a start without the pattern and a
+    `drained=true` stop, after which a put frame has registered its map (still refused) and a
+    remove-only one has not, while a frame recovery holds at every start is refused at every start
+    with the pattern; for a descriptor a start without the pattern and the removal of the index
+    through the admin API, or an edit of the file at `TOPGUN_VECTOR_INDEX_PATH`; for
+    `TOPGUN_VECTOR_MAPS` dropping the name;
+  - a descriptor file that cannot be read or parsed loads as empty, as it does when the indexes are
+    registered;
+  - the hash does not cover the tenancy flag; a pattern that can never match is accepted.
+- **Maintaining code:** `storage/ephemeral.rs` — `StorageClassResolver`, `tenant_local_name`,
+  `StorageClassRefusal`; `storage/datastores/write_behind.rs` — `WalBootstrap::open_over_store`;
+  `bootstrap.rs` — `build_services`; `bin/topgun_server.rs` — `serve`.
 - **Enforcing test:** `tg_eph_002_resolver_tenant_local_and_reserved`,
   `tg_eph_002_names_the_store_refuses_are_durable`, `tg_eph_002_parse_refusals`,
-  `tg_eph_002_hash_is_order_independent` (`storage/ephemeral.rs`).
-- **Violation consequence:** a server map or a durable map of one tenant kept in memory only, or two
-  nodes that resolve one name differently.
+  `tg_eph_002_hash_is_order_independent`, `tg_eph_002_refusal_lines`,
+  `tg_eph_002_refuses_registry_map`, `tg_eph_002_an_unreadable_registry_refuses`,
+  `tg_eph_002_an_empty_list_reads_nothing` (`storage/ephemeral.rs`);
+  `tg_eph_002_refuses_wal_frame_before_replay`, `tg_eph_002_a_covered_frame_is_not_refused`,
+  `tg_eph_002_backup_rows_are_left_alone` (`storage/ephemeral_tests.rs`);
+  `tg_eph_002_boot_refuses_a_registry_map`, `tg_eph_002_boot_refuses_a_wal_frame`,
+  `tg_eph_002_boot_refuses_a_vector_map`, `tg_eph_002_boot_refuses_after_the_redb_migration`,
+  `tg_eph_002_boot_accepts_what_is_not_durable`, `tg_eph_002_boot_without_a_list_is_the_base`
+  (`bin/topgun_server/storage_class_boot_tests.rs`).
+- **Violation consequence:** a server map or a durable map of one tenant kept in memory only, two
+  nodes that resolve one name differently, or acknowledged durable writes hidden behind, or replayed
+  into, a map that lives in memory only.
 - **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
-- **Status:** decided, **enforced** (resolver).
+- **Status:** decided, **enforced** (resolver and start; no configuration reaches it yet).
 
 ### TG-EPH-008: An ephemeral map is empty after a restart
 
@@ -6264,8 +6317,8 @@ weaker than a test.
 - **Statement:** before the drain the WAL holds no frame of a map that resolves ephemeral; after it
   the store's map registry does not name the map; and after the next start the map holds no record,
   whether it still resolves ephemeral or is durable again.
-- **Stated limits:** a WAL or a store that already holds the name is not refused (step 959-2). The
-  cluster form lands with TODO-850.
+- **Stated limits:** a WAL or a store that already holds the name is refused at the start
+  (`TG-EPH-002`). The cluster form lands with TODO-850.
 - **Maintaining code:** `storage/factory.rs` — `data_store_of`, `get_or_create`.
 - **Enforcing test:** `tg_eph_008_nothing_in_wal_or_store`, `tg_eph_008_empty_after_restart`
   (`storage/ephemeral_tests.rs`, over RocksDB, the WAL and the write-behind store).
