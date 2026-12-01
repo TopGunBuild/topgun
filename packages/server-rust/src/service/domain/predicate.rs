@@ -293,7 +293,7 @@ pub fn execute_query(entries: Vec<(String, rmpv::Value)>, query: &Query) -> Vec<
 fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<PolicyScope>) -> bool {
     if let Some(scope) = scope {
         let unresolved = |path: &str| {
-            auth_path(path).is_some_and(|rest| resolve_auth(ctx, &rest).is_none())
+            is_auth_ref(path) && resolve_auth(ctx, path).is_none()
                 || resource_field(path)
                     .is_some_and(|field| resolve_resource(scope.resource, field).is_none())
         };
@@ -313,11 +313,10 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
 
     let resolved = if let (Some(scope), Some(field)) = (scope, resource_field(attribute)) {
         resolve_resource(scope.resource, field)
-    } else if let Some(rest) = auth_path(attribute).filter(|_| scope.is_some()) {
-        resolve_auth(ctx, &rest)
+    } else if scope.is_some() && is_auth_ref(attribute) {
+        resolve_auth(ctx, attribute)
     } else {
-        let segments: Vec<&str> = attribute.split('.').collect();
-        resolve_dot_path(ctx.data, &segments)
+        resolve_dot_path(ctx.data, attribute)
     };
     let Some(actual) = resolved else {
         return false;
@@ -345,32 +344,32 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
         };
         resolved
     } else if let Some(val) = &predicate.value {
-        val.clone()
+        val
     } else {
         return false;
     };
 
     match predicate.op {
-        PredicateOp::Eq => values_equal(&actual, &expected),
-        PredicateOp::Neq => !values_equal(&actual, &expected),
-        PredicateOp::Gt => compare_ordered(&actual, &expected) == Some(std::cmp::Ordering::Greater),
+        PredicateOp::Eq => values_equal(actual, expected),
+        PredicateOp::Neq => !values_equal(actual, expected),
+        PredicateOp::Gt => compare_ordered(actual, expected) == Some(std::cmp::Ordering::Greater),
         PredicateOp::Gte => matches!(
-            compare_ordered(&actual, &expected),
+            compare_ordered(actual, expected),
             Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
         ),
-        PredicateOp::Lt => compare_ordered(&actual, &expected) == Some(std::cmp::Ordering::Less),
+        PredicateOp::Lt => compare_ordered(actual, expected) == Some(std::cmp::Ordering::Less),
         PredicateOp::Lte => matches!(
-            compare_ordered(&actual, &expected),
+            compare_ordered(actual, expected),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
-        PredicateOp::Like => evaluate_like(&actual, &expected),
-        PredicateOp::Regex => evaluate_regex(&actual, &expected),
-        PredicateOp::In => evaluate_in(&actual, &expected),
-        PredicateOp::Between => evaluate_between(&actual, &expected),
-        PredicateOp::ContainsAll => evaluate_contains_all(&actual, &expected),
-        PredicateOp::ContainsAny => evaluate_contains_any(&actual, &expected),
-        PredicateOp::StartsWith => evaluate_starts_with(&actual, &expected),
-        PredicateOp::EndsWith => evaluate_ends_with(&actual, &expected),
+        PredicateOp::Like => evaluate_like(actual, expected),
+        PredicateOp::Regex => evaluate_regex(actual, expected),
+        PredicateOp::In => evaluate_in(actual, expected),
+        PredicateOp::Between => evaluate_between(actual, expected),
+        PredicateOp::ContainsAll => evaluate_contains_all(actual, expected),
+        PredicateOp::ContainsAny => evaluate_contains_any(actual, expected),
+        PredicateOp::StartsWith => evaluate_starts_with(actual, expected),
+        PredicateOp::EndsWith => evaluate_ends_with(actual, expected),
         _ => false,
     }
 }
@@ -396,7 +395,7 @@ fn evaluate_null_check(
             return scope.unknown;
         }
         let value = resolve_resource(scope.resource, field);
-        let is_null = value.as_ref().is_none_or(rmpv::Value::is_nil);
+        let is_null = value.is_none_or(rmpv::Value::is_nil);
         return match predicate.op {
             PredicateOp::IsNull => is_null,
             PredicateOp::IsNotNull => !is_null,
@@ -416,9 +415,8 @@ fn evaluate_null_check(
         // auth.X — resolve within the auth map.
         return match ctx.auth {
             Some(auth_val) => {
-                let segments: Vec<&str> = rest.split('.').collect();
-                let field = resolve_dot_path(auth_val, &segments);
-                let is_null = field.is_none() || field.as_ref().is_some_and(rmpv::Value::is_nil);
+                let field = resolve_dot_path(auth_val, rest);
+                let is_null = field.is_none_or(rmpv::Value::is_nil);
                 match predicate.op {
                     PredicateOp::IsNull => is_null,
                     PredicateOp::IsNotNull => !is_null,
@@ -431,9 +429,8 @@ fn evaluate_null_check(
     }
 
     // Data namespace (existing behavior).
-    let segments: Vec<&str> = attribute.split('.').collect();
-    let field = resolve_dot_path(ctx.data, &segments);
-    let is_null = field.is_none() || field.as_ref().is_some_and(rmpv::Value::is_nil);
+    let field = resolve_dot_path(ctx.data, attribute);
+    let is_null = field.is_none_or(rmpv::Value::is_nil);
 
     match predicate.op {
         PredicateOp::IsNull => is_null,
@@ -572,38 +569,28 @@ fn evaluate_ends_with(actual: &rmpv::Value, suffix: &rmpv::Value) -> bool {
     actual_str.ends_with(suffix_str)
 }
 
-/// Traverses a nested `rmpv::Value::Map` using dot-path segments.
+/// Traverses a nested `rmpv::Value::Map` along a dot path.
 ///
-/// Iterates over `segments`, descending into Map entries at each step.
-/// Returns `None` if any segment is missing or if an intermediate value is not a Map.
-/// Returns a clone of the final value to avoid lifetime entanglement with the root.
-fn resolve_dot_path(root: &rmpv::Value, segments: &[&str]) -> Option<rmpv::Value> {
-    let mut current = root;
-    for segment in segments {
-        let map = current.as_map()?;
-        current = map
-            .iter()
-            .find(|(k, _)| k.as_str() == Some(segment))
-            .map(|(_, v)| v)?;
-    }
-    Some(current.clone())
+/// Descends into a Map entry at each segment. Returns `None` if any segment is
+/// missing or if an intermediate value is not a Map.
+pub(crate) fn resolve_dot_path<'a>(root: &'a rmpv::Value, path: &str) -> Option<&'a rmpv::Value> {
+    path.split('.').try_fold(root, |current, segment| {
+        find_field_in_map(current.as_map()?, segment)
+    })
 }
 
-/// The path inside the principal named by an `auth` reference: `auth` is the
-/// whole principal, `auth.a.b` is `[a, b]`; `None` for any other namespace.
-fn auth_path(path: &str) -> Option<Vec<&str>> {
-    if path == "auth" {
-        Some(Vec::new())
-    } else {
-        path.strip_prefix("auth.")
-            .map(|rest| rest.split('.').collect())
-    }
+/// Whether a reference names the principal: `auth`, the whole of it, or
+/// `auth.a.b`, a path inside it.
+fn is_auth_ref(path: &str) -> bool {
+    path == "auth" || path.starts_with("auth.")
 }
 
-/// Resolves a path inside the principal; `None` without one.
-fn resolve_auth(ctx: &EvalContext, segments: &[&str]) -> Option<rmpv::Value> {
-    ctx.auth
-        .and_then(|principal| resolve_dot_path(principal, segments))
+/// Resolves an `auth` reference; `None` without a principal.
+fn resolve_auth<'a>(ctx: &EvalContext<'a>, reference: &str) -> Option<&'a rmpv::Value> {
+    match reference.strip_prefix("auth.") {
+        Some(path) => resolve_dot_path(ctx.auth?, path),
+        None => ctx.auth,
+    }
 }
 
 /// A field of the evaluated resource a policy condition can name.
@@ -636,13 +623,13 @@ pub(crate) fn is_policy_namespace(value_ref: &str) -> bool {
 }
 
 /// Reads a field of the resource; `None` when it is absent or not defined.
-fn resolve_resource(resource: Option<&rmpv::Value>, field: ResourceField) -> Option<rmpv::Value> {
+fn resolve_resource(resource: Option<&rmpv::Value>, field: ResourceField) -> Option<&rmpv::Value> {
     let name = match field {
         ResourceField::Map => "map",
         ResourceField::Key => "key",
         ResourceField::Other => return None,
     };
-    resolve_dot_path(resource?, &[name])
+    resolve_dot_path(resource?, name)
 }
 
 /// Resolves a variable reference string against an `EvalContext`.
@@ -655,29 +642,28 @@ fn resolve_resource(resource: Option<&rmpv::Value>, field: ResourceField) -> Opt
 ///
 /// After the namespace is resolved, the remaining path segments are traversed
 /// via `resolve_dot_path`. An empty path after the namespace returns the root value.
-fn resolve_value_ref(ref_str: &str, ctx: &EvalContext) -> Option<rmpv::Value> {
+fn resolve_value_ref<'a>(ref_str: &str, ctx: &EvalContext<'a>) -> Option<&'a rmpv::Value> {
     // Split on first '.' to separate namespace from rest
     let (namespace, rest_path) = match ref_str.find('.') {
         Some(idx) => (&ref_str[..idx], &ref_str[idx + 1..]),
         None => (ref_str, ""),
     };
 
-    let root: &rmpv::Value = match namespace {
+    let root = match namespace {
         "auth" => ctx.auth?,
         "data" => ctx.data,
         _ => return None,
     };
 
     if rest_path.is_empty() {
-        return Some(root.clone());
+        return Some(root);
     }
 
-    let segments: Vec<&str> = rest_path.split('.').collect();
-    resolve_dot_path(root, &segments)
+    resolve_dot_path(root, rest_path)
 }
 
 /// Finds a field by name in an `rmpv::Value::Map`.
-fn find_field_in_map<'a>(
+pub(crate) fn find_field_in_map<'a>(
     map: &'a [(rmpv::Value, rmpv::Value)],
     field: &str,
 ) -> Option<&'a rmpv::Value> {
@@ -691,7 +677,7 @@ fn find_field_in_map<'a>(
 /// Precision loss is acceptable here: this is for predicate evaluation,
 /// not exact arithmetic. JavaScript also uses f64 for all numbers.
 #[allow(clippy::cast_precision_loss)]
-fn as_f64(v: &rmpv::Value) -> Option<f64> {
+pub(crate) fn as_f64(v: &rmpv::Value) -> Option<f64> {
     match v {
         rmpv::Value::Integer(i) => {
             if let Some(n) = i.as_i64() {
