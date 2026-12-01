@@ -465,6 +465,48 @@ mod tests {
         assert!(result.len() <= 3);
     }
 
+    /// Candidates in any order, some at a `NaN` distance, are taken nearest first and `NaN`
+    /// last (TG-SORT-001); the number stays above what the sort takes as one short run.
+    #[test]
+    fn select_neighbors_orders_nan_distances_last() {
+        use rand::{Rng, SeedableRng};
+        const N: usize = 64;
+        let graph = UndirectedGraph::new();
+        let far = |_: u64, _: u64| f64::INFINITY;
+        for seed in 0..200 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let candidates: Vec<(u64, f64)> = (0..N as u64)
+                .map(|id| {
+                    let d = if rng.random_bool(0.25) {
+                        f64::NAN
+                    } else {
+                        rng.random_range(0.0..100.0)
+                    };
+                    (id, d)
+                })
+                .collect();
+            let distances = |heuristic| -> Vec<f64> {
+                select_neighbors(&candidates, N, heuristic, &graph, &far)
+                    .into_iter()
+                    .map(|id| candidates[id as usize].1)
+                    .collect()
+            };
+            let mut numbers: Vec<f64> = candidates
+                .iter()
+                .map(|c| c.1)
+                .filter(|d| !d.is_nan())
+                .collect();
+            numbers.sort_by(f64::total_cmp);
+            // `NaN` is closer than nothing, so a heuristic that keeps no pruned candidate
+            // never takes one.
+            assert_eq!(distances(Heuristic::Standard), numbers, "seed {seed}");
+            let kept = distances(Heuristic::KeepPruned);
+            assert_eq!(kept[..numbers.len()], numbers, "seed {seed}");
+            assert_eq!(kept.len(), N);
+            assert!(kept[numbers.len()..].iter().all(|d| d.is_nan()));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // contains / double-remove behavior
     // -----------------------------------------------------------------------

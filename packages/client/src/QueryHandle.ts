@@ -596,7 +596,7 @@ export class QueryHandle<T> {
   private sortKeyOf(key: string, value: T): SortKey {
     const fields =
       value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-    return { values: this.sortFields.map(([field]) => fields?.[field]), key };
+    return { values: this.sortFields.map(([f]) => (f === '_key' ? key : fields?.[f])), key };
   }
 
   /** Sets one row; returns its change, or null when the value is deep-equal to the stored one. */

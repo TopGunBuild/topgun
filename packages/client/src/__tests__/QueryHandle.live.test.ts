@@ -152,6 +152,19 @@ describe('QueryHandle live delivery', () => {
       expect(unsorted.keys()).toEqual(['�', '\u{1F600}']);
     });
 
+    test('sort by _key desc: the key, whatever the record holds under that name', async () => {
+      const { handle, keys, lastKeys } = setup({ sort: { _key: 'desc' } });
+      seed(handle, [
+        ['a', { _key: 'z' }],
+        ['c', {}],
+        ['b', { _key: 'y' }],
+      ]);
+      expect(keys()).toEqual(['c', 'b', 'a']);
+      handle.onUpdate('bb', { _key: '0' });
+      await nextTurn();
+      expect(lastKeys()).toEqual(['c', 'bb', 'b', 'a']);
+    });
+
     test('a QUERY_UPDATE the client would rank elsewhere keeps the server row set', async () => {
       const { handle, emissions } = setup({ sort: { n: 'asc' } });
       seed(handle, [

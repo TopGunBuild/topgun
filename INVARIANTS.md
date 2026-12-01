@@ -3996,9 +3996,10 @@ weaker than a test.
   (e) a value obeys `TG-TTL-001` when it is delivered: a captured value expired on the store clock
   when the fold runs is folded as "no row", as the scan would have left it out, and a live write
   of a record already expired on it is a non-match;
-  (f) a paged subscription's window tracks no row that sorts at or before its cursor: a write
+  (f) a paged subscription's window tracks no row that sorts at or before its cursor in
+  `TG-SORT-001`'s order: a write
   there takes no slot of the page, and a row moved there leaves it;
-  (g) a snapshot with captured writes is repaginated: its rows in the window's order (by key for
+  (g) a snapshot with captured writes is repaginated: its rows in `TG-SORT-001`'s order (by key for
   a query with no sort), `has_more`
   raised when the window holds rows past the page, and `next_cursor` after its last row, so
   paging on from it skips no row; `has_more` is never lowered.
@@ -4395,6 +4396,75 @@ weaker than a test.
 - **Violation consequence:** a query or live subscription silently returns fewer rows than match
   it, with no `has_more`, and the live window starts without the missing rows.
 - **Discovered by:** TODO-1001; fixed by SPEC-420.
+- **Status:** decided, **enforced**.
+
+### TG-SORT-001: Query rows have one total order, and no value a client writes panics a server sort
+
+- **Scope:** the order of query rows on one server version: the bounded scan (`FullScanPager`), the
+  `Sort` vertex and the coordinator's global sort, the page cursor, the live window; and the order
+  the TypeScript client shows an online live query's rows in. The agreement is over values as the
+  store returns them; the totality over every value.
+- **Statement:**
+  (O1) a sort field names a top-level entry of the record's map, by its literal name (no dot path);
+  the first matching entry counts; a record that is not a map has every field missing; the field
+  `_key` is reserved and is the record's key, whatever the record holds under that name.
+  (O2) ranks ascending: booleans < numbers < strings < missing.
+  (O3) `false < true`.
+  (O4) a number (any integer, F32, F64) is compared as `f64`, integers rounded to nearest;
+  `-0.0 = 0.0`; `-Inf` first, `+Inf` after every finite number, every `NaN` (any sign or payload)
+  after `+Inf` and equal to every `NaN`; two integers that round to the same `f64` tie; an F32 is
+  widened exactly.
+  (O5) strings compare by their UTF-8 bytes; a wire string that is not valid UTF-8 arrives as
+  binary, that is, missing.
+  (O6) nil, an absent field, array, map, binary and ext are missing and equal to each other.
+  (O7) `desc` reverses a field's whole order: missing is first and `NaN` precedes the other numbers.
+  (O8) fields decide left to right; a full tie is broken by the record key, ascending by UTF-8
+  bytes in either direction; an aggregate row's key is its `__key`, unless a group-by column is
+  named `_key`. Two rows with distinct keys are never equal.
+  (O9) a cursor is a position in this order: the last row's sort values and its key. Its JSON form
+  is missing → `null`, boolean → JSON boolean, string → JSON string, number →
+  `{"f64": <u64 bits>}`, an object of exactly one entry; reading also accepts a plain JSON number,
+  and every array and every other object is missing.
+  (O10) with no sort field, the order is by key.
+  No value a client writes makes a sort of query rows or of HNSW neighbour candidates panic.
+- **Mechanism:** the order of one value is the derived `Ord` of `SortFieldValue`, so it is total by
+  construction; `SortKey` and `is_after_cursor` add only the direction and the key. No user compares
+  two sort values any other way. Neighbour candidates compare by `OrderedFloat`.
+- **Not claimed:**
+  - The exact order of integers above 2^53.
+  - A value whose stored form differs from the written one (a u64 above `i64::MAX`, duplicate or
+    non-string map keys) ranks on the live path as written (TODO-1085); it panics nothing.
+  - `Date` values, which reach the server without their time (TODO-1082).
+  - A projected query that omits a sort field: its cursor is built from the projected row
+    (TODO-1083).
+  - A record map with its own `_value` field (TODO-1084).
+  - The client's offline comparator (TODO-1086) and `execute_query`'s sort, which no client reaches
+    (TODO-1087).
+  - A mixed-version cluster, and a cursor carried across an upgrade or a rollback.
+  - The order of an unsorted query on a cluster.
+- **Maintaining code:** `query/sort_key.rs` (`SortFieldValue`, `SortKey`), `query/cursor.rs`
+  (`is_after_cursor`, `build_next_cursor`), `query/window.rs` (`LiveWindow`), `dag/processors.rs`
+  (`dag_row`, `SortProcessor`, `CursorProcessor`, `ScanProcessor`),
+  `service/domain/index/hnsw/heuristic.rs` (`select_neighbors`),
+  `packages/client/src/QueryHandle.ts` (`compareSortValues`, `sortKeyOf`).
+- **Enforcing test:** `sort_key_order_is_total`, `two_rows_are_equal_only_with_one_key`,
+  `extraction_maps_each_kind`, `the_cursor_codec_round_trips`,
+  `is_after_cursor_equals_the_sort_key_order`, `an_older_cursor_is_read`,
+  `a_crafted_cursor_value_is_missing`, `sort_order_vectors_hold`,
+  `comparing_two_keys_does_not_allocate` (`sort_key/order_tests.rs`, the last run by hand),
+  `the_paths_agree`, `the_paths_agree_through_the_service`, `no_batch_panics_the_window`,
+  `the_bounded_scan_ranks_the_record_and_emits_the_row` (`sort_key/agreement_tests.rs`),
+  `missing_sorts_first_under_desc`, `ties_use_the_record_key_not_a_field_named_key`,
+  `a_scalar_record_has_no_fields`, `aggregate_rows_tie_by_group_key`,
+  `paging_a_map_whose_records_hold_a_key_field_returns_each_row_once`,
+  `paging_tied_groups_returns_each_group_once` (`processors.rs`),
+  `select_neighbors_orders_nan_distances_last` (`hnsw/tests.rs`), and on the client
+  `sortOrderVectors.test.ts` (the vectors of `sort_order_vectors_hold`), `sort by _key desc`
+  (`QueryHandle.live.test.ts`) and `live-query-order.test.ts` on the real server.
+- **Violation consequence:** a page, a live window and the next page disagree on a row, which is
+  then skipped or repeated; a comparator that is not total can panic the sort, on a value any writer
+  can store.
+- **Discovered by:** TODO-1011; fixed by SPEC-437.
 - **Status:** decided, **enforced**.
 
 ### TG-RATE-001: The cost a frame presents to the budget it is charged to is not less than the number of client operations it hands to dispatch
