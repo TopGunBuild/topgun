@@ -6850,6 +6850,26 @@ mod tests {
         assert_eq!(index.tracked_keys(), 0);
     }
 
+    /// A write that moves a row out of the filter reaches the window that holds it:
+    /// the subscriber is sent the LEAVE.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_moved_out_of_the_filter_leaves() {
+        let mut fx = live();
+        let sub = subscription(fx.s, LIVE_ID, eq_v(1), &inactive_buffer());
+        fx.registry.register(sub);
+        fx.client(fx.w, put("k", v(1))).await;
+        fx.client(fx.w, put("k", v(2))).await;
+        let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+        let events: Vec<_> = frames
+            .into_iter()
+            .map(|frame| match frame {
+                Message::QueryUpdate { payload } => payload.change_type,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(events, [ChangeEventType::ENTER, ChangeEventType::LEAVE]);
+    }
+
     /// How long a step of these tests waits for the other side before it goes on.
     const HELD: std::time::Duration = std::time::Duration::from_secs(5);
 
