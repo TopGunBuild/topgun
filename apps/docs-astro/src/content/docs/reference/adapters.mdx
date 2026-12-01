@@ -40,10 +40,17 @@ interface IStorageAdapter {
   // Operation log (for sync)
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
   getPendingOps(): Promise<OpLogEntry[]>;
-  markOpsSynced(lastId: number): Promise<void>;
+  deleteOp(id: number): Promise<void>;
+  deleteOps?(ids: number[]): Promise<void>; // optional; all or nothing
+  /** @deprecated The engine does not call it. */
+  markOpsSynced?(lastId: number): Promise<void>;
+
+  // A record and its pending operation, committed together
+  commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number>;
 
   // Iteration
   getAllKeys(): Promise<string[]>;
+  getAllMetaKeys(): Promise<string[]>;
 }
 ```
 
@@ -60,7 +67,7 @@ interface OpLogEntry {
   orTag?: string;
   hlc?: string;
   timestamp?: any;
-  synced: number;          // 0 = pending, 1 = acknowledged
+  synced: number;          // 0 = pending; an acknowledged row is deleted
   mapName: string;
 }
 ```
@@ -153,7 +160,7 @@ The server's storage is **not** a client adapter. The Rust server keeps its data
 Implement `IStorageAdapter` against any durable store (SQLite, file system, S3, Redis, etc.) and pass an instance to `new TopGunClient({ storage: yourAdapter })`.
 
 ```typescript
-import type { IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
+import type { IStorageAdapter, OpLogEntry, StorageMutation } from '@topgunbuild/client';
 import type { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 
 class MyAdapter implements IStorageAdapter {
@@ -189,7 +196,7 @@ class MyAdapter implements IStorageAdapter {
   async setMeta(key: string, value: any) {}
 
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    // Append, return auto-increment id
+    // Append, return an auto-increment id that is never issued again
     return 0;
   }
 
@@ -197,9 +204,27 @@ class MyAdapter implements IStorageAdapter {
     return [];
   }
 
-  async markOpsSynced(lastId: number) {}
+  async deleteOp(id: number) {
+    // Remove the row; an absent row is not an error
+  }
+
+  async deleteOps(ids: number[]) {
+    // Remove these rows in one transaction. Leave the method out if the store has none.
+  }
+
+  async commitWrite(
+    mutations: StorageMutation[],
+    op: Omit<OpLogEntry, 'id'>,
+  ): Promise<number> {
+    // Apply every mutation and append the op in one transaction, return the op's id
+    return 0;
+  }
 
   async getAllKeys(): Promise<string[]> {
+    return [];
+  }
+
+  async getAllMetaKeys(): Promise<string[]> {
     return [];
   }
 }
@@ -210,7 +235,7 @@ class MyAdapter implements IStorageAdapter {
 Custom adapters must honor three invariants the sync engine depends on:
 
 1. **Atomic single-key writes.** `put` and `remove` should commit fully or not at all. A half-written record corrupts the Merkle tree and the next delta sync will diverge.
-2. **Ordered op-log.** `appendOpLog` must assign monotonically increasing IDs. `markOpsSynced(lastId)` marks every entry with `id <= lastId` as `synced: 1`. Out-of-order acks corrupt replay on reconnect.
+2. **Op-log rows.** `appendOpLog` and `commitWrite` must assign increasing IDs and never issue one twice in the life of the store, deleted rows included (SQLite: `AUTOINCREMENT`) — a retried delete of a reused ID would remove another, unsent write. `deleteOp(id)` removes the row; deleting an absent row succeeds. `deleteOps(ids)` removes all the given rows in one transaction or none of them; leave it out if your store cannot, and the engine calls `deleteOp` once per row. `markOpsSynced` is deprecated and not called.
 3. **Persistence across restarts.** `getAllKeys` and `get` must return what was written before the last `close()` — otherwise the client cannot rehydrate maps after reload.
 
 The IndexedDB adapter satisfies these via transactions on `kv_store` and `op_log`. Implementations on other stores should use the equivalent primitive (SQL transactions, append-only files with fsync, conditional writes, etc.).

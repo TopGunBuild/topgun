@@ -20,6 +20,7 @@ class MemoryAdapter implements IStorageAdapter {
   public kv = new Map<string, unknown>();
   public meta = new Map<string, unknown>();
   public ops: StorageOpLogEntry[] = [];
+  private nextId = 1;
   public deletedOpIds: number[] = [];
   // Op ids whose durable delete must FAIL (to exercise the fail-closed abort path).
   public failDeleteOpIds = new Set<number>();
@@ -62,7 +63,7 @@ class MemoryAdapter implements IStorageAdapter {
     for (const [k, v] of entries) this.kv.set(k, v);
   }
   async appendOpLog(entry: Omit<StorageOpLogEntry, 'id'>): Promise<number> {
-    const id = this.ops.length + 1;
+    const id = this.nextId++;
     this.ops.push({ ...entry, id } as StorageOpLogEntry);
     return id;
   }

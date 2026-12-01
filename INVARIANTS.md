@@ -2831,7 +2831,7 @@ weaker than a test.
   (`network/handlers/websocket.rs`), the same fold mapped onto the HTTP response body
   (`network/handlers/http_sync.rs`), the exhaustive permanence classification the fold branches on
   (`service/operation.rs` — `disposition`, `wire_code`, `error_kind`), and the client-side
-  retirement chain (`packages/client/src/SyncEngine.ts`). Citations are kept line-number-free on
+  retirement queue (`packages/client/src/SyncEngine.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
 - **Clause (d) is enforced client-side, not by the Rust fns cited below,** and the gate does not
   check it: terminality *across* exchanges cannot be observed inside the single server-side exchange
@@ -2938,7 +2938,13 @@ weaker than a test.
   they can no longer be sent or a newer record holds them, which narrows what an ack retires and
   never widens it; there is no eviction. A later, wider batch ending in the same op is intersected
   with the earlier record instead of being recorded afresh, so a late ack of the earlier batch
-  cannot retire an op that batch never carried.
+  cannot retire an op that batch never carried. (d) *Client.* An applied ack deletes the op-log rows
+  of exactly the ops in this engine's op log that it flips to synced, and no other row: not an id it
+  names that the op log does not hold, not a refused op, not an id below or between, so not a row of
+  another tab, a row not loaded yet or a write still committing. A row id with a held verdict
+  (accepted, permanently refused, dropped by `drop-oldest`) leaves the retiring set only when the
+  adapter call that deleted its row has resolved; a delete that fails is retried, with no new ack
+  needed, until it succeeds or the engine closes, and `close()` makes one last attempt.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always
@@ -2954,12 +2960,14 @@ weaker than a test.
   handlers, the only domain code that answers with an `OP_ACK` message, and only for a message
   that carried ops (`service/domain/crdt.rs`); the sent-batch registry — recorded when a batch is
   handed to the transport, or reported per frame by a provider that splits a flush across nodes —
-  together with the ack handler's decision and the registry's prune
-  (`packages/client/src/SyncEngine.ts`); and the pool's rule that only a node's current socket
+  together with the ack handler's decision and the registry's prune, and the retirement queue
+  (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
+  (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
+  `packages/adapters/src/IDBAdapter.ts`); and the pool's rule that only a node's current socket
   speaks for it, so a dropped socket cannot deliver a frame under the node's new connection
   (`packages/client/src/cluster/ConnectionPool.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
-- **Clauses (b) and (c) are enforced client-side, not by the Rust fns cited below,** and the gate
+- **Clauses (b), (c) and (d) are enforced client-side, not by the Rust fns cited below,** and the gate
   does not check them. Clause (b) is covered by four `packages/client` unit tests
   (`packages/client/src/__tests__/SyncEngine.test.ts`), each of which injects, byte for byte, a
   frame an already-released server really sends:
@@ -2977,6 +2985,19 @@ weaker than a test.
   `case 8: an op whose ack is ignored is re-sent alone at 10 s under its own key and retired`,
   `case 9: overlapping entries keep the registry within 2P entries and 4P ids` and
   `case 22: a sendable key held as a member of a newer entry keeps its key, and is retired`;
+  clause (d) by `packages/adapters/src/__tests__/twoEngines.test.ts`:
+  `an ack in one tab leaves the rows of another tab's unsent writes`,
+  `acks in two tabs, interleaved, leave no row and lose none`,
+  `an op both tabs loaded is sent by both and its row goes with the first ack`,
+  `a tab that closes before its ack leaves its rows to the next one` and
+  `rows acked out of order are not sent again after a restart`, and by
+  `packages/client/src/__tests__/opRetirement.test.ts`:
+  `an ack during a slow op-log load deletes none of the rows not loaded yet`,
+  `an ack does not reach a row whose commit has not returned`,
+  `a rejected delete is retried without another ack, and then done`,
+  `an ack that follows a failed delete does not lose the failed ids`,
+  `an id stays in the retiring set until its delete resolved` and
+  `close() makes one last attempt for what waits`;
   and the pool rule by
   `a frame from a socket the pool has dropped is not delivered under the node's new connection`
   (`packages/client/src/__tests__/ConnectionPool.test.ts`). `check-invariants.sh` greps only
@@ -2994,7 +3015,7 @@ weaker than a test.
 - **Discovered by:** TODO-738 (a search unsubscribe or an OR-Map push diff, answered with an
   `OP_ACK` carrying a dispatcher counter, retired writes made offline); closed by SPEC-380;
   witnessed end-to-end by `tests/integration-rust/stray-op-ack.test.ts`.
-- **Status:** decided, **enforced** (clauses (b) and (c) client-side, as stated above).
+- **Status:** decided, **enforced** (clauses (b), (c) and (d) client-side, as stated above).
 
 ### TG-NAME-001: Map names are stored as their bytes in the map registry; the table-per-map names exist only in a legacy file, which the one-time migration decodes totally and injectively and copies without renaming
 

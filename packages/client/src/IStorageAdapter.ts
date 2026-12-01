@@ -60,23 +60,34 @@ export interface IStorageAdapter {
   batchPut(entries: Map<string, any>): Promise<void>;
 
   // OpLog
+  /**
+   * Appends an op and returns its row id. A row id is never issued twice in the life of
+   * the store, deleted rows included: a late or retried delete of a row whose id was
+   * issued again would remove another, unsent write. (SQLite needs `AUTOINCREMENT`.)
+   */
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
   getPendingOps(): Promise<OpLogEntry[]>;
   /**
-   * Compacts the op log by **deleting** every op with `id <= lastId`. A synced op has no
-   * further use — the durable KV/meta record written alongside it (see {@link commitWrite})
-   * is the source of truth — so retaining acked ops only bloats the store unboundedly.
-   * (Previously this flipped a `synced` flag and never deleted.)
+   * Deletes every op with `id <= lastId`.
+   *
+   * @deprecated The engine does not call it: a prefix of the op log can hold rows the
+   * caller knows nothing about, another tab's unsent writes included. Acknowledged rows
+   * are deleted by id, with {@link deleteOps} or {@link deleteOp}.
    */
-  markOpsSynced(lastId: number): Promise<void>;
+  markOpsSynced?(lastId: number): Promise<void>;
 
   /**
-   * Deletes a single op by its numeric auto-increment id. Used by the `drop-oldest`
-   * backpressure strategy to keep memory and disk in agreement (otherwise a dropped op
-   * resurrects on the next reload). Callers holding a stringified id must coerce to a
-   * number at the boundary.
+   * Deletes the row of a single op by its numeric id. Deleting an absent row succeeds.
+   * Callers holding a stringified id must coerce to a number at the boundary.
    */
   deleteOp(id: number): Promise<void>;
+
+  /**
+   * Deletes the rows with exactly these ids in one atomic step: all of them or, when it
+   * rejects, none. An absent row is not an error. Optional: without it the engine calls
+   * {@link deleteOp} once per row.
+   */
+  deleteOps?(ids: number[]): Promise<void>;
 
   /**
    * Atomically commits a set of KV/meta mutations together with the op-log entry that

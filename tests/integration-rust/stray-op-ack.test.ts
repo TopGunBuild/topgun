@@ -133,7 +133,7 @@ interface ScenarioObservations {
   /** Taken after the trigger was sent and, in regime 1, after its answer was handled. */
   pendingCount: number;
   pendingIdsInStorage: string[];
-  markOpsSyncedArgs: number[];
+  deletedRowIds: number[];
   /** Outcome of the write made after the frame loss ended. */
   nextWrite: string | null;
   /** Last op id of every OP_BATCH the client recorded as sent, withheld ones included. */
@@ -152,7 +152,7 @@ function emptyObservations(): ScenarioObservations {
     stray: null,
     pendingCount: -1,
     pendingIdsInStorage: [],
-    markOpsSyncedArgs: [],
+    deletedRowIds: [],
     nextWrite: null,
     batchLastIds: [],
     acksWithoutLevel: [],
@@ -399,7 +399,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
     observed: ScenarioObservations,
     client: TopGunClient,
     storage: MemoryStorageAdapter,
-    markOpsSynced: jest.SpyInstance,
+    deleteOp: jest.SpyInstance,
     port: number,
     mapName: string,
     lostKey: string,
@@ -413,7 +413,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
 
     observed.pendingCount = client.getPendingOpsCount();
     observed.pendingIdsInStorage = (await storage.getPendingOps()).map((op) => String(op.id));
-    observed.markOpsSyncedArgs = markOpsSynced.mock.calls.map((call) => Number(call[0]));
+    observed.deletedRowIds = deleteOp.mock.calls.map((call) => Number(call[0]));
 
     holdOpBatches = false;
     client.getMap<string, string>(mapName).set(nextKey, nextValue);
@@ -521,7 +521,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
       await warmUpCallCounter(server.port);
 
       const storage = new MemoryStorageAdapter();
-      const markOpsSynced = jest.spyOn(storage, 'markOpsSynced');
+      const deleteOp = jest.spyOn(storage, 'deleteOp');
       client = makeClient(server.port, storage);
       await connected(client);
 
@@ -535,7 +535,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
 
       // --- 3. A write whose batch is lost in transit: pending, and unapplied. ---
       await drainPromiseJobs();
-      markOpsSynced.mockClear();
+      deleteOp.mockClear();
       recordedOps.mockClear();
       sent.reset();
       acks.reset();
@@ -555,7 +555,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
         observed,
         client,
         storage,
-        markOpsSynced,
+        deleteOp,
         server.port,
         MAP,
         K_LOST,
@@ -604,9 +604,9 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
       expect(observed.pendingCount).toBe(1);
     });
 
-    test('the write is still pending in storage and nothing was durably marked synced', () => {
+    test('the write is still pending in storage and no row was deleted', () => {
       expect(observed.pendingIdsInStorage).toContain(observed.lostOpId);
-      expect(observed.markOpsSyncedArgs).toEqual([]);
+      expect(observed.deletedRowIds).toEqual([]);
     });
 
     // A bounded negative: a stray frame slower than the whole scenario would be
@@ -659,7 +659,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
       await warmUpCallCounter(server.port);
 
       const storage = new MemoryStorageAdapter();
-      const markOpsSynced = jest.spyOn(storage, 'markOpsSynced');
+      const deleteOp = jest.spyOn(storage, 'deleteOp');
 
       // --- Session 1: OR adds, each acknowledged; then a write whose batch is lost. ---
       recordedOps.mockClear();
@@ -708,7 +708,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
       // write stays pending in memory and durable in storage, and the server
       // has still not received it when the walk pushes its diff.
       await drainPromiseJobs();
-      markOpsSynced.mockClear();
+      deleteOp.mockClear();
       roots.reset();
       leaves.reset();
       sent.reset();
@@ -739,7 +739,7 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
         observed,
         second,
         storage,
-        markOpsSynced,
+        deleteOp,
         server.port,
         MAP,
         K_LOST,
@@ -807,9 +807,9 @@ describe('Integration: an acknowledgement that names no batch the client sent', 
       expect(observed.pendingCount).toBe(1);
     });
 
-    test('the write is still pending in storage and nothing was durably marked synced', () => {
+    test('the write is still pending in storage and no row was deleted', () => {
       expect(observed.pendingIdsInStorage).toContain(observed.lostOpId);
-      expect(observed.markOpsSyncedArgs).toEqual([]);
+      expect(observed.deletedRowIds).toEqual([]);
     });
 
     // A bounded negative, as in L1: supportive only.

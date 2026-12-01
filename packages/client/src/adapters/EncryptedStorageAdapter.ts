@@ -102,12 +102,18 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   private derivation?: PassphraseDerivation;
   // Memoises the first derivation so concurrent reads/writes derive exactly once.
   private keyReady?: Promise<CryptoKey>;
+  /**
+   * Present only when the wrapped adapter has it: one call here that became several there
+   * would report a failed row as the failure of all.
+   */
+  readonly deleteOps?: (ids: number[]) => Promise<void>;
 
   constructor(
     private wrapped: IStorageAdapter,
     key: CryptoKey,
   ) {
     this.key = key;
+    if (wrapped.deleteOps) this.deleteOps = (ids) => wrapped.deleteOps!(ids);
   }
 
   /**
@@ -427,10 +433,6 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
         return decryptedOp;
       }),
     );
-  }
-
-  async markOpsSynced(lastId: number): Promise<void> {
-    return this.wrapped.markOpsSynced(lastId);
   }
 
   // --- Iteration ---

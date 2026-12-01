@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (client, adapters): an acknowledgement deletes exactly the stored operations it accepts
+  (`TG-SYNC-004`).** It used to delete every stored operation up to an id. An unsent write of another
+  tab of the same database, a write of an earlier session while the operation log was still loading,
+  or a write whose commit had not returned could be deleted with it and was then lost if its tab
+  closed. Operations accepted out of order stayed stored and were sent again after a restart; they
+  are now deleted by their own acknowledgement. A delete the storage refuses is retried after 10, 20,
+  40 and then every 60 s, and once more on `close()`, instead of being forgotten; a refused write is
+  not sent again while its delete fails. `IDBAdapter` reclaims, at the load, the acknowledged rows
+  that 2.0.0 marked `synced: 1` and kept. A tab that still runs an older client on the same database
+  keeps deleting by prefix until it is reloaded.
+- **Changed (client): `IStorageAdapter.deleteOps`, and `markOpsSynced` deprecated.** An adapter may
+  implement `deleteOps(ids)`, which deletes the given rows in one atomic step (the engine passes at
+  most 100); without it the engine calls `deleteOp` once per row. `markOpsSynced` is deprecated, not
+  called by the engine, and optional in the interface, so a custom wrapper that forwards it no longer
+  compiles until it checks for it or drops it. `EncryptedStorageAdapter.markOpsSynced` is removed. A
+  row id must never be issued twice in the life of a store, deleted rows included: an adapter that
+  reuses ids can have a late delete remove a newer, unsent write.
 - **Fixed (server): a panic in an operation's handler costs that operation only (`TG-DISP-002`).** It
   used to end the worker task for good: a partition worker's writes were refused until a restart, and
   with the global worker went queries, sync, search and the heartbeat of every client. The operation

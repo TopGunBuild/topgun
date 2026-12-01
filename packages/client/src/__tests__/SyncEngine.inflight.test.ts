@@ -344,10 +344,8 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
       engine?.close();
       storage = createMockStorageAdapter();
       const violations: string[] = [];
-      storage.markOpsSynced.mockImplementation(async (upTo: number) => {
-        for (const id of pendingIds()) {
-          if (Number(id) <= upTo) violations.push(`${upTo} reaches pending ${id}`);
-        }
+      storage.deleteOp.mockImplementation(async (row: number) => {
+        if (pendingIds().includes(String(row))) violations.push(`row ${row} is pending`);
       });
       const mock = providerMock();
       await boot(mock);
@@ -363,8 +361,9 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
 
       expect(pendingIds()).toEqual([]);
       expect(violations).toEqual([]);
-      const calls = storage.markOpsSynced.mock.calls;
-      expect(calls[calls.length - 1]).toEqual([300]);
+      // Every row once, and no other.
+      const deleted = storage.deleteOp.mock.calls.map(([row]) => row).sort((a, b) => a - b);
+      expect(deleted.map(String)).toEqual(ids);
     }
   });
 
@@ -541,21 +540,23 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
     expect(mock.frames()).toEqual([['1', '2', '3']]);
   });
 
-  test('case 16: single-op frames acked out of order mark the durable prefix [[1], [3]]', async () => {
+  test('case 16: single-op frames acked out of order each delete their own row with their own ack', async () => {
     const mock = providerMock();
     await boot(mock);
     issueOpIdsFrom(1);
     for (const key of ['a', 'b', 'c']) await write(key);
 
+    const deleted: number[][] = [];
     for (const id of ['3', '1', '2']) {
       mock.deliver(applied(id));
       await settle();
+      deleted.push(storage.deleteOp.mock.calls.map(([row]) => row));
     }
     expect(pendingIds()).toEqual([]);
-    expect(storage.markOpsSynced.mock.calls).toEqual([[1], [3]]);
+    expect(deleted).toEqual([[3], [3, 1], [3, 1, 2]]);
   });
 
-  test('case 16b: an accepted id no sent op carries never raises the durable mark', async () => {
+  test('case 16b: an accepted id no sent op carries deletes no row', async () => {
     const mock = providerMock();
     await boot(mock);
     issueOpIdsFrom(1);
@@ -570,7 +571,7 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
     await settle();
 
     expect(pendingIds()).toEqual([]);
-    expect(storage.markOpsSynced.mock.calls).toEqual([[1], [2]]);
+    expect(storage.deleteOp.mock.calls).toEqual([[1], [2]]);
   });
 
   test('case 17: close() with ops on the wire clears the timer and sends nothing after', async () => {

@@ -395,7 +395,7 @@ describe('SyncEngine', () => {
       ws.simulateMessage({ type: 'OP_ACK', payload: { lastId: '5', achievedLevel: 'APPLIED' } });
       await jest.advanceTimersByTimeAsync(1_000);
 
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(5);
+      expect(mockStorage.deleteOp.mock.calls).toEqual([[3], [5]]);
     });
   });
 
@@ -2012,6 +2012,11 @@ describe('SyncEngine', () => {
 
     const opLogOf = () => engine().opLog;
 
+    // Every op-log row this engine asked storage to delete, in ascending order.
+    // The fake has no `deleteOps`, so `deleteOp` is the only way a row goes.
+    const deletedRows = () =>
+      mockStorage.deleteOp.mock.calls.map(([id]) => id).sort((a, b) => a - b);
+
     // Everything a frame does when the engine reads it as a verdict on the op
     // log, checked together. The pending count alone would miss a frame that
     // left the count intact and still deleted durable rows, announced an
@@ -2021,13 +2026,13 @@ describe('SyncEngine', () => {
       const lowWaterSpy = jest.spyOn(engine().backpressureController, 'checkLowWaterMark');
       const pendingBefore = syncEngine!.getPendingOpsCount();
       const opsBefore = opLogOf().map((o) => ({ id: o.id, synced: o.synced }));
-      mockStorage.markOpsSynced.mockClear();
+      mockStorage.deleteOp.mockClear();
 
       inject();
       await jest.advanceTimersByTimeAsync(1_000);
 
       expect(syncEngine!.getPendingOpsCount()).toBe(pendingBefore);
-      expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+      expect(deletedRows()).toEqual([]);
       expect(opLogOf().map((o) => ({ id: o.id, synced: o.synced }))).toEqual(opsBefore);
       expect(acknowledgeSpy).not.toHaveBeenCalled();
       expect(lowWaterSpy).not.toHaveBeenCalled();
@@ -2052,35 +2057,21 @@ describe('SyncEngine', () => {
     });
 
     test('a later OP_ACK covering a refused op neither resurrects it nor reports it synced', async () => {
-      const order: string[] = [];
       mockStorage.deleteOp.mockImplementation(
-        () =>
-          new Promise<void>((resolve) =>
-            setTimeout(() => {
-              order.push('deleteOp');
-              resolve();
-            }, 50),
-          ),
+        () => new Promise<void>((resolve) => setTimeout(resolve, 50)),
       );
-      mockStorage.markOpsSynced.mockImplementation(async () => {
-        order.push('markOpsSynced');
-      });
 
       const ws = await bootWith([pendingOp('3', 'user3'), pendingOp('5', 'user5')]);
 
-      // Refusal then an ack whose numeric prefix would otherwise swallow the
-      // refused op — the two arrive back to back, before the delete resolves.
+      // Refusal then an ack of the batch that carried the refused op — the two
+      // arrive back to back, before the delete resolves.
       ws.simulateMessage(refusal('5'));
       ws.simulateMessage({ type: 'OP_ACK', payload: { lastId: '5', achievedLevel: 'APPLIED' } });
       await jest.advanceTimersByTimeAsync(1_000);
 
       await expect(syncEngine!.waitForOpSynced('5', 100)).resolves.toBe('rejected');
-      // The prefix stops at the last op the server did NOT refuse.
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(3);
-      // Ordering is a mechanism, not a hope: markOpsSynced DELETES every durable
-      // op at or below its id, so it must never run before the refused op's own
-      // delete has resolved.
-      expect(order).toEqual(['deleteOp', 'markOpsSynced']);
+      // Op 5's row goes on its refusal, once; the ack adds op 3's and nothing else.
+      expect(deletedRows()).toEqual([3, 5]);
     });
 
     test('a refusal naming a non-numeric opId is kept, not thrown and not silently skipped', async () => {
@@ -2101,7 +2092,7 @@ describe('SyncEngine', () => {
       errorSpy.mockRestore();
     });
 
-    test('a partial ack drives the full tail: durable mark, compaction, backpressure release', async () => {
+    test('a partial ack drives the full tail: durable delete, compaction, backpressure release', async () => {
       const ws = await bootWith([
         pendingOp('1', 'user1'),
         pendingOp('2', 'user2'),
@@ -2113,7 +2104,7 @@ describe('SyncEngine', () => {
       // Op 3 is refused earlier in the stream, then the ack names the other two.
       ws.simulateMessage(refusal('3'));
       await jest.advanceTimersByTimeAsync(1_000);
-      mockStorage.markOpsSynced.mockClear();
+      mockStorage.deleteOp.mockClear();
 
       ws.simulateMessage({
         type: 'OP_ACK',
@@ -2129,8 +2120,7 @@ describe('SyncEngine', () => {
       });
       await jest.advanceTimersByTimeAsync(1_000);
 
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledTimes(1);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(2);
+      expect(deletedRows()).toEqual([1, 2]);
       expect(opLogOf()).toHaveLength(0);
       // Back to the pending count the client had before the batch was queued.
       expect(syncEngine!.getPendingOpsCount()).toBe(0);
@@ -2159,7 +2149,7 @@ describe('SyncEngine', () => {
       });
       await jest.advanceTimersByTimeAsync(1_000);
 
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(2);
+      expect(deletedRows()).toEqual([1, 2]);
       expect(opLogOf().map((o) => o.id)).toEqual(['4']);
       expect(syncEngine!.getPendingOpsCount()).toBe(1);
     });
@@ -2174,8 +2164,8 @@ describe('SyncEngine', () => {
       // A foreign or future server may report a per-entry failure inside results
       // rather than as an OP_REJECTED frame. This server never does, but the
       // client is a protocol consumer: an entry it cannot read as an acceptance
-      // must not be marked synced, and — because markOpsSynced is a durable
-      // PREFIX delete — must not be swept away by a larger accepted id either.
+      // must not be marked synced, and its row must survive, whatever larger ids
+      // the same ack accepts.
       ws.simulateMessage({
         type: 'OP_ACK',
         payload: {
@@ -2196,11 +2186,8 @@ describe('SyncEngine', () => {
       expect(syncEngine!.getPendingOpsCount()).toBe(1);
       expect(syncEngine!.getRejectedOpCount()).toBe(0);
 
-      // The durable prefix stops BELOW the failed id: 1 is deleted, 2 survives on
-      // disk. Op 3 is accepted in memory but stays on disk until a later ack
-      // moves the prefix past 2 — it re-sends after a restart, which is safe.
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledTimes(1);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(1);
+      // Exactly the accepted rows go: op 2's survives below an accepted one.
+      expect(deletedRows()).toEqual([1, 3]);
     });
 
     test('a results entry that omits success is not an acceptance either', async () => {
@@ -2212,7 +2199,7 @@ describe('SyncEngine', () => {
 
       // Nothing validates an inbound frame at runtime, so `success` is a type-level
       // promise, not an enforced one. An entry carrying an error but no `success`
-      // must land on the safe side of a durable PREFIX delete: an op left pending
+      // must land on the safe side of a durable delete: an op left pending
       // is retried, an op deleted while unaccepted is gone.
       ws.simulateMessage({
         type: 'OP_ACK',
@@ -2229,8 +2216,7 @@ describe('SyncEngine', () => {
 
       expect(opLogOf().map((o) => o.id)).toEqual(['2']);
       expect(opLogOf()[0].synced).toBe(false);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledTimes(1);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(1);
+      expect(deletedRows()).toEqual([1, 3]);
     });
 
     test('an empty acceptance set with a lastId that answers no sent batch is not a verdict', async () => {
@@ -2274,10 +2260,10 @@ describe('SyncEngine', () => {
       ws.simulateMessage({ type: 'OP_ACK', payload: { lastId: '3', achievedLevel: 'APPLIED' } });
       await jest.advanceTimersByTimeAsync(1_000);
       expect(syncEngine!.getPendingOpsCount()).toBe(0);
-      expect(mockStorage.markOpsSynced.mock.calls).toEqual([[3]]);
+      expect(deletedRows()).toEqual([1, 2, 3]);
     });
 
-    test('an ack whose max accepted id is below the last applied one marks nothing again', async () => {
+    test('an ack of an op an earlier ack retired deletes nothing again', async () => {
       const ws = await bootWith([
         pendingOp('1', 'user1'),
         pendingOp('2', 'user2'),
@@ -2286,11 +2272,10 @@ describe('SyncEngine', () => {
 
       ws.simulateMessage({ type: 'OP_ACK', payload: { lastId: '5', achievedLevel: 'APPLIED' } });
       await jest.advanceTimersByTimeAsync(1_000);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledTimes(1);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledWith(5);
+      expect(deletedRows()).toEqual([1, 2, 5]);
 
-      // Acks from two server dispatch tasks can interleave; a lower id would
-      // delete a strictly smaller, already-deleted set.
+      // Acks from two server dispatch tasks can interleave; this one names an op
+      // that has already left the op log.
       ws.simulateMessage({
         type: 'OP_ACK',
         payload: {
@@ -2299,7 +2284,7 @@ describe('SyncEngine', () => {
         },
       });
       await jest.advanceTimersByTimeAsync(1_000);
-      expect(mockStorage.markOpsSynced).toHaveBeenCalledTimes(1);
+      expect(deletedRows()).toEqual([1, 2, 5]);
     });
 
     test('a duplicate refusal produces no second refusal record and no second delete', async () => {
@@ -2394,10 +2379,10 @@ describe('SyncEngine', () => {
 
       const inFlight = () => engine().inFlightBatches;
 
-      const expectRetiredUpTo = (durablePrefix: number) => {
+      const expectRetiredUpTo = (last: number) => {
         expect(opLogOf()).toHaveLength(0);
         expect(syncEngine!.getPendingOpsCount()).toBe(0);
-        expect(mockStorage.markOpsSynced.mock.calls).toEqual([[durablePrefix]]);
+        expect(deletedRows()).toEqual(range(1, last));
       };
 
       // --- Providers other than the default single-server WebSocket one ---
@@ -2666,7 +2651,7 @@ describe('SyncEngine', () => {
           });
           await write('user2');
           expect(batchesSentOn(ws)).toEqual([['1'], ['2']]);
-          mockStorage.markOpsSynced.mockClear();
+          mockStorage.deleteOp.mockClear();
           return ws;
         };
 
@@ -2674,23 +2659,22 @@ describe('SyncEngine', () => {
         inOrder.simulateMessage(applied('1'));
         await jest.advanceTimersByTimeAsync(1_000);
         expect(opLogOf().map((o) => o.id)).toEqual(['2']);
-        expect(mockStorage.markOpsSynced.mock.calls).toEqual([[1]]);
+        expect(deletedRows()).toEqual([1]);
         inOrder.simulateMessage(applied('2'));
         await jest.advanceTimersByTimeAsync(1_000);
         expect(opLogOf()).toHaveLength(0);
-        expect(mockStorage.markOpsSynced.mock.calls).toEqual([[1], [2]]);
+        expect(deletedRows()).toEqual([1, 2]);
 
         syncEngine!.close();
 
         const reversed = await bootTwoBatches();
         reversed.simulateMessage(applied('2'));
         await jest.advanceTimersByTimeAsync(1_000);
-        // Op 1 is still pending below op 2, so no durable row goes yet.
+        // Op 1 is still pending below op 2, and keeps its row.
         expect(opLogOf().map((o) => o.id)).toEqual(['1']);
-        expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+        expect(deletedRows()).toEqual([2]);
         reversed.simulateMessage(applied('1'));
         await jest.advanceTimersByTimeAsync(1_000);
-        // The durable prefix reaches op 2, which the earlier ack retired.
         expectRetiredUpTo(2);
       });
 
@@ -2716,15 +2700,13 @@ describe('SyncEngine', () => {
 
         expect(opLogOf().map((o) => o.id)).toEqual(['2', '4']);
         expect(opLogOf().every((o) => !o.synced)).toBe(true);
-        // The durable mark deletes every row at or below its id, so it has to
-        // stop under the smallest op that is still pending.
-        expect(mockStorage.markOpsSynced.mock.calls).toEqual([[1]]);
+        expect(deletedRows()).toEqual([1, 3]);
 
         cluster.deliver(applied('4'));
         await jest.advanceTimersByTimeAsync(1_000);
 
         expect(opLogOf()).toHaveLength(0);
-        expect(mockStorage.markOpsSynced.mock.calls).toEqual([[1], [4]]);
+        expect(deletedRows()).toEqual([1, 2, 3, 4]);
       });
 
       test('two in-flight batches with the same last id are covered by their intersection', async () => {
@@ -2740,7 +2722,7 @@ describe('SyncEngine', () => {
         ) => {
           const cluster = clusterMock();
           cluster.script(...calls);
-          mockStorage.markOpsSynced.mockClear();
+          mockStorage.deleteOp.mockClear();
           await bootOn(cluster, ops);
           await jest.advanceTimersByTimeAsync(10_000);
           expect(cluster.frames).toEqual(calls.flat());
@@ -2750,9 +2732,8 @@ describe('SyncEngine', () => {
 
           expect(opLogOf().map((o) => o.id)).toEqual(stillPending);
           expect(opLogOf().every((o) => !o.synced)).toBe(true);
-          // Op 3 is retired in memory only: a smaller op is still pending, and
-          // the durable mark would delete it along with everything below 3.
-          expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+          // Only op 3's row goes: the smaller ops are still pending.
+          expect(deletedRows()).toEqual([3]);
 
           // The entry was used up by the ack it matched.
           await expectNotAVerdict(() => cluster.deliver(applied('3')));
@@ -2881,7 +2862,8 @@ describe('SyncEngine', () => {
         }
         expect(lastOf(batchesSentOn(ws))).toEqual(['300']);
         expect(opLogOf()).toHaveLength(0);
-        expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+        // Each refused write's own row, once, and no other.
+        expect(deletedRows()).toEqual(range(1, 300));
 
         const registry = inFlight();
         expect(registry).toBeInstanceOf(Map);
@@ -2903,7 +2885,7 @@ describe('SyncEngine', () => {
         expect(inFlight()?.get('2')).toEqual(new Set(['2']));
 
         // Op 2 is refused for good, but storage will not delete its row, so it
-        // stays in the op log, flagged, and every later flush sends it again.
+        // stays in the op log, flagged.
         mockStorage.deleteOp.mockRejectedValue(new Error('storage refused the delete'));
         cluster.deliver(refusal('2'));
         await jest.advanceTimersByTimeAsync(1_000);
@@ -2911,7 +2893,7 @@ describe('SyncEngine', () => {
         expect(opLogOf().find((o) => o.id === '2')?.rejected).toBe(true);
 
         // Another batch is acknowledged, which is when finished entries are
-        // cleared out. Op 1 is still pending below it, so no durable row goes.
+        // cleared out.
         cluster.deliver(applied('3'));
         await jest.advanceTimersByTimeAsync(1_000);
         expect(opLogOf().map((o) => o.id)).toEqual(['1', '2']);
@@ -2934,7 +2916,8 @@ describe('SyncEngine', () => {
         expect(opLogOf().map((o) => o.id)).toEqual(['1', '2']);
         expect(opLogOf().find((o) => o.id === '1')?.synced).toBeFalsy();
         expect(syncEngine!.getPendingOpsCount()).toBe(pendingBefore);
-        expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+        // Only the refused op's row was ever asked for; op 1's stays.
+        expect(deletedRows()).toEqual([2]);
         // Both frames were on record under that id, so it vouched only for the
         // op they share.
         expect(recordedUnderRefusedOp).toEqual(new Set(['2']));
@@ -2952,7 +2935,7 @@ describe('SyncEngine', () => {
         expect(cluster.frames).toEqual([['2'], ['2']]);
 
         // Op 2 is refused for good, but storage will not delete its row, so it
-        // stays in the op log, flagged, and every later flush sends it again.
+        // stays in the op log, flagged.
         mockStorage.deleteOp.mockRejectedValue(new Error('storage refused the delete'));
         cluster.deliver(refusal('2'));
         await jest.advanceTimersByTimeAsync(1_000);
@@ -2981,11 +2964,12 @@ describe('SyncEngine', () => {
         expect(opLogOf().map((o) => o.id)).toEqual(['1', '2']);
         expect(opLogOf().find((o) => o.id === '1')?.synced).toBeFalsy();
         expect(syncEngine!.getPendingOpsCount()).toBe(pendingBefore);
-        expect(mockStorage.markOpsSynced).not.toHaveBeenCalled();
+        // Only the refused op's row was ever asked for; op 1's stays.
+        expect(deletedRows()).toEqual([2]);
         // The first answer did not use the entry up, so the wider frame was
         // intersected with it instead of being recorded afresh.
         expect(recordedUnderRefusedOp).toEqual(new Set(['2']));
-        // And it is still there for as long as the refused op can be sent.
+        // And it is still there for as long as the refused op is in the op log.
         expect(inFlight()?.get('2')).toEqual(new Set(['2']));
       });
     });

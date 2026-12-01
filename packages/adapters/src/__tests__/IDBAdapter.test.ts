@@ -1,5 +1,6 @@
 import { IDBAdapter } from '../IDBAdapter';
-import { OpLogEntry } from '@topgunbuild/client';
+import { webcrypto } from 'node:crypto';
+import { EncryptedStorageAdapter, IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
 
 describe('IDBAdapter', () => {
   let adapter: IDBAdapter;
@@ -505,6 +506,131 @@ describe('IDBAdapter', () => {
       } finally {
         await reloaded.close();
       }
+    });
+  });
+
+  describe('deleteOps and the reclaim of rows 2.0.0 marked synced', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    type RawDb = {
+      getAllKeys(store: string): Promise<number[]>;
+      add(store: string, row: object): Promise<number>;
+    };
+    const raw = (a: IDBAdapter) => (a as unknown as { db: RawDb }).db;
+    const storedIds = (a: IDBAdapter) => raw(a).getAllKeys('op_log');
+    const entry = { key: 'k', op: 'PUT' as const, synced: 0, mapName: 'm' };
+    const open = async (rows: number) => {
+      await adapter.initialize(getUniqueDbName());
+      await adapter.waitForReady();
+      for (let i = 0; i < rows; i++) await adapter.appendOpLog(entry);
+    };
+    const encryptedOver = async (inner: IDBAdapter) =>
+      new EncryptedStorageAdapter(
+        inner,
+        (await webcrypto.subtle.importKey('raw', new Uint8Array(32).fill(7), 'AES-GCM', false, [
+          'encrypt',
+          'decrypt',
+        ])) as CryptoKey,
+      );
+
+    describe.each([
+      ['IDBAdapter', async (inner: IDBAdapter): Promise<IStorageAdapter> => inner],
+      ['EncryptedStorageAdapter(IDBAdapter)', encryptedOver],
+    ] as Array<[string, (inner: IDBAdapter) => Promise<IStorageAdapter>]>)('%s', (_name, wrap) => {
+      it('deleteOps deletes exactly the given rows', async () => {
+        await open(5);
+        const storage = await wrap(adapter);
+        await storage.deleteOps!([1, 5]);
+        expect(await storedIds(adapter)).toEqual([2, 3, 4]);
+      });
+
+      it('a missing id is not an error', async () => {
+        await open(2);
+        const storage = await wrap(adapter);
+        await storage.deleteOps!([7, 2]);
+        await storage.deleteOps!([2]);
+        await storage.deleteOp(2);
+        expect(await storedIds(adapter)).toEqual([1]);
+      });
+    });
+
+    it('deleteOps is all or nothing', async () => {
+      await open(3);
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown) => unhandled.push(err);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        await expect(adapter.deleteOps([1, NaN, 3])).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+      expect(await storedIds(adapter)).toEqual([1, 2, 3]);
+      expect(unhandled).toEqual([]);
+    });
+
+    it('one transaction for 1000 ids, and none for no ids', async () => {
+      await open(0);
+      const spy = jest.spyOn(IDBDatabase.prototype, 'transaction');
+      await adapter.deleteOps(Array.from({ length: 1000 }, (_, i) => i + 1));
+      expect(spy).toHaveBeenCalledTimes(1);
+      await adapter.deleteOps([]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockRestore();
+    });
+
+    it('deleteOps before the database is open runs in queue order', async () => {
+      await adapter.initialize(getUniqueDbName());
+      const first = adapter.appendOpLog(entry);
+      const second = adapter.appendOpLog(entry);
+      const deleted = adapter.deleteOps([1, 3]);
+      const third = adapter.appendOpLog(entry);
+      expect(await Promise.all([first, second, third])).toEqual([1, 2, 3]);
+      await deleted;
+      expect(await storedIds(adapter)).toEqual([2, 3]);
+    });
+
+    it('a delete with no database rejects', async () => {
+      // Not reachable through the public API: `isReady` implies an open database.
+      (adapter as unknown as { isReady: boolean }).isReady = true;
+      await expect(adapter.deleteOps([1])).rejects.toThrow('before database is ready');
+      await expect(adapter.deleteOp(1)).rejects.toThrow('before database is ready');
+    });
+
+    it('reclaims more rows than one step takes', async () => {
+      await open(1);
+      for (let i = 0; i < 250; i++) await raw(adapter).add('op_log', { ...entry, synced: 1 });
+      expect((await adapter.getPendingOps()).map((op) => op.id)).toEqual([1]);
+      for (let i = 0; i < 200 && (await storedIds(adapter)).length > 1; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(await storedIds(adapter)).toEqual([1]);
+    });
+
+    it('a failed reclaim fails no load', async () => {
+      await open(1);
+      await raw(adapter).add('op_log', { ...entry, synced: 1 });
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const transaction = IDBDatabase.prototype.transaction;
+      const spy = jest.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (
+        this: IDBDatabase,
+        stores,
+        mode,
+      ) {
+        if (mode === 'readwrite') throw new Error('no transaction');
+        return transaction.call(this, stores, mode);
+      });
+      const pending = await adapter.getPendingOps();
+      spy.mockRestore();
+      expect(pending.map((op) => op.id)).toEqual([1]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+      expect(await storedIds(adapter)).toEqual([1, 2]);
+
+      await adapter.getPendingOps();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await storedIds(adapter)).toEqual([1]);
     });
   });
 

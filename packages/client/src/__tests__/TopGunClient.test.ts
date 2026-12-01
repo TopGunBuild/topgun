@@ -45,6 +45,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
   private kvStore: Map<string, any> = new Map();
   private metaStore: Map<string, any> = new Map();
   private opLog: OpLogEntry[] = [];
+  private nextId = 1;
   private _pendingOps: OpLogEntry[] = [];
   public initializeCalled = false;
   public initializeDbName: string | null = null;
@@ -82,7 +83,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
   }
 
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    const id = this.opLog.length + 1;
+    const id = this.nextId++;
     const newEntry = { ...entry, id, synced: 0 };
     this.opLog.push(newEntry);
     this._pendingOps.push(newEntry);
@@ -102,6 +103,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
 
   async deleteOp(id: number): Promise<void> {
     this.opLog = this.opLog.filter((op) => op.id !== id);
+    this._pendingOps = this._pendingOps.filter((op) => op.id !== id);
   }
 
   async commitWrite(
