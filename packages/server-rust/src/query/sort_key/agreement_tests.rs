@@ -99,7 +99,7 @@ fn rows() -> impl Strategy<Value = Vec<Row>> {
     prop::collection::btree_map("[abk]{1,2}", record(), 0..12).prop_map(|m| m.into_iter().collect())
 }
 
-/// One or two distinct sort fields; `_value` is what a scalar is wrapped under.
+/// One or two sort fields, not always distinct; `_value` is what a scalar is wrapped under.
 fn spec() -> impl Strategy<Value = Spec> {
     let field = prop::sample::select(vec!["a", "a", "b", "_key", "key", "_value"]);
     prop::collection::vec((field.prop_map(str::to_string), direction()), 1..3)
@@ -381,6 +381,16 @@ impl Fixture {
 
     /// Subscribes, or asks once; the keys of the answer, in its order.
     async fn page(&mut self, query_id: &str, query: Query, snapshot_only: bool) -> Vec<String> {
+        self.answer(query_id, query, snapshot_only).await.0
+    }
+
+    /// The keys of the answer, in its order, and its cursor.
+    async fn answer(
+        &mut self,
+        query_id: &str,
+        query: Query,
+        snapshot_only: bool,
+    ) -> (Vec<String>, Option<String>) {
         let mut ctx = OperationContext::new(
             1,
             service_names::QUERY,
@@ -419,7 +429,28 @@ impl Fixture {
             },
         };
         assert_eq!(payload.code, None);
-        payload.results.into_iter().map(|e| e.key).collect()
+        let keys = payload.results.into_iter().map(|e| e.key).collect();
+        (keys, payload.next_cursor)
+    }
+
+    /// The rows of `query`'s pages, each asked for with the cursor the one before emitted;
+    /// stops once there are more than `rows`.
+    async fn paged(&mut self, query: &Query, rows: usize) -> Vec<String> {
+        let mut paged: Vec<String> = Vec::new();
+        let mut cursor = None;
+        while paged.len() <= rows {
+            let query = Query {
+                cursor: cursor.take(),
+                ..query.clone()
+            };
+            let (keys, next) = self.answer("paged", query, true).await;
+            paged.extend(keys);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        paged
     }
 
     fn frames(&mut self) -> Vec<Message> {
@@ -483,7 +514,12 @@ async fn the_paths_agree_through_the_service() {
             .rev()
             .enumerate()
             .map(|(i, v)| {
-                let record = map(vec![("all", 1.into()), ("key", "x".into()), ("v", v)]);
+                let record = map(vec![
+                    ("all", 1.into()),
+                    ("key", "x".into()),
+                    ("_key", "0".into()),
+                    ("v", v),
+                ]);
                 (format!("k{i:02}"), record)
             })
             .collect();
@@ -537,6 +573,13 @@ async fn the_paths_agree_through_the_service() {
             let id = format!("live {limit:?}");
             assert_eq!(fx.page(&id, sorted(limit), false).await, page, "{limit:?}");
             assert!(fx.registry.unregister(fx.connection, &id));
+        }
+
+        // Paging on with the cursor each page emits gives every row once, through the rows
+        // that tie, hold their own `_key` and `key`, or end a page on `NaN`.
+        for limit in [1, 3] {
+            let paged = fx.paged(&sorted(Some(limit)), expected.len()).await;
+            assert_eq!(paged, expected, "pages of {limit}");
         }
 
         // A live window over the whole set, every row seen once, so nothing it must promote
