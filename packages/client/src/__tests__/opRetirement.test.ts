@@ -371,6 +371,8 @@ describe('op-log rows and the verdicts that delete them', () => {
       await write();
       await deliver(applied('1'));
       expect(store.ids()).toEqual([1]);
+      // A failed delete must not keep a Node process alive.
+      expect((privates().retireTimer as NodeJS.Timeout).hasRef()).toBe(false);
       store.beforeDelete = passing;
 
       await advanceTo(9.999);

@@ -2992,6 +2992,8 @@ weaker than a test.
   `a tab that closes before its ack leaves its rows to the next one` and
   `rows acked out of order are not sent again after a restart`, and by
   `packages/client/src/__tests__/opRetirement.test.ts`:
+  `an ack during a slow op-log load deletes none of the rows not loaded yet`,
+  `an ack does not reach a row whose commit has not returned`,
   `a rejected delete is retried without another ack, and then done`,
   `an ack that follows a failed delete does not lose the failed ids`,
   `an id stays in the retiring set until its delete resolved` and
