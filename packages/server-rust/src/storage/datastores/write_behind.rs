@@ -17,6 +17,7 @@ use topgun_core::PARTITION_COUNT;
 use tracing::{error, info, warn};
 
 use crate::storage::engine::SlotCell;
+use crate::storage::ephemeral::{StorageClassRefusal, StorageClassResolver};
 #[cfg(test)]
 use crate::storage::map_data_store::MAX_RECORD_CHARGE_BYTES;
 use crate::storage::map_data_store::{
@@ -2252,8 +2253,8 @@ pub struct WalBootstrap {
 
 /// Which step of the WAL bootstrap failed.
 ///
-/// `Display` is the server's startup line without its `FATAL: ` prefix, so the
-/// binary prints exactly the line operators already grep for.
+/// `Display` is the server's startup line without its prefix, so the binary
+/// prints exactly the line operators already grep for.
 #[derive(Debug)]
 pub enum WalBootstrapError {
     /// The WAL could not be opened over the store.
@@ -2262,6 +2263,8 @@ pub enum WalBootstrapError {
     Recovery(anyhow::Error),
     /// Reading the highest sequence the WAL and the store have seen failed.
     MaxSequence(anyhow::Error),
+    /// The WAL holds an un-applied frame of a map that resolves ephemeral.
+    StorageClass(StorageClassRefusal),
 }
 
 impl std::fmt::Display for WalBootstrapError {
@@ -2270,6 +2273,7 @@ impl std::fmt::Display for WalBootstrapError {
             Self::Open(e) => write!(f, "Cannot initialise WAL: {e}"),
             Self::Recovery(e) => write!(f, "WAL recovery failed: {e}"),
             Self::MaxSequence(e) => write!(f, "WAL max-sequence scan failed: {e}"),
+            Self::StorageClass(refusal) => refusal.fmt(f),
         }
     }
 }
@@ -2278,6 +2282,7 @@ impl std::error::Error for WalBootstrapError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(e) | Self::Recovery(e) | Self::MaxSequence(e) => Some(e.as_ref()),
+            Self::StorageClass(refusal) => Some(refusal),
         }
     }
 }
@@ -2291,6 +2296,10 @@ impl WalBootstrap {
     /// the last crash is replayed to the inner store before any client can
     /// observe stale state.
     ///
+    /// With a class list in `classes`, every un-applied frame is read before
+    /// the first one is replayed: a frame of a map that resolves ephemeral
+    /// refuses the start with no frame of any map applied (TG-EPH-002).
+    ///
     /// # Errors
     ///
     /// - [`WalBootstrapError::Open`] when the WAL directory cannot be opened
@@ -2300,10 +2309,13 @@ impl WalBootstrap {
     ///   potentially stale data.
     /// - [`WalBootstrapError::MaxSequence`] when the highest observed sequence
     ///   cannot be read, so no safe seed exists.
+    /// - [`WalBootstrapError::StorageClass`] when the WAL holds an un-applied
+    ///   frame, of whatever kind, of a map that resolves ephemeral.
     pub async fn open_over_store(
         wal_dir: PathBuf,
         fsync_policy: WalFsyncPolicy,
         inner: Arc<dyn MapDataStore>,
+        classes: &StorageClassResolver,
     ) -> Result<Self, WalBootstrapError> {
         let writer = crate::storage::wal::WalWriter::open_over_store(
             wal_dir,
@@ -2311,6 +2323,27 @@ impl WalBootstrap {
             Arc::clone(&inner),
         )
         .map_err(WalBootstrapError::Open)?;
+
+        // Only un-applied frames count: one at or below its partition's
+        // watermark is never replayed.
+        if !classes.is_empty() {
+            for partition in 0..PARTITION_COUNT {
+                let frames = writer
+                    .unapplied(partition)
+                    .await
+                    .map_err(WalBootstrapError::Recovery)?;
+                for frame in frames {
+                    if let Some(pattern) = classes.matching_pattern(&frame.map) {
+                        return Err(WalBootstrapError::StorageClass(
+                            StorageClassRefusal::WalFrame {
+                                pattern: pattern.to_string(),
+                                map: frame.map,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
 
         // Run recovery through the inner store (before the write-behind wrap)
         // so replay bypasses the in-memory buffer and does not generate new
@@ -13172,7 +13205,12 @@ mod tests {
             // The bootstrap seeds the tombstone gauge, which the process gauge
             // refuses once any other test in this process has added to it.
             let (bootstrap, _) = crate::storage::tombstone_gauge::with_isolated_gauge(
-                WalBootstrap::open_over_store(dir.path().join("wal"), WalFsyncPolicy::None, inner),
+                WalBootstrap::open_over_store(
+                    dir.path().join("wal"),
+                    WalFsyncPolicy::None,
+                    inner,
+                    &StorageClassResolver::default(),
+                ),
             )
             .await;
             let bootstrap = bootstrap.expect("a fresh durable store bootstraps");
@@ -13181,8 +13219,13 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let null: Arc<dyn MapDataStore> = Arc::new(crate::storage::datastores::NullDataStore);
-        let Err(err) =
-            WalBootstrap::open_over_store(dir.path().join("wal"), WalFsyncPolicy::None, null).await
+        let Err(err) = WalBootstrap::open_over_store(
+            dir.path().join("wal"),
+            WalFsyncPolicy::None,
+            null,
+            &StorageClassResolver::default(),
+        )
+        .await
         else {
             panic!("a store without applied watermarks must be refused");
         };

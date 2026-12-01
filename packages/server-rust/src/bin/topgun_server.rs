@@ -38,6 +38,9 @@ use topgun_server::cluster::{
     MembershipReactor, PhiAccrualFailureDetector,
 };
 use topgun_server::network::config::{ConnectionConfig, NetworkConfig};
+use topgun_server::network::handlers::admin::{
+    load_vector_descriptors, vector_index_path_from_env,
+};
 use topgun_server::network::shutdown::ShutdownController;
 use topgun_server::service::expiry::SweepConfig;
 use topgun_server::service::policy::{
@@ -51,6 +54,9 @@ use topgun_server::storage::datastores::rocks_store::open_rocks_location_sealed;
 use topgun_server::storage::datastores::RedbDataStore;
 use topgun_server::storage::datastores::{
     NullDataStore, WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
+};
+use topgun_server::storage::ephemeral::{
+    EphemeralConfig, StorageClassRefusal, StorageClassResolver,
 };
 use topgun_server::storage::eviction_config::EvictionConfig;
 use topgun_server::storage::map_data_store::MapDataStore;
@@ -765,7 +771,7 @@ fn exit_fatal(fatal: &str) -> ! {
 // ---------------------------------------------------------------------------
 
 // Heap-profiling allocator, compiled in only under the `dhat-heap` feature. The
-// profile is written when the `Profiler` guard in `main` is dropped, which only
+// profile is written when the `Profiler` guard in `serve` is dropped, which only
 // happens on a clean return — so a profiled run must be stopped with SIGTERM
 // (graceful shutdown), never SIGKILL. Mutually exclusive with `count-alloc`.
 #[cfg(all(feature = "dhat-heap", not(feature = "count-alloc")))]
@@ -848,8 +854,15 @@ fn node_id_fatal(node_id: &str) -> Option<String> {
 }
 
 #[tokio::main]
-#[allow(clippy::too_many_lines)]
 async fn main() -> anyhow::Result<()> {
+    Box::pin(serve(Args::parse(), None)).await
+}
+
+/// Runs the server until it is told to stop. `ephemeral_maps` is the pattern
+/// list of the ephemeral storage class (TG-EPH-002); `None` makes every map
+/// durable.
+#[allow(clippy::too_many_lines)]
+async fn serve(args: Args, ephemeral_maps: Option<String>) -> anyhow::Result<()> {
     // Hold the dhat heap profiler for the whole process lifetime; dropping it on
     // a clean `main` return flushes the profile to `DHAT_OUT` (default
     // `dhat-heap.json`). No-op unless built with `--features dhat-heap`.
@@ -966,7 +979,6 @@ async fn main() -> anyhow::Result<()> {
     let observability = Arc::new(topgun_server::service::middleware::init_observability());
     topgun_server::network::handlers::websocket::register_token_expiry_metrics();
 
-    let args = Args::parse();
     // Refused here, before any listener is bound or the WAL is recovered: the
     // HLC built from this id much later would otherwise panic with a half-started
     // server behind it.
@@ -989,6 +1001,15 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("{fatal}");
             std::process::exit(1);
         }
+    };
+    // One value for every use of the class: a resolver that disagreed with the
+    // tenant boundary would match the wrong part of a map's name.
+    let ephemeral = match ephemeral_maps {
+        Some(list) => EphemeralConfig {
+            classes: StorageClassResolver::parse(&list, tenant_claim.is_some())
+                .unwrap_or_else(|error| exit_fatal(&format!("FATAL: {error}"))),
+        },
+        None => EphemeralConfig::default(),
     };
     let guest_claim = match guest_claim_from_env(
         std::env::var_os("TOPGUN_GUEST_CLAIM"),
@@ -1109,6 +1130,22 @@ async fn main() -> anyhow::Result<()> {
     // preserves the legacy ephemeral integration-test behavior.
     let (inner_data_store, backend, encryption_config, engine) =
         select_datastore(&engine_settings)?;
+    // Refused before anything else runs over the store, and before the WAL
+    // directory is touched.
+    if !ephemeral.classes.is_empty() {
+        ephemeral
+            .classes
+            .refuse_durable_maps(&*inner_data_store)
+            .await
+            .unwrap_or_else(|refusal| exit_fatal(&refusal.report()));
+        // A persisted descriptor is registered at every boot, for a map that
+        // need not hold a record.
+        let descriptors = load_vector_descriptors(&vector_index_path_from_env());
+        ephemeral
+            .classes
+            .refuse_vector_maps(descriptors.iter().map(|d| d.map_name.as_str()))
+            .unwrap_or_else(|refusal| exit_fatal(&refusal.report()));
+    }
     if let Some(engine) = engine {
         spawn_engine_stats(engine);
     }
@@ -1192,6 +1229,7 @@ async fn main() -> anyhow::Result<()> {
                 write_behind_config.wal_dir.clone(),
                 write_behind_config.wal_fsync_policy,
                 Arc::clone(&inner_data_store),
+                &ephemeral.classes,
             )
             .await
             {
@@ -1199,8 +1237,12 @@ async fn main() -> anyhow::Result<()> {
                 Err(err) => {
                     // Refuse to start rather than proceed without durability
                     // guarantees or serve potentially stale data.
-                    eprintln!("FATAL: {err}");
-                    std::process::exit(1);
+                    let refusal = std::error::Error::source(&err)
+                        .and_then(|source| source.downcast_ref::<StorageClassRefusal>());
+                    exit_fatal(
+                        &refusal
+                            .map_or_else(|| format!("FATAL: {err}"), StorageClassRefusal::report),
+                    );
                 }
             }
         }
@@ -1366,6 +1408,7 @@ async fn main() -> anyhow::Result<()> {
             Some(Arc::clone(&policy_evaluator)),
             Arc::clone(&datastore),
             Some((Arc::clone(&cluster_state), Arc::clone(&completion_registry))),
+            ephemeral,
         )
         .unwrap_or_else(|fatal| exit_fatal(&fatal));
 
@@ -1402,6 +1445,7 @@ async fn main() -> anyhow::Result<()> {
             Some(Arc::clone(&policy_evaluator)),
             Arc::clone(&datastore),
             None,
+            ephemeral,
         )
         .unwrap_or_else(|fatal| exit_fatal(&fatal));
 
@@ -2009,6 +2053,11 @@ where
         .expect("failed to start the failure-deadline thread");
     FailureDeadline { cancel }
 }
+
+// In a directory of its own: a file directly under `src/bin` is a binary.
+#[cfg(test)]
+#[path = "topgun_server/storage_class_boot_tests.rs"]
+mod storage_class_boot_tests;
 
 #[cfg(test)]
 mod tests {

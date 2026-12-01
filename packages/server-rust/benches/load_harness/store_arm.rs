@@ -21,6 +21,7 @@ use topgun_server::storage::datastores::rocks_engine::{
 use topgun_server::storage::datastores::{
     BackgroundFailure, EngineMapDataStore, WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
 };
+use topgun_server::storage::ephemeral::StorageClassResolver;
 use topgun_server::storage::eviction_config::EvictionConfig;
 use topgun_server::storage::map_data_store::MapDataStore;
 use topgun_server::storage::wal::WalFsyncPolicy;
@@ -238,6 +239,7 @@ pub async fn build_durable_store<E: KvEngine>(
         config.wal_dir.clone(),
         config.wal_fsync_policy,
         Arc::clone(&inner),
+        &StorageClassResolver::default(),
     )
     .await?;
     Ok(WriteBehindDataStore::new_with_wal(
