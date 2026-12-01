@@ -8,11 +8,20 @@
 //! - `partition_id = Some(id)` → `workers[id % worker_count]`
 //! - `partition_id = None`     → dedicated global worker
 
+use std::future::{poll_fn, Future};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::pin;
+use std::task::Poll;
+
 use tokio::sync::{mpsc, oneshot};
 use tower::Service;
 use tracing::info;
 
+use super::domain::crdt::panic_payload_message;
 use super::operation::{Operation, OperationError, OperationPipeline, OperationResponse};
+
+/// Operations that ended in a panic of their handler (`TG-DISP-002`).
+const OPERATION_PANICS_TOTAL: &str = "topgun_operation_panics_total";
 
 // ---------------------------------------------------------------------------
 // DispatchRequest
@@ -84,6 +93,12 @@ impl PartitionDispatcher {
     where
         F: Fn() -> OperationPipeline,
     {
+        metrics::describe_counter!(
+            OPERATION_PANICS_TOTAL,
+            "Operations whose handler panicked and that were answered with an internal error"
+        );
+        metrics::counter!(OPERATION_PANICS_TOTAL).increment(0);
+
         let worker_count = config.worker_count;
         let buffer = config.channel_buffer_size;
 
@@ -119,7 +134,8 @@ impl PartitionDispatcher {
     ///
     /// Returns `OperationError::Overloaded` immediately if the target worker's
     /// channel is full (non-blocking rejection). Returns
-    /// `OperationError::Internal` if the channel is closed (worker crashed) or
+    /// `OperationError::Internal` if the operation's handler panicked
+    /// (`TG-DISP-002`), if the channel is closed (the worker task has ended) or
     /// if the worker's response channel is dropped before sending a result.
     pub async fn dispatch(
         &self,
@@ -159,6 +175,10 @@ impl PartitionDispatcher {
 
 /// Spawn a worker task that owns `pipeline` and processes `DispatchRequest`s
 /// received from `rx` until the sender side is dropped.
+///
+/// A panic in an operation's handler ends that operation and not the worker
+/// (`TG-DISP-002`): it is counted, logged and answered with
+/// [`OperationError::Internal`], and the worker goes on to the next request.
 fn spawn_worker(
     mut pipeline: OperationPipeline,
     mut rx: mpsc::Receiver<DispatchRequest>,
@@ -170,15 +190,59 @@ fn spawn_worker(
             response_tx,
         }) = rx.recv().await
         {
-            // Poll the service until it is ready, then call it.
-            // BoxService requires `&mut self`, which we hold exclusively here.
-            use std::future::poll_fn;
+            // Read before the operation moves: the operation itself is never
+            // formatted, because it holds a client's data.
+            let ctx = operation.ctx();
+            let (call_id, service, partition) = (ctx.call_id, ctx.service_name, ctx.partition_id);
 
-            let poll_result = poll_fn(|cx| pipeline.poll_ready(cx)).await;
-            let result = match poll_result {
-                Ok(()) => pipeline.call(operation).await,
-                Err(e) => Err(e),
+            let outcome = {
+                // `poll_ready`, the synchronous part of `call` and the future it
+                // returns are one block, because a handler may panic in any of them.
+                // BoxService requires `&mut self`, which we hold exclusively here.
+                let mut handler = pin!(async {
+                    poll_fn(|cx| pipeline.poll_ready(cx)).await?;
+                    pipeline.call(operation).await
+                });
+                // Unwind-safe although the pipeline is used again: no layer keeps
+                // per-call state in itself, the load-shed permit and every guard a
+                // handler holds release on drop, and the std locks a handler takes
+                // recover from poison.
+                poll_fn(
+                    |cx| match catch_unwind(AssertUnwindSafe(|| handler.as_mut().poll(cx))) {
+                        Ok(poll) => poll.map(Ok),
+                        // Ready, so the block the unwind poisoned is not polled again.
+                        Err(payload) => Poll::Ready(Err(payload)),
+                    },
+                )
+                .await
             };
+
+            let result = outcome.unwrap_or_else(|payload| {
+                // Nothing here may panic: a panic outside the catch ends the worker.
+                metrics::counter!(OPERATION_PANICS_TOTAL).increment(1);
+                // The message may hold a client's value: cut, and Debug-formatted so
+                // that a line break in it cannot forge a log line.
+                let panic_message: String = panic_payload_message(payload.as_ref())
+                    .chars()
+                    .take(256)
+                    .collect();
+                tracing::error!(
+                    worker = %name,
+                    service,
+                    call_id,
+                    ?partition,
+                    ?panic_message,
+                    "an operation's handler panicked; the operation is answered with an \
+                     internal error and the worker keeps serving"
+                );
+                // A payload's own `Drop` may panic, and so may the one that yields.
+                if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    std::mem::forget(second);
+                }
+                Err(OperationError::Internal(anyhow::anyhow!(
+                    "the operation's handler panicked"
+                )))
+            });
 
             // Ignore send errors: the caller may have timed out and dropped
             // the oneshot receiver before the worker finished.
@@ -195,15 +259,22 @@ fn spawn_worker(
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::io;
+    use std::panic::panic_any;
     use std::pin::Pin;
-    use std::task::{Context, Poll};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Context;
+    use std::time::Duration;
 
-    use topgun_core::Timestamp;
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use topgun_core::messages::{ClientOp, ClientOpMessage};
+    use topgun_core::{LWWRecord, Timestamp};
     use tower::Service;
 
     use super::*;
     use crate::service::middleware::pipeline::build_operation_pipeline;
+    use crate::service::operation::ErrorDisposition;
     use crate::service::operation::{service_names, OperationContext};
     use crate::service::router::OperationRouter;
     use crate::service::ServerConfig;
@@ -272,6 +343,333 @@ mod tests {
             channel_buffer_size: 64,
         };
         PartitionDispatcher::new(&config, make_pipeline)
+    }
+
+    // -----------------------------------------------------------------------
+    // A handler that panics
+    // -----------------------------------------------------------------------
+
+    /// Where in serving an operation the handler panics.
+    #[derive(Clone, Copy, Debug)]
+    enum PanicsIn {
+        Ready,
+        Call,
+        /// In the second poll of the future: the first one is `Pending`.
+        Poll,
+    }
+
+    /// Panics once, on the first operation that gets to the armed place, and
+    /// serves every other one.
+    #[derive(Clone)]
+    struct PanicOnce {
+        panics_in: PanicsIn,
+        panic: fn(),
+        armed: Arc<AtomicBool>,
+    }
+
+    impl PanicOnce {
+        fn new(panics_in: PanicsIn, panic: fn()) -> Self {
+            Self {
+                panics_in,
+                panic,
+                armed: Arc::new(AtomicBool::new(true)),
+            }
+        }
+
+        fn fire(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                (self.panic)();
+            }
+        }
+
+        /// One partition worker and the global worker, each behind the built
+        /// pipeline with room for `max_concurrent_operations`.
+        fn dispatcher(self, max_concurrent_operations: u32) -> PartitionDispatcher {
+            PartitionDispatcher::new(
+                &DispatchConfig {
+                    worker_count: 1,
+                    channel_buffer_size: 64,
+                },
+                move || {
+                    let mut router = OperationRouter::new();
+                    router.register(service_names::CRDT, self.clone());
+                    let config = ServerConfig {
+                        max_concurrent_operations,
+                        ..ServerConfig::default()
+                    };
+                    build_operation_pipeline(router, &config, None)
+                },
+            )
+        }
+    }
+
+    impl Service<Operation> for PanicOnce {
+        type Response = OperationResponse;
+        type Error = OperationError;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<OperationResponse, OperationError>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if matches!(self.panics_in, PanicsIn::Ready) {
+                self.fire();
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, op: Operation) -> Self::Future {
+            if matches!(self.panics_in, PanicsIn::Call) {
+                self.fire();
+            }
+            let this = self.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                if matches!(this.panics_in, PanicsIn::Poll) {
+                    this.fire();
+                }
+                Ok(OperationResponse::Ack {
+                    call_id: op.ctx().call_id,
+                })
+            })
+        }
+    }
+
+    fn plain_panic() {
+        panic!("stub handler panics");
+    }
+
+    struct PanicsWhenDropped;
+
+    impl Drop for PanicsWhenDropped {
+        fn drop(&mut self) {
+            panic!("the panic payload panics in its drop");
+        }
+    }
+
+    /// `TG-DISP-002`: whatever of the four shapes the panic has, and on either
+    /// kind of worker, the panicking operation is answered, and so are the one
+    /// queued behind it and the one that comes later.
+    #[tokio::test]
+    async fn a_handler_panic_costs_its_operation_only() {
+        let shapes: [(&str, PanicsIn, fn()); 4] = [
+            ("in call", PanicsIn::Call, plain_panic),
+            ("in a poll", PanicsIn::Poll, plain_panic),
+            ("in poll_ready", PanicsIn::Ready, plain_panic),
+            ("in the payload's drop", PanicsIn::Poll, || {
+                panic_any(PanicsWhenDropped);
+            }),
+        ];
+        for (shape, panics_in, panic) in shapes {
+            for partition in [Some(0), None] {
+                let dispatcher = PanicOnce::new(panics_in, panic).dispatcher(1000);
+                let case = format!("panic {shape}, partition {partition:?}");
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    // Both are in the worker's inbox before it first runs: this is
+                    // a current-thread runtime, and the first poll of each sends.
+                    let (panicking, queued) = tokio::join!(
+                        biased;
+                        dispatcher.dispatch(make_op_with_partition(1, partition)),
+                        dispatcher.dispatch(make_op_with_partition(2, partition)),
+                    );
+                    assert!(
+                        matches!(panicking, Err(OperationError::Internal(_))),
+                        "{case}: the panicking operation, got {panicking:?}"
+                    );
+                    assert!(
+                        matches!(queued, Ok(OperationResponse::Ack { call_id: 2 })),
+                        "{case}: the operation queued behind it, got {queued:?}"
+                    );
+                    let later = dispatcher
+                        .dispatch(make_op_with_partition(3, partition))
+                        .await;
+                    assert!(
+                        matches!(later, Ok(OperationResponse::Ack { call_id: 3 })),
+                        "{case}: the operation after it, got {later:?}"
+                    );
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: not answered in time"));
+            }
+        }
+    }
+
+    /// `TG-DISP-002`: with room for one operation, a permit kept by the panic
+    /// would refuse every later one.
+    #[tokio::test]
+    async fn a_handler_panic_returns_its_load_shed_permit() {
+        for panics_in in [PanicsIn::Call, PanicsIn::Poll] {
+            let dispatcher = PanicOnce::new(panics_in, plain_panic).dispatcher(1);
+            let panicking = dispatcher
+                .dispatch(make_op_with_partition(1, Some(0)))
+                .await;
+            assert!(
+                matches!(panicking, Err(OperationError::Internal(_))),
+                "{panics_in:?}: got {panicking:?}"
+            );
+            let next = dispatcher
+                .dispatch(make_op_with_partition(2, Some(0)))
+                .await;
+            assert!(
+                matches!(next, Ok(OperationResponse::Ack { call_id: 2 })),
+                "{panics_in:?}: the next operation must find the permit, got {next:?}"
+            );
+        }
+    }
+
+    /// `TG-DISP-002`: the answer is a fixed text, and transient: the operation
+    /// may be half applied, so the client must not retire it.
+    #[tokio::test]
+    async fn a_handler_panic_is_answered_without_its_message() {
+        let dispatcher =
+            PanicOnce::new(PanicsIn::Poll, || panic!("a client's secret")).dispatcher(1000);
+        let err = dispatcher
+            .dispatch(make_op_with_partition(1, Some(0)))
+            .await
+            .expect_err("the handler panics");
+        assert_eq!(
+            err.to_string(),
+            "internal error: the operation's handler panicked"
+        );
+        assert!(!format!("{err:?}").contains("secret"), "{err:?}");
+        assert!(matches!(err.disposition(), ErrorDisposition::Transient));
+        assert_eq!(err.wire_code(), 500);
+    }
+
+    /// 10 000 characters, a line break near the front, and byte 256 inside one.
+    fn long_message() -> String {
+        format!("a\n{}", "\u{20ac}".repeat(9_998))
+    }
+
+    /// `TG-DISP-002`: one `ERROR` line per panic, whatever the payload.
+    #[test]
+    fn a_handler_panic_is_logged_once_with_its_worker_and_service() {
+        #[derive(Clone, Default)]
+        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(!long_message().is_char_boundary(256));
+        let cut = format!(r#""a\n{}""#, "\u{20ac}".repeat(254));
+        let cases: [(fn(), &str); 4] = [
+            (|| panic!("a literal"), r#""a literal""#),
+            (|| panic_any(String::from("a string")), r#""a string""#),
+            (
+                || panic_any(42_u32),
+                r#""<panic payload was neither &str nor String>""#,
+            ),
+            (|| panic_any(long_message()), &cut),
+        ];
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        for (panic, message) in cases {
+            let captured = CapturedLog::default();
+            let writer = captured.clone();
+            let dispatch = tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            // Other tests reach the same callsite with no subscriber and could
+            // settle it as "nobody listens" while this one is the only one alive.
+            // A second live dispatcher makes every thread ask all subscribers.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+            tracing::dispatcher::with_default(&dispatch, || {
+                runtime.block_on(async {
+                    let dispatcher = PanicOnce::new(PanicsIn::Poll, panic).dispatcher(1000);
+                    let mut ctx = make_op_with_partition(7, Some(5)).ctx().clone();
+                    ctx.call_id = 7;
+                    let operation = Operation::ClientOp {
+                        payload: ClientOpMessage {
+                            payload: ClientOp {
+                                map_name: "the-map".to_string(),
+                                key: "the-key".to_string(),
+                                record: Some(Some(LWWRecord {
+                                    value: Some(rmpv::Value::from("the-value")),
+                                    timestamp: ctx.timestamp.clone(),
+                                    ttl_ms: None,
+                                })),
+                                ..ClientOp::default()
+                            },
+                        },
+                        ctx,
+                    };
+                    let panicking = dispatcher.dispatch(operation).await;
+                    assert!(panicking.is_err(), "{panicking:?}");
+                    let next = dispatcher
+                        .dispatch(make_op_with_partition(8, Some(5)))
+                        .await;
+                    assert!(next.is_ok(), "{message}: the next operation, got {next:?}");
+                });
+            });
+
+            let log = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8 log");
+            let about: Vec<&str> = log
+                .lines()
+                .filter(|line| !line.contains("partition dispatcher started"))
+                .collect();
+            assert_eq!(about.len(), 1, "{message}: one line:\n{log}");
+            let line = about[0];
+            for part in [
+                "ERROR",
+                "worker=partition-worker-0",
+                r#"service="crdt""#,
+                "call_id=7",
+                "partition=Some(5)",
+                &format!("panic_message={message}"),
+            ] {
+                assert!(line.contains(part), "{part} is not in: {line}");
+            }
+            for part in ["the-map", "the-key", "the-value"] {
+                assert!(!line.contains(part), "{part} is in: {line}");
+            }
+        }
+    }
+
+    /// `TG-DISP-002`: on `/metrics` from the first scrape, and once per panic.
+    #[test]
+    fn a_handler_panic_is_counted_from_zero() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rendered = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("topgun_operation_panics_total "))
+                .map(str::to_string)
+        };
+
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime");
+            runtime.block_on(async {
+                let dispatcher = PanicOnce::new(PanicsIn::Poll, plain_panic).dispatcher(1000);
+                assert_eq!(rendered().as_deref(), Some("0"), "after new");
+                let panicking = dispatcher
+                    .dispatch(make_op_with_partition(1, Some(0)))
+                    .await;
+                assert!(panicking.is_err(), "{panicking:?}");
+                assert_eq!(rendered().as_deref(), Some("1"), "after one panic");
+                let next = dispatcher
+                    .dispatch(make_op_with_partition(2, Some(0)))
+                    .await;
+                assert!(next.is_ok(), "{next:?}");
+                assert_eq!(rendered().as_deref(), Some("1"), "after a success");
+            });
+        });
     }
 
     // -----------------------------------------------------------------------

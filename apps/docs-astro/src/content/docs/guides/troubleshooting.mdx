@@ -387,6 +387,16 @@ Run the server under a supervisor that restarts it on a non-zero exit code (syst
 - Remove entries from an OR-Map key that large, or spread them over several keys.
 - Map ids: write into existing maps rather than creating one map per document; a store that has given out every id cannot create a new map.
 
+### An operation fails with `internal error: the operation's handler panicked`
+
+**Symptom:** A write fails with the temporary error code 500 and this text, or a query is never answered. The server logs `an operation's handler panicked` at `ERROR`, and `topgun_operation_panics_total` rises.
+
+**Cause:** A bug in the server: the code serving that operation panicked. Only that operation is lost, and the node keeps serving. The client keeps the write and sends it again (the write may already be applied in part, and an OR-Map add that was applied is added once more). A query or any other single message gets no answer. These operations are not counted in `topgun_operations_total` or `topgun_operation_errors_total`.
+
+**Solutions:**
+- Report the log line (`worker`, `service`, `partition` and `panic_message`) together with the panic's file and line, which the server writes to stderr. The message may contain a value a client sent, so check it before you publish it.
+- A write that fails this way every time is sent again for as long as the client runs, together with the writes that share its batch.
+
 ### A write is refused with 429 `server overloaded, try again later`
 
 **Symptom:** Writes to one or a few maps fail with the temporary error code 429 (`server overloaded, try again later`); the client keeps each write and sends it again 10 s after its send, then at 20 s, 40 s and every 60 s, until it is applied. `topgun_fanout_lane_refusals_total{lane, bound}` rises.

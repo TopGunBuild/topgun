@@ -3804,6 +3804,59 @@ weaker than a test.
 | `classify_refuses_an_op_batch` | classification returns `RequiresPartitionSplit` for an `OP_BATCH` | CI (`cargo test`) |
 | `tests/integration-rust/enveloped-op-batch.test.ts` | clause (a), envelope order — the only enforcer of it — against a real server binary: an enveloped `OP_BATCH` with one refused op is answered with the refusal and the acknowledgement of the accepted ops, ahead of the acknowledgement of a write placed after it in the same envelope. Shown red on the tree that dispatches the inner items last-to-first and on the tree that dispatches them all at once: nothing arrived ahead of the later write's acknowledgement | CI (`pnpm test:integration-rust`) |
 
+### TG-DISP-002: A panic in an operation's handler costs exactly that operation
+
+- **Scope:** what `PartitionDispatcher`'s workers run (`service/dispatch.rs`): every operation
+  dispatched to a partition worker or to the global worker.
+- **Statement:** a panic while a worker serves an operation — in the pipeline's `poll_ready`, in the
+  synchronous part of `call`, in a poll of the future it returns, or in the `Drop` of the panic
+  payload — ends that operation and nothing else. Its caller is answered
+  `OperationError::Internal` with a fixed text that holds nothing of the payload, transient because
+  the operation may be half applied. It is counted once in `topgun_operation_panics_total`
+  (registered at zero) and logged once at `ERROR` with the worker, the service, the call id, the
+  partition and the cut, escaped panic message; the operation itself is never formatted, but that
+  message may hold a value of it. Its load-shed permit is released. The worker serves the next request, one already queued included.
+- **Not claimed:**
+  - **A frame for a single-message request that failed** (tracker TODO-1089), or progress of a
+    frame that holds an operation panicking every time (tracker TODO-1090).
+  - **That an OR add is applied once.** An OR add sent again after a panic that came behind its
+    mutation adds one more entry (trackers TODO-1069, TODO-1090).
+  - **The state a panic leaves half written:** a write in memory and not in the store (TODO-992), a
+    subscriber that was not told, and, until a restart, a pinned WAL watermark of the partition or a
+    pending entry sequence that holds tombstone pruning on the whole node (TODO-672); also a staging
+    slot with no entry until the key's next write, and a tombstone the prune index does not know.
+  - **State a handler changed under a lock that does not poison** before it panicked.
+  - **Containment of** a panic while unwinding, a stack overflow, an allocation failure, or a panic
+    outside a worker's operation: the WebSocket read loop and HTTP `/sync` queries (TODO-1091),
+    background tasks (TODO-804).
+  - **A bound on log volume** under a client that triggers a panic at will, beyond the op budget
+    (`TG-RATE-002`).
+  - **Panicked operations in `topgun_operations_total`**, `topgun_operation_errors_total` and
+    `/api/status`.
+- **Maintaining code:** `service/dispatch.rs` — `spawn_worker`, and the registration of the counter
+  in `PartitionDispatcher::new`. Citations are line-number-free, per `TG-OR-004`.
+- **Enforcing test:** `a_handler_panic_costs_its_operation_only`,
+  `a_handler_panic_returns_its_load_shed_permit`, `a_handler_panic_is_answered_without_its_message`,
+  `a_handler_panic_is_logged_once_with_its_worker_and_service` and
+  `a_handler_panic_is_counted_from_zero`, in `dispatch.rs`'s test module, and
+  `tests/handler_panic_integration.rs`, what a WebSocket client sees. All run in CI (`cargo test`).
+  Each was shown red on the trees the table names. That no profile aborts on a panic is
+  `no_cargo_profile_sets_panic_abort`'s.
+- **Violation consequence:** one panic ends a worker task until a restart. A partition worker takes
+  the writes of its partitions with it; the global worker takes every query, sync and search and the
+  heartbeat answer, so every client of the node reconnects in a loop.
+- **Discovered by:** the dispatch row of TODO-804; fixed and catalogued by SPEC-438.
+- **Status:** decided, **enforced**.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `a_handler_panic_costs_its_operation_only` | the four shapes on both kinds of worker: the panicking operation is `Internal`, the one queued behind it and a later one are answered. Shown red with no catch, with the catch around the returned future only, and with the payload dropped outside a catch | CI (`cargo test`) |
+| `a_handler_panic_returns_its_load_shed_permit` | a node with room for one operation still serves. Shown red on a load-shed layer that gives its permit back after the await instead of by drop | CI (`cargo test`) |
+| `a_handler_panic_is_answered_without_its_message` | the fixed text, the disposition and the code. Shown red with the panic's message in the error | CI (`cargo test`) |
+| `a_handler_panic_is_logged_once_with_its_worker_and_service` | one `ERROR` line per panic, its fields, the cut on a character boundary. Shown red with `Display` formatting, with no cut, at `WARN`, and with a byte cut | CI (`cargo test`) |
+| `a_handler_panic_is_counted_from_zero` | the counter. Shown red with no registration and with no increment | CI (`cargo test`) |
+| `a_panicking_batch_is_answered_500_and_the_next_one_is_acked`, `the_global_worker_answers_after_a_panicking_subscribe` | the wire: one `ERROR` 500 and no `OP_ACK`, later batches acknowledged; a later `QUERY_SUB` and a `PING` answered. Both shown red with no catch | CI (`cargo test`) |
+
 ### TG-FAN-001: One key's fan-out is delivered in apply order off the writer, and a write is refused before it changes anything when its lane cannot take it
 
 - **Scope:** the fan-out of `CrdtService`'s two fan-out sites — `apply_op_under_writer` (every
