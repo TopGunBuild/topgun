@@ -3814,8 +3814,8 @@ weaker than a test.
   `OperationError::Internal` with a fixed text that holds nothing of the payload, transient because
   the operation may be half applied. It is counted once in `topgun_operation_panics_total`
   (registered at zero) and logged once at `ERROR` with the worker, the service, the call id, the
-  partition and the cut, escaped panic message, and nothing of the operation. Its load-shed permit
-  is released. The worker serves the next request, one already queued included.
+  partition and the cut, escaped panic message; the operation itself is never formatted, but that
+  message may hold a value of it. Its load-shed permit is released. The worker serves the next request, one already queued included.
 - **Not claimed:**
   - **A frame for a single-message request that failed** (tracker TODO-1089), or progress of a
     frame that holds an operation panicking every time (tracker TODO-1090).

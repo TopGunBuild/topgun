@@ -229,7 +229,7 @@ For production servers handling thousands of connections, tune the operating sys
 
 ## Observability
 
-Prometheus metrics are exposed at `GET /metrics`. All four metric names below are real — verified against `packages/server-rust/src/service/middleware/metrics.rs` and `network/handlers/metrics_endpoint.rs`:
+Prometheus metrics are exposed at `GET /metrics`. The metric names below are the ones registered in `packages/server-rust/src/service/middleware/metrics.rs`, `service/dispatch.rs` and `network/handlers/metrics_endpoint.rs`:
 
 ### Grafana dashboard queries
 
