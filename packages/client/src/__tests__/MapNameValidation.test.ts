@@ -8,6 +8,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
   kvStore: Map<string, any> = new Map();
   metaStore: Map<string, any> = new Map();
   private opLog: OpLogEntry[] = [];
+  private nextId = 1;
   private _pendingOps: OpLogEntry[] = [];
 
   async initialize(_dbName: string): Promise<void> {}
@@ -32,7 +33,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
     for (const [key, value] of entries) this.kvStore.set(key, value);
   }
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    const id = this.opLog.length + 1;
+    const id = this.nextId++;
     const newEntry = { ...entry, id, synced: 0 } as OpLogEntry;
     this.opLog.push(newEntry);
     this._pendingOps.push(newEntry);

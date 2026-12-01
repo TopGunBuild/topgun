@@ -23,6 +23,7 @@ import type { QueryFilter } from './QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from './HybridQueryHandle';
 import { TopicHandle } from './TopicHandle';
 import { logger } from './utils/logger';
+import { deleteOpRows } from './utils/deleteOpRows';
 import { unrefTimer } from './utils/unrefTimer';
 import { decodeJwtExp } from './utils/jwtExp';
 import { isRestorableOpMapName, keyBelongsToLongerHeldName } from './utils/mapName';
@@ -338,18 +339,11 @@ export class SyncEngine {
     OpLogEntry,
     { generation: number; sentAt: number; attempt: number }
   >();
-  /** Ops this engine has handed to a transport; only their ids may raise maxAcceptedId. */
-  private handedOff = new WeakSet<OpLogEntry>();
   /** The one resend timer, and the monotonic time it is due at. */
   private resendTimer: ReturnType<typeof setTimeout> | null = null;
   private resendDueAt = Infinity;
   /** Registry size after the last prune; a flush prunes once it has more than doubled. */
   private inFlightBatchesAfterPrune = 0;
-  /**
-   * The largest op id any ack has accepted among ops this engine handed to a
-   * transport; it lets the durable prefix reach ops retired by earlier acks.
-   */
-  private maxAcceptedId = -1;
 
   private opLog: OpLogEntry[] = [];
   /**
@@ -393,23 +387,20 @@ export class SyncEngine {
    * bounded because it stores, the emitter stores nothing at all.
    */
   private readonly writeRejectionEmitter = new WriteRejectionEmitter();
-  /** Op ids whose durable delete is queued but has not resolved yet. */
-  private retiringOps: Set<string> = new Set();
   /**
-   * Serializes every durable op-log removal — a refused op's `deleteOp` and an
-   * acknowledgement's `markOpsSynced` alike — so their relative order is a
-   * mechanism rather than a hope. `markOpsSynced` DELETES every op at or below
-   * the given id, so running it before the delete of an op the same server
-   * refused would destroy the ordering the wire protocol establishes
-   * (TG-SYNC-002).
+   * Ids of the op-log rows that have a verdict (accepted, permanently refused,
+   * dropped) and no confirmed delete. An id enters in the same synchronous step
+   * as its verdict and leaves only when the adapter call that deleted its row has
+   * resolved (TG-SYNC-004).
    */
-  private opRetirementChain: Promise<void> = Promise.resolve();
-  /**
-   * Highest id already handed to `markOpsSynced`. Acknowledgements from two
-   * server dispatch tasks can interleave, so a lower id says nothing new and is
-   * skipped rather than re-issued as a durable no-op.
-   */
-  private lastMarkedSyncedId: number = -1;
+  private retiring: Set<string> = new Set();
+  /** One delete at a time: ids that arrive while it runs go together in the next one. */
+  private retireInFlight = false;
+  /** Set by `close()` while a delete runs: one last attempt follows it either way. */
+  private lastRetireAttemptDue = false;
+  private retireTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Failed deletes in a row; the index into the retry schedule. */
+  private failedRetireAttempts = 0;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- maps registry holds heterogeneous LWWMap and ORMap instances; value types differ per map name
   private maps: Map<string, LWWMap<any, any> | ORMap<any, any>> = new Map();
   // Periods in which an OR-Map's attribution buckets must not be written from
@@ -580,17 +571,7 @@ export class SyncEngine {
       opLog: this.opLog, // Pass reference, not copy
       // Durable drop: when drop-oldest evicts an unsynced op from the in-memory opLog, also
       // delete it from storage so it cannot resurrect on the next reload (memory/disk agree).
-      // op.id is a stringified integer; coerce to the numeric storage id at this boundary.
-      onOpDropped: (opId: string) => {
-        const numericId = parseInt(opId, 10);
-        if (!isNaN(numericId)) {
-          this.storageAdapter
-            .deleteOp(numericId)
-            .catch((err) =>
-              logger.error({ err, opId }, 'Failed to delete dropped op from storage'),
-            );
-        }
-      },
+      onOpDropped: (opId: string) => this.retireRows([opId]),
     });
 
     // Merge topic queue config with defaults to ensure consistent backpressure behavior
@@ -1609,10 +1590,10 @@ export class SyncEngine {
 
   private sendPendingFrames(): void {
     const now = performance.now();
-    // A refused op stays in the op log until storage has deleted it; sent in that
-    // window, it could be applied after its refusal was reported.
+    // An op with a verdict stays here only until storage has deleted its row; sent in
+    // that window, a refused op could be applied after its refusal was reported.
     const pending = this.opLog.filter(
-      (op) => !op.synced && !this.isOnWire(op, now) && !this.retiringOps.has(op.id),
+      (op) => !op.synced && !this.isOnWire(op, now) && !this.retiring.has(op.id),
     );
     if (pending.length === 0) return;
 
@@ -1657,10 +1638,7 @@ export class SyncEngine {
           },
         );
         for (const op of frame) {
-          if (results.get(op.key) === true) {
-            anySent = true;
-            this.handedOff.add(op);
-          }
+          if (results.get(op.key) === true) anySent = true;
         }
         for (const [key, success] of results) {
           if (!success) failedKeys.push(key);
@@ -1735,7 +1713,7 @@ export class SyncEngine {
     let due = Infinity;
     if (!this.closed) {
       for (const op of this.opLog) {
-        if (op.synced) continue;
+        if (op.synced || this.retiring.has(op.id)) continue;
         const mark = this.onWireMarks.get(op);
         if (this.isOnWire(op, now) && mark) {
           due = Math.min(due, mark.sentAt + SyncEngine.resendDelay(mark.attempt));
@@ -1781,7 +1759,6 @@ export class SyncEngine {
     for (const id of opIds) {
       const op = ops.get(id);
       if (!op) continue;
-      this.handedOff.add(op);
       const mark = this.onWireMarks.get(op);
       const attempt =
         mark !== undefined && mark.generation === this.connectionGeneration ? mark.attempt + 1 : 0;
@@ -1826,12 +1803,11 @@ export class SyncEngine {
    *
    * Then every entry none of whose ops can still be sent is deleted. The test is
    * "still in the op log and not synced", which is exactly the set a flush may
-   * send, and deliberately NOT "pending". A permanently refused op stays in the
-   * op log, flagged, for as long as its durable delete has not gone through, and
-   * it is re-sent meanwhile, so it can again be the last op of a frame. Were its
-   * entry deleted here, that later and wider frame would be recorded afresh
-   * instead of intersected with the earlier one, and the late ack of the earlier
-   * frame would retire ops that frame never carried (TG-SYNC-004).
+   * send, and deliberately NOT "not refused". A permanently refused op whose id
+   * addresses no row, or whose row a load put back, can again be the last op of a
+   * frame. Were its entry deleted here, that later and wider frame would be
+   * recorded afresh instead of intersected with the earlier one, and the late ack
+   * of the earlier frame would retire ops that frame never carried (TG-SYNC-004).
    */
   private pruneInFlightBatches(): void {
     const sendableIds = new Set<string>();
@@ -2594,8 +2570,8 @@ export class SyncEngine {
     const { lastId, achievedLevel, results } = message.payload;
     logger.info({ lastId, achievedLevel, hasResults: !!results }, 'Received ACK for ops');
 
-    let maxSyncedId = -1;
-    let ackedCount = 0;
+    // The ids of the ops this ack flips to synced: exactly the rows it deletes.
+    const acceptedIds: string[] = [];
 
     // Per-op acceptance set. When the server sends `results` it is naming exactly
     // the ops it accepted, so the set is the authoritative coverage of the
@@ -2606,15 +2582,6 @@ export class SyncEngine {
     // as "no results" it would fall through to the match on `lastId` and retire
     // a whole batch on the word of a frame that accepts none of it (TG-SYNC-004).
     const acceptanceSet = Array.isArray(results) ? results : undefined;
-    // The smallest id in this exchange that the server did NOT accept. It bounds
-    // the durable prefix below: `markOpsSynced` DELETES every row at or under the
-    // id it is given, so an accepted op with a larger id must not carry the prefix
-    // past an unaccepted smaller one — that would durably destroy a write the
-    // server never took. `Infinity` means "no failure seen, nothing to cap".
-    // The cap exists only because the durable mark is a prefix delete: storage
-    // that deleted exactly the accepted ids would need no bound (TG-SYNC-001).
-    let minUnacceptedId = Infinity;
-    const acceptedIdNums: number[] = [];
     if (acceptanceSet) {
       for (const result of acceptanceSet) {
         const op = this.opLog.find((o) => o.id === result.opId);
@@ -2622,49 +2589,33 @@ export class SyncEngine {
         // Anything else — an explicit failure, or a malformed entry from a
         // foreign server that omits `success` or sends a non-boolean — gets no
         // verdict from this exchange: not marked synced, not announced to the
-        // tracker, not allowed to raise the durable prefix — it simply stays
-        // pending and is retried. Its write-concern promise still resolves below,
-        // with whatever the server reported. Testing for `!== true` rather than
-        // `=== false` keeps an absent flag on the safe side of the durable
-        // delete: an unacknowledged op is retried, an over-acknowledged one is
-        // destroyed.
+        // tracker, its row not deleted — it simply stays pending and is retried.
+        // Its write-concern promise still resolves below, with whatever the server
+        // reported. Testing for `!== true` rather than `=== false` keeps an absent
+        // flag on the safe side of the durable delete: an unacknowledged op is
+        // retried, an over-acknowledged one is destroyed.
         if (result.success !== true) {
           logger.warn(
             { opId: result.opId, success: result.success, error: result.error },
             'OP_ACK results entry does not report success — leaving the op pending',
           );
-          const failedIdNum = parseInt(result.opId, 10);
-          // An unparseable failed id cannot bound the prefix numerically, so no
-          // prefix is safe this exchange: suppress the durable mark entirely
-          // rather than guess a bound that might delete this op.
-          minUnacceptedId = isNaN(failedIdNum) ? -1 : Math.min(minUnacceptedId, failedIdNum);
         }
         // Sticky terminal state (TG-SYNC-002): a refusal is never re-described as
-        // an acceptance. A refused op is neither marked synced nor allowed to
-        // raise the id whose durable delete this acknowledgement drives.
+        // an acceptance.
         else if (op?.rejected === true || this.rejectedOps.has(result.opId)) {
           logger.debug(
             { opId: result.opId },
             'OP_ACK names an op the server already refused — not marking it synced',
           );
-        } else {
-          if (op && !op.synced) {
-            op.synced = true;
-            ackedCount++;
-            logger.debug(
-              { opId: result.opId, achievedLevel: result.achievedLevel, success: result.success },
-              'Op ACK with Write Concern',
-            );
-            // Notify per-record sync-state tracker that this op flipped synced=true.
-            this.recordSyncStateTracker.onAcknowledge(op);
-          }
-          const acceptedIdNum = parseInt(result.opId, 10);
-          if (!isNaN(acceptedIdNum)) {
-            acceptedIdNums.push(acceptedIdNum);
-            if (op && this.handedOff.has(op)) {
-              this.maxAcceptedId = Math.max(this.maxAcceptedId, acceptedIdNum);
-            }
-          }
+        } else if (op && !op.synced) {
+          op.synced = true;
+          acceptedIds.push(op.id);
+          logger.debug(
+            { opId: result.opId, achievedLevel: result.achievedLevel, success: result.success },
+            'Op ACK with Write Concern',
+          );
+          // Notify per-record sync-state tracker that this op flipped synced=true.
+          this.recordSyncStateTracker.onAcknowledge(op);
         }
         // Resolve pending Write Concern promise if exists (delegates to WriteConcernManager)
         this.writeConcernManager.resolveWriteConcernPromise(result.opId, result);
@@ -2706,86 +2657,52 @@ export class SyncEngine {
 
       for (const op of this.opLog) {
         // Sticky terminal state (TG-SYNC-002): a refused op is never
-        // re-described as accepted, and never raises the durable prefix.
+        // re-described as accepted.
         if (!batch.has(op.id) || op.rejected === true || this.rejectedOps.has(op.id)) continue;
         if (!op.synced) {
           op.synced = true;
-          ackedCount++;
+          acceptedIds.push(op.id);
           // Per-record sync-state tracker — emit only on the actual flip.
           this.recordSyncStateTracker.onAcknowledge(op);
-        }
-        // Only an op actually marked here counts as accepted by this ack. An
-        // id of the batch whose op was refused or has left the op log must not
-        // carry the durable prefix up to itself.
-        const opIdNum = parseInt(op.id, 10);
-        if (!isNaN(opIdNum)) {
-          acceptedIdNums.push(opIdNum);
-          if (this.handedOff.has(op)) this.maxAcceptedId = Math.max(this.maxAcceptedId, opIdNum);
         }
       }
       // Used up by the ack it matched, unless the op its key names can still
       // be sent. One invariant holds at every point that removes a key (here
       // and the prune): a key leaves the registry only when its op can no
-      // longer be the last op of a frame. The one op that survives its
-      // own batch's ack unsynced is a refused op whose durable delete has not
-      // gone through: it stays in the op log and the resend timer sends it again.
-      // Were its key freed here, a later and wider frame ending in it would be
-      // recorded afresh instead of intersected with this entry, and the ack of
-      // another earlier frame under the same id would retire ops that frame
-      // never carried (TG-SYNC-004). The entry is kept exactly as it is, not
-      // emptied: nothing it holds can be retired by mistake, and the prune
-      // drops it once the op has left the op log.
+      // longer be the last op of a frame. The one op that survives its own
+      // batch's ack unsynced is a refused op: it stays in the op log until its row
+      // is deleted, and one whose id addresses no row is sent again. Were its key
+      // freed here, a later and wider frame ending in it would be recorded afresh
+      // instead of intersected with this entry, and the ack of another earlier
+      // frame under the same id would retire ops that frame never carried
+      // (TG-SYNC-004). The entry is kept exactly as it is, not emptied: nothing it
+      // holds can be retired by mistake, and the prune drops it once the op has
+      // left the op log.
       const keyCanBeSentAgain = this.opLog.some((op) => op.id === lastId && op.synced !== true);
       if (!keyCanBeSentAgain) {
         this.inFlightBatches.delete(lastId);
       }
     }
 
-    // The durable mark DELETES every row at or below the id it is given, so it
-    // stays STRICTLY BELOW two bounds: the smallest id this exchange did not
-    // accept, and the smallest id still pending in the op log. The second bound
-    // is what an ack for one batch needs when a smaller op travelled in another
-    // frame (another node's batch, or a later flush) and has no verdict yet.
-    // Below those bounds the mark goes up to the largest id ANY ack has accepted,
-    // not only this one: single-op frames are acked out of order, and a mark
-    // reaching only this ack's ids would leave the rows of ops retired by earlier
-    // acks in storage, to be re-sent after a restart. It never passes the largest
-    // accepted id, so a write still being committed is never reached.
-    let pendingFloor = Infinity;
-    for (const op of this.opLog) {
-      if (op.synced === true || op.rejected === true) continue;
-      const opIdNum = parseInt(op.id, 10);
-      if (!isNaN(opIdNum) && opIdNum < pendingFloor) pendingFloor = opIdNum;
-    }
-    const prefixBound = Math.min(minUnacceptedId, pendingFloor);
-    if (acceptedIdNums.some((acceptedIdNum) => acceptedIdNum < prefixBound)) {
-      maxSyncedId = Math.min(this.maxAcceptedId, prefixBound - 1);
-    }
-
     // Shared tail — both paths run it, neither duplicates or bypasses it. An
     // acceptance-set path that merely marked the right ops in memory would
-    // silently lose durable ack-marking (the ops reload as pending after a
+    // silently lose the durable delete (the ops reload as pending after a
     // restart), op-log compaction and the backpressure release, and none of that
     // is visible to a pending-count assertion, because a synced-but-unspliced op
     // already counts as zero pending.
-    if (maxSyncedId >= 0) {
-      this.markOpsSyncedDurably(maxSyncedId);
-    }
+    this.retireRows(acceptedIds);
 
     // Compaction (in-memory): splice acked ops out of opLog so it holds only pending ops.
     // Without this the array grows for the whole session and getPendingOpsCount() scans O(n)
     // on every write. The tracker was already notified above; the durable KV record is the
     // source of truth, so a synced op has no further in-memory use.
-    if (ackedCount > 0 || maxSyncedId !== -1) {
+    if (acceptedIds.length > 0) {
       for (let i = this.opLog.length - 1; i >= 0; i--) {
         if (this.opLog[i].synced) {
           this.opLog.splice(i, 1);
         }
       }
-    }
-
-    // Check low water mark after ACKs reduce pending count (delegates to BackpressureController)
-    if (ackedCount > 0) {
+      // Check low water mark after ACKs reduce pending count (delegates to BackpressureController)
       this.backpressureController.checkLowWaterMark();
     }
 
@@ -2795,34 +2712,66 @@ export class SyncEngine {
   }
 
   /**
-   * Durably record that every op at or below `maxSyncedId` is acknowledged.
-   *
-   * Two properties are enforced here rather than at the call sites:
-   *
-   *   - **Ordered behind retirement.** `markOpsSynced` DELETES every durable op
-   *     at or below the id — an over-broad id is unrecoverable loss, not a
-   *     mislabel — so it is queued on the same chain as a refused op's
-   *     `deleteOp`. Because the server sends a refusal before any acknowledgement
-   *     that excludes the refused op (TG-SYNC-002), the refusal's delete is
-   *     already on the chain and therefore completes first. The chain is the
-   *     ordering mechanism; there is no timer anywhere in it.
-   *   - **Monotonic.** Acknowledgements from two server dispatch tasks can
-   *     interleave. An id below one already applied would delete a strictly
-   *     smaller set that is already gone, so it is skipped outright instead of
-   *     being issued as a durable no-op.
+   * Delete the rows of ops that have a verdict, and no other row. A delete storage
+   * refuses is retried until it succeeds or the engine closes (TG-SYNC-004).
    */
-  private markOpsSyncedDurably(maxSyncedId: number): void {
-    if (maxSyncedId <= this.lastMarkedSyncedId) {
-      logger.debug(
-        { maxSyncedId, lastMarkedSyncedId: this.lastMarkedSyncedId },
-        'OP_ACK covers no id beyond the last durably marked one — skipping',
-      );
-      return;
+  private retireRows(opIds: string[]): void {
+    for (const opId of opIds) {
+      // `parseInt` would read "7f" as row 7; only the decimal text of a row id names a row.
+      const rowId = Number(opId);
+      if (Number.isSafeInteger(rowId) && rowId >= 0 && String(rowId) === opId) {
+        this.retiring.add(opId);
+      }
     }
-    this.lastMarkedSyncedId = maxSyncedId;
-    this.opRetirementChain = this.opRetirementChain
-      .then(() => this.storageAdapter.markOpsSynced(maxSyncedId))
-      .catch((err) => logger.error({ err }, 'Failed to mark ops synced'));
+    if (!this.retireTimer) this.drainRetiring();
+  }
+
+  private drainRetiring(): void {
+    if (this.retireInFlight || this.retiring.size === 0) return;
+    this.retireInFlight = true;
+    deleteOpRows(this.storageAdapter, [...this.retiring].map(Number), (ids) =>
+      this.onRowsDeleted(ids),
+    ).then(
+      () => this.onDrainSettled(),
+      (err) => this.onDrainSettled({ err }),
+    );
+  }
+
+  private onRowsDeleted(rowIds: number[]): void {
+    const deleted = new Set(rowIds.map(String));
+    for (const id of deleted) this.retiring.delete(id);
+    // A refused op leaves memory only now, after its row: the reverse would let it
+    // come back with the next load. An unflagged copy a load put back stays pending.
+    for (let i = this.opLog.length - 1; i >= 0; i--) {
+      if (this.opLog[i].rejected && deleted.has(this.opLog[i].id)) this.opLog.splice(i, 1);
+    }
+    this.backpressureController.checkLowWaterMark();
+    this.armResendTimer();
+  }
+
+  private onDrainSettled(failure?: { err: unknown }): void {
+    this.retireInFlight = false;
+    const lastAttempt = this.lastRetireAttemptDue;
+    this.lastRetireAttemptDue = false;
+    if (failure) {
+      logger.error(
+        { err: failure.err, waiting: this.retiring.size },
+        'Failed to delete op-log rows that have a verdict',
+      );
+    }
+    if (!failure || lastAttempt) {
+      this.failedRetireAttempts = 0;
+      this.drainRetiring();
+    } else if (!this.closed) {
+      const delays = SyncEngine.RESEND_DELAYS_MS;
+      const delay = delays[Math.min(this.failedRetireAttempts++, delays.length - 1)];
+      this.retireTimer = unrefTimer(
+        setTimeout(() => {
+          this.retireTimer = null;
+          this.drainRetiring();
+        }, delay),
+      );
+    }
   }
 
   private handleQueryResp(message: QueryRespMessage): void {
@@ -3526,6 +3475,14 @@ export class SyncEngine {
     this.clearRefresh();
     this.stopExpiryRecovery();
 
+    // One last attempt for every row that waits for its delete: at once, or after
+    // the delete in flight.
+    if (this.retireTimer) clearTimeout(this.retireTimer);
+    this.retireTimer = null;
+    this.failedRetireAttempts = 0;
+    this.lastRetireAttemptDue = this.retireInFlight;
+    this.drainRetiring();
+
     // The one place the sent-batch registry is emptied. Neither a lost
     // connection nor a new authentication does it: an ack for a batch sent
     // before either can still arrive and has to find its entry.
@@ -4171,10 +4128,11 @@ export class SyncEngine {
   }
 
   /**
-   * Retire an op the server permanently refused: flag it, record the refusal,
-   * delete it durably, splice it out of the op log and release backpressure.
+   * Retire an op the server permanently refused: flag it, record the refusal and
+   * queue its row for deletion; once the row is deleted, the op is spliced out of
+   * the op log and backpressure is released.
    *
-   * The last step is not decoration. When a server refuses every op of a flush it
+   * That release is not decoration. When a server refuses every op of a flush it
    * sends the refusals and NO acknowledgement at all, so `handleOpAck` — the only
    * other place backpressure is released — never runs, and a client at the
    * high-water mark would stay pinned there with an empty pending set.
@@ -4183,13 +4141,12 @@ export class SyncEngine {
     // Idempotent and retroactive. Flushes are not serialised and the server
     // dispatches frames from several tasks, so the same op can be refused twice.
     // A duplicate must produce no second refusal record and no second durable
-    // delete — but a refusal whose delete FAILED left the op pending, so that op
-    // is legitimately re-sent, refused and retired again, and must not be
-    // swallowed here.
+    // delete — but an op a load put back after its row's delete was queued is sent
+    // again once that delete resolved, and is then refused and retired again.
     const alreadyRecorded = this.rejectedOps.has(opId);
     const index = this.opLog.findIndex((o) => o.id === opId);
     const op = index === -1 ? undefined : this.opLog[index];
-    if (alreadyRecorded && (this.retiringOps.has(opId) || !op)) {
+    if (alreadyRecorded && (this.retiring.has(opId) || !op)) {
       logger.debug({ opId }, 'Duplicate refusal for an already-retired op — ignored');
       return;
     }
@@ -4217,9 +4174,9 @@ export class SyncEngine {
 
     if (!op) return;
 
-    const numericId = parseInt(opId, 10);
-    if (isNaN(numericId)) {
-      // `deleteOp` addresses a durable row by its numeric auto-increment id, so a
+    this.retireRows([opId]);
+    if (!this.retiring.has(opId)) {
+      // A delete addresses a durable row by its numeric auto-increment id, so a
       // non-numeric id cannot be deleted at all. Keep the op in memory, visibly
       // flagged, instead of splicing it away: nothing is silently skipped, and
       // confirmWrite still answers from the refusal registry. Throwing would
@@ -4229,34 +4186,7 @@ export class SyncEngine {
         { opId },
         'Refused op has a non-numeric id and cannot be deleted durably — keeping it in memory, marked rejected',
       );
-      return;
     }
-
-    // Durable delete FIRST, splice SECOND, never the reverse: a delete that fails
-    // must leave the op in BOTH memory and storage rather than dropping it from
-    // memory while it survives on disk to resurrect on the next reload.
-    this.retiringOps.add(opId);
-    this.opRetirementChain = this.opRetirementChain.then(async () => {
-      try {
-        await this.storageAdapter.deleteOp(numericId);
-        const at = this.opLog.findIndex((o) => o.id === opId);
-        if (at !== -1) {
-          this.opLog.splice(at, 1);
-        }
-        this.backpressureController.checkLowWaterMark();
-      } catch (err) {
-        // Keep the op in memory, still flagged, and do NOT splice. The resend
-        // timer sends it again, it is refused again and retired again — a loop
-        // bounded by the resend schedule that heals as soon as storage accepts
-        // the delete.
-        logger.error(
-          { err, opId },
-          'Failed to durably delete a refused op — keeping it in memory, marked rejected',
-        );
-      } finally {
-        this.retiringOps.delete(opId);
-      }
-    });
   }
 
   /**

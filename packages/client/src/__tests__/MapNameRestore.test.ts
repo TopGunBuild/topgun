@@ -77,6 +77,8 @@ class DeletingAdapter implements IStorageAdapter {
   kv = new Map<string, any>();
   meta = new Map<string, any>();
   pending: OpLogEntry[] = [];
+  /** Above every row a test seeds; a deleted row's id is never issued again. */
+  private nextId = 100;
 
   async initialize(): Promise<void> {}
   async close(): Promise<void> {}
@@ -99,7 +101,7 @@ class DeletingAdapter implements IStorageAdapter {
     for (const [k, v] of entries) this.kv.set(k, v);
   }
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    const id = this.pending.reduce((max, op) => Math.max(max, Number(op.id)), 0) + 1;
+    const id = this.nextId++;
     this.pending.push({ ...entry, id } as OpLogEntry);
     return id;
   }
@@ -215,9 +217,8 @@ describe('restoring pending operations by map name', () => {
           permanent: true,
         },
       });
-      // The durable delete and the op-log splice run on a promise chain.
+      // The durable delete and the op-log splice are asynchronous.
       await jest.advanceTimersByTimeAsync(1_000);
-      await (syncEngine as any).opRetirementChain;
     }
 
     it('is kept by the restore and sent in the next OP_BATCH', async () => {

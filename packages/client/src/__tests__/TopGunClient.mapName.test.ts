@@ -17,6 +17,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
   private kv = new Map<string, unknown>();
   private meta = new Map<string, unknown>();
   private pending: OpLogEntry[] = [];
+  private nextId = 1;
 
   async initialize(): Promise<void> {}
   async close(): Promise<void> {}
@@ -41,7 +42,7 @@ class MemoryStorageAdapter implements IStorageAdapter {
     for (const [k, v] of entries) this.kv.set(k, v);
   }
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    const id = this.pending.length + 1;
+    const id = this.nextId++;
     this.pending.push({ ...entry, id } as OpLogEntry);
     return id;
   }

@@ -15,7 +15,8 @@ interface QueuedOperation {
     | 'markOpsSynced'
     | 'batchPut'
     | 'commitWrite'
-    | 'deleteOp';
+    | 'deleteOp'
+    | 'deleteOps';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- queued operation args are heterogeneous across operation types; a discriminated union would require one args type per op type
   args: any[];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- resolve/reject carry the result of the eventual async operation whose type varies by op type
@@ -132,6 +133,9 @@ export class IDBAdapter implements IStorageAdapter {
           case 'deleteOp':
             result = await this.deleteOpInternal(op.args[0]);
             break;
+          case 'deleteOps':
+            result = await this.deleteOpsInternal(op.args[0]);
+            break;
         }
         op.resolve(result);
       } catch (error) {
@@ -186,8 +190,28 @@ export class IDBAdapter implements IStorageAdapter {
   async getPendingOps(): Promise<OpLogEntry[]> {
     await this.waitForReady();
     const all = await this.db?.getAll('op_log');
+    // The published 2.0.0 kept acknowledged rows and marked them `synced: 1`. No load
+    // returns such a row, so nothing else would ever delete it. This version writes only
+    // `synced: 0`, so one load reclaims them all. The load does not wait for it and does
+    // not fail with it: the next load tries again.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- same untyped op_log rows as below
+    const acked = all?.filter((op: any) => op.synced === 1).map((op: any) => op.id as number) ?? [];
+    this.reclaim(acked).catch((err) => {
+      // eslint-disable-next-line no-console -- this package has no logger, and nobody awaits the reclaim
+      console.warn(
+        'IDBAdapter: could not delete acknowledged op-log rows; retried at the next load',
+        err,
+      );
+    });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IDB getAll returns untyped IDBValue; op_log entries are cast to OpLogEntry by the caller after this filter
     return all?.filter((op: any) => op.synced === 0) || [];
+  }
+
+  // In steps, so a local write that waits for the op log runs between two of them.
+  private async reclaim(ids: number[]): Promise<void> {
+    for (let i = 0; i < ids.length; i += 100) {
+      await this.deleteOpsInternal(ids.slice(i, i + 100));
+    }
   }
 
   async getAllKeys(): Promise<string[]> {
@@ -268,13 +292,14 @@ export class IDBAdapter implements IStorageAdapter {
     return (await this.db?.add('op_log', entryToSave)) as number;
   }
 
+  /**
+   * @deprecated The engine deletes acknowledged rows by id ({@link deleteOps}). Kept for an
+   * older client: it deletes every row up to `lastId`, another tab's unsent ones included.
+   */
   async markOpsSynced(lastId: number): Promise<void> {
     return this.queueOrExecute('markOpsSynced', [lastId], () => this.markOpsSyncedInternal(lastId));
   }
 
-  // Compaction: DELETE acked ops (id <= lastId) rather than flagging them. A synced op has
-  // no further use — the durable kv_store/meta_store record committed alongside it is the
-  // source of truth — and retaining flagged rows grew op_log unboundedly across all sessions.
   private async markOpsSyncedInternal(lastId: number): Promise<void> {
     const tx = this.db?.transaction('op_log', 'readwrite');
     if (!tx) return;
@@ -287,7 +312,31 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   private async deleteOpInternal(id: number): Promise<void> {
-    await this.db?.delete('op_log', id);
+    if (!this.db) {
+      throw new Error('IDBAdapter.deleteOp called before database is ready');
+    }
+    await this.db.delete('op_log', id);
+  }
+
+  async deleteOps(ids: number[]): Promise<void> {
+    return this.queueOrExecute('deleteOps', [ids], () => this.deleteOpsInternal(ids));
+  }
+
+  // One transaction for all ids: every row goes, or none does and the promise rejects.
+  private async deleteOpsInternal(ids: number[]): Promise<void> {
+    if (ids.length === 0) return;
+    if (!this.db) {
+      throw new Error('IDBAdapter.deleteOps called before database is ready');
+    }
+    const tx = this.db.transaction('op_log', 'readwrite');
+    try {
+      for (const id of ids) void tx.store.delete(id);
+    } catch (err) {
+      tx.abort();
+      await tx.done.catch(() => undefined);
+      throw err;
+    }
+    await tx.done;
   }
 
   async commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number> {

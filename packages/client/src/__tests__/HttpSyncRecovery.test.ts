@@ -705,24 +705,26 @@ describe('recovery of the HTTP transport', () => {
       expect(engine.getPendingOpsCount()).toBe(0);
     });
 
-    it('(ii) sends it again only when due, if storage would not delete it', async () => {
+    it('(ii) does not send it again if storage would not delete it, and retries the delete at 10 s', async () => {
       const { engine, rejected } = await recoverWithRefusal();
       storage.deleteOp.mockRejectedValueOnce(new Error('storage refused the delete'));
+      // The answer arrives, and the delete fails, within this poll interval.
       await advance(POLL_MS);
-      const recoveredAt = Date.now();
-      await advance(RESEND_MS - 1);
-      expect(server.opRequests()).toHaveLength(2);
+      await advance(RESEND_MS - POLL_MS - 1);
+      expect(storage.deleteOp.mock.calls).toEqual([[1]]);
+      expect(engine.getPendingOpsCount()).toBe(1);
 
-      server.next(refuseFirst);
       await advance(POLL_MS + 1);
-      expect(server.opRequests()).toEqual([['1', '2'], ['1', '2'], ['1']]);
-      expect(server.requests[server.requests.length - 1].at).toBeGreaterThanOrEqual(
-        recoveredAt + RESEND_MS,
-      );
-      await advance(3 * RESEND_MS);
-      expect(server.opRequests()).toHaveLength(3);
-      expect(rejected).toEqual(['refused']);
+      expect(storage.deleteOp.mock.calls).toEqual([[1], [1], [2]]);
       expect(engine.getPendingOpsCount()).toBe(0);
+
+      await advance(3 * RESEND_MS);
+      expect(server.opRequests()).toEqual([
+        ['1', '2'],
+        ['1', '2'],
+      ]);
+      expect(rejected).toEqual(['refused']);
+      expect(storage.deleteOp).toHaveBeenCalledTimes(3);
     });
   });
 

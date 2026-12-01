@@ -1,11 +1,13 @@
 import { EncryptedStorageAdapter } from '../adapters/EncryptedStorageAdapter';
 import { IStorageAdapter, OpLogEntry } from '../IStorageAdapter';
+import { deleteOpRows } from '../utils/deleteOpRows';
 import './test-polyfills';
 
 class MockStorageAdapter implements IStorageAdapter {
   store = new Map<string, any>();
   meta = new Map<string, any>();
   opLog: OpLogEntry[] = [];
+  private nextId = 1;
 
   async initialize(_dbName: string): Promise<void> {}
   async close(): Promise<void> {}
@@ -36,7 +38,7 @@ class MockStorageAdapter implements IStorageAdapter {
   }
 
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    const id = this.opLog.length + 1;
+    const id = this.nextId++;
     this.opLog.push({ ...entry, id, synced: 0 });
     return id;
   }
@@ -378,5 +380,40 @@ describe('EncryptedStorageAdapter', () => {
       const decrypted = await encryptedAdapter.get(key);
       expect(decrypted).toEqual(originalValue);
     }
+  });
+
+  describe('deleting op-log rows', () => {
+    class BatchAdapter extends MockStorageAdapter {
+      calls: number[][] = [];
+      async deleteOps(ids: number[]): Promise<void> {
+        this.calls.push(ids);
+      }
+    }
+
+    it('deleteOps passes through the encrypted adapter', async () => {
+      const batch = new BatchAdapter();
+      const encrypted = await EncryptedStorageAdapter.fromPassphrase(batch, 'pw');
+      const deleteOp = jest.spyOn(batch, 'deleteOp');
+      const deriveKey = jest.spyOn(window.crypto.subtle, 'deriveKey');
+
+      const reported: number[][] = [];
+      await deleteOpRows(encrypted, [3, 1], (ids) => reported.push(ids));
+      expect(batch.calls).toEqual([[3, 1]]);
+      expect(reported).toEqual([[3, 1]]);
+      expect(deleteOp).not.toHaveBeenCalled();
+      expect(deriveKey).not.toHaveBeenCalled();
+      expect(batch.meta.size).toBe(0);
+      deriveKey.mockRestore();
+    });
+
+    it('has no deleteOps when the wrapped adapter has none, so a failed row stays its own', async () => {
+      expect(encryptedAdapter.deleteOps).toBeUndefined();
+      jest.spyOn(mockAdapter, 'deleteOp').mockRejectedValueOnce(new Error('row 1 fails'));
+      const reported: number[][] = [];
+      await expect(
+        deleteOpRows(encryptedAdapter, [1, 2], (ids) => reported.push(ids)),
+      ).rejects.toThrow('row 1 fails');
+      expect(reported).toEqual([[2]]);
+    });
   });
 });
