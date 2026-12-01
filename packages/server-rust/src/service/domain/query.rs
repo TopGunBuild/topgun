@@ -35,7 +35,7 @@ use crate::query::cursor::{
 use crate::query::delta_buffer::{
     Captured, Closing, DeltaBuffer, DeltaEntry, QUERY_SNAPSHOT_OVERFLOW,
 };
-use crate::query::sub_index::{MapIndex, Removed, Subscribers};
+use crate::query::sub_index::{MapIndex, Placement, Removed, Subscribers};
 use crate::query::window::{LiveWindow, WindowDelta};
 
 use tracing::Instrument;
@@ -337,11 +337,14 @@ impl QueryRegistry {
         let sub = Arc::new(sub);
         // Takes the buffer's lock, so before any registry guard.
         let capturing = sub.delta_buffer.is_active();
+        // Reads the whole filter, which a client chose: no write of another map
+        // waits for it.
+        let placement = Placement::choose(&sub.query, self.index(&sub.map_name).as_deref());
         let replaced = self
             .subscriptions
             .entry(sub.map_name.clone())
             .or_default()
-            .register(&sub, capturing);
+            .register(&sub, placement, capturing);
         replaced.detach();
     }
 
@@ -373,8 +376,11 @@ impl QueryRegistry {
             Some(index) => index.remove(&id, |sub| Arc::ptr_eq(&sub.delta_buffer, buffer)),
             None => return false,
         };
-        self.subscriptions
-            .remove_if(map_name, |_, index| index.len() == 0);
+        // Dropped here, where no guard is held.
+        drop(
+            self.subscriptions
+                .remove_if(map_name, |_, index| index.len() == 0),
+        );
         let any = removed.any();
         removed.detach();
         any
@@ -393,10 +399,18 @@ impl QueryRegistry {
     /// subscription any more. Returns whether it removed one.
     fn remove_everywhere(&self, remove: impl Fn(&MapIndex) -> Option<Removed>) -> bool {
         let mut removed = Vec::new();
+        // Kept past the registry's guards, and dropped before the windows are
+        // detached: an emptied index takes its reverse index with it.
+        let mut emptied = Vec::new();
         self.subscriptions.retain(|_, index| {
             removed.extend(remove(index));
-            index.len() > 0
+            let stays = index.len() > 0;
+            if !stays {
+                emptied.push(Arc::clone(index));
+            }
+            stays
         });
+        drop(emptied);
         let any = removed.iter().any(Removed::any);
         for removed in removed {
             removed.detach();
@@ -441,8 +455,9 @@ impl QueryRegistry {
     }
 
     /// Delivers one applied write of `key` in `map_name` to every live query
-    /// of the map it can concern (TG-LIVE-001, TG-LIVE-005). It runs on the key's fan-out lane, which takes
-    /// one key's entries in the order the store applied them (TG-FAN-001).
+    /// of the map it can concern (TG-LIVE-001, TG-LIVE-005). It runs on the
+    /// key's fan-out lane, which takes one key's entries in the order the store
+    /// applied them (TG-FAN-001).
     ///
     /// `new_record` is the write event's record: the stored record of an LWW
     /// put, else `None` or a value-less record (an LWW remove, an expiry
@@ -6778,6 +6793,25 @@ mod tests {
         assert_eq!(t.index(LIVE_MAP).len(), 1);
         assert_eq!(t.index(LIVE_MAP).tracked_keys(), 0);
         assert_eq!(t.write("k", Some(v(2))), []);
+    }
+
+    /// A subscribe that gives up after its seed ends its registration by identity:
+    /// the keys of its window leave the reverse index.
+    #[tokio::test]
+    async fn a_seeded_subscription_removed_by_identity_leaves_no_entry() {
+        let t = TwoConnections::new();
+        t.register(t.b, "stays", LIVE_MAP);
+        t.register_query(t.a, "qa", eq_v(1));
+        let sub = t.registry.get_subscription(LIVE_MAP, t.a, "qa");
+        let sub = sub.expect("registered");
+        let row = v(1);
+        let _ = sub.live_window.apply_batch([("k", Some(&row), true)]);
+        assert_eq!(t.index(LIVE_MAP).tracked_keys(), 1);
+        assert!(t
+            .registry
+            .remove_if_same(LIVE_MAP, t.a, "qa", &sub.delta_buffer));
+        t.index(LIVE_MAP).assert_consistent();
+        assert_eq!(t.index(LIVE_MAP).tracked_keys(), 0);
     }
 
     /// A mark makes a subscription a candidate of a write its filter excludes, until

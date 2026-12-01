@@ -121,94 +121,79 @@ enum Kind {
     Upper,
 }
 
-/// Where in the index a placed subscription is listed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Slot {
-    field: Field,
-    kind: Kind,
-    value: NormValue<'static>,
-}
-
 /// One indexable conjunct: every record its filter accepts has the field at one
-/// of the slots.
+/// of the values. The field is kept once, however many the values.
 struct Conjunct {
     /// Which conjunct is preferred: `Eq`, then `In`, then a range.
     rank: u8,
-    slots: Vec<Slot>,
+    field: Field,
+    kind: Kind,
+    values: Vec<NormValue<'static>>,
+}
+
+/// A list of the index: the subscriptions placed at one value of one field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Slot<'a> {
+    field: &'a Field,
+    kind: Kind,
+    value: &'a NormValue<'static>,
 }
 
 impl Conjunct {
-    fn new(rank: u8, field: &Field, kind: Kind, values: Vec<NormValue<'static>>) -> Self {
-        let slots = values
-            .into_iter()
-            .map(|value| Slot {
-                field: field.clone(),
-                kind,
-                value,
-            })
-            .collect();
-        Self { rank, slots }
-    }
-
     /// The conjunct a predicate leaf is, if it is indexable.
     fn of_leaf(leaf: &PredicateNode) -> Option<Self> {
         // The evaluator reads `value_ref` instead of `value` when both are there.
         if leaf.value_ref.is_some() {
             return None;
         }
-        let field = Field::Path(leaf.attribute.clone()?);
+        let attribute = leaf.attribute.as_ref()?;
         let value = leaf.value.as_ref()?;
-        match leaf.op {
-            PredicateOp::Eq => Some(Self::new(
-                0,
-                &field,
-                Kind::Eq,
-                vec![NormValue::constant(value)?],
-            )),
+        let (rank, kind, values) = match leaf.op {
+            PredicateOp::Eq => (0, Kind::Eq, vec![NormValue::constant(value)?]),
             PredicateOp::In => {
                 let elements = value
                     .as_array()
                     .filter(|elements| elements.len() <= MAX_IN_ELEMENTS)?;
-                // A set: two elements the evaluator holds equal are one slot, and
+                // A set: two elements the evaluator holds equal are one value, and
                 // a subscription is never listed twice.
                 let values: AHashSet<_> = elements
                     .iter()
                     .map(NormValue::constant)
                     .collect::<Option<_>>()?;
-                Some(Self::new(1, &field, Kind::Eq, values.into_iter().collect()))
+                (1, Kind::Eq, values.into_iter().collect())
             }
-            PredicateOp::Gt | PredicateOp::Gte => Some(Self::new(
-                2,
-                &field,
-                Kind::Lower,
-                vec![NormValue::bound(value)?],
-            )),
-            PredicateOp::Lt | PredicateOp::Lte => Some(Self::new(
-                2,
-                &field,
-                Kind::Upper,
-                vec![NormValue::bound(value)?],
-            )),
+            PredicateOp::Gt | PredicateOp::Gte => (2, Kind::Lower, vec![NormValue::bound(value)?]),
+            PredicateOp::Lt | PredicateOp::Lte => (2, Kind::Upper, vec![NormValue::bound(value)?]),
             PredicateOp::Between => {
                 let [low, _] = value.as_array()?.as_slice() else {
                     return None;
                 };
-                Some(Self::new(
-                    2,
-                    &field,
-                    Kind::Lower,
-                    vec![NormValue::bound(low)?],
-                ))
+                (2, Kind::Lower, vec![NormValue::bound(low)?])
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Self {
+            rank,
+            field: Field::Path(attribute.clone()),
+            kind,
+            values,
+        })
+    }
+
+    /// The lists that hold a subscription placed under this conjunct.
+    fn slots(&self) -> impl Iterator<Item = Slot<'_>> {
+        self.values.iter().map(|value| Slot {
+            field: &self.field,
+            kind: self.kind,
+            value,
+        })
     }
 }
 
-/// The indexable conjuncts of `query`'s filter; empty for a match-all or a
+/// The indexable conjuncts of `query`'s filter; none for a match-all or a
 /// residual filter.
 fn conjuncts(query: &Query) -> Vec<Conjunct> {
-    let mut conjuncts: Vec<Conjunct> = if let Some(predicate) = &query.predicate {
+    if let Some(predicate) = &query.predicate {
         let leaves = match predicate.op {
             PredicateOp::And => predicate.children.as_deref().unwrap_or(&[]),
             _ => std::slice::from_ref(predicate),
@@ -219,27 +204,54 @@ fn conjuncts(query: &Query) -> Vec<Conjunct> {
             .iter()
             .filter_map(|(name, value)| {
                 let value = NormValue::constant(value)?;
-                let field = Field::Literal(name.clone());
-                Some(Conjunct::new(0, &field, Kind::Eq, vec![value]))
+                Some(Conjunct {
+                    rank: 0,
+                    field: Field::Literal(name.clone()),
+                    kind: Kind::Eq,
+                    values: vec![value],
+                })
             })
             .collect()
     } else {
         Vec::new()
-    };
-    // A two-sided range is listed at its lower bound.
-    let lower: Vec<Field> = conjuncts
-        .iter()
-        .flat_map(|conjunct| &conjunct.slots)
-        .filter(|slot| slot.kind == Kind::Lower)
-        .map(|slot| slot.field.clone())
-        .collect();
-    conjuncts.retain(|conjunct| {
-        !conjunct
-            .slots
+    }
+}
+
+/// Where a subscription is listed, chosen before it is registered and kept, so
+/// its removal is exact: under one conjunct, or, for a match-all or residual
+/// filter, in `always`, a candidate of every write.
+pub(crate) struct Placement(Option<Conjunct>);
+
+impl Placement {
+    /// The placement of `query` in `index`, the index of its map if there is one:
+    /// the preferred conjunct whose lists are smallest. A filter can hold tens of
+    /// thousands of conjuncts, so this takes no lock but `index`'s read lock, for
+    /// each conjunct anew, and the caller holds no registry guard.
+    pub(crate) fn choose(query: &Query, index: Option<&MapIndex>) -> Self {
+        let mut conjuncts = conjuncts(query);
+        // A two-sided range is listed at its lower bound.
+        let lower: AHashSet<&Field> = conjuncts
             .iter()
-            .any(|slot| slot.kind == Kind::Upper && lower.contains(&slot.field))
-    });
-    conjuncts
+            .filter(|conjunct| conjunct.kind == Kind::Lower)
+            .map(|conjunct| &conjunct.field)
+            .collect();
+        let chosen = conjuncts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind != Kind::Upper || !lower.contains(&c.field))
+            .min_by_key(|(_, c)| (c.rank, index.map_or(0, |index| index.listed(c))))
+            .map(|(at, _)| at);
+        Self(chosen.map(|at| conjuncts.swap_remove(at)))
+    }
+
+    /// The lists the subscription is in, `always` aside.
+    fn slots(&self) -> impl Iterator<Item = Slot<'_>> {
+        self.0.iter().flat_map(Conjunct::slots)
+    }
+
+    fn is_always(&self) -> bool {
+        self.0.is_none()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -316,15 +328,6 @@ impl FieldIndex {
     }
 }
 
-/// Where a subscription is listed, decided when it is registered and kept, so
-/// its removal is exact.
-enum Placement {
-    /// A match-all or residual filter: a candidate of every write.
-    Always,
-    /// Under one conjunct.
-    Slots(Vec<Slot>),
-}
-
 struct Registered {
     sub: Arc<QuerySubscription>,
     placement: Placement,
@@ -351,45 +354,34 @@ struct Structure {
 }
 
 impl Structure {
-    /// How many subscriptions the conjunct's buckets list.
-    fn listed(&self, conjunct: &Conjunct) -> usize {
-        let len = |slot: &Slot| {
-            self.fields
-                .get(&slot.field)
-                .and_then(|field| field.list(slot.kind, &slot.value))
-                .map_or(0, |list| list.len())
-        };
-        conjunct.slots.iter().map(len).sum()
-    }
-
-    fn place(&mut self, sub: &Arc<QuerySubscription>, conjuncts: Vec<Conjunct>) -> Placement {
-        let smallest = conjuncts
-            .into_iter()
-            .min_by_key(|conjunct| (conjunct.rank, self.listed(conjunct)));
-        let Some(conjunct) = smallest else {
+    fn place(&mut self, sub: &Arc<QuerySubscription>, placement: &Placement) {
+        if placement.is_always() {
             Arc::make_mut(&mut self.always).push(Arc::clone(sub));
-            return Placement::Always;
-        };
-        for slot in &conjunct.slots {
-            let field = self.fields.entry(slot.field.clone()).or_default();
-            let list = field.list_mut(slot.kind, slot.value.clone());
-            Arc::make_mut(list).push(Arc::clone(sub));
         }
-        Placement::Slots(conjunct.slots)
+        for slot in placement.slots() {
+            if !self.fields.contains_key(slot.field) {
+                self.fields
+                    .insert(slot.field.clone(), FieldIndex::default());
+            }
+            if let Some(field) = self.fields.get_mut(slot.field) {
+                let list = field.list_mut(slot.kind, slot.value.clone());
+                Arc::make_mut(list).push(Arc::clone(sub));
+            }
+        }
     }
 
     /// Runs `edit` on the list of `slot`, and drops the list, and its field, if
     /// that empties them.
-    fn edit_slot(&mut self, slot: &Slot, edit: impl FnOnce(&mut List)) {
-        let Some(field) = self.fields.get_mut(&slot.field) else {
+    fn edit_slot(&mut self, slot: Slot<'_>, edit: impl FnOnce(&mut List)) {
+        let Some(field) = self.fields.get_mut(slot.field) else {
             return;
         };
         let list = field.list_mut(slot.kind, slot.value.clone());
         edit(list);
         if list.is_empty() {
-            field.drop_list(slot.kind, &slot.value);
+            field.drop_list(slot.kind, slot.value);
             if field.is_empty() {
-                self.fields.remove(&slot.field);
+                self.fields.remove(slot.field);
             }
         }
     }
@@ -402,13 +394,11 @@ impl Structure {
             placement,
             capturing,
         } = self.by_id.remove(id)?;
-        match &placement {
-            Placement::Always => remove_from(&mut self.always, &sub),
-            Placement::Slots(slots) => {
-                for slot in slots {
-                    self.edit_slot(slot, |list| remove_from(list, &sub));
-                }
-            }
+        if placement.is_always() {
+            remove_from(&mut self.always, &sub);
+        }
+        for slot in placement.slots() {
+            self.edit_slot(slot, |list| remove_from(list, &sub));
         }
         if capturing {
             remove_from(&mut self.capturing, &sub);
@@ -548,12 +538,28 @@ impl MapIndex {
         self.len.load(Ordering::Acquire)
     }
 
-    /// Registers `sub`, replacing a registration of the same connection and
-    /// query id. `capturing` is whether its snapshot buffer is active, read
-    /// before the caller took the registry's guard.
-    pub(crate) fn register(&self, sub: &Arc<QuerySubscription>, capturing: bool) -> Removed {
-        let conjuncts = conjuncts(&sub.query);
-        if !conjuncts.is_empty() {
+    /// How many subscriptions the conjunct's lists hold.
+    fn listed(&self, conjunct: &Conjunct) -> usize {
+        let s = self.structure.read();
+        let Some(field) = s.fields.get(&conjunct.field) else {
+            return 0;
+        };
+        let lists = conjunct
+            .slots()
+            .map(|slot| field.list(slot.kind, slot.value));
+        lists.flatten().map(|list| list.len()).sum()
+    }
+
+    /// Registers `sub` under `placement`, replacing a registration of the same
+    /// connection and query id. `capturing` is whether its snapshot buffer is
+    /// active. Both are the caller's from before it took the registry's guard.
+    pub(crate) fn register(
+        &self,
+        sub: &Arc<QuerySubscription>,
+        placement: Placement,
+        capturing: bool,
+    ) -> Removed {
+        if !placement.is_always() {
             let tracking = self.tracking.get_or_init(Arc::default);
             sub.live_window.attach(TrackedBy {
                 tracking: Arc::downgrade(tracking),
@@ -571,7 +577,7 @@ impl MapIndex {
                 conns = self.conns.write().take();
             }
         }
-        let placement = s.place(sub, conjuncts);
+        s.place(sub, &placement);
         if capturing {
             Arc::make_mut(&mut s.capturing).push(Arc::clone(sub));
         }
@@ -623,27 +629,24 @@ impl MapIndex {
                 conns: None,
             };
         }
-        let (mut subs, mut slots, mut always, mut capturing) =
-            (Vec::new(), AHashSet::new(), false, false);
+        let (mut subs, mut placements, mut capturing) = (Vec::new(), Vec::new(), false);
         s.by_id.retain(|id, reg| {
             if id.0 != conn_id {
                 return true;
             }
             subs.push(Arc::clone(&reg.sub));
             capturing |= reg.capturing;
-            match &mut reg.placement {
-                Placement::Always => always = true,
-                Placement::Slots(own) => slots.extend(own.drain(..)),
-            }
+            placements.push(Placement(reg.placement.0.take()));
             false
         });
         let others = |list: &mut List| {
             Arc::make_mut(list).retain(|sub| sub.connection_id != conn_id);
         };
-        for slot in &slots {
+        let slots: AHashSet<Slot<'_>> = placements.iter().flat_map(Placement::slots).collect();
+        for slot in slots {
             s.edit_slot(slot, others);
         }
-        if always {
+        if placements.iter().any(Placement::is_always) {
             others(&mut s.always);
         }
         if capturing {
@@ -746,7 +749,9 @@ impl MapIndex {
     }
 
     /// The placed subscriptions whose window holds `key`, without those of the
-    /// `taken` lists: an upgrade writes the subscription's refcount.
+    /// `taken` lists: an upgrade writes the subscription's refcount. The set of the
+    /// taken ones is built only for a key some window holds, and not under the
+    /// shard's lock, which other keys' lanes write.
     fn tracked<'a>(
         &self,
         key: &str,
@@ -822,6 +827,27 @@ mod probe {
             self.conns.read().is_some()
         }
 
+        /// The bytes of text the index keeps to place its subscriptions: their
+        /// conjuncts' fields and values, and the keys of the fields and the lists.
+        pub(crate) fn placement_text(&self) -> usize {
+            let field = |field: &Field| match field {
+                Field::Path(text) | Field::Literal(text) => text.len(),
+            };
+            let value = |value: &NormValue<'static>| match value {
+                NormValue::Text(text) => text.len(),
+                _ => 0,
+            };
+            let s = self.structure.read();
+            let conjuncts = s.by_id.values().filter_map(|reg| reg.placement.0.as_ref());
+            let placed =
+                conjuncts.map(|c| field(&c.field) + c.values.iter().map(value).sum::<usize>());
+            let keys = s.fields.iter().map(|(name, index)| {
+                let ranges = index.lower.keys().chain(index.upper.keys());
+                field(name) + index.eq.keys().chain(ranges).map(value).sum::<usize>()
+            });
+            placed.chain(keys).sum()
+        }
+
         /// Asserts that the lists, the counts, `len`, the cached connections and
         /// the reverse index hold exactly the registered subscriptions.
         pub(crate) fn assert_consistent(&self) {
@@ -830,7 +856,7 @@ mod probe {
 
             let mut counts: AHashMap<ConnectionId, u32> = AHashMap::new();
             let (mut always, mut capturing) = (AHashSet::new(), AHashSet::new());
-            let mut slots: AHashMap<Slot, AHashSet<SubPtr>> = AHashMap::new();
+            let mut slots: AHashMap<Slot<'_>, AHashSet<SubPtr>> = AHashMap::new();
             let mut tracked: AHashMap<String, AHashSet<SubPtr>> = AHashMap::new();
             for (id, reg) in &s.by_id {
                 assert_eq!(*id, id_of(&reg.sub));
@@ -838,17 +864,14 @@ mod probe {
                 if reg.capturing {
                     capturing.insert(ptr(&reg.sub));
                 }
-                match &reg.placement {
-                    Placement::Always => {
-                        always.insert(ptr(&reg.sub));
-                    }
-                    Placement::Slots(own) => {
-                        for slot in own {
-                            slots.entry(slot.clone()).or_default().insert(ptr(&reg.sub));
-                        }
-                        for key in reg.sub.live_window.ranks().into_keys() {
-                            tracked.entry(key).or_default().insert(ptr(&reg.sub));
-                        }
+                for slot in reg.placement.slots() {
+                    slots.entry(slot).or_default().insert(ptr(&reg.sub));
+                }
+                if reg.placement.is_always() {
+                    always.insert(ptr(&reg.sub));
+                } else {
+                    for key in reg.sub.live_window.ranks().into_keys() {
+                        tracked.entry(key).or_default().insert(ptr(&reg.sub));
                     }
                 }
             }
@@ -867,7 +890,6 @@ mod probe {
                 let lower = index.lower.iter().map(|(v, list)| (Kind::Lower, v, list));
                 let upper = index.upper.iter().map(|(v, list)| (Kind::Upper, v, list));
                 for (kind, value, list) in lists.chain(lower).chain(upper) {
-                    let (field, value) = (field.clone(), value.clone());
                     listed.insert(Slot { field, kind, value }, set(list));
                 }
             }
@@ -909,6 +931,11 @@ mod tests {
             fields: None,
             delta_buffer: Arc::new(DeltaBuffer::new(1)),
         })
+    }
+
+    fn register(index: &MapIndex, sub: &Arc<QuerySubscription>, capturing: bool) -> Removed {
+        let placement = Placement::choose(&sub.query, Some(index));
+        index.register(sub, placement, capturing)
     }
 
     fn filter(predicate: PredicateNode) -> Query {
@@ -1130,7 +1157,7 @@ mod tests {
                 };
                 if held == Some(0) { hold(0); }
                 registered.retain(|(old, _)| id_of(old) != id_of(&sub));
-                index.register(&sub, capturing).detach();
+                register(&index, &sub, capturing).detach();
                 if held == Some(1) { hold(1); }
                 registered.push((sub, capturing));
             }
@@ -1212,7 +1239,7 @@ mod tests {
         for (n, (query, value)) in excluding.into_iter().enumerate() {
             let index = MapIndex::default();
             let sub = subscription(n, query);
-            index.register(&sub, false).detach();
+            register(&index, &sub, false).detach();
             let value = record(&[("a", value)]);
             assert!(!matches_query(&sub.query, &value));
             let candidates = index.candidates("k", Some(&value));
@@ -1227,14 +1254,14 @@ mod tests {
         use PredicateOp as Op;
         let index = MapIndex::default();
         let mut n = 0;
-        let mut register = |predicate| {
+        let mut add = |predicate| {
             n += 1;
             let sub = subscription(n, filter(predicate));
-            index.register(&sub, false).detach();
+            register(&index, &sub, false).detach();
             sub
         };
-        register(leaf(Op::Eq, "room", 1.into()));
-        let both = register(node(
+        add(leaf(Op::Eq, "room", 1.into()));
+        let both = add(node(
             Op::And,
             vec![
                 leaf(Op::Gte, "n", 0.into()),
@@ -1243,21 +1270,71 @@ mod tests {
                 leaf(Op::Eq, "user", 2.into()),
             ],
         ));
-        let range = register(node(
+        let range = add(node(
             Op::And,
             vec![leaf(Op::Lt, "t", 9.into()), leaf(Op::Gte, "t", 5.into())],
         ));
         let s = index.structure.read();
-        let slots = |sub: &Arc<QuerySubscription>| match &s.by_id[&id_of(sub)].placement {
-            Placement::Always => Vec::new(),
-            Placement::Slots(slots) => slots
-                .iter()
+        let slots = |sub: &Arc<QuerySubscription>| {
+            let slots = s.by_id[&id_of(sub)].placement.slots();
+            slots
                 .map(|slot| (slot.field.clone(), slot.kind))
-                .collect(),
+                .collect::<Vec<_>>()
         };
         let path = |p: &str| Field::Path(p.to_string());
         assert_eq!(slots(&both), [(path("user"), Kind::Eq)]);
         assert_eq!(slots(&range), [(path("t"), Kind::Lower)]);
+    }
+
+    /// Choosing the placement of a filter of many conjuncts is linear in them: one
+    /// message can carry more than 50 000, and at 200 000 a comparison of every pair
+    /// takes far longer than the bound in any profile. It takes no registry guard:
+    /// `MapIndex::register` is given the placement.
+    #[test]
+    fn the_placement_of_a_filter_of_many_ranges_is_chosen_in_one_pass() {
+        let leaves = |op: PredicateOp, name: &'static str| {
+            (0..100_000).map(move |n| leaf(op.clone(), &format!("{name}{n}"), n.into()))
+        };
+        let children = leaves(PredicateOp::Gte, "a").chain(leaves(PredicateOp::Lt, "b"));
+        let query = filter(node(PredicateOp::And, children.collect()));
+        let start = std::time::Instant::now();
+        let placement = Placement::choose(&query, Some(&MapIndex::default()));
+        let took = start.elapsed();
+        assert_eq!(placement.slots().count(), 1);
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The index keeps an attribute once per subscription and once per field,
+    /// however many elements its `In` has.
+    #[test]
+    fn a_long_attribute_is_kept_once_for_all_elements_of_an_in() {
+        let index = MapIndex::default();
+        let attribute = "a".repeat(10_000);
+        let elements: Vec<rmpv::Value> = (0..MAX_IN_ELEMENTS)
+            .map(|n| format!("{n:04}").into())
+            .collect();
+        let values = 4 * elements.len();
+        let query = filter(leaf(
+            PredicateOp::In,
+            &attribute,
+            rmpv::Value::Array(elements),
+        ));
+        let sub = subscription(1, query);
+        register(&index, &sub, false).detach();
+        index.assert_consistent();
+        assert_eq!(
+            index
+                .structure
+                .read()
+                .fields
+                .values()
+                .map(|f| f.eq.len())
+                .sum::<usize>(),
+            MAX_IN_ELEMENTS
+        );
+        assert_eq!(index.placement_text(), 2 * (attribute.len() + values));
+        index.remove(&id_of(&sub), |_| true).detach();
+        assert_eq!(index.placement_text(), 0);
     }
 
     /// Report-only: collecting the candidates of a write among 10 000 selective
@@ -1270,7 +1347,7 @@ mod tests {
             let index = MapIndex::default();
             for n in 0..10_000 {
                 let sub = subscription(usize::try_from(n).expect("small"), eq(value(n)));
-                index.register(&sub, false).detach();
+                register(&index, &sub, false).detach();
                 if value(n) == 1 {
                     let row = record(&[("v", 1.into())]);
                     let _ = sub.live_window.apply_mutation("held", Some(&row), true);
