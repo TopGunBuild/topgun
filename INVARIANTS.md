@@ -4421,7 +4421,10 @@ weaker than a test.
   out of every list in one critical section and then detaches its window, for good.
 - **Not claimed:** that a candidate is concerned (a two-sided range is listed at its lower bound;
   a filter with `Or`, `Not`, `Like`, `Neq` and the like is a candidate of every write); that a
-  delivery that read its candidates before a removal does not deliver to it.
+  delivery that read its candidates before a removal does not deliver to it; that registering and
+  removing cost what they did: on a Mac, registering 10 000 subscriptions took 4.4–5.3 ms against
+  3.0–3.3 ms before, and disconnecting 10 000 connections of one subscription each, all of one
+  value, 127–134 ms against 99–107 ms.
 - **Maintaining code:** `query/sub_index.rs`; `query/window.rs` (`apply_batch`, `attach`,
   `detach`, `reset`); `service/domain/predicate.rs` (`resolve_dot_path`, `find_field_in_map`,
   `as_f64`); `service/domain/query.rs` — `deliver_mutation`, the registry's `register` and removals,
