@@ -244,11 +244,6 @@ impl Placement {
         Self(chosen.map(|at| conjuncts.swap_remove(at)))
     }
 
-    /// The lists the subscription is in, `always` aside.
-    fn slots(&self) -> impl Iterator<Item = Slot<'_>> {
-        self.0.iter().flat_map(Conjunct::slots)
-    }
-
     fn is_always(&self) -> bool {
         self.0.is_none()
     }
@@ -358,31 +353,37 @@ impl Structure {
         if placement.is_always() {
             Arc::make_mut(&mut self.always).push(Arc::clone(sub));
         }
-        for slot in placement.slots() {
-            if !self.fields.contains_key(slot.field) {
-                self.fields
-                    .insert(slot.field.clone(), FieldIndex::default());
-            }
-            if let Some(field) = self.fields.get_mut(slot.field) {
-                let list = field.list_mut(slot.kind, slot.value.clone());
+        // The field is looked up once, however many its values: a client chooses
+        // its length. An `In` of no element is in no list and leaves no field.
+        if let Some(conjunct) = placement.0.as_ref().filter(|c| !c.values.is_empty()) {
+            let field = self.fields.entry(conjunct.field.clone()).or_default();
+            for value in &conjunct.values {
+                let list = field.list_mut(conjunct.kind, value.clone());
                 Arc::make_mut(list).push(Arc::clone(sub));
             }
         }
     }
 
-    /// Runs `edit` on the list of `slot`, and drops the list, and its field, if
-    /// that empties them.
-    fn edit_slot(&mut self, slot: Slot<'_>, edit: impl FnOnce(&mut List)) {
-        let Some(field) = self.fields.get_mut(slot.field) else {
+    /// Runs `edit` on the lists of `field` at `lists`, looking the field up once,
+    /// and drops the lists, and the field, that it empties.
+    fn edit_lists<'v>(
+        &mut self,
+        field: &Field,
+        lists: impl IntoIterator<Item = (Kind, &'v NormValue<'static>)>,
+        edit: impl Fn(&mut List),
+    ) {
+        let Some(index) = self.fields.get_mut(field) else {
             return;
         };
-        let list = field.list_mut(slot.kind, slot.value.clone());
-        edit(list);
-        if list.is_empty() {
-            field.drop_list(slot.kind, slot.value);
-            if field.is_empty() {
-                self.fields.remove(slot.field);
+        for (kind, value) in lists {
+            let list = index.list_mut(kind, value.clone());
+            edit(list);
+            if list.is_empty() {
+                index.drop_list(kind, value);
             }
+        }
+        if index.is_empty() {
+            self.fields.remove(field);
         }
     }
 
@@ -397,8 +398,9 @@ impl Structure {
         if placement.is_always() {
             remove_from(&mut self.always, &sub);
         }
-        for slot in placement.slots() {
-            self.edit_slot(slot, |list| remove_from(list, &sub));
+        if let Some(c) = &placement.0 {
+            let lists = c.values.iter().map(|value| (c.kind, value));
+            self.edit_lists(&c.field, lists, |list| remove_from(list, &sub));
         }
         if capturing {
             remove_from(&mut self.capturing, &sub);
@@ -642,9 +644,17 @@ impl MapIndex {
         let others = |list: &mut List| {
             Arc::make_mut(list).retain(|sub| sub.connection_id != conn_id);
         };
-        let slots: AHashSet<Slot<'_>> = placements.iter().flat_map(Placement::slots).collect();
-        for slot in slots {
-            s.edit_slot(slot, others);
+        // Each field hashed once per subscription, each list edited once.
+        let mut fields: AHashMap<&Field, AHashSet<(Kind, &NormValue<'static>)>> = AHashMap::new();
+        for c in placements
+            .iter()
+            .filter_map(|placement| placement.0.as_ref())
+        {
+            let lists = c.values.iter().map(|value| (c.kind, value));
+            fields.entry(&c.field).or_default().extend(lists);
+        }
+        for (field, lists) in fields {
+            s.edit_lists(field, lists, others);
         }
         if placements.iter().any(Placement::is_always) {
             others(&mut s.always);
@@ -864,7 +874,7 @@ mod probe {
                 if reg.capturing {
                     capturing.insert(ptr(&reg.sub));
                 }
-                for slot in reg.placement.slots() {
+                for slot in reg.placement.0.iter().flat_map(Conjunct::slots) {
                     slots.entry(slot).or_default().insert(ptr(&reg.sub));
                 }
                 if reg.placement.is_always() {
@@ -1276,7 +1286,11 @@ mod tests {
         ));
         let s = index.structure.read();
         let slots = |sub: &Arc<QuerySubscription>| {
-            let slots = s.by_id[&id_of(sub)].placement.slots();
+            let slots = s.by_id[&id_of(sub)]
+                .placement
+                .0
+                .iter()
+                .flat_map(Conjunct::slots);
             slots
                 .map(|slot| (slot.field.clone(), slot.kind))
                 .collect::<Vec<_>>()
@@ -1290,6 +1304,7 @@ mod tests {
     /// message can carry more than 50 000, and at 200 000 a comparison of every pair
     /// takes far longer than the bound in any profile. It takes no registry guard:
     /// `MapIndex::register` is given the placement.
+    // The 10 s bound only tells a pass from a comparison of every pair.
     #[test]
     fn the_placement_of_a_filter_of_many_ranges_is_chosen_in_one_pass() {
         let leaves = |op: PredicateOp, name: &'static str| {
@@ -1300,7 +1315,7 @@ mod tests {
         let start = std::time::Instant::now();
         let placement = Placement::choose(&query, Some(&MapIndex::default()));
         let took = start.elapsed();
-        assert_eq!(placement.slots().count(), 1);
+        assert_eq!(placement.0.iter().flat_map(Conjunct::slots).count(), 1);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
@@ -1335,6 +1350,41 @@ mod tests {
         assert_eq!(index.placement_text(), 2 * (attribute.len() + values));
         index.remove(&id_of(&sub), |_| true).detach();
         assert_eq!(index.placement_text(), 0);
+    }
+
+    /// Registering and removing an `In` of 128 elements under a long attribute
+    /// costs about what one element does: the attribute is hashed per conjunct,
+    /// not per element, while the registry's guard is held.
+    #[test]
+    fn a_long_attribute_is_looked_up_once_per_conjunct() {
+        let attribute = "a".repeat(1 << 20);
+        let time = |elements: usize| {
+            let elements = (0..elements).map(|n| rmpv::Value::from(n as u64)).collect();
+            let query = filter(leaf(
+                PredicateOp::In,
+                &attribute,
+                rmpv::Value::Array(elements),
+            ));
+            let index = MapIndex::default();
+            let mut took = std::time::Duration::ZERO;
+            for n in 0..5 {
+                let sub = subscription(n, query.clone());
+                let placement = Placement::choose(&sub.query, Some(&index));
+                let start = std::time::Instant::now();
+                index.register(&sub, placement, false).detach();
+                index.remove(&id_of(&sub), |_| true).detach();
+                if n % 2 == 0 {
+                    let sub = subscription(n, query.clone());
+                    let placement = Placement::choose(&sub.query, Some(&index));
+                    index.register(&sub, placement, false).detach();
+                    index.remove_connection(sub.connection_id).detach();
+                }
+                took += start.elapsed();
+            }
+            took
+        };
+        let (one, many) = (time(1), time(MAX_IN_ELEMENTS));
+        assert!(many < one * 16, "128 elements {many:?}, one {one:?}");
     }
 
     /// Report-only: collecting the candidates of a write among 10 000 selective

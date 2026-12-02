@@ -402,6 +402,9 @@ impl QueryRegistry {
         // Kept past the registry's guards, and dropped before the windows are
         // detached: an emptied index takes its reverse index with it.
         let mut emptied = Vec::new();
+        // The order is the outer shard guard, then the index's structure, then
+        // its connection set; `remove` must not call the registry's
+        // `subscribers()`, which would wait on the shard guard held here.
         self.subscriptions.retain(|_, index| {
             removed.extend(remove(index));
             let stays = index.len() > 0;
