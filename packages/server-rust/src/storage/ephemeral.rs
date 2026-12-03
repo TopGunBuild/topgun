@@ -4,12 +4,18 @@
 //! operator's pattern list and whether tenancy is on, and from nothing else
 //! (TG-EPH-002). The record store factory asks it once per store it creates
 //! and once per whole-map merged read, and builds an ephemeral map's stores over a null data store (TG-EPH-001).
+//!
+//! A map that already has durable state cannot become ephemeral: the checks
+//! that refuse such a start, and the lines they print, are here too
+//! ([`StorageClassRefusal`]), so each line is formatted in one place.
 
 use sha2::{Digest, Sha256};
 
 use crate::service::middleware::authorization::is_reserved_map_name;
 use crate::service::policy::{glob_matches, validate_pattern};
-use crate::storage::map_data_store::{check_map_name, check_tenant, MapNameViolation};
+use crate::storage::map_data_store::{
+    check_map_name, check_tenant, MapDataStore, MapNameViolation,
+};
 
 /// Whether a map's records are kept durably or in memory only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,64 @@ impl StorageClassResolver {
         }
     }
 
+    /// Whether no pattern is listed, so that every map is durable.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// Refuses when a map `store` lists resolves ephemeral. With an empty list
+    /// the store is not called.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageClassRefusal::RegistryMap`] for the smallest such name, and
+    /// [`StorageClassRefusal::RegistryUnreadable`] when the store cannot list
+    /// its maps: an unread registry says nothing about which maps are durable.
+    pub async fn refuse_durable_maps(
+        &self,
+        store: &dyn MapDataStore,
+    ) -> Result<(), StorageClassRefusal> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let maps =
+            store
+                .list_maps()
+                .await
+                .map_err(|error| StorageClassRefusal::RegistryUnreadable {
+                    error: format!("{error:#}"),
+                })?;
+        match self.smallest_match(maps.iter().map(String::as_str)) {
+            Some((name, pattern)) => Err(StorageClassRefusal::RegistryMap { name, pattern }),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses when a map that has a vector index resolves ephemeral.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageClassRefusal::VectorMap`] for the smallest such name.
+    pub fn refuse_vector_maps<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<(), StorageClassRefusal> {
+        match self.smallest_match(names) {
+            Some((name, pattern)) => Err(StorageClassRefusal::VectorMap { name, pattern }),
+            None => Ok(()),
+        }
+    }
+
+    /// The smallest of `names`, by bytes, that resolves ephemeral, with its
+    /// pattern: a refused start names the same map whatever the given order.
+    fn smallest_match<'a>(&self, names: impl Iterator<Item = &'a str>) -> Option<(String, String)> {
+        names
+            .filter_map(|name| Some((name, self.matching_pattern(name)?)))
+            .min()
+            .map(|(name, pattern)| (name.to_string(), pattern.to_string()))
+    }
+
     /// The digest of the pattern list, equal for two lists that hold the same
     /// patterns in any order; `None` when there is no pattern. It does not
     /// cover whether tenancy is on.
@@ -120,6 +184,72 @@ fn tenant_local_name(map_name: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// Why a start is refused: a map with durable state, or with a vector index,
+/// resolves ephemeral (TG-EPH-002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageClassRefusal {
+    /// The store's registry holds the map.
+    RegistryMap {
+        /// The map's whole name.
+        name: String,
+        /// The first pattern that matches it.
+        pattern: String,
+    },
+    /// The store could not list its maps.
+    RegistryUnreadable {
+        /// The store's error, with its causes.
+        error: String,
+    },
+    /// The WAL holds a frame of the map that is not in the store yet.
+    WalFrame {
+        /// The map's whole name.
+        map: String,
+        /// The first pattern that matches it.
+        pattern: String,
+    },
+    /// The map has a vector index, configured or persisted.
+    VectorMap {
+        /// The map's whole name.
+        name: String,
+        /// The first pattern that matches it.
+        pattern: String,
+    },
+}
+
+impl std::fmt::Display for StorageClassRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "storage class: refusing to start: ")?;
+        match self {
+            Self::RegistryMap { name, pattern } => write!(
+                f,
+                "the durable map {name} matches the ephemeral pattern {pattern}"
+            ),
+            Self::RegistryUnreadable { error } => {
+                write!(f, "the durable maps could not be listed: {error}")
+            }
+            Self::WalFrame { map, pattern } => write!(
+                f,
+                "the WAL holds a frame of map {map}, which matches the ephemeral pattern {pattern}"
+            ),
+            Self::VectorMap { name, pattern } => write!(
+                f,
+                "the vector map {name} matches the ephemeral pattern {pattern}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StorageClassRefusal {}
+
+impl StorageClassRefusal {
+    /// Logs the refusal once, at `ERROR`, and returns its stderr line.
+    #[must_use]
+    pub fn report(&self) -> String {
+        tracing::error!("{self}");
+        format!("Error: {self}")
+    }
+}
+
 /// What a record store factory needs to know about the ephemeral class.
 #[derive(Debug, Clone, Default)]
 pub struct EphemeralConfig {
@@ -129,7 +259,13 @@ pub struct EphemeralConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::storage::map_data_store::{LeafSink, ScanBatch, ScanCursor};
+    use crate::storage::record::RecordValue;
 
     fn resolver(list: &str, tenancy: bool) -> StorageClassResolver {
         StorageClassResolver::parse(list, tenancy).expect("a valid list")
@@ -255,5 +391,194 @@ mod tests {
             );
         }
         assert_eq!(StorageClassResolver::default().hash(), None);
+    }
+
+    /// Lists the given maps in the given order, or fails, and counts the calls;
+    /// nothing else of it may be called.
+    #[derive(Default)]
+    struct Listing {
+        names: Vec<&'static str>,
+        fails: bool,
+        calls: AtomicU64,
+    }
+
+    impl Listing {
+        fn of(names: &[&'static str]) -> Self {
+            Self {
+                names: names.to_vec(),
+                ..Self::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl MapDataStore for Listing {
+        async fn list_maps(&self) -> anyhow::Result<Vec<String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fails {
+                return Err(anyhow::anyhow!("inner").context("outer"));
+            }
+            Ok(self.names.iter().map(ToString::to_string).collect())
+        }
+        async fn add(&self, _: &str, _: &str, _: &RecordValue, _: i64) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn add_backup(
+            &self,
+            _: &str,
+            _: &str,
+            _: &RecordValue,
+            _: i64,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn remove(&self, _: &str, _: &str, _: i64) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn remove_backup(&self, _: &str, _: &str, _: i64) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn load(&self, _: &str, _: &str) -> anyhow::Result<Option<RecordValue>> {
+            unreachable!()
+        }
+        async fn load_all(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> anyhow::Result<Vec<(String, RecordValue)>> {
+            unreachable!()
+        }
+        async fn enumerate_leaves(
+            &self,
+            _: &str,
+            _: bool,
+            _: &mut dyn LeafSink,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn scan_values(&self, _: &str, _: bool, _: u64) -> anyhow::Result<ScanBatch> {
+            unreachable!()
+        }
+        async fn scan_values_batched(
+            &self,
+            _: &str,
+            _: bool,
+            _: ScanCursor,
+            _: u64,
+        ) -> anyhow::Result<ScanBatch> {
+            unreachable!()
+        }
+        async fn remove_all(&self, _: &str, _: &[String]) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn is_loadable(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        fn pending_operation_count(&self) -> u64 {
+            unreachable!()
+        }
+        async fn soft_flush(&self) -> anyhow::Result<u64> {
+            unreachable!()
+        }
+        async fn hard_flush(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn tg_eph_002_refusal_lines() {
+        let name = || "acme.presence".to_string();
+        let pattern = || "presence".to_string();
+        for (refusal, line) in [
+            (
+                StorageClassRefusal::RegistryMap {
+                    name: name(),
+                    pattern: pattern(),
+                },
+                "storage class: refusing to start: the durable map acme.presence matches the \
+                 ephemeral pattern presence",
+            ),
+            (
+                StorageClassRefusal::RegistryUnreadable {
+                    error: "outer: inner".to_string(),
+                },
+                "storage class: refusing to start: the durable maps could not be listed: \
+                 outer: inner",
+            ),
+            (
+                StorageClassRefusal::WalFrame {
+                    map: name(),
+                    pattern: pattern(),
+                },
+                "storage class: refusing to start: the WAL holds a frame of map acme.presence, \
+                 which matches the ephemeral pattern presence",
+            ),
+            (
+                StorageClassRefusal::VectorMap {
+                    name: name(),
+                    pattern: pattern(),
+                },
+                "storage class: refusing to start: the vector map acme.presence matches the \
+                 ephemeral pattern presence",
+            ),
+        ] {
+            assert_eq!(refusal.to_string(), line);
+            assert_eq!(refusal.report(), format!("Error: {line}"));
+        }
+
+        // The smallest match is named, whatever the order it is given in.
+        let listed = resolver("b.*,a.*", false);
+        assert_eq!(
+            listed.refuse_vector_maps(["b.x", "a.y", "a.x", "Z"].into_iter()),
+            Err(StorageClassRefusal::VectorMap {
+                name: "a.x".to_string(),
+                pattern: "a.*".to_string(),
+            })
+        );
+        assert_eq!(listed.refuse_vector_maps(["Z"].into_iter()), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn tg_eph_002_refuses_registry_map() {
+        let listed = resolver("b.*,a.*", false);
+        let store = Listing::of(&["b.x", "a.x", "a.y", "users"]);
+        assert_eq!(
+            listed.refuse_durable_maps(&store).await,
+            Err(StorageClassRefusal::RegistryMap {
+                name: "a.x".to_string(),
+                pattern: "a.*".to_string(),
+            })
+        );
+        let store = Listing::of(&["users", "c.x"]);
+        assert_eq!(listed.refuse_durable_maps(&store).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn tg_eph_002_an_unreadable_registry_refuses() {
+        let store = Listing {
+            fails: true,
+            ..Listing::default()
+        };
+        assert_eq!(
+            resolver("presence", false)
+                .refuse_durable_maps(&store)
+                .await,
+            Err(StorageClassRefusal::RegistryUnreadable {
+                error: "outer: inner".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn tg_eph_002_an_empty_list_reads_nothing() {
+        let store = Listing {
+            fails: true,
+            ..Listing::default()
+        };
+        let empty = StorageClassResolver::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.refuse_durable_maps(&store).await, Ok(()));
+        assert_eq!(store.calls.load(Ordering::SeqCst), 0);
+        assert!(!resolver("presence", false).is_empty());
     }
 }

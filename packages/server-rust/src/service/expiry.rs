@@ -10,10 +10,11 @@
 //! # The sweep
 //!
 //! [`spawn_expiry_sweep`] runs [`sweep_tick`] every [`SWEEP_TICK`]. A *cycle*
-//! walks every map — the maps the data store lists and the maps resident in
-//! the factory, recomputed when the cycle starts — to its end; a cycle starts
-//! no earlier than the configured interval after the previous one started, and
-//! the first one interval after the sweep was created.
+//! walks every durable map — the maps the data store lists and the maps
+//! resident in the factory, less those that resolve ephemeral (TG-EPH-001),
+//! recomputed when the cycle starts — to its end; a cycle starts no earlier
+//! than the configured interval after the previous one started, and the first
+//! one interval after the sweep was created.
 //!
 //! On a durable store a map is read with a resumable cursor in batches of at
 //! most [`SWEEP_BATCH_COST`] bytes. A tick examines at most
@@ -65,6 +66,7 @@ use crate::service::domain::crdt::CrdtService;
 use crate::service::operation::{
     service_names, CallerOrigin, Operation, OperationContext, OperationError, OperationResponse,
 };
+use crate::storage::ephemeral::StorageClass;
 use crate::storage::expiry::{entry_is_live, lww_is_live, ExpiryExpectation};
 use crate::storage::factory::RecordStoreFactory;
 use crate::storage::map_data_store::{MapDataStore, ScanCursor};
@@ -465,6 +467,7 @@ impl SweepState {
                 "expiry sweep: the stored maps could not be listed; this cycle visits the resident maps only"
             ),
         }
+        maps.retain(|map| self.factory.storage_class(map) == StorageClass::Durable);
         // A map that has left (dropped, e.g. by a tenant delete) loses its
         // skip entry; its queued candidates are still dispatched and skip as
         // `absent`.
@@ -1099,6 +1102,7 @@ mod sweep_tests {
     use crate::service::domain::query::QueryRegistry;
     use crate::service::domain::schema::SchemaService;
     use crate::service::security::{SecurityConfig, WriteAdmission};
+    use crate::storage::ephemeral::{EphemeralConfig, StorageClassResolver};
     use crate::storage::expiry::ManualClock;
     use crate::storage::factory::test_store::TestStore;
     use crate::storage::impls::StorageConfig;
@@ -1875,6 +1879,64 @@ mod sweep_tests {
             (44, 44, 44)
         );
         assert_eq!(run_cycle(&mut state).await.rows_scanned, 0);
+    }
+
+    // --- ephemeral maps ----------------------------------------------------------
+
+    /// [`fixture_over`], with the map `presence` ephemeral.
+    fn fixture_with_presence(rows: TestStore) -> Fixture {
+        let Fixture { store, .. } = fixture_over(rows);
+        let classes = StorageClassResolver::parse("presence", false).expect("a valid list");
+        let factory = RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::clone(&store) as Arc<dyn MapDataStore>,
+            Vec::new(),
+        )
+        .with_clock(Arc::new(ManualClock::new(NOW)))
+        .with_ephemeral(EphemeralConfig { classes }, Vec::new());
+        Fixture {
+            store,
+            factory: Arc::new(factory),
+        }
+    }
+
+    #[tokio::test]
+    async fn tg_eph_001_sweep_passes_over_ephemeral_maps() {
+        // A null backend, where the sweep visits resident records.
+        let fx = fixture_with_presence(TestStore::null());
+        let crdt = crdt(&fx);
+        for map in ["presence", "users"] {
+            put(&crdt, map, "k", 1_000, EXPIRED).await;
+        }
+        let dispatch = Arc::new(Scripted::default());
+        let mut state = ready(&fx, dispatch.clone(), 4_096);
+        let cycle = run_cycle(&mut state).await;
+        assert_eq!(
+            (cycle.rows_scanned, cycle.candidates, cycle.maps_skipped),
+            (1, 1, 0)
+        );
+        assert_eq!(dispatch.keys(), ["users/k"]);
+
+        // A durable backend that lists both maps.
+        let fx = fixture_with_presence(TestStore::new(100));
+        for map in ["presence", "users"] {
+            fx.store.put(map, "k", lww(EXPIRED));
+        }
+        let dispatch = Arc::new(Scripted::default());
+        let mut state = ready(&fx, dispatch.clone(), 4_096);
+        let cycle = run_cycle(&mut state).await;
+        assert_eq!(
+            (cycle.rows_scanned, cycle.candidates, cycle.maps_skipped),
+            (1, 1, 0)
+        );
+        assert_eq!(dispatch.keys(), ["users/k"]);
+        assert_eq!(
+            (
+                fx.store.rows.scans("presence"),
+                fx.store.rows.scans("users")
+            ),
+            (0, 1)
+        );
     }
 
     // --- the task ----------------------------------------------------------------

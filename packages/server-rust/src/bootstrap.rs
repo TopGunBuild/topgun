@@ -68,6 +68,7 @@ use crate::service::router::OperationRouter;
 use crate::service::security::{SecurityConfig, WriteAdmission};
 use crate::service::OperationService;
 use crate::storage::durable_merkle::DurableMerkle;
+use crate::storage::ephemeral::EphemeralConfig;
 use crate::storage::eviction_config::EvictionConfig;
 use crate::storage::eviction_orchestrator::EvictionOrchestrator;
 use crate::storage::factory::{ObserverFactory, RecordStoreFactory};
@@ -485,6 +486,20 @@ fn build_embedding_setup() -> Result<EmbeddingSetup, String> {
     })
 }
 
+/// The observers of an ephemeral map's stores (TG-EPH-001): the scalar indexes
+/// and the Arrow cache, which are in memory as the records are. Never the
+/// search index, the Merkle trees or the embedding writer.
+fn ephemeral_observer_factories(
+    index: &Arc<dyn ObserverFactory>,
+    #[cfg(feature = "datafusion")] arrow_cache: &Arc<dyn ObserverFactory>,
+) -> Vec<Arc<dyn ObserverFactory>> {
+    Vec::from([
+        Arc::clone(index),
+        #[cfg(feature = "datafusion")]
+        Arc::clone(arrow_cache),
+    ])
+}
+
 /// Wires all 7 domain services and builds the partition dispatcher.
 ///
 /// Accepts `node_id`, `cluster_state`, and an optional `PolicyEvaluator` so
@@ -509,7 +524,8 @@ fn build_embedding_setup() -> Result<EmbeddingSetup, String> {
 ///
 /// # Errors
 ///
-/// The `FATAL:` line of a malformed embedding configuration, returned before
+/// The `FATAL:` line of a malformed embedding configuration, or the `Error:`
+/// line of a vector map that resolves ephemeral (TG-EPH-002), returned before
 /// any task is spawned; the caller prints it and exits.
 #[allow(clippy::too_many_lines)]
 pub fn build_services(
@@ -518,6 +534,7 @@ pub fn build_services(
     policy_evaluator: Option<Arc<PolicyEvaluator>>,
     datastore: Arc<dyn MapDataStore>,
     cluster_params: Option<ClusterParams>,
+    ephemeral: EphemeralConfig,
 ) -> Result<Services, String> {
     let config = ServerConfig {
         node_id: node_id.clone(),
@@ -577,6 +594,15 @@ pub fn build_services(
     // configured the maps config is empty, so no auto-embed observer is registered
     // and the query path stays honest (semantic → explicit "not configured" error).
     let embedding_setup = build_embedding_setup()?;
+    ephemeral
+        .classes
+        .refuse_vector_maps(
+            embedding_setup
+                .vector_indexes
+                .iter()
+                .map(|(map, _)| map.as_str()),
+        )
+        .map_err(|refusal| refusal.report())?;
     let embedding_factory = Arc::new(EmbeddingObserverFactory::new(
         EmbeddingConfig::default(),
         Arc::clone(&embedding_setup.vector_config),
@@ -613,24 +639,33 @@ pub fn build_services(
         "embedding / vector-search configuration initialized"
     );
 
+    let index_observer_factory_dyn: Arc<dyn ObserverFactory> =
+        Arc::clone(&index_observer_factory) as Arc<dyn ObserverFactory>;
+
     #[allow(unused_mut)]
     let mut observer_factories: Vec<Arc<dyn ObserverFactory>> = vec![
         search_observer_factory_dyn,
         merkle_observer_factory,
         embedding_factory.clone(),
-        Arc::clone(&index_observer_factory) as Arc<dyn ObserverFactory>,
+        Arc::clone(&index_observer_factory_dyn),
     ];
 
     // When datafusion is enabled, register ArrowCacheObserverFactory so that
     // record mutations invalidate the Arrow cache for SQL query freshness.
     #[cfg(feature = "datafusion")]
-    let _arrow_cache_manager = {
-        let mgr = Arc::new(crate::service::domain::arrow_cache::ArrowCacheManager::new());
-        observer_factories.push(Arc::new(
-            crate::service::domain::arrow_cache::ArrowCacheObserverFactory::new(Arc::clone(&mgr)),
-        ));
-        mgr
-    };
+    let arrow_cache_factory: Arc<dyn ObserverFactory> = Arc::new(
+        crate::service::domain::arrow_cache::ArrowCacheObserverFactory::new(Arc::new(
+            crate::service::domain::arrow_cache::ArrowCacheManager::new(),
+        )),
+    );
+    #[cfg(feature = "datafusion")]
+    observer_factories.push(Arc::clone(&arrow_cache_factory));
+
+    let ephemeral_factories = ephemeral_observer_factories(
+        &index_observer_factory_dyn,
+        #[cfg(feature = "datafusion")]
+        &arrow_cache_factory,
+    );
 
     // Keep a handle to the same durable backend the factory consumes so the
     // Merkle index can be seeded from persistence below. `datastore` is moved
@@ -639,7 +674,8 @@ pub fn build_services(
 
     let record_store_factory = Arc::new(
         RecordStoreFactory::new(StorageConfig::default(), datastore, Vec::new())
-            .with_observer_factories(observer_factories),
+            .with_observer_factories(observer_factories)
+            .with_ephemeral(ephemeral, ephemeral_factories),
     );
 
     // Warm up the in-memory Merkle tree as a non-authoritative accelerator.
@@ -1188,5 +1224,90 @@ pub async fn into_router(services: Services, params: AppParams) -> Built {
         router: app,
         reaper_registry,
         reaper_config,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use topgun_core::types::Value;
+    use topgun_core::{hash_to_partition, Timestamp};
+
+    use super::*;
+    use crate::cluster::types::ClusterConfig;
+    use crate::storage::datastores::NullDataStore;
+    use crate::storage::ephemeral::{StorageClass, StorageClassResolver};
+    use crate::storage::key_writer::KeyWriteToken;
+    use crate::storage::record::RecordValue;
+    use crate::storage::record_store::CallerProvenance;
+
+    /// The ephemeral observers are the index factory and, with `datafusion`,
+    /// the Arrow cache factory, in that order and nothing else; and the factory
+    /// the production wiring builds attaches them to an ephemeral map.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_eph_001_production_observer_list() {
+        let index: Arc<dyn ObserverFactory> = Arc::new(IndexObserverFactory::new());
+        #[cfg(feature = "datafusion")]
+        let arrow: Arc<dyn ObserverFactory> = Arc::new(
+            crate::service::domain::arrow_cache::ArrowCacheObserverFactory::new(Arc::new(
+                crate::service::domain::arrow_cache::ArrowCacheManager::new(),
+            )),
+        );
+        let expected = [
+            &index,
+            #[cfg(feature = "datafusion")]
+            &arrow,
+        ];
+        let built = ephemeral_observer_factories(
+            &index,
+            #[cfg(feature = "datafusion")]
+            &arrow,
+        );
+        assert_eq!(built.len(), expected.len());
+        for (at, (built, expected)) in built.iter().zip(expected).enumerate() {
+            assert!(Arc::ptr_eq(built, expected), "observer factory {at}");
+        }
+
+        let (cluster_state, _changes) =
+            ClusterState::new(Arc::new(ClusterConfig::default()), "n".to_string());
+        let services = build_services(
+            "n".to_string(),
+            Arc::new(cluster_state),
+            None,
+            Arc::new(NullDataStore),
+            None,
+            EphemeralConfig {
+                classes: StorageClassResolver::parse("presence", false).expect("a valid list"),
+            },
+        )
+        .expect("the services are built");
+        let factory = &services.record_store_factory;
+        assert_eq!(factory.storage_class("presence"), StorageClass::Ephemeral);
+        assert_eq!(factory.storage_class("users"), StorageClass::Durable);
+
+        let registry = services.index_observer_factory.register_map("presence");
+        registry.add_hash_index("name");
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("name".to_string(), Value::String("ada".to_string()));
+        factory
+            .get_or_create("presence", hash_to_partition("k"))
+            .put(
+                &KeyWriteToken::for_test("presence", "k"),
+                "k",
+                RecordValue::Lww {
+                    value: Value::Map(fields),
+                    timestamp: Timestamp {
+                        millis: 1,
+                        counter: 0,
+                        node_id: "n".to_string(),
+                    },
+                    ttl_ms: None,
+                },
+                CallerProvenance::Client,
+            )
+            .await
+            .expect("put");
+        let index = registry.get_index("name").expect("the index");
+        let found = index.lookup_eq(&rmpv::Value::from("ada"));
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["k"]);
     }
 }

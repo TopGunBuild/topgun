@@ -25,6 +25,7 @@ use topgun_server::service::expiry::SweepConfig;
 use topgun_server::service::middleware::{init_observability, ObservabilityHandle};
 use topgun_server::service::{InMemoryPolicyStore, PolicyEvaluator, PolicyStore};
 use topgun_server::storage::datastores::{NullDataStore, WriteBehindConfig};
+use topgun_server::storage::ephemeral::EphemeralConfig;
 use topgun_server::storage::eviction_config::EvictionConfig;
 use topgun_server::storage::map_data_store::MapDataStore;
 
@@ -1053,6 +1054,7 @@ async fn serve(
         Some(policy_evaluator),
         Arc::clone(&datastore),
         None,
+        EphemeralConfig::default(),
     ) {
         Ok(services) => services,
         Err(reason) => {
