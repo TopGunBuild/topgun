@@ -4422,9 +4422,13 @@ weaker than a test.
 - **Not claimed:** that a candidate is concerned (a two-sided range is listed at its lower bound;
   a filter with `Or`, `Not`, `Like`, `Neq` and the like is a candidate of every write); that a
   delivery that read its candidates before a removal does not deliver to it; that registering and
-  removing cost what they did: on a Mac, registering 10 000 subscriptions took 4.4–5.3 ms against
-  3.0–3.3 ms before, and disconnecting 10 000 connections of one subscription each, all of one
-  value, 127–134 ms against 99–107 ms.
+  removing cost what they did. Measured on a Mac, three runs against the release before it:
+  registering 10 000 subscriptions of distinct values took 4.8–6.2 ms against 3.3–3.5 ms, of one
+  value 4.3–4.6 ms against 3.1–3.4 ms; disconnecting 10 000 connections of one subscription each, all
+  of one value, 131–148 ms against 100–109 ms. A filter's attribute is copied and
+  hashed under the registry's guard, so registering and removing grow with its bytes: an `in` of 128
+  elements under a 1 MiB attribute, the map holding no other subscription of that field, took
+  138–142 µs to register and 195–202 µs to remove, against 20–24 µs and about 1 µs.
 - **Maintaining code:** `query/sub_index.rs`; `query/window.rs` (`apply_batch`, `attach`,
   `detach`, `reset`); `service/domain/predicate.rs` (`resolve_dot_path`, `find_field_in_map`,
   `as_f64`); `service/domain/query.rs` — `deliver_mutation`, the registry's `register` and removals,
