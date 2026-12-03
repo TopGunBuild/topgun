@@ -7259,6 +7259,31 @@ mod tests {
         }
         let took = start.elapsed().as_secs_f64() * 1e6 / 20.0;
         println!("residual, 8 threads: {took:.2} us per write and thread");
+
+        // An `In` of 128 elements under a 1 MiB attribute, registered and removed.
+        let attribute = "a".repeat(1 << 20);
+        let elements = (0..128u32).map(rmpv::Value::from).collect();
+        let long = Query {
+            predicate: Some(PredicateNode {
+                op: PredicateOp::In,
+                attribute: Some(attribute),
+                value: Some(rmpv::Value::Array(elements)),
+                ..PredicateNode::default()
+            }),
+            ..Query::default()
+        };
+        let registry = QueryRegistry::new();
+        let (mut register, mut remove) = (Vec::new(), Vec::new());
+        for n in 0..20 {
+            let start = Instant::now();
+            registry.register(sub(ids[0], n, long.clone()));
+            register.push(start.elapsed());
+            let start = Instant::now();
+            assert!(registry.unregister(ids[0], &format!("q{n}")));
+            remove.push(start.elapsed());
+        }
+        report("long attribute, register", register);
+        report("long attribute, unregister", remove);
     }
 
     /// `remove_if_same` releases the outer read guard before it drops an empty
