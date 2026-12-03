@@ -338,6 +338,8 @@ async fn tg_eph_002_refuses_wal_frame_before_replay() {
             leave_frames(root.path(), &users_key, &presence_key, frame).await;
 
             let frames = inspect::frames_on_disk(&root.path().join("wal")).expect("frames");
+            // Named by what it is not: the delta variant may be named only in its home
+            // (TG-OR-003), and no write path produces the test-only `WalOp` variant.
             let is_delta = frames
                 .iter()
                 .any(|frame| !matches!(frame.entry.op, WalOp::Store { .. } | WalOp::Remove));

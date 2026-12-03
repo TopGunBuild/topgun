@@ -6223,7 +6223,10 @@ weaker than a test.
     events until step 959-5a;
   - the statement is about the record store, not about which client path may write to the map
     (step 959-5a); no configuration makes a map ephemeral yet (step 959-9);
-  - ephemeral memory has no bound of its own (step 959-8).
+  - ephemeral memory has no bound of its own (step 959-8);
+  - a `SYNC_INIT` of an ephemeral map is not refused yet, and against the durable Merkle index it
+    would never converge; a live search of one would serve a stale set, as no search observer is
+    attached. Both are refused in step 959-5b; no configuration reaches either.
 - **Maintaining code:** `storage/factory.rs` — `with_ephemeral`, `data_store_of`, `data_store_for`,
   `get_or_create`, `scan_merged_batches`, `evictable_stores`; `storage/eviction_orchestrator.rs` —
   `tick`; `bootstrap.rs` — `ephemeral_observer_factories`, `build_services`; `service/expiry.rs` —
@@ -6269,7 +6272,8 @@ weaker than a test.
     configured.
 
   After any refusal a start without the pattern serves every durable write the node held. With an
-  empty list none of these reads is made.
+  empty list the store's registry is not read (tested); the WAL pre-read and the descriptor read are
+  skipped by the same empty-list guard in `WalBootstrap::open_over_store` and in `serve`.
 - **Stated limits:**
   - no configuration reaches it: the binary gives its start-up code no list (step 959-9), so the
     refusals are shown on that code in the test build of the same crate; a list in cluster mode is
