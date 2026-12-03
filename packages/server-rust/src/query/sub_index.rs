@@ -356,7 +356,11 @@ impl Structure {
         // The field is looked up once, however many its values: a client chooses
         // its length. An `In` of no element is in no list and leaves no field.
         if let Some(conjunct) = placement.0.as_ref().filter(|c| !c.values.is_empty()) {
-            let field = self.fields.entry(conjunct.field.clone()).or_default();
+            // The attribute is copied only for a field the map does not hold yet.
+            let field = match self.fields.get_mut(&conjunct.field) {
+                Some(field) => field,
+                None => self.fields.entry(conjunct.field.clone()).or_default(),
+            };
             for value in &conjunct.values {
                 let list = field.list_mut(conjunct.kind, value.clone());
                 Arc::make_mut(list).push(Arc::clone(sub));
@@ -1365,26 +1369,35 @@ mod tests {
                 &attribute,
                 rmpv::Value::Array(elements),
             ));
+            // One subscription stays, so the field is held across every round.
             let index = MapIndex::default();
-            let mut took = std::time::Duration::ZERO;
-            for n in 0..5 {
-                let sub = subscription(n, query.clone());
-                let placement = Placement::choose(&sub.query, Some(&index));
+            register(&index, &subscription(0, query.clone()), false).detach();
+            let round = |n| {
+                let (sub, again) = (
+                    subscription(n, query.clone()),
+                    subscription(n, query.clone()),
+                );
+                let (placement, placement_again) = (
+                    Placement::choose(&sub.query, Some(&index)),
+                    Placement::choose(&again.query, Some(&index)),
+                );
                 let start = std::time::Instant::now();
                 index.register(&sub, placement, false).detach();
                 index.remove(&id_of(&sub), |_| true).detach();
-                if n % 2 == 0 {
-                    let sub = subscription(n, query.clone());
-                    let placement = Placement::choose(&sub.query, Some(&index));
-                    index.register(&sub, placement, false).detach();
-                    index.remove_connection(sub.connection_id).detach();
-                }
-                took += start.elapsed();
-            }
-            took
+                index.register(&again, placement_again, false).detach();
+                index.remove_connection(again.connection_id).detach();
+                start.elapsed()
+            };
+            // The fastest round: what the code costs, not what the host did meanwhile.
+            // Not connection 0, the one of the subscription that stays.
+            (1..16)
+                .filter(|n| n % 3 != 0)
+                .map(round)
+                .min()
+                .expect("rounds")
         };
         let (one, many) = (time(1), time(MAX_IN_ELEMENTS));
-        assert!(many < one * 16, "128 elements {many:?}, one {one:?}");
+        assert!(many < one * 4, "128 elements {many:?}, one {one:?}");
     }
 
     /// Report-only: collecting the candidates of a write among 10 000 selective
