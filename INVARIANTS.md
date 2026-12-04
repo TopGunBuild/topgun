@@ -3998,7 +3998,12 @@ weaker than a test.
   once, at the first enqueue and outside the lane lock, and a consumer that cannot be spawned stops
   the process (logged at `ERROR`, then `abort`) instead of being spawned again, since a second spawn
   would give a lane two consumers. Each delivery runs under `catch_unwind`. The position predicates
-  of `TG-KEY-001` cover where the admission, the ticket and the enqueue sit. The tests below.
+  of `TG-KEY-001` cover where the admission, the ticket and the enqueue sit. A connection's delta
+  stage (`TG-LIVE-004`) adds `buffer < stage` and `shed < stage`: the stage lock is a leaf — nothing
+  of this list, and no other stage, is taken under it, only the channel's own `try_reserve` and the
+  unbounded send of a re-snapshot request — the close takes it under the buffer lock, and a node
+  shed runs with no stage lock of the pusher held and takes one victim stage at a time. The tests
+  below.
 - **Not claimed:**
   - A hard entries or bytes bound: both are soft by the writes between their admission and their
     enqueue (at most one per held key writer; `n` entries for an expiry admission of `n`
@@ -4106,7 +4111,11 @@ weaker than a test.
   (g) a snapshot with captured writes is repaginated: its rows in `TG-SORT-001`'s order (by key for
   a query with no sort), `has_more`
   raised when the window holds rows past the page, and `next_cursor` after its last row, so
-  paging on from it skips no row; `has_more` is never lowered.
+  paging on from it skips no row; `has_more` is never lowered;
+  (h) a re-snapshot (`TG-LIVE-004`) is a new snapshot epoch of the same registration: (a) holds per
+  epoch, on the wire — the re-snapshot's `QUERY_RESP` precedes every `QUERY_UPDATE` of the
+  registration pumped after it — and (b) holds for its capture, which runs the subscribe's buffer,
+  fence, fold and close.
   The mechanism: the subscription's snapshot buffer is active before the subscription is
   registered; while it is active the fan-out records each write in it (the last arrival per key,
   no stamp compared) instead of sending it; when the scan is done the handler closes the buffer
@@ -4143,8 +4152,8 @@ weaker than a test.
     most twice its limit, so a removal can leave the subscriber a row short of a fresh query
     (TODO-1005).
   - A map clear or reset reaching live subscribers (TODO-1003). A live `QUERY_UPDATE` is not
-    dropped silently: an update lost on a full outbound queue disconnects the connection
-    (`TG-LIVE-003`); the subscription ends and the client's resubscribe is a new one.
+    dropped silently: an update a client cannot take yet waits in its connection's delta stage,
+    and a stage that overflows re-snapshots the subscription (`TG-LIVE-004`).
   - The client delivery order on a chunk-capable connection: `QUERY_UPDATE`s may reach the client
     before their snapshot; the `QueryManager` hold applies them after it, and frames of a
     superseded `QUERY_SUB` send are ignored by their wire id (`TG-WS-004`).
@@ -4196,7 +4205,12 @@ weaker than a test.
   `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`,
   `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot`,
   `a_write_collected_inside_the_close_is_delivered`,
-  `a_delivery_parked_between_its_reads_across_the_close_is_delivered` (`query.rs`);
+  `a_delivery_parked_between_its_reads_across_the_close_is_delivered`,
+  `a_write_during_the_resnapshot_scan_is_in_it`,
+  `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`,
+  `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`,
+  `a_delivery_routed_before_the_resnapshot_cannot_follow_it`,
+  `entries_discarded_at_the_mark_never_follow_the_resnapshot` (`query.rs`);
   `the_bound_counts_distinct_keys_of_any_event_kind` (`delta_buffer.rs`);
   `a_batch_ends_where_its_mutations_one_by_one_end`,
   `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`);
@@ -4246,6 +4260,8 @@ weaker than a test.
 | `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot` | (b): a write during the scan to a value the filter excludes is captured, so the row the scan read is not in the snapshot. Shown red on the tree whose candidates leave the capturing subscriptions out | CI (`cargo test`) |
 | `a_write_collected_inside_the_close_is_delivered`, `a_delivery_parked_between_its_reads_across_the_close_is_delivered` | (b) across the close, as `TG-LIVE-005` lists them | CI (`cargo test`) |
 | `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition` (`tests/sim_fanout_lane.rs`) | (a), (b) under a fault: on node 0 of three, with nodes 1–2 partitioned, another connection's older and the subscriber's own newer write of each key are queued on parked lanes while a live subscribe scans; the lanes are released while it waits on the fence; no update precedes the snapshot and the view ends at the stored rows. Shown red on the tree without the fence | CI (`pnpm test:sim`) |
+| `a_write_during_the_resnapshot_scan_is_in_it`, `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`, `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`, `a_delivery_routed_before_the_resnapshot_cannot_follow_it`, `entries_discarded_at_the_mark_never_follow_the_resnapshot` | (h), as `TG-LIVE-004` lists them | CI (`cargo test`) |
+| `live-event-loss`, stage arms (`tests/integration-rust`) | (h) on the wire, as `TG-LIVE-004` lists them | CI (`pnpm test:integration-rust`) |
 | `sim_live_subscribe_converges_under_concurrent_writes` | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes) that checks the replayed frames end at the stored rows; nothing in it makes a write land during the scan | CI (`pnpm test:sim`) |
 
 ### TG-LIVE-002: A live search's view converges to a fresh search, whatever the interleaving of its subscribe with writes
@@ -4383,12 +4399,13 @@ weaker than a test.
 ### TG-LIVE-003: A client connection that loses a live event it is owed is disconnected at that loss
 
 - **Scope:** the live events a client connection is owed on one node: a `SERVER_EVENT` sent by
-  `broadcast_server_event` (to the connections holding a query on the map), a `QUERY_UPDATE` sent
-  by `QueryRegistry::deliver_mutation`, and a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by
-  `search::send_to_connection`. A **loss** is an owed event that was not enqueued because the
-  connection's outbound queue was full, because it could not be encoded, or because the fan-out
-  lane's delivery of its write panicked (`TG-FAN-001`; every connection holding a query on the
-  write's map loses it).
+  `broadcast_server_event` (to the connections holding a query on the map), and a `SEARCH_UPDATE` /
+  `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`. A **loss** is an owed event that was
+  not enqueued because the connection's outbound queue was full, because it could not be encoded,
+  or because the fan-out lane's delivery of its write panicked (`TG-FAN-001`; every connection
+  holding a query on the write's map loses it). A `QUERY_UPDATE` is out of scope (`TG-LIVE-004`)
+  but for two causes: a lane panic (`fanout_failed`) and a re-snapshot whose scan fails or whose
+  frame cannot be encoded (`encode_failed`), which disconnect as a loss does.
 - **Statement:**
   - (a) A loss cancels the client connection at the first loss, whatever the consecutive-drop count
     and `slow_consumer_drop_threshold` (also when it is `0`). The client reconnects, resubscribes
@@ -4425,12 +4442,13 @@ weaker than a test.
     threshold; a journal subscriber across that disconnect (TODO-1018).
   - The search service's internal index-event queue, which drops on saturation before any outbound
     send (TODO-1016).
-  - Outbound queue depth and head-age metrics (TODO-931).
+  - An outbound queue head-age metric (TODO-931). The queue's depth is
+    `topgun_outbound_queue_depth_max` (`TG-LIVE-004`).
 - **Maintaining code:** `network/connection.rs` — `ConnectionHandle::try_send_owed`,
   `ConnectionHandle::owed_event_lost`, `ConnectionHandle::owed_closed`,
   `ConnectionRegistry::send_owed_to_connections`, the loss metric's registration in
   `ConnectionRegistry::new`; `service/domain/crdt.rs` — `broadcast_server_event`;
-  `service/domain/query.rs` — `QueryRegistry::deliver_mutation`; `service/domain/search/mod.rs` —
+  `service/domain/query.rs` — `QueryService::resnapshot_failed`; `service/domain/search/mod.rs` —
   `send_to_connection`, `notify_key`, `SearchService::close_subscribe`. Citations are
   line-number-free.
 - **Enforcing test:** `an_owed_event_lost_on_a_full_queue_disconnects_at_the_first_loss`,
@@ -4441,7 +4459,7 @@ weaker than a test.
   `an_encode_failure_disconnects_a_client`, `send_owed_to_connections_disconnects_only_the_full_target`,
   `the_loss_metric_is_registered_at_zero_for_both_causes`,
   `characterization_a_parked_sender_is_released_by_the_receiver_drop_not_by_cancel`
-  (`network/connection.rs`); `a_live_update_lost_on_a_full_queue_disconnects_the_subscriber`,
+  (`network/connection.rs`);
   `a_server_event_lost_on_a_full_queue_disconnects_the_subscriber`,
   `the_writer_is_not_disconnected_by_its_own_full_queue`,
   `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` (`service/domain/query.rs`);
@@ -4462,15 +4480,130 @@ weaker than a test.
 |----------|----------------|---------------|
 | `an_owed_event_lost_on_a_full_queue_disconnects_at_the_first_loss`, `a_loss_between_successful_sends_disconnects` | (a): the first loss disconnects, also between successful sends. Shown red on the tree whose owed send keeps the threshold semantics | CI (`cargo test`) |
 | `a_threshold_of_zero_does_not_spare_an_owed_loss` | (a): a threshold of `0` does not disable it. Shown red on the tree whose loss path returns without cancelling at threshold `0` | CI (`cargo test`) |
-| `a_live_update_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the `QUERY_UPDATE` site alone. Shown red on the tree whose `deliver_mutation` sends best effort again | CI (`cargo test`) |
 | `a_server_event_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the `SERVER_EVENT` site alone. Shown red on the tree whose `broadcast_server_event` sends best effort again | CI (`cargo test`) |
 | `a_search_update_lost_on_a_full_queue_disconnects_the_subscriber`, `a_hybrid_search_update_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the search sites (batch task, hybrid notifier). Shown red on the tree whose `send_to_connection` ignores a full queue again | CI (`cargo test`) |
 | `an_owed_loss_signals_once_per_connection`, `an_encode_failure_disconnects_a_client` | (c): one count per connection, none after another cancel; an encoding error counts as `encode_failed`. Shown red on the tree that logs and counts every loss | CI (`cargo test`) |
 | `the_loss_metric_is_registered_at_zero_for_both_causes` | (c): both series present at zero. Shown red on the tree without the registration | CI (`cargo test`) |
 | `a_cluster_peer_is_not_disconnected_by_an_owed_loss` | (d). Shown red on the tree whose loss path cancels a peer | CI (`cargo test`) |
-| `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e). Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
+| `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e), the loss now of a `SERVER_EVENT`. Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
 | `an_owed_success_resets_the_broadcast_drop_streak`, `a_draining_subscriber_is_never_disconnected_by_owed_events`, `the_writer_is_not_disconnected_by_its_own_full_queue`, `send_owed_to_connections_disconnects_only_the_full_target` | the best-effort pushes keep their streak; a draining subscriber and the writer are never disconnected; only the full target is. The streak test was shown red on the tree whose owed success does not reset the streak | CI (`cargo test`) |
 | `live-event-loss` (`tests/integration-rust`) | end to end: a blocked `TopGunClient` subscriber misses events, is disconnected, reconnects and ends with a fresh query's rows and a fresh search's key set; on the build before this invariant the same test, with an intermittently draining subscriber, ended with a query view unlike a fresh query in 5 of 10 runs, with no disconnect | CI (`pnpm test:integration-rust`) |
+
+### TG-LIVE-004: A live query's update owed to a slow client is folded or re-snapshotted, never lost silently and never a disconnect
+
+- **Scope:** the `QUERY_UPDATE`s `QueryRegistry::deliver_mutation` owes a client connection on one
+  node, the connection's delta stage (`network/delta_stage.rs`), and the re-snapshots of its live
+  queries. `SERVER_EVENT`s and live-search updates stay under `TG-LIVE-003`.
+- **Statement:**
+  - A row delta owed to a client connection is either sent, or folded into a newer delta of the
+    same (registration, key), or discarded together with its whole stream when that stream is
+    re-snapshotted, or dropped from its registration's mark until that re-snapshot's close, or
+    dropped because its registration was removed or replaced, or dropped with its connection. A
+    delta whose value cannot be encoded marks its stream for re-snapshot. A full outbound queue
+    never disconnects the connection for a `QUERY_UPDATE`.
+  - The fold of an undelivered entry `old` with a new delta `new` of the same key, in place:
+    ENTER+ENTER, ENTER+UPDATE → ENTER(new); ENTER+LEAVE → no entry; UPDATE+ENTER, UPDATE+UPDATE,
+    LEAVE+ENTER, LEAVE+UPDATE → UPDATE(new); UPDATE+LEAVE, LEAVE+LEAVE → LEAVE. A client that
+    upserts on ENTER and UPDATE and removes on LEAVE ends at the rows the unfolded deltas give.
+  - A re-snapshot `QUERY_RESP` carries the registration's `query_id` and no `code`, and precedes the
+    registration's later updates on the wire: no entry of the stream is pumped until the frame's
+    last chunk is written (`TG-LIVE-001`(h)).
+  - The stages of all client connections have a node budget of 1 GiB. It is soft: the in-flight
+    re-snapshots count and are never shed, and pushes racing one shed may pass it. A push over it
+    re-snapshots the connection with the most staged query-stream bytes first.
+- **How it is enforced:** each client connection owns a stage with one stream per installed
+  registration, keyed by the query id and the registration's allocation (held by `Weak`, so the
+  address is not reused while the stream lives). A subscribe's close installs it under the buffer
+  lock; an unsubscribe, a replacing subscribe and a removal by identity discard it; a push with no
+  installed stream is dropped. A stream holds one entry per key, insertion-ordered (`indexmap`, a
+  back map that takes inserts and a reversed front map the pump pops, a cancelled entry a
+  tombstone), so a fold, a cancellation and a pump are O(1) amortized. Streams with entries are
+  pumped round-robin, one entry per turn, while the channel has more than a quarter of its slots
+  free; the pump runs on the pushing thread after its insert, in the writer task before every await
+  of the queue and after each gap, and when a hold is released, all under the stage lock, so no
+  wake-up is lost. A push that takes the stage past 20 000 entries or 64 MiB (an entry is charged
+  its value's bytes plus 128, an in-flight re-snapshot its encoded size plus 128) discards the
+  stream with the most entries (ties: the lowest registration id), the pusher's included, and marks
+  it: from the mark it drops pushes and is held, and a request goes to the query service's drain
+  (one in flight per connection, the others in order). The re-snapshot awaits a channel slot
+  (cancelled with the connection), activates the buffer, marks the subscription capturing
+  (`TG-LIVE-005`), resets its window, scans as the subscribe does, seeds, awaits the lane fence and
+  closes as the subscribe does, through its slot, as `OutboundMessage::Resnapshot`: the close ends
+  the drop, and the writer releases the hold once the frame's last byte or `CHUNK` is written. A
+  scan buffer overflow sends one coded `QUERY_SNAPSHOT_OVERFLOW` and removes the registration; a
+  scan or encode failure removes it and disconnects the client (`TG-LIVE-003`). After a push that
+  takes the node over its budget, with the pusher's stage lock released, one shed at a time marks
+  every stream that holds entries of the connection with the most staged query bytes, then of the
+  next, until the node is within the budget. Lock order: as `TG-FAN-001` states it.
+- **Not claimed:**
+  - Convergence under a sustained `QUERY_UPDATE` overload: each overflow costs one re-snapshot of
+    one subscription, with no limit.
+  - A client showing limit ± 1 rows of a sort+limit window while a displacement's ENTER and LEAVE
+    are delivered apart.
+  - The outbound channel's head age.
+  - A reader too slow for its `SERVER_EVENT`s is still disconnected by them (`TG-LIVE-003`): each
+    write of the map puts one into the queue's reserved quarter, so the re-snapshot is reached only
+    when the stage overflows first.
+  - A lane panic still disconnects (`TG-LIVE-003`, `fanout_failed`).
+  - A re-snapshot is not re-authorized (read authorization is map-level at subscribe); a shed of
+    many connections starts many re-snapshots, each a capturing candidate of every write of its map
+    during its scan; a re-snapshot waiting for its slot keeps its connection's handle until the
+    connection is cancelled; a re-snapshot recomputes `cursorStatus` at its own time; a
+    `_paginated` handle loses its `loadMore` pages, and a live handle its pending local rows, as on a
+    reconnect (TODO-1058, TODO-1059).
+- **Maintaining code:** `network/delta_stage.rs`; `network/connection.rs` —
+  `OutboundMessage::Resnapshot`, `ConnectionHandle::stage`, `ConnectionRegistry::push_query_updates`
+  and its shed, `sample_stage_gauges`; `network/handlers/websocket.rs` — `outbound_task`,
+  `interleaving_writer`, `Interleave::take`, `send_releasing`; `service/domain/query.rs` —
+  `deliver_mutation`, `deliver_live_snapshot`, `resnapshot`, `start_resnapshot`, `resnapshot_drain`,
+  `handle_query_unsubscribe`, `handle_query_subscribe`. Citations are line-number-free.
+- **Enforcing test:** `the_fold_table_is_total`,
+  `folded_delivery_leaves_the_client_at_the_unfolded_rows`,
+  `a_short_stream_is_not_queued_behind_a_long_one`,
+  `a_push_of_a_replaced_registration_lands_nowhere`, `a_push_into_an_idle_channel_is_sent_at_once`,
+  `a_push_after_the_writer_drained_sends_its_own_entry`, `the_release_of_a_hold_pumps`,
+  `a_marked_stream_drops_its_pushes_until_the_close`,
+  `an_in_flight_resnapshot_is_charged_until_it_is_written`,
+  `the_largest_stream_is_the_victim_of_an_overflow`, `one_request_is_in_flight_per_connection`,
+  `the_stage_series_are_registered_at_zero`,
+  `a_dropped_connection_returns_its_share_of_the_node_sums`,
+  `the_node_budget_sheds_the_connection_with_the_most_bytes`,
+  `pushes_that_shed_at_once_both_return` (`network/delta_stage.rs`);
+  `a_live_update_on_a_full_queue_resnapshots_the_subscriber`,
+  `a_failed_encode_resnapshots_every_subscription_that_shares_the_value`,
+  `a_write_during_the_resnapshot_scan_is_in_it`,
+  `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`,
+  `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`,
+  `a_delivery_routed_before_the_resnapshot_cannot_follow_it`,
+  `entries_discarded_at_the_mark_never_follow_the_resnapshot`,
+  `one_resnapshot_runs_per_connection_at_a_time` (`service/domain/query.rs`); the stage arms of
+  `live-event-loss` (`tests/integration-rust`); `Q12` of `QueryManager.test.ts` (`packages/client`).
+- **Violation consequence:** a subscriber that reads more slowly than its live queries change is
+  disconnected and resynced over and over, or holds a view no fresh query gives; or a stale update
+  reaches it after a fresh snapshot and its view regresses.
+- **Discovered by:** TODO-931 (D5 of `EPHEMERAL_CLASS.md`: the interim disconnect of `TG-LIVE-003`);
+  fixed and catalogued by SPEC-433e.
+- **Status:** decided, **enforced**.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `the_fold_table_is_total`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` | the fold: its nine pairs, and a proptest over a window's deltas and any interleaving of reads (the client model's rows equal the unfolded delivery's, and no delta reaches a client state it could not have been sent in). Both shown red on the tree that folds ENTER+LEAVE into LEAVE | CI (`cargo test`) |
+| `a_short_stream_is_not_queued_behind_a_long_one` | round-robin: one stream's single entry leaves before another's 1000-entry backlog. Shown red on the tree with one FIFO across streams | CI (`cargo test`) |
+| `a_push_of_a_replaced_registration_lands_nowhere` | the stream key: a push of a replaced registration lands nowhere. Shown red on the tree that matches a push by `query_id` alone | CI (`cargo test`) |
+| `a_push_into_an_idle_channel_is_sent_at_once`, `a_push_after_the_writer_drained_sends_its_own_entry`, `the_release_of_a_hold_pumps` | the pump points: on push, after the insert, and on release. Shown red on the tree whose push does not pump, on the tree whose push pumps before it inserts, and on the tree whose release does not pump | CI (`cargo test`) |
+| `the_largest_stream_is_the_victim_of_an_overflow` | the bound's victim, also when held by a re-snapshot. Shown red on the tree whose victim is the pushing stream | CI (`cargo test`) |
+| `a_marked_stream_drops_its_pushes_until_the_close`, `a_delivery_routed_before_the_resnapshot_cannot_follow_it` | the drop from the mark until the close. The second shown red on the tree whose drop ends at the buffer's activation | CI (`cargo test`) |
+| `entries_discarded_at_the_mark_never_follow_the_resnapshot` | the entries discarded at the mark are never sent. Shown red on the tree that skips the discard | CI (`cargo test`) |
+| `a_write_during_the_resnapshot_scan_is_in_it`, `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves` | the re-snapshot's capture. Shown red on the tree that activates the buffer after the scan, and on the tree without `mark_capturing` | CI (`cargo test`) |
+| `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset` | a delivery whose structure read precedes the capture mark and whose reverse-index read follows the reset loses nothing: its write is older than the scan's read. Not red on the tree that resets before it marks: that order loses nothing either, for the same reason | CI (`cargo test`) |
+| `a_live_update_on_a_full_queue_resnapshots_the_subscriber`, `a_failed_encode_resnapshots_every_subscription_that_shares_the_value` | a full queue and a failed encode re-snapshot, with no disconnect. Shown red on the tree whose overflow disconnects, and the second on the tree whose failed encode disconnects | CI (`cargo test`) |
+| `one_request_is_in_flight_per_connection`, `one_resnapshot_runs_per_connection_at_a_time` | one re-snapshot in flight per connection. Shown red on the tree that sends every request at once | CI (`cargo test`) |
+| `an_in_flight_resnapshot_is_charged_until_it_is_written` | an in-flight re-snapshot counts in the stage and node bytes until it is written. Shown red on the tree that does not charge it | CI (`cargo test`) |
+| `a_dropped_connection_returns_its_share_of_the_node_sums` | a connection's entries leave the node sums when its stage drops. Shown red on the tree whose stage drop returns nothing | CI (`cargo test`) |
+| `the_node_budget_sheds_the_connection_with_the_most_bytes`, `pushes_that_shed_at_once_both_return` | the node budget and its lock order. Shown red on the tree without the budget, and on the tree that sheds under the pushing stage's lock | CI (`cargo test`) |
+| `the_stage_series_are_registered_at_zero` | the stage's series at zero from the first scrape. Shown red on the tree that registers the age gauge lazily | CI (`cargo test`) |
+| `live-event-loss`, stage arms (`tests/integration-rust`) | end to end, sized so the stage overflows before the `SERVER_EVENT`s fill the queue's reserved quarter: a stopped reader of 400 live queries is re-snapshotted, not disconnected (no `topgun_live_event_loss_disconnects_total` increment, `topgun_live_resnapshots_total{outcome="sent"}` rises) and every view equals a fresh query; on a chunk-capable connection an update queued behind a re-snapshot longer than a `CHUNK` does not pass it | CI (`pnpm test:integration-rust`) |
+| `Q12` (`packages/client/src/__tests__/QueryManager.test.ts`) | the client: a second `QUERY_RESP` of the same wire id replaces the rows and a later update applies | CI (`pnpm test`) |
 
 ### TG-LIVE-005: The candidates of a write contain every live query it can concern
 

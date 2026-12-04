@@ -21,6 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tag, which an offline remove names only after a sync. Nothing is newly refused: a client tag that
   is empty or holds `|` or `#`, as an old client with such a `nodeId` makes, is replaced by a server
   tag as before. A configured `nodeId` must be unique per live client instance.
+- **Changed (server): a client that reads its live-query updates slowly is re-snapshotted instead of
+  disconnected (`TG-LIVE-004`).** Updates a connection cannot take yet wait in a per-connection
+  stage, one per query and row: a newer update of a row replaces the waiting one, and an ENTER
+  followed by a LEAVE is dropped. A connection's stage holds at most 20 000 updates or 64 MiB, and
+  all connections' stages of a node 1 GiB together; past either, the query with the most waiting
+  updates (on the node, the connection with the most waiting bytes) drops them and gets a fresh
+  `QUERY_RESP` under the same query id, which the client applies as a full replacement — no client
+  change. Before, the first update lost on a full outbound queue disconnected the client
+  (`TG-LIVE-003`), which then resubscribed everything; an update whose value could not be encoded did
+  so too and now re-snapshots its queries. Still disconnected: a client too slow for its map events
+  or live-search updates, a client whose re-snapshot cannot be built, and the subscribers of a map
+  whose fan-out delivery panicked. New metrics, present from the first scrape:
+  `topgun_live_stage_entries`, `topgun_live_stage_bytes`,
+  `topgun_live_stage_oldest_entry_age_seconds` and `topgun_outbound_queue_depth_max` (the last two
+  sampled once a second), `topgun_live_stage_folds_total{result}` and
+  `topgun_live_resnapshots_total{outcome}`.
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and

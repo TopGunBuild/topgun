@@ -409,6 +409,16 @@ Run the server under a supervisor that restarts it on a non-zero exit code (syst
 - Spread the writes of one very hot key over several keys; a single key is limited to 1024 pending deliveries whatever the lane holds.
 - `topgun_fanout_lane_fence_wait_seconds` shows how long a new live subscription waited for the lanes before its first result was sent; it grows with the lanes' backlog. `topgun_fanout_lane_panics_total` counts deliveries that failed; each one disconnects the map's live subscribers (`topgun_live_event_loss_disconnects_total{cause="fanout_failed"}`), and they reconnect and resync.
 
+### A live query gets a fresh result while it stays connected
+
+**Symptom:** A connected client's live query receives its whole result again, under the same query id, without having resubscribed; `topgun_live_resnapshots_total{outcome="sent"}` rises. Or the client is disconnected and the server logs `a live event owed to a subscriber was lost` with `cause="channel_full"`.
+
+**Cause:** The server keeps the live-query updates a connection has not read yet in a stage of that connection, one per query and row: a newer update of a row replaces the waiting one. A connection's stage holds at most 20 000 updates or 64 MiB, and the stages of all connections of a node 1 GiB together, a fresh result on its way counted too. Past a connection's bound, the query with the most waiting updates drops them and is sent a fresh result instead (a re-snapshot); past the node budget, every query of the connection with the most waiting bytes is, then of the next one. The client replaces its rows with the fresh result and stays connected. Map events and live-search updates do not wait in the stage: a client too slow for them is still disconnected (`cause="channel_full"`), reconnects and resubscribes. A re-snapshot whose result cannot be built disconnects the client too (`cause="encode_failed"`). A re-snapshot that found more than 4096 keys written during its scan is answered with `QUERY_SNAPSHOT_OVERFLOW` (`topgun_live_resnapshots_total{outcome="overflow"}`), and the client subscribes again.
+
+**Solutions:**
+- Watch `topgun_live_stage_entries` and `topgun_live_stage_bytes` (every connection of the node), `topgun_live_stage_oldest_entry_age_seconds` (how long the oldest waiting update has waited) and `topgun_outbound_queue_depth_max` (the fullest outbound queue of a client); the last two are sampled once a second. `topgun_live_stage_folds_total{result}` counts updates replaced by a newer one (`replaced`) or dropped with the ENTER they cancelled (`cancelled`).
+- A client that keeps being re-snapshotted reads more slowly than its live queries change: fewer or more selective live queries, smaller values, or a faster link help. Each re-snapshot costs the server one scan of the query.
+
 ### Exit code 134: `WAL fail-stop`
 
 **Symptom:** The server aborts (signal `SIGABRT`: a shell reports exit code 134, systemd reports the signal `ABRT`) after logging `WAL fail-stop: unrecoverable condition, terminating process`, with `tier=B` and a `ctx` field that names what failed (for example `WAL fsync failed: …` or `WAL frame append failed: …`).
