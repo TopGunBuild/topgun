@@ -8,10 +8,9 @@
 //! insufficient" property.
 //!
 //! The proof rides `ORMapPushDiff` (the push path preserves the inbound tag
-//! verbatim) rather than the op path: an op-path `OR_ADD` is always re-stamped
-//! with a fresh server tag, so it is a semantically new add, not a resurrection of a
-//! removed tag — the op-path exclusion is sound at the tag level, and a same-tag
-//! op-path test would pass vacuously.
+//! verbatim). An op-path `OR_ADD` keeps the client's tag too (TG-OR-009) but
+//! carries no forgotten-client gate: its replays after a remove and after a
+//! prune are proven separately, in `op_path_replay` at the end of this file.
 //!
 //! Living under the `sim` module so `pnpm test:sim` runs the forgotten-client and
 //! interleaved-prune (TOCTOU) fault-injection scenarios; the gate/merge handlers
@@ -2330,9 +2329,9 @@ mod tests {
     /// `DefaultRecordStore::update_in_place` fires the record-store observers
     /// (`notify_in_place_write`) under the cell lock before it returns. The
     /// nested `or_remove` keeps that order. A slot never holds one live tag
-    /// twice (the module doc explains the op path's regenerated tags; the
-    /// push merge skips an inbound record whose tag is stored), so a leaf
-    /// hash over the tag set reflects the slot.
+    /// twice (an op-path add goes through `apply_or_delta`, which replaces an
+    /// entry of its tag; the push merge skips an inbound record whose tag is
+    /// stored), so a leaf hash over the tag set reflects the slot.
     ///
     /// The last step is the control: the same device on a fresh connection
     /// starts a new round after the remove, legitimately confirms the newer
@@ -2590,5 +2589,289 @@ mod tests {
                 .contains(&K_TAG.to_string()),
             "once C has confirmed e2 the prune drops K's tombstone"
         );
+    }
+
+    // ==================================================================
+    // Op-path replays of a removed add (TG-OR-009). A client OR add keeps
+    // its tag, so a replay presents the tag a remove tombstoned. Every op
+    // below arrives over a device's client connection, the minting branch,
+    // never through the trusted context the sim's own OR writes use.
+    // ==================================================================
+
+    mod op_path_replay {
+        use super::*;
+
+        use crate::network::connection::OutboundMessage;
+        use crate::query::delta_buffer::DeltaBuffer;
+        use crate::query::window::LiveWindow;
+        use crate::service::domain::crdt::CrdtService;
+        use crate::service::domain::journal::JournalStore;
+        use crate::service::domain::query::{QueryRegistry, QuerySubscription};
+        use crate::service::domain::schema::SchemaService;
+        use crate::service::security::{SecurityConfig, WriteAdmission};
+        use topgun_core::messages::base::{ClientOp, Query};
+        use topgun_core::messages::{ClientOpMessage, ServerEventType};
+        use topgun_core::{SystemClock, HLC};
+
+        const MAP: &str = "omap";
+        const KEY: &str = "k1";
+        /// The add's tag, as the device's own clock made it.
+        const TAG: &str = "1700000000000:0:device";
+
+        /// The `SyncService` rig of this file, plus a `CrdtService` over the
+        /// same records, frontier and key writers, a journal, and a listener
+        /// subscribed to `MAP` on a connection of its own.
+        struct Rig {
+            crdt: Arc<CrdtService>,
+            sync: Arc<SyncService>,
+            factory: Arc<RecordStoreFactory>,
+            frontier: Arc<TombstoneFrontier>,
+            registry: Arc<ConnectionRegistry>,
+            key_writer: Arc<KeyWriterRegistry>,
+            query_registry: Arc<QueryRegistry>,
+            journal: Arc<JournalStore>,
+            listener: tokio::sync::mpsc::Receiver<OutboundMessage>,
+        }
+
+        fn rig() -> Rig {
+            let (sync, factory, frontier, registry, key_writer) = gated_sync();
+            let query_registry = Arc::new(QueryRegistry::new());
+            let journal = Arc::new(JournalStore::new(1_000));
+            let validator = Arc::new(WriteAdmission::new(
+                Arc::new(SecurityConfig::default()),
+                Arc::new(parking_lot::Mutex::new(HLC::new(
+                    "server".to_string(),
+                    Box::new(SystemClock),
+                ))),
+            ));
+            let crdt = Arc::new(
+                CrdtService::new(
+                    Arc::clone(&factory),
+                    Arc::clone(&registry),
+                    validator,
+                    Arc::clone(&query_registry),
+                    Arc::new(SchemaService::new()),
+                )
+                .with_frontier(Arc::clone(&frontier))
+                .with_key_writer(Arc::clone(&key_writer))
+                .with_journal(Arc::clone(&journal)),
+            );
+            let (listener_handle, listener) =
+                registry.register(ConnectionKind::Client, &ConnectionConfig::default());
+            query_registry.register(QuerySubscription {
+                query_id: "q-listener".to_string(),
+                connection_id: listener_handle.id,
+                map_name: MAP.to_string(),
+                query: Query {
+                    predicate: None,
+                    r#where: None,
+                    sort: None,
+                    limit: None,
+                    cursor: None,
+                    group_by: None,
+                    aggregations: None,
+                },
+                live_window: Arc::new(LiveWindow::new(vec![], None)),
+                fields: None,
+                delta_buffer: Arc::new(DeltaBuffer::new(64)),
+            });
+            Rig {
+                crdt,
+                sync,
+                factory,
+                frontier,
+                registry,
+                key_writer,
+                query_registry,
+                journal,
+                listener,
+            }
+        }
+
+        fn client_op(
+            or_record: Option<WireOrRecord<rmpv::Value>>,
+            or_tag: Option<&str>,
+        ) -> ClientOp {
+            ClientOp {
+                id: Some("op".to_string()),
+                map_name: MAP.to_string(),
+                key: KEY.to_string(),
+                op_type: None,
+                record: None,
+                or_record: or_record.map(Some),
+                or_tag: or_tag.map(|tag| Some(tag.to_string())),
+                write_concern: None,
+                timeout: None,
+            }
+        }
+
+        impl Rig {
+            /// Sends `op` as a `CLIENT_OP` over the device connection `conn`.
+            async fn send(&self, conn: ConnectionId, op: ClientOp) {
+                let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
+                ctx.connection_id = Some(conn);
+                ctx.partition_id = Some(hash_to_partition(KEY));
+                Arc::clone(&self.crdt)
+                    .oneshot(Operation::ClientOp {
+                        ctx,
+                        payload: ClientOpMessage { payload: op },
+                    })
+                    .await
+                    .expect("the op is acknowledged");
+            }
+
+            /// The device's add of `TAG`, the same op on every delivery.
+            async fn add(&self, conn: ConnectionId) {
+                self.send(conn, client_op(Some(wire_record(TAG)), None))
+                    .await;
+            }
+
+            async fn remove(&self, conn: ConnectionId) {
+                self.send(conn, client_op(None, Some(TAG))).await;
+            }
+
+            /// Removes `TAG` at epoch 1, then moves the frontier to epoch 2 with
+            /// a tombstone of another key, so a claim at 2 confirms epoch 1.
+            async fn add_then_remove(&self, conn: ConnectionId) {
+                self.add(conn).await;
+                self.remove(conn).await;
+                self.frontier.stamp_tombstone(MAP, "other", "T2");
+                assert_eq!(self.frontier.current_epoch(), 2, "fixture: two epochs");
+            }
+
+            /// `(OR_ADD events the listener received since the last call,
+            /// journal rows of KEY)`.
+            async fn emitted(&mut self) -> (usize, usize) {
+                self.query_registry.fence_lanes().await;
+                let mut events = 0;
+                while let Ok(msg) = self.listener.try_recv() {
+                    if let Some(bytes) = msg.payload() {
+                        if let Ok(Message::ServerEvent { payload }) =
+                            rmp_serde::from_slice::<Message>(bytes)
+                        {
+                            if payload.event_type == ServerEventType::OR_ADD && payload.key == KEY {
+                                events += 1;
+                            }
+                        }
+                    }
+                }
+                let rows = self
+                    .journal
+                    .read(0, 1_000, Some(MAP), None)
+                    .0
+                    .into_iter()
+                    .filter(|event| event.key == KEY)
+                    .count();
+                (events, rows)
+            }
+
+            async fn prune(&self) {
+                prune_epoch_tombstones(&self.frontier, &self.factory, &self.key_writer).await;
+            }
+        }
+
+        /// A tracked device whose claim pins the remove's epoch replays its add:
+        /// the tombstone is still there, so the replay is suppressed.
+        #[tokio::test]
+        async fn op_path_replay_from_a_tracked_lagging_device_is_suppressed() {
+            let mut rig = rig();
+            let (conn, client) = register_device(&rig.registry, "dev-lagging").await;
+            rig.add_then_remove(conn).await;
+            track_client(&rig.frontier, &client, conn, 1).await;
+            rig.frontier.set_durable_epoch_watermark(1000);
+            rig.prune().await;
+            assert_eq!(
+                stored_or_map(&rig.factory, MAP, KEY).await,
+                (Vec::new(), vec![TAG.to_string()]),
+                "fixture: the lagging claim pins epoch 1, so the tombstone is kept"
+            );
+            rig.emitted().await;
+
+            rig.add(conn).await;
+            assert_eq!(
+                (
+                    stored_or_map(&rig.factory, MAP, KEY).await,
+                    rig.emitted().await.0
+                ),
+                ((Vec::new(), vec![TAG.to_string()]), 0),
+                "(slot, OR_ADD events): the replay is suppressed and the tombstone kept"
+            );
+        }
+
+        /// The transient residue: a device with a live claim confirms the
+        /// remove's epoch while its add is still pending; the prune drops the
+        /// tombstone, and the resent add is applied under its tag, fanned out
+        /// and journaled. The device's next walk pushes the tag back as the
+        /// key's tombstone, which removes it.
+        #[tokio::test]
+        async fn op_path_replay_after_prune_from_a_confirmed_device_is_applied_then_healed_by_its_push(
+        ) {
+            let mut rig = rig();
+            let (conn, client) = register_device(&rig.registry, "dev-confirmed").await;
+            rig.add_then_remove(conn).await;
+            track_client(&rig.frontier, &client, conn, 2).await;
+            rig.frontier.set_durable_epoch_watermark(1000);
+            assert!(
+                rig.frontier.is_epoch_prune_eligible(1),
+                "fixture: epoch 1 is confirmed"
+            );
+            rig.prune().await;
+            assert!(
+                stored_or_map(&rig.factory, MAP, KEY).await.1.is_empty(),
+                "fixture: the prune drops the tombstone"
+            );
+            let (_, rows_before) = rig.emitted().await;
+
+            rig.add(conn).await;
+            let (events, rows) = rig.emitted().await;
+            assert_eq!(
+                (
+                    stored_or_map(&rig.factory, MAP, KEY).await,
+                    events,
+                    rows - rows_before
+                ),
+                ((vec![TAG.to_string()], Vec::new()), 1, 1),
+                "(slot, OR_ADD events, journal rows): the replay is applied under the device's \
+                 tag, fanned out once and journaled once"
+            );
+
+            Arc::clone(&rig.sync)
+                .oneshot(push_entry(make_ctx_conn(conn), MAP, KEY, &[], &[TAG]))
+                .await
+                .expect("the push is admitted");
+            assert_eq!(
+                stored_or_map(&rig.factory, MAP, KEY).await,
+                (Vec::new(), vec![TAG.to_string()]),
+                "the device's push of its tombstone removes the replayed entry"
+            );
+        }
+
+        /// The documented residue: a device with no live claim replays its add
+        /// after the tombstone was pruned, and the add is applied under its tag.
+        #[tokio::test]
+        async fn op_path_replay_after_prune_from_an_untracked_device_is_applied() {
+            let mut rig = rig();
+            let (untracked, _) = register_device(&rig.registry, "dev-untracked").await;
+            let (tracked, client) = register_device(&rig.registry, "dev-tracked").await;
+            rig.add_then_remove(untracked).await;
+            track_client(&rig.frontier, &client, tracked, 2).await;
+            rig.frontier.set_durable_epoch_watermark(1000);
+            rig.prune().await;
+            assert!(
+                stored_or_map(&rig.factory, MAP, KEY).await.1.is_empty(),
+                "fixture: the prune drops the tombstone"
+            );
+            rig.emitted().await;
+
+            rig.add(untracked).await;
+            assert_eq!(
+                (
+                    stored_or_map(&rig.factory, MAP, KEY).await,
+                    rig.emitted().await.0
+                ),
+                ((vec![TAG.to_string()], Vec::new()), 1),
+                "(slot, OR_ADD events): the untracked device's replay is applied under its tag"
+            );
+        }
     }
 }
