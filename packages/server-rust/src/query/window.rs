@@ -9,13 +9,18 @@
 //! Each row carries its [`SortKey`], so the window orders rows as the scan, the DAG sort
 //! and the page cursor do (TG-SORT-001).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
+use ahash::AHashSet;
 use parking_lot::Mutex;
 use topgun_core::messages::base::{ChangeEventType, SortDirection, SortField};
 
 use crate::query::cursor::{is_after_cursor, CursorData};
 use crate::query::sort_key::SortKey;
+use crate::query::sub_index::TrackedBy;
 
 // ---------------------------------------------------------------------------
 // WindowDelta
@@ -37,7 +42,7 @@ pub struct WindowDelta {
 }
 
 // ---------------------------------------------------------------------------
-// Window row
+// Window state
 // ---------------------------------------------------------------------------
 
 /// A row the window has SEEN (currently in-window or retained-out-of-window).
@@ -45,24 +50,285 @@ pub struct WindowDelta {
 /// Retaining out-of-window rows that were once displaced is what lets a freed slot
 /// re-promote the correct previously-displaced row without re-querying the DAG (see the
 /// promotion-data bound on [`LiveWindow::apply_mutation`]).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct WindowRow {
-    /// The row's place in the window's order, built from `value`; it holds the row's key.
+    /// The row's place in the window's order; it holds the row's key, its only copy here.
     sort_key: SortKey,
+    /// `Nil` in an unlimited window, which promotes no row and so sends none back.
     value: rmpv::Value,
 }
 
 impl WindowRow {
-    fn new(sort: &[(String, SortDirection)], key: &str, value: &rmpv::Value) -> Self {
-        Self {
-            sort_key: SortKey::new(sort, value, key),
-            value: value.clone(),
-        }
-    }
-
     #[allow(clippy::used_underscore_binding)]
     fn key(&self) -> &str {
         &self.sort_key._key
+    }
+
+    fn enter(&self) -> WindowDelta {
+        WindowDelta {
+            key: self.key().to_string(),
+            value: self.value.clone(),
+            event: ChangeEventType::ENTER,
+        }
+    }
+}
+
+fn leave(key: &str) -> WindowDelta {
+    WindowDelta {
+        key: key.to_string(),
+        value: rmpv::Value::Nil,
+        event: ChangeEventType::LEAVE,
+    }
+}
+
+/// A row in the membership set, found by its key.
+#[derive(Debug)]
+struct Member(Arc<WindowRow>);
+
+impl Borrow<str> for Member {
+    fn borrow(&self) -> &str {
+        self.0.key()
+    }
+}
+
+impl Hash for Member {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl PartialEq for Member {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for Member {}
+
+/// The window's place in its map's reverse index (TG-LIVE-005).
+#[derive(Default)]
+enum Link {
+    /// Not registered, or registered with a filter that is a candidate of every write.
+    #[default]
+    None,
+    Attached(TrackedBy),
+    /// The subscription was removed: later changes insert nothing. Terminal.
+    Detached,
+}
+
+#[derive(Default)]
+struct WindowState {
+    /// Every row the window tracks.
+    members: AHashSet<Member>,
+    /// Of a limited window, the same rows in order, at most twice the limit of them: the
+    /// first `limit` are in-window, the rest retained candidates for promotion.
+    order: Vec<Arc<WindowRow>>,
+    link: Link,
+}
+
+impl WindowState {
+    /// Tracks a row of a key not tracked yet.
+    fn track(&mut self, row: Arc<WindowRow>) {
+        if let Link::Attached(index) = &self.link {
+            index.insert(row.key());
+        }
+        self.members.insert(Member(row));
+    }
+
+    fn untrack(&mut self, key: &str) {
+        self.members.remove(key);
+        if let Link::Attached(index) = &self.link {
+            index.remove(key);
+        }
+    }
+
+    /// The place of `sort_key` in the order: its row's if it has one, else where it goes.
+    fn place(&self, sort_key: &SortKey) -> usize {
+        self.order.partition_point(|row| row.sort_key < *sort_key)
+    }
+
+    /// One mutation of an unlimited window: membership only.
+    fn apply_unlimited(
+        &mut self,
+        sort: &[(String, SortDirection)],
+        key: &str,
+        value: Option<&rmpv::Value>,
+    ) -> Option<WindowDelta> {
+        let tracked = self.members.contains(key);
+        let Some(value) = value else {
+            return tracked.then(|| {
+                self.untrack(key);
+                leave(key)
+            });
+        };
+        let row = || {
+            Arc::new(WindowRow {
+                sort_key: SortKey::new(sort, value, key),
+                value: rmpv::Value::Nil,
+            })
+        };
+        if !tracked {
+            self.track(row());
+        } else if !sort.is_empty() {
+            self.members.replace(Member(row()));
+        }
+        Some(WindowDelta {
+            key: key.to_string(),
+            value: value.clone(),
+            event: if tracked {
+                ChangeEventType::UPDATE
+            } else {
+                ChangeEventType::ENTER
+            },
+        })
+    }
+
+    /// One mutation of a window of `limit` rows: the deltas follow from the row's old and
+    /// new place and the rows that cross the limit.
+    fn apply_limited(
+        &mut self,
+        sort: &[(String, SortDirection)],
+        limit: usize,
+        key: &str,
+        value: Option<&rmpv::Value>,
+    ) -> Vec<WindowDelta> {
+        let old = self
+            .members
+            .get(key)
+            .map(|member| Arc::clone(&member.0))
+            .map(|row| self.place(&row.sort_key));
+        let Some(value) = value else {
+            let Some(old) = old else {
+                return Vec::new();
+            };
+            self.order.remove(old);
+            self.untrack(key);
+            let mut deltas = Vec::new();
+            if old < limit {
+                deltas.push(leave(key));
+                deltas.extend(self.order.get(limit - 1).map(|row| row.enter()));
+            }
+            return deltas;
+        };
+        let row = Arc::new(WindowRow {
+            sort_key: SortKey::new(sort, value, key),
+            value: value.clone(),
+        });
+        let Some(old) = old else {
+            let new = self.place(&row.sort_key);
+            let retained = limit.saturating_mul(2);
+            if new >= retained {
+                return Vec::new();
+            }
+            self.order.insert(new, Arc::clone(&row));
+            self.track(Arc::clone(&row));
+            let mut deltas = Vec::new();
+            if new < limit {
+                deltas.extend(self.order.get(limit).map(|row| leave(row.key())));
+                deltas.push(row.enter());
+            }
+            if self.order.len() > retained {
+                if let Some(trimmed) = self.order.pop() {
+                    self.untrack(trimmed.key());
+                }
+            }
+            return deltas;
+        };
+        self.order.remove(old);
+        let new = self.place(&row.sort_key);
+        self.order.insert(new, Arc::clone(&row));
+        self.members.replace(Member(Arc::clone(&row)));
+        match (old < limit, new < limit) {
+            (true, true) => vec![WindowDelta {
+                event: ChangeEventType::UPDATE,
+                ..row.enter()
+            }],
+            (true, false) => {
+                let mut deltas = vec![leave(key)];
+                deltas.extend(self.order.get(limit - 1).map(|row| row.enter()));
+                deltas
+            }
+            (false, true) => {
+                let mut deltas = Vec::new();
+                deltas.extend(self.order.get(limit).map(|row| leave(row.key())));
+                deltas.push(row.enter());
+                deltas
+            }
+            (false, false) => Vec::new(),
+        }
+    }
+
+    /// Several mutations of a window of `limit` rows, each key once: sorted and diffed once.
+    fn apply_limited_batch(
+        &mut self,
+        sort: &[(String, SortDirection)],
+        limit: usize,
+        mut last: HashMap<&str, Option<&rmpv::Value>>,
+    ) -> Vec<WindowDelta> {
+        let adds = last.values().any(Option::is_some);
+        if !adds && !last.keys().any(|key| self.members.contains(*key)) {
+            return Vec::new();
+        }
+        let row = |key: &str, value: &rmpv::Value| {
+            Arc::new(WindowRow {
+                sort_key: SortKey::new(sort, value, key),
+                value: value.clone(),
+            })
+        };
+        let (mut leaves, mut enters, mut updates) = (Vec::new(), Vec::new(), Vec::new());
+        // Each row with its place before, if it was tracked, and whether it was mutated.
+        let mut rows: Vec<(Arc<WindowRow>, Option<usize>, bool)> =
+            Vec::with_capacity(self.order.len() + last.len());
+        for (i, old) in std::mem::take(&mut self.order).into_iter().enumerate() {
+            match last.remove(old.key()) {
+                None => rows.push((old, Some(i), false)),
+                Some(Some(value)) => rows.push((row(old.key(), value), Some(i), true)),
+                Some(None) => {
+                    if i < limit {
+                        leaves.push(leave(old.key()));
+                    }
+                    self.untrack(old.key());
+                }
+            }
+        }
+        for (key, value) in last {
+            if let Some(value) = value {
+                rows.push((row(key, value), None, true));
+            }
+        }
+        // Removals keep the rows in order; only a new or changed value moves one.
+        if adds {
+            rows.sort_by(|(a, ..), (b, ..)| a.sort_key.cmp(&b.sort_key));
+        }
+        // Retain only enough out-of-window candidates to refill freed slots after
+        // later removals: `limit` beyond the window.
+        let retained = limit.saturating_mul(2);
+        for (i, (row, was, mutated)) in rows.into_iter().enumerate() {
+            match (was.is_some_and(|was| was < limit), i < limit) {
+                (true, false) => leaves.push(leave(row.key())),
+                (false, true) => enters.push(row.enter()),
+                (true, true) if mutated => updates.push(WindowDelta {
+                    event: ChangeEventType::UPDATE,
+                    ..row.enter()
+                }),
+                _ => {}
+            }
+            if i >= retained {
+                if was.is_some() {
+                    self.untrack(row.key());
+                }
+                continue;
+            }
+            if was.is_none() {
+                self.track(Arc::clone(&row));
+            } else if mutated {
+                self.members.replace(Member(Arc::clone(&row)));
+            }
+            self.order.push(row);
+        }
+        leaves.extend(enters);
+        leaves.extend(updates);
+        leaves
     }
 }
 
@@ -80,11 +346,9 @@ pub struct LiveWindow {
     /// Window size. `None` = unbounded: deltas pass through predicate-only with no
     /// displacement (behavior unchanged from a pre-windowed subscription).
     limit: Option<u32>,
-    /// All rows the window has seen and still tracks, ordered by their sort keys.
-    ///
-    /// The first `limit` entries (by sort order) are the in-window rows; any trailing
-    /// entries are retained out-of-window candidates available for promotion.
-    state: Mutex<Vec<WindowRow>>,
+    /// The tracked rows, and their place in the map's reverse index, which changes only
+    /// under this lock.
+    state: Mutex<WindowState>,
     /// Per-key last-seen HLC: `(millis, counter)` from the most recent accepted write.
     ///
     /// Guards the full-scan merge path against stale datastore pages overwriting newer
@@ -111,7 +375,7 @@ impl LiveWindow {
                 .map(|sf| (sf.field, sf.direction))
                 .collect(),
             limit,
-            state: Mutex::new(Vec::new()),
+            state: Mutex::new(WindowState::default()),
             hlc_seen: Mutex::new(HashMap::new()),
             page_cursor: None,
         }
@@ -141,104 +405,117 @@ impl LiveWindow {
         &self,
         mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
     ) -> Vec<WindowDelta> {
-        // The value each mutated key ends with; `None` = no row (delete,
-        // predicate-false, or a row at or before the page cursor).
-        let mut last: HashMap<&str, Option<&rmpv::Value>> = HashMap::new();
-        for (key, value, matches_predicate) in mutations {
-            let after = |value: &&rmpv::Value| {
-                self.page_cursor
-                    .as_ref()
-                    .is_none_or(|cursor| is_after_cursor(key, value, cursor))
-            };
-            last.insert(key, value.filter(|v| matches_predicate && after(v)));
-        }
-        let window = self.limit.map_or(usize::MAX, |limit| limit as usize);
-        let mut state = self.state.lock();
-        // Removals of keys the window does not track change nothing: the common
-        // case of a write that does not match a live query.
-        let adds = last.values().any(Option::is_some);
-        let only = (last.len() == 1)
-            .then(|| last.keys().next().copied())
-            .flatten();
-        let tracked = |row: &WindowRow| {
-            only.map_or_else(|| last.contains_key(row.key()), |key| row.key() == key)
-        };
-        if !adds && !state.iter().any(tracked) {
+        // The value a mutated key ends with; `None` = no row (delete, predicate-false, or a
+        // row at or before the page cursor).
+        let mut mutations = mutations
+            .into_iter()
+            .map(|(key, value, matches_predicate)| {
+                let after = |value: &&rmpv::Value| {
+                    self.page_cursor
+                        .as_ref()
+                        .is_none_or(|cursor| is_after_cursor(key, value, cursor))
+                };
+                (key, value.filter(|v| matches_predicate && after(v)))
+            });
+        let Some((key, mut value)) = mutations.next() else {
             return Vec::new();
+        };
+        let mut last = HashMap::new();
+        for (next, next_value) in mutations {
+            if last.is_empty() && next == key {
+                value = next_value;
+            } else {
+                last.entry(key).or_insert(value);
+                last.insert(next, next_value);
+            }
         }
-        let (mut leaves, mut enters, mut updates) = (Vec::new(), Vec::new(), Vec::new());
-        // Each row with whether it was in the window and whether it was mutated.
-        let mut rows: Vec<(WindowRow, bool, bool)> = Vec::with_capacity(state.len() + last.len());
-        for (i, row) in state.drain(..).enumerate() {
-            let was_in = i < window;
-            match last.remove(row.key()) {
-                None => rows.push((row, was_in, false)),
-                Some(Some(value)) => {
-                    rows.push((WindowRow::new(&self.sort, row.key(), value), was_in, true));
+        let mut state = self.state.lock();
+        match (self.limit, last.is_empty()) {
+            (None, true) => state
+                .apply_unlimited(&self.sort, key, value)
+                .into_iter()
+                .collect(),
+            (Some(limit), true) => state.apply_limited(&self.sort, limit as usize, key, value),
+            (None, false) => {
+                let (mut leaves, mut enters, mut updates) = (Vec::new(), Vec::new(), Vec::new());
+                for (key, value) in last {
+                    if let Some(delta) = state.apply_unlimited(&self.sort, key, value) {
+                        match delta.event {
+                            ChangeEventType::LEAVE => leaves.push(delta),
+                            ChangeEventType::ENTER => enters.push(delta),
+                            ChangeEventType::UPDATE => updates.push(delta),
+                        }
+                    }
                 }
-                Some(None) if was_in => leaves.push(WindowDelta {
-                    key: row.key().to_string(),
-                    value: rmpv::Value::Nil,
-                    event: ChangeEventType::LEAVE,
-                }),
-                Some(None) => {}
+                leaves.extend(enters);
+                leaves.extend(updates);
+                leaves
             }
+            (Some(limit), false) => state.apply_limited_batch(&self.sort, limit as usize, last),
         }
-        for (key, value) in last {
-            if let Some(value) = value {
-                rows.push((WindowRow::new(&self.sort, key, value), false, true));
-            }
-        }
-        // Removals keep the rows in order; only a new or changed value moves one.
-        if adds {
-            rows.sort_by(|(a, ..), (b, ..)| a.sort_key.cmp(&b.sort_key));
-        }
+    }
 
-        for (i, (row, was_in, mutated)) in rows.iter().enumerate() {
-            match (*was_in, i < window) {
-                (true, false) => leaves.push(WindowDelta {
-                    key: row.key().to_string(),
-                    value: rmpv::Value::Nil,
-                    event: ChangeEventType::LEAVE,
-                }),
-                (false, true) => enters.push(WindowDelta {
-                    key: row.key().to_string(),
-                    value: row.value.clone(),
-                    event: ChangeEventType::ENTER,
-                }),
-                (true, true) if *mutated => updates.push(WindowDelta {
-                    key: row.key().to_string(),
-                    value: row.value.clone(),
-                    event: ChangeEventType::UPDATE,
-                }),
-                _ => {}
+    /// Publishes the window's keys, from now on, in its map's reverse index. A detached
+    /// window stays detached.
+    pub(crate) fn attach(&self, index: TrackedBy) {
+        let mut state = self.state.lock();
+        if matches!(state.link, Link::Detached) {
+            return;
+        }
+        for member in &state.members {
+            index.insert(member.0.key());
+        }
+        state.link = Link::Attached(index);
+    }
+
+    /// Takes the window's keys out of the reverse index for good: its subscription was
+    /// removed, and a change still running for it inserts nothing.
+    pub(crate) fn detach(&self) {
+        let mut state = self.state.lock();
+        if let Link::Attached(index) = &state.link {
+            for member in &state.members {
+                index.remove(member.0.key());
             }
         }
+        state.link = Link::Detached;
+    }
 
-        // Retain only enough out-of-window candidates to refill freed slots after
-        // later removals: `limit` beyond the window.
-        if let Some(limit) = self.limit {
-            rows.truncate((limit as usize).saturating_mul(2));
+    /// Empties the window, and its part of the reverse index with it, for a new seed. A
+    /// no-op once detached.
+    pub(crate) fn reset(&self) {
+        let mut state = self.state.lock();
+        match &state.link {
+            Link::Detached => return,
+            Link::Attached(index) => {
+                for member in &state.members {
+                    index.remove(member.0.key());
+                }
+            }
+            Link::None => {}
         }
-        *state = rows.into_iter().map(|(row, ..)| row).collect();
-        leaves.extend(enters);
-        leaves.extend(updates);
-        leaves
+        state.members.clear();
+        state.order.clear();
     }
 
     /// Whether the window tracks rows past its limit: rows a write pushed out of
     /// the window, which still match and follow its last row.
     pub fn holds_past_limit(&self) -> bool {
         self.limit
-            .is_some_and(|limit| self.state.lock().len() > limit as usize)
+            .is_some_and(|limit| self.state.lock().order.len() > limit as usize)
     }
 
     /// Each tracked key's position in the window's order, over the
-    /// unprojected values.
+    /// unprojected values. An unlimited window keeps no order: this sorts it.
     pub fn ranks(&self) -> HashMap<String, usize> {
-        self.state
-            .lock()
-            .iter()
+        let state = self.state.lock();
+        let mut rows: Vec<&Arc<WindowRow>> = match self.limit {
+            Some(_) => state.order.iter().collect(),
+            None => state.members.iter().map(|member| &member.0).collect(),
+        };
+        if self.limit.is_none() {
+            rows.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        }
+        rows.into_iter()
             .enumerate()
             .map(|(i, row)| (row.key().to_string(), i))
             .collect()
@@ -319,6 +596,7 @@ impl LiveWindow {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(clippy::used_underscore_binding)]
 mod tests {
     use super::*;
     use topgun_core::messages::base::SortDirection;
@@ -434,10 +712,7 @@ mod tests {
     /// Returns the value the window currently holds for `key`, if any.
     fn value_of(w: &LiveWindow, key: &str) -> Option<rmpv::Value> {
         let state = w.state.lock();
-        state
-            .iter()
-            .find(|r| r.key() == key)
-            .map(|r| r.value.clone())
+        state.members.get(key).map(|m| m.0.value.clone())
     }
 
     /// AC7b(iii): a cross-batch value-skew (a stale value read in one batch while
@@ -489,12 +764,15 @@ mod tests {
         );
     }
 
-    /// The tracked rows in window order.
+    /// The tracked rows in window order. An unlimited window keeps no values.
     fn rows_of(w: &LiveWindow) -> Vec<(String, rmpv::Value)> {
-        w.state
-            .lock()
-            .iter()
-            .map(|r| (r.key().to_string(), r.value.clone()))
+        let mut rows: Vec<_> = w.ranks().into_iter().map(|(k, rank)| (rank, k)).collect();
+        rows.sort();
+        rows.into_iter()
+            .map(|(_, k)| {
+                let value = value_of(w, &k).expect("a ranked row is tracked");
+                (k, value)
+            })
             .collect()
     }
 
@@ -538,12 +816,12 @@ mod tests {
         ) {
             let one_by_one = LiveWindow::new(sort_asc("score"), limit);
             let batched = LiveWindow::new(sort_asc("score"), limit);
+            let mut held = std::collections::BTreeMap::new();
             for (k, n) in &seed {
                 let key = format!("k{k}");
-                one_by_one.apply_mutation(&key, Some(&rec("score", *n)), true);
+                held = replay(held, one_by_one.apply_mutation(&key, Some(&rec("score", *n)), true));
                 batched.apply_mutation(&key, Some(&rec("score", *n)), true);
             }
-            let held = in_window(&one_by_one);
             let mutations: Vec<(String, Option<rmpv::Value>, bool)> = batch
                 .iter()
                 .map(|(k, n, m)| (format!("k{k}"), n.map(|n| rec("score", n)), *m))
@@ -561,7 +839,11 @@ mod tests {
             );
             proptest::prop_assert_eq!(rows_of(&batched), rows_of(&one_by_one));
             proptest::prop_assert_eq!(&held_batched, &held_one_by_one);
-            proptest::prop_assert_eq!(held_batched, in_window(&batched));
+            if limit.is_some() {
+                proptest::prop_assert_eq!(held_batched, in_window(&batched));
+            } else {
+                proptest::prop_assert!(held_batched.keys().eq(in_window(&batched).keys()));
+            }
         }
 
         /// Past the trim of twice the limit, a batch over a window loaded
@@ -610,6 +892,259 @@ mod tests {
                 page.into_iter().map(|(n, k)| (k, rec("score", n))).collect();
             proptest::prop_assert_eq!(&in_window(&w), &page);
             proptest::prop_assert_eq!(held, page);
+        }
+    }
+
+    /// The window's algorithm before it kept positions: every row in one sorted
+    /// list, drained, sorted and diffed whole by each batch.
+    struct Oracle {
+        sort: Vec<(String, SortDirection)>,
+        limit: Option<u32>,
+        page_cursor: Option<CursorData>,
+        rows: Vec<(SortKey, rmpv::Value)>,
+    }
+
+    impl Oracle {
+        fn apply_batch(
+            &mut self,
+            mutations: &[(String, Option<rmpv::Value>, bool)],
+        ) -> Vec<WindowDelta> {
+            let mut last: HashMap<&str, Option<&rmpv::Value>> = HashMap::new();
+            for (key, value, matches) in mutations {
+                let after = |value: &&rmpv::Value| {
+                    self.page_cursor
+                        .as_ref()
+                        .is_none_or(|cursor| is_after_cursor(key, value, cursor))
+                };
+                last.insert(key, value.as_ref().filter(|v| *matches && after(v)));
+            }
+            let window = self.limit.map_or(usize::MAX, |limit| limit as usize);
+            let (mut leaves, mut enters, mut updates) = (Vec::new(), Vec::new(), Vec::new());
+            let mut rows: Vec<(SortKey, rmpv::Value, bool, bool)> = Vec::new();
+            for (i, (sort_key, value)) in self.rows.drain(..).enumerate() {
+                let was_in = i < window;
+                match last.remove(sort_key._key.as_str()) {
+                    None => rows.push((sort_key, value, was_in, false)),
+                    Some(Some(value)) => rows.push((
+                        SortKey::new(&self.sort, value, &sort_key._key),
+                        value.clone(),
+                        was_in,
+                        true,
+                    )),
+                    Some(None) if was_in => leaves.push(leave(&sort_key._key)),
+                    Some(None) => {}
+                }
+            }
+            for (key, value) in last {
+                if let Some(value) = value {
+                    let sort_key = SortKey::new(&self.sort, value, key);
+                    rows.push((sort_key, value.clone(), false, true));
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            for (i, (sort_key, value, was_in, mutated)) in rows.iter().enumerate() {
+                let delta = |event| WindowDelta {
+                    key: sort_key._key.clone(),
+                    value: value.clone(),
+                    event,
+                };
+                match (*was_in, i < window) {
+                    (true, false) => leaves.push(leave(&sort_key._key)),
+                    (false, true) => enters.push(delta(ChangeEventType::ENTER)),
+                    (true, true) if *mutated => updates.push(delta(ChangeEventType::UPDATE)),
+                    _ => {}
+                }
+            }
+            if let Some(limit) = self.limit {
+                rows.truncate((limit as usize).saturating_mul(2));
+            }
+            self.rows = rows
+                .into_iter()
+                .map(|(key, value, ..)| (key, value))
+                .collect();
+            leaves.extend(enters);
+            leaves.extend(updates);
+            leaves
+        }
+
+        fn ranks(&self) -> HashMap<String, usize> {
+            let keys = self.rows.iter().map(|(key, _)| key._key.clone());
+            keys.enumerate().map(|(i, key)| (key, i)).collect()
+        }
+    }
+
+    /// A delta as a comparable value (`rmpv` holds a `NaN` unequal to itself).
+    fn shown(deltas: &[WindowDelta]) -> Vec<(String, String, String)> {
+        deltas
+            .iter()
+            .map(|d| {
+                (
+                    format!("{:?}", d.event),
+                    d.key.clone(),
+                    format!("{:?}", d.value),
+                )
+            })
+            .collect()
+    }
+
+    /// Values from a small domain, so that rows tie, differ only in kind, and
+    /// hold what has no order.
+    fn any_field_value() -> impl proptest::strategy::Strategy<Value = rmpv::Value> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (-3i64..4).prop_map(rmpv::Value::from),
+            1 => Just(rmpv::Value::F64(f64::NAN)),
+            1 => prop_oneof![Just(-0.0), Just(0.0), Just(1.0), Just(f64::INFINITY)]
+                .prop_map(rmpv::Value::F64),
+            1 => Just(rmpv::Value::from(u64::MAX)),
+            1 => Just(rmpv::Value::Nil),
+            1 => any::<bool>().prop_map(rmpv::Value::from),
+            2 => "[ab]{0,2}".prop_map(rmpv::Value::from),
+            1 => Just(rmpv::Value::Binary(vec![1])),
+            1 => Just(rmpv::Value::Array(vec![rmpv::Value::from(1)])),
+        ]
+    }
+
+    fn any_row() -> impl proptest::strategy::Strategy<Value = rmpv::Value> {
+        use proptest::prelude::*;
+        prop_oneof![
+            9 => proptest::collection::vec(proptest::option::of(any_field_value()), 3).prop_map(
+                |fields| {
+                    let entries = ["a", "b", "c"].into_iter().zip(fields);
+                    rmpv::Value::Map(
+                        entries
+                            .filter_map(|(name, value)| Some((name.into(), value?)))
+                            .collect(),
+                    )
+                }
+            ),
+            1 => any_field_value(),
+        ]
+    }
+
+    fn any_sort() -> impl proptest::strategy::Strategy<Value = Vec<SortField>> {
+        use proptest::prelude::*;
+        let field = (
+            prop_oneof![Just("a"), Just("b"), Just("c"), Just("_key")],
+            any::<bool>(),
+        );
+        proptest::collection::vec(field, 0..4).prop_map(|fields| {
+            fields
+                .into_iter()
+                .map(|(field, asc)| SortField {
+                    field: field.to_string(),
+                    direction: if asc {
+                        SortDirection::Asc
+                    } else {
+                        SortDirection::Desc
+                    },
+                })
+                .collect()
+        })
+    }
+
+    type Mutation = (u8, Option<rmpv::Value>, bool);
+
+    /// Batches of one mutation, of one key several times (one mutation, the last),
+    /// and of up to seven.
+    fn any_ops() -> impl proptest::strategy::Strategy<Value = Vec<Vec<Mutation>>> {
+        use proptest::prelude::*;
+        let mutation = || {
+            (
+                0u8..12,
+                proptest::option::weighted(0.7, any_row()),
+                proptest::bool::weighted(0.8),
+            )
+        };
+        let repeated = (0u8..12, proptest::collection::vec(mutation(), 2..4)).prop_map(
+            |(key, mutations)| -> Vec<Mutation> {
+                let mutations = mutations.into_iter();
+                mutations
+                    .map(|(_, value, matches)| (key, value, matches))
+                    .collect()
+            },
+        );
+        let op = prop_oneof![
+            3 => proptest::collection::vec(mutation(), 1),
+            1 => repeated,
+            2 => proptest::collection::vec(mutation(), 0..8),
+        ];
+        proptest::collection::vec(op, 0..24)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4_000))]
+
+        /// Sequences of single mutations and batches over one window: the deltas,
+        /// the tracked keys and their ranks, and a limited window's values, are the
+        /// oracle's.
+        #[test]
+        fn a_window_is_the_oracle_over_any_sequence(
+            sort in any_sort(),
+            limit in proptest::option::of(0u32..5),
+            cursor in proptest::option::weighted(0.3, (0u8..12, any_row())),
+            ops in any_ops(),
+        ) {
+            let cursor = cursor.map(|(k, row)| {
+                let template: Vec<crate::query::cursor::SortValue> = sort
+                    .iter()
+                    .map(|f| crate::query::cursor::SortValue {
+                        field: f.field.clone(),
+                        value: serde_json::Value::Null,
+                        direction: f.direction.clone(),
+                    })
+                    .collect();
+                let cursor = crate::query::cursor::build_next_cursor(
+                    &format!("k{k}"), &row, &template, 0, 0, 0);
+                crate::query::cursor::decode_cursor(&cursor).expect("decodes")
+            });
+            let mut window = LiveWindow::new(sort.clone(), limit);
+            if let Some(cursor) = &cursor {
+                window = window.after_cursor(cursor.clone());
+            }
+            let mut oracle = Oracle {
+                sort: sort.into_iter().map(|f| (f.field, f.direction)).collect(),
+                limit,
+                page_cursor: cursor,
+                rows: Vec::new(),
+            };
+            for op in &ops {
+                let op: Vec<(String, Option<rmpv::Value>, bool)> =
+                    op.iter().map(|(k, v, m)| (format!("k{k}"), v.clone(), *m)).collect();
+                let mut want = shown(&oracle.apply_batch(&op));
+                let mut got = shown(&window.apply_batch(
+                    op.iter().map(|(k, v, m)| (k.as_str(), v.as_ref(), *m))));
+                // The classes keep their order; inside one, an unlimited batch has none.
+                let class = |d: &(String, String, String)| match d.0.as_str() {
+                    "LEAVE" => 0,
+                    "ENTER" => 1,
+                    _ => 2,
+                };
+                proptest::prop_assert!(got.is_sorted_by_key(class), "{:?}", got);
+                if limit.is_none() {
+                    want.sort();
+                    got.sort();
+                }
+                proptest::prop_assert_eq!(got, want);
+                proptest::prop_assert_eq!(window.ranks(), oracle.ranks());
+                let holds_past = limit.is_some_and(|l| oracle.rows.len() > l as usize);
+                proptest::prop_assert_eq!(window.holds_past_limit(), holds_past);
+                let state = window.state.lock();
+                let members: std::collections::BTreeSet<String> =
+                    state.members.iter().map(|m| m.0.key().to_string()).collect();
+                let tracked: std::collections::BTreeSet<String> =
+                    oracle.ranks().into_keys().collect();
+                proptest::prop_assert_eq!(members, tracked);
+                for (key, value) in &oracle.rows {
+                    let row = &state.members.get(key._key.as_str()).expect("tracked").0;
+                    proptest::prop_assert_eq!(&row.sort_key, key);
+                    let kept = if limit.is_some() { value } else { &rmpv::Value::Nil };
+                    proptest::prop_assert_eq!(format!("{:?}", row.value), format!("{:?}", kept));
+                }
+                for (row, (_, value)) in state.order.iter().zip(&oracle.rows) {
+                    proptest::prop_assert_eq!(format!("{:?}", row.value), format!("{:?}", value));
+                }
+            }
         }
     }
 

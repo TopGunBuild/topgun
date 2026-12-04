@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server): a write is checked against the live queries it can concern, not against every
+  live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
+  condition of their filter, so a write among 10 000 selective live queries no longer evaluates and
+  locks all of them; a filter without such a condition (`or`, `not`, `like`, `!=`, …) is still
+  evaluated for every write. A live result no longer re-sorts all its rows when one changes, and a
+  live query without a limit no longer keeps a copy of its rows' values in memory. No API, wire or
+  filter semantics change.
 - **Fixed (client, adapters): an acknowledgement deletes exactly the stored operations it accepts
   (`TG-SYNC-004`).** It used to delete every stored operation up to an id. An unsent write of another
   tab of the same database, a write of an earlier session while the operation log was still loading,
