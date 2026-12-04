@@ -132,6 +132,10 @@ pub struct SubscriberConfig {
     /// Subscriptions per slow reader; `subs_per_reader` when not given.
     pub slow_reader_subs: Option<usize>,
     pub slow_reader_frame_us: u64,
+    /// When above 0, a slow reader instead reads nothing from the start of
+    /// the measurement window for this many milliseconds, then reads at full
+    /// speed: a reader that stopped and resumed.
+    pub slow_reader_stop_ms: u64,
     pub quiesce_ms: u64,
 }
 
@@ -147,6 +151,7 @@ impl Default for SubscriberConfig {
             slow_readers: 0,
             slow_reader_subs: None,
             slow_reader_frame_us: 2000,
+            slow_reader_stop_ms: 0,
             quiesce_ms: 2000,
         }
     }
@@ -530,7 +535,7 @@ impl ReaderSet {
                 Arc::clone(&pool),
                 conn,
                 state,
-                config.slow_reader_frame_us,
+                (config.slow_reader_frame_us, config.slow_reader_stop_ms),
                 Arc::clone(&shared),
                 Arc::clone(&snapshotted),
             ));
@@ -683,7 +688,7 @@ fn spawn_reader(
     pool: Arc<ConnectionPool>,
     conn: usize,
     mut state: ReaderState,
-    slow_frame_us: u64,
+    (slow_frame_us, slow_stop_ms): (u64, u64),
     shared: Arc<Shared>,
     snapshotted: Arc<std::sync::Mutex<HashSet<String>>>,
 ) -> Reader {
@@ -695,11 +700,20 @@ fn spawn_reader(
 
     let recv = {
         let (backlog, max_backlog) = (Arc::clone(&backlog), Arc::clone(&max_backlog));
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             let frame_gap = Duration::from_micros(slow_frame_us);
             let mut next_read = Instant::now();
+            let mut stopped = false;
             loop {
-                if slow {
+                if slow && slow_stop_ms > 0 {
+                    // Stopped once, for the stated span from the window's start.
+                    if let (false, Some(timing)) = (stopped, shared.timing.get()) {
+                        let until = timing.window_start + Duration::from_millis(slow_stop_ms);
+                        tokio::time::sleep_until(until).await;
+                        stopped = true;
+                    }
+                } else if slow {
                     tokio::time::sleep_until(next_read).await;
                 }
                 let Ok(bytes) = pool.recv_from(conn).await else {
@@ -707,7 +721,7 @@ fn spawn_reader(
                     return;
                 };
                 let at = Instant::now();
-                if slow {
+                if slow && slow_stop_ms == 0 {
                     next_read = (next_read + frame_gap).max(at);
                 }
                 let n = backlog.fetch_add(1, Ordering::AcqRel) + 1;

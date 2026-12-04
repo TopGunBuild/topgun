@@ -39,6 +39,7 @@ In-process load testing harness for TopGun's Rust server. It boots a full server
 | `--slow-readers` | usize | 0 | subscriber arm: extra readers that read one frame per `--slow-reader-frame-us` |
 | `--slow-reader-subs` | usize | `--subs-per-reader` | subscriber arm: live queries per slow reader |
 | `--slow-reader-frame-us` | u64 | 2000 | subscriber arm: a slow reader's time per frame, in µs |
+| `--slow-reader-stop-ms` | u64 | 0 | subscriber arm: when above 0, a slow reader instead reads nothing for this many ms from the start of the measurement window, then reads at full speed |
 | `--quiesce-ms` | u64 | 2000 | subscriber arm: how long no reader may receive a frame before the views are checked |
 | `--arms` | list | the `--store` value | `open_loop` series: comma-separated arms, e.g. `null,rocksdb` |
 | `--repeat` | u64 | 1 | `open_loop` series: repetitions of the arm list |
