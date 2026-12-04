@@ -1083,6 +1083,22 @@ describe('pre-response hold and wire ids (TG-WS-004)', () => {
     expect(new Set([...ids, q.id]).size).toBe(ids.length + 1);
   });
 
+  test('Q12: a second snapshot of the same send replaces the rows, and an update after it is applied', () => {
+    const q = live();
+    const w = wireIdOf(q);
+    snapshot(w, { k: 'v1', gone: 'g', kept: 'k1' });
+    update(w, 'kept', 'k2');
+    expect(rows(q)).toEqual({ k: 'v1', gone: 'g', kept: 'k2' });
+
+    // A re-snapshot: the server's fresh answer for the same id, with no code.
+    snapshot(w, { k: 'v3', kept: 'k2' });
+    expect(rows(q)).toEqual({ k: 'v3', kept: 'k2' });
+    update(w, 'k', 'v4');
+    expect(rows(q)).toEqual({ k: 'v4', kept: 'k2' });
+    expect(wireIdsOf(q)).toEqual([w]);
+    expect(q.getError()).toBeNull();
+  });
+
   test('Q11: a second subscribeToQuery without unsubscribe first unsubscribes the earlier send', () => {
     const q = live();
     const w1 = wireIdOf(q);
