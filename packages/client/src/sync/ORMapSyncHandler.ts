@@ -561,7 +561,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * holds that tag as a tombstone. A tag is created once, by one add, so a live
    * server record under a tag tombstoned here can only mean the server no longer
    * holds that tombstone: it acknowledged the remove and lost it (an unclean
-   * shutdown before the remove reached disk), or it refused the remove. Nobody
+   * shutdown before the remove reached disk), it refused the remove, or it pruned
+   * the tombstone and then applied a late replay of the add, which it stores under
+   * this client's tag (TG-OR-009). Nobody
    * but a client that still holds the tombstone can give it back, so the tag
    * stays attributed to the key that serves it live and the caller pushes that
    * key. This cannot make two different states compare equal: the client leaf
