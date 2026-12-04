@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -19,6 +19,11 @@ use topgun_core::{Principal, Timestamp};
 use tracing::warn;
 
 use super::config::ConnectionConfig;
+use super::delta_stage::{
+    register_stage_metrics, DeltaStage, NodeStageBudget, RegistrationId, ResnapshotRequest,
+    QUEUE_DEPTH_GAUGE, STAGE_AGE_GAUGE,
+};
+use crate::service::domain::query::QuerySubscription;
 
 // Device-credential store + identity keying. Declared here (rather than as a line in
 // `network/mod.rs`) to keep this change within the per-spec Rust file budget without a
@@ -50,6 +55,15 @@ pub enum OutboundMessage {
     /// A binary payload (MsgPack-encoded) encoded once and shared by every
     /// connection it is sent to; the writer frames it exactly as `Binary`.
     Shared(Bytes),
+    /// A live query's re-snapshot `QUERY_RESP` (TG-LIVE-004), framed as
+    /// `Binary`. Its writer reports to the connection's delta stage once the
+    /// last byte is written, which releases the registration's held updates.
+    Resnapshot {
+        /// The encoded `QUERY_RESP`.
+        bytes: Vec<u8>,
+        /// The re-snapshotted registration's stream.
+        registration: RegistrationId,
+    },
     /// A close frame with an optional reason.
     Close(Option<String>),
 }
@@ -60,7 +74,7 @@ impl OutboundMessage {
     #[must_use]
     pub fn payload(&self) -> Option<&[u8]> {
         match self {
-            Self::Binary(bytes) => Some(bytes),
+            Self::Binary(bytes) | Self::Resnapshot { bytes, .. } => Some(bytes),
             Self::Shared(bytes) => Some(bytes),
             Self::Close(_) => None,
         }
@@ -212,6 +226,9 @@ pub struct ConnectionHandle {
     /// Set by the first lost owed live event; from then on the owed sites
     /// encode and enqueue nothing more for this connection (`TG-LIVE-003`).
     owed_lost: AtomicBool,
+    /// The connection's live query updates, staged until the channel has room
+    /// for them (TG-LIVE-004). Shared with the writer task, which pumps it.
+    pub stage: Arc<DeltaStage>,
 }
 
 impl ConnectionHandle {
@@ -278,8 +295,9 @@ impl ConnectionHandle {
     }
 
     /// Sends a live event this connection is owed: a `SERVER_EVENT` of a map it
-    /// holds a query on, a `QUERY_UPDATE` of one of its live queries, or an
-    /// update of one of its live searches (`TG-LIVE-003`).
+    /// holds a query on, or an update of one of its live searches
+    /// (`TG-LIVE-003`). A `QUERY_UPDATE` goes through the delta stage instead
+    /// (TG-LIVE-004).
     ///
     /// Never awaits. A success resets the consecutive-drop streak as
     /// [`try_send_broadcast`](Self::try_send_broadcast) does, so the best-effort
@@ -374,6 +392,26 @@ impl ConnectionHandle {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
+
+    /// Pumps the delta stage into the channel (TG-LIVE-004).
+    pub fn pump(&self) {
+        self.stage.pump_with(&self.tx);
+    }
+
+    /// Takes one message off `rx`, this connection's receiver, and pumps the
+    /// delta stage behind it, as the writer task does: for readers of the
+    /// channel that run no writer. Past three quarters of the channel the
+    /// stage's entries wait for a pump. A re-snapshot taken off counts as
+    /// written, as the writer reports it.
+    pub fn recv_pumped(&self, rx: &mut mpsc::Receiver<OutboundMessage>) -> Option<OutboundMessage> {
+        self.pump();
+        let msg = rx.try_recv().ok();
+        if let Some(OutboundMessage::Resnapshot { registration, .. }) = &msg {
+            self.stage.release(*registration);
+        }
+        self.pump();
+        msg
+    }
 }
 
 /// Mutable metadata associated with a connection.
@@ -461,6 +499,12 @@ pub struct ConnectionRegistry {
     /// single `remove()` chokepoint can release ownership on disconnect without an
     /// async metadata read at every teardown exit.
     conn_identity: DashMap<ConnectionId, String>,
+    /// The node's accounts of every connection's delta stage (TG-LIVE-004).
+    stage_budget: Arc<NodeStageBudget>,
+    /// Where a stage sends a stream marked for re-snapshot.
+    resnapshot_tx: mpsc::UnboundedSender<ResnapshotRequest>,
+    /// The requests' receiver, until the query service takes it.
+    resnapshot_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ResnapshotRequest>>>,
 }
 
 impl std::fmt::Debug for ConnectionRegistry {
@@ -476,6 +520,9 @@ impl std::fmt::Debug for ConnectionRegistry {
             .field("disconnect_observers", &observer_count)
             .field("device_ownership", &self.device_ownership.len())
             .field("conn_identity", &self.conn_identity.len())
+            .field("stage_budget", &self.stage_budget)
+            .field("resnapshot_tx", &self.resnapshot_tx)
+            .field("resnapshot_rx", &self.resnapshot_rx)
             .finish()
     }
 }
@@ -487,12 +534,17 @@ impl ConnectionRegistry {
     #[must_use]
     pub fn new() -> Self {
         register_live_event_loss_metrics();
+        register_stage_metrics();
+        let (resnapshot_tx, resnapshot_rx) = mpsc::unbounded_channel();
         Self {
             connections: DashMap::new(),
             next_id: AtomicU64::new(1),
             disconnect_observers: std::sync::Mutex::new(Vec::new()),
             device_ownership: DashMap::new(),
             conn_identity: DashMap::new(),
+            stage_budget: Arc::new(NodeStageBudget::default()),
+            resnapshot_tx,
+            resnapshot_rx: std::sync::Mutex::new(Some(resnapshot_rx)),
         }
     }
 
@@ -507,6 +559,12 @@ impl ConnectionRegistry {
     ) -> (Arc<ConnectionHandle>, mpsc::Receiver<OutboundMessage>) {
         let id = ConnectionId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = mpsc::channel(config.outbound_channel_capacity);
+        let stage = Arc::new(DeltaStage::new(
+            id,
+            tx.downgrade(),
+            Arc::clone(&self.stage_budget),
+            self.resnapshot_tx.clone(),
+        ));
 
         let handle = Arc::new(ConnectionHandle {
             id,
@@ -519,6 +577,7 @@ impl ConnectionRegistry {
             dropped_broadcasts: AtomicU64::new(0),
             slow_consumer_drop_threshold: config.slow_consumer_drop_threshold,
             owed_lost: AtomicBool::new(false),
+            stage,
         });
 
         self.connections.insert(id, Arc::clone(&handle));
@@ -747,6 +806,84 @@ impl ConnectionRegistry {
                 }
             }
         }
+    }
+
+    /// Stages `deltas` of `sub`, owned by `handle`'s connection, and pumps
+    /// (TG-LIVE-004). A push that takes the node's stages over the node budget
+    /// then sheds, with no stage lock held: the connection with the most
+    /// staged query bytes has every stream that holds entries marked for
+    /// re-snapshot, then the next one, until the node is within its budget.
+    pub fn push_query_updates<'a>(
+        &self,
+        handle: &ConnectionHandle,
+        sub: &Arc<QuerySubscription>,
+        deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes)>,
+    ) {
+        handle.stage.push(&handle.tx, sub, deltas);
+        if self.stage_budget.over_budget() {
+            self.shed();
+        }
+    }
+
+    /// Brings the node's stages within the node budget, one victim stage at
+    /// a time. A shed already running brings the sum down: this one returns.
+    fn shed(&self) {
+        let Some(_shed) = self.stage_budget.try_shed() else {
+            return;
+        };
+        while self.stage_budget.over_budget() {
+            let victim = self
+                .connections
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.value().stage.query_bytes(),
+                        entry.value().id,
+                        Arc::clone(entry.value()),
+                    )
+                })
+                .filter(|(bytes, _, _)| *bytes > 0)
+                .max_by(|a, b| a.0.cmp(&b.0).then(b.1 .0.cmp(&a.1 .0)))
+                .map(|(_, _, handle)| handle);
+            let Some(victim) = victim else {
+                break;
+            };
+            victim.stage.shed();
+        }
+    }
+
+    /// The node's accounts of every connection's delta stage.
+    #[must_use]
+    pub fn stage_budget(&self) -> &Arc<NodeStageBudget> {
+        &self.stage_budget
+    }
+
+    /// The receiver of the stages' re-snapshot requests; `None` once taken.
+    pub fn take_resnapshot_requests(&self) -> Option<mpsc::UnboundedReceiver<ResnapshotRequest>> {
+        self.resnapshot_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Samples the two gauges that walk the client connections: the oldest
+    /// staged entry's age and the fullest outbound channel.
+    pub fn sample_stage_gauges(&self) {
+        let mut oldest = Duration::ZERO;
+        let mut depth = 0usize;
+        for entry in &self.connections {
+            let handle = entry.value();
+            if handle.kind != ConnectionKind::Client {
+                continue;
+            }
+            if let Some(age) = handle.stage.oldest_entry_age() {
+                oldest = oldest.max(age);
+            }
+            depth = depth.max(handle.tx.max_capacity() - handle.tx.capacity());
+        }
+        metrics::gauge!(STAGE_AGE_GAUGE).set(oldest.as_secs_f64());
+        #[allow(clippy::cast_precision_loss)]
+        metrics::gauge!(QUEUE_DEPTH_GAUGE).set(depth as f64);
     }
 
     /// Removes and returns all connections. Used during graceful shutdown.
