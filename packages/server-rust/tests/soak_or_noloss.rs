@@ -15,13 +15,15 @@
 //!    Reverting the comparator to equality — or flipping the subset direction —
 //!    turns the recovered-more case RED.
 //!
-//! 2. **Value-keyed identity (not tag).** The server re-stamps every OR add's HLC
-//!    and regenerates the tag from it, so the client tag is never the persisted
-//!    identity; the record VALUE is stored verbatim. `observed_values` therefore
-//!    keys the recovered set on value, and the ledger records the value. Reverting
-//!    that to a tag-keyed observed set makes every server-re-stamped record's tag
-//!    structurally absent from the ledger — i.e. a vacuous 100% false loss — which
-//!    `value_identity_survives_server_tag_rewrite` below catches.
+//! 2. **Value-keyed identity (not tag).** The server keeps the client's tag of an
+//!    OR add (TG-OR-009) unless the tag is inadmissible, when it stores the add
+//!    under a server-minted tag, and an entry stored by an earlier server carries
+//!    a server-minted tag as well; the record VALUE is stored verbatim either way.
+//!    `observed_values` therefore keys the recovered set on value, and the ledger
+//!    records the value. Reverting that to a tag-keyed observed set makes every
+//!    record under a server-minted tag structurally absent from the ledger — i.e.
+//!    a vacuous false loss — which `value_identity_survives_server_tag_rewrite`
+//!    below catches.
 
 #[path = "../benches/soak_harness/or_noloss.rs"]
 mod or_noloss;
@@ -92,10 +94,11 @@ async fn observed_values_is_active_minus_tombstones() {
 // ---------------------------------------------------------------------------
 // AC2 — the real defect: value identity survives the server's OR tag rewrite.
 //
-// The server re-stamps every OR add's HLC and regenerates the tag as
-// `{millis}:{counter}:{node_id}`, discarding the client tag. A no-loss check
-// keyed on the CLIENT tag therefore reports every acked persist add as lost even
-// though the record is durably present — a vacuous 100% false loss (the original
+// A record can sit under a server-minted tag `{millis}:{counter}:{node_id}`: an
+// earlier server minted one for every OR add, discarding the client tag, and the
+// current one mints one for an inadmissible client tag (TG-OR-009). A no-loss
+// check keyed on the CLIENT tag reports every such acked persist add as lost even
+// though the record is durably present — a vacuous false loss (the original
 // soak's 136-pair "loss"). Keying on the record VALUE, which the server stores
 // verbatim, makes the check honest: the acked value is present, so ZERO loss.
 //
@@ -117,14 +120,14 @@ async fn value_identity_survives_server_tag_rewrite() {
     // Server-recovered leaf: the records carry SERVER-REGENERATED tags
     // (`{ms}:{ctr}:node`), nothing like the client `pt-*` tags — but their VALUES
     // are exactly the client-supplied stable values, stored verbatim. There are
-    // also EXTRA records (re-adds re-stamped under fresh tags) — recovered-more.
+    // also EXTRA records (re-adds under other server-minted tags) — recovered-more.
     let leaf = entry_v(
         "ork-persist-0",
         &[
             ("1782824961438:0:topgun-server-node", 0),
             ("1782824962944:1:topgun-server-node", 32),
             ("1782824965074:2:topgun-server-node", 64),
-            // recovered-more: a re-add of slot 0 under a fresh server tag.
+            // recovered-more: a re-add of slot 0 under another server-minted tag.
             ("1782824969094:3:topgun-server-node", 0),
         ],
         &[],

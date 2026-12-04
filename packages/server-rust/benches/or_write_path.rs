@@ -6,7 +6,14 @@
 //! Merkle observer factory attached. Three cases:
 //!
 //! * `resident` — `OR_ADD` on a resident slot of N ∈ {1 000, 10 000, 20 000}
-//!   entries; the write-behind flush never runs during the case.
+//!   entries; the write-behind flush never runs during the case. The op comes
+//!   from a trusted origin, which keeps its stamp and its tag.
+//! * `resident_client` — the same, from a client origin (anonymous HTTP, no
+//!   connection): the server mints the stamp and decides the add by its tag
+//!   (TG-OR-009); every tag is new, so every op is applied. Its tags have the
+//!   shape a client's clock makes, `{millis}:{counter}:{node}`, ascending as a
+//!   server's minted ones do, so the slot's tag order costs what it costs for
+//!   the tags the server minted before.
 //! * `materialize` — the key is evicted from the engine before every op (its
 //!   previous write still pending in the write-behind store), so each op
 //!   materializes the slot again; the eviction is outside the timed window.
@@ -21,7 +28,7 @@
 //! Each op adds a new unique tag, so a slot grows by one entry per op; the
 //! growth over a case is at most `WARMUP + REPS` entries.
 //!
-//! `cargo bench --bench or_write_path [-- resident|materialize|flush]`
+//! `cargo bench --bench or_write_path [-- resident|resident_client|materialize|flush]`
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -192,9 +199,18 @@ fn or_add_op(key: &str, tag: &str) -> ClientOp {
 }
 
 async fn or_add(crdt: &Arc<CrdtService>, key: &str, tag: &str) -> Duration {
+    or_add_from(crdt, key, tag, CallerOrigin::System).await
+}
+
+async fn or_add_from(
+    crdt: &Arc<CrdtService>,
+    key: &str,
+    tag: &str,
+    origin: CallerOrigin,
+) -> Duration {
     let mut ctx = OperationContext::new(0, service_names::CRDT, ts(), 5_000);
     ctx.partition_id = Some(hash_to_partition(key));
-    ctx.caller_origin = CallerOrigin::System;
+    ctx.caller_origin = origin;
     let op = Operation::ClientOp {
         ctx,
         payload: ClientOpMessage {
@@ -216,21 +232,25 @@ fn quantiles(samples: &mut [Duration]) -> (f64, f64) {
     )
 }
 
-async fn resident() {
+async fn resident(case: &str, origin: CallerOrigin) {
     for n in SIZES {
         let node = node(600_000, 600_000);
         let key = format!("k{n}");
         seed_resident(&node, &key, n).await;
+        let tag = |prefix: &str, i: usize| match origin {
+            CallerOrigin::Anonymous => format!("{}:0:bench-client", 1_700_000_000_000 + i),
+            _ => format!("{prefix}{i}"),
+        };
         for i in 0..WARMUP {
-            or_add(&node.crdt, &key, &format!("w{i}")).await;
+            or_add_from(&node.crdt, &key, &tag("w", i), origin).await;
         }
         let mut samples: Vec<Duration> = Vec::with_capacity(RESIDENT_REPS);
         for i in 0..RESIDENT_REPS {
-            samples.push(or_add(&node.crdt, &key, &format!("r{i}")).await);
+            samples.push(or_add_from(&node.crdt, &key, &tag("r", WARMUP + i), origin).await);
         }
         let (median, p99) = quantiles(&mut samples);
         println!(
-            "or_write_path case=resident N={n} reps={RESIDENT_REPS} median_us={median:.1} p99_us={p99:.1}"
+            "or_write_path case={case} N={n} reps={RESIDENT_REPS} median_us={median:.1} p99_us={p99:.1}"
         );
         node.stop().await;
     }
@@ -362,7 +382,10 @@ fn main() {
         .expect("runtime");
     rt.block_on(async {
         if run("resident") {
-            resident().await;
+            resident("resident", CallerOrigin::System).await;
+        }
+        if run("resident_client") {
+            resident("resident_client", CallerOrigin::Anonymous).await;
         }
         if run("materialize") {
             materialize().await;
