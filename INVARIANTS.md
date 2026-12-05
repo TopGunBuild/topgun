@@ -4184,6 +4184,7 @@ weaker than a test.
   `a_disconnect_during_the_scan_frees_the_buffer`,
   `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer`,
   `a_cancelled_subscribe_leaves_no_registration`,
+  `a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration`,
   `the_fold_projects_a_projected_subscription`,
   `an_lww_remove_during_the_scan_leaves_the_snapshot`,
   `an_or_op_on_a_scanned_lww_key_during_the_scan_leaves_the_snapshot`,
@@ -4235,6 +4236,7 @@ weaker than a test.
 | `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it` | (a), (b): a write made during the scan is in the snapshot, the snapshot is enqueued on the connection and no update of the query precedes it. Shown red on five trees: the write not routed into the buffer; captured but not folded; a wall-clock fence instead of the capture; only a strictly newer stamp folded; the snapshot returned on the response path instead of enqueued | CI (`cargo test`) |
 | `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription` | (c), the buffer bound: 4097 distinct keys written during the scan answer with the snapshot followed by `QUERY_SNAPSHOT_OVERFLOW`, drop that registration and keep the same id on another map; a resubscribe holds every row of the map (4101 rows). Shown red on the tree that keeps the registration on overflow, on the one that sends the overflow before the snapshot, and on the one that unregisters the id on every map | CI (`cargo test`) |
 | `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow` | (c), the channel: a connection with no free slot gets the snapshot and the overflow on the response path. Shown red on the tree that sends the snapshot without reserving a slot | CI (`cargo test`) |
+| `a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration` | (d), an error before the close: the registration is removed by the guard. Shown red on the tree that disarms the guard after every close | CI (`cargo test`) |
 | `a_cancelled_subscribe_leaves_no_registration` | (d), cancellation: a subscribe aborted during its scan leaves no registration and its buffer is freed. Shown red on the tree without the subscribe guard | CI (`cargo test`) |
 | `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer` | (d), unsubscribe: an unsubscribe during the scan, then a resubscribe of the same id, leave the held subscribe sending nothing and the newer registration in place. Shown red on the tree whose close does not check that the registration holds its own buffer | CI (`cargo test`) |
 | `a_disconnect_during_the_scan_frees_the_buffer` | (d), disconnect: the registration and the map's outer entry are gone and the buffer is freed. No mutant of its own | CI (`cargo test`) |
@@ -4545,6 +4547,9 @@ weaker than a test.
     write of the map puts one into the queue's reserved quarter, so the re-snapshot is reached only
     when the stage overflows first.
   - A lane panic still disconnects (`TG-LIVE-003`, `fanout_failed`).
+  - Staging while an in-flight re-snapshot is charged above the stage's 64 MiB: until its
+    frame is written, every push that gives a stream an entry marks that stream again, so the
+    connection's live queries are re-snapshotted one after another instead of staged.
   - A re-snapshot is not re-authorized (read authorization is map-level at subscribe); a shed of
     many connections starts many re-snapshots, each a capturing candidate of every write of its map
     during its scan; a re-snapshot waiting for its slot keeps its connection's handle until the
@@ -4576,7 +4581,10 @@ weaker than a test.
   `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`,
   `a_delivery_routed_before_the_resnapshot_cannot_follow_it`,
   `entries_discarded_at_the_mark_never_follow_the_resnapshot`,
-  `one_resnapshot_runs_per_connection_at_a_time` (`service/domain/query.rs`); the stage arms of
+  `one_resnapshot_runs_per_connection_at_a_time`,
+  `a_resnapshot_close_whose_registration_is_removed_meanwhile_sends_nothing`
+  (`service/domain/query.rs`); `a_held_update_is_written_after_the_last_chunk_of_its_resnapshot`
+  (`network/handlers/websocket.rs`); the stage arms of
   `live-event-loss` (`tests/integration-rust`); `Q12` of `QueryManager.test.ts` (`packages/client`).
 - **Violation consequence:** a subscriber that reads more slowly than its live queries change is
   disconnected and resynced over and over, or holds a view no fresh query gives; or a stale update
@@ -4602,7 +4610,9 @@ weaker than a test.
 | `a_dropped_connection_returns_its_share_of_the_node_sums` | a connection's entries leave the node sums when its stage drops. Shown red on the tree whose stage drop returns nothing | CI (`cargo test`) |
 | `the_node_budget_sheds_the_connection_with_the_most_bytes`, `pushes_that_shed_at_once_both_return` | the node budget and its lock order. Shown red on the tree without the budget, and on the tree that sheds under the pushing stage's lock | CI (`cargo test`) |
 | `the_stage_series_are_registered_at_zero` | the stage's series at zero from the first scrape. Shown red on the tree that registers the age gauge lazily | CI (`cargo test`) |
-| `live-event-loss`, stage arms (`tests/integration-rust`) | end to end, sized so the stage overflows before the `SERVER_EVENT`s fill the queue's reserved quarter: a stopped reader of 400 live queries is re-snapshotted, not disconnected (no `topgun_live_event_loss_disconnects_total` increment, `topgun_live_resnapshots_total{outcome="sent"}` rises) and every view equals a fresh query; on a chunk-capable connection an update queued behind a re-snapshot longer than a `CHUNK` does not pass it | CI (`pnpm test:integration-rust`) |
+| `live-event-loss`, stage arms (`tests/integration-rust`) | end to end, sized so the stage overflows before the `SERVER_EVENT`s fill the queue's reserved quarter: a stopped reader of 400 live queries is re-snapshotted, not disconnected (no `topgun_live_event_loss_disconnects_total` increment, `topgun_live_resnapshots_total{outcome="sent"}` rises) and every view equals a fresh query, also on a chunk-capable connection with an update written after a re-snapshot was queued; a disconnect fails the arm at once with its cause | CI (`pnpm test:integration-rust`) |
+| `a_held_update_is_written_after_the_last_chunk_of_its_resnapshot` (`network/handlers/websocket.rs`) | the hold until the last `CHUNK`: a re-snapshot of three `CHUNK`s with an update of its registration staged behind it and small messages that pass it; the update is written after the last `CHUNK`. Shown red on the writer that releases when it dequeues the re-snapshot and on the one that releases after its first `CHUNK` | CI (`cargo test`) |
+| `a_resnapshot_close_whose_registration_is_removed_meanwhile_sends_nothing` | an unsubscribe that runs inside a re-snapshot's close leaves no stream and gets no `QUERY_RESP`. Shown red on the close that installs a missing stream | CI (`cargo test`) |
 | `Q12` (`packages/client/src/__tests__/QueryManager.test.ts`) | the client: a second `QUERY_RESP` of the same wire id replaces the rows and a later update applies | CI (`pnpm test`) |
 
 ### TG-LIVE-005: The candidates of a write contain every live query it can concern

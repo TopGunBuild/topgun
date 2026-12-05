@@ -40,8 +40,9 @@
  * S, and once S has settled each of its 400 views equals a fresh query.
  * The second arm runs the same on a chunk-capable connection with ~2 KiB
  * values, so a re-snapshot's QUERY_RESP is longer than a CHUNK, and W updates
- * one row after a re-snapshot is queued and before S resumes: the update must
- * not pass the re-snapshot.
+ * one row after a re-snapshot is queued and before S resumes: every view must
+ * end with the update. That an update never passes a re-snapshot on the wire is
+ * shown by the writer test `a_held_update_is_written_after_the_last_chunk_of_its_resnapshot`.
  *
  * Environment:
  *
@@ -783,6 +784,19 @@ describe('Integration: a subscriber whose stage overflows is re-snapshotted, not
       // Settle: the stage empty, every view as long as the ledger, nothing new for 1 s.
       const deadline = Date.now() + SETTLE_CEILING_MS;
       for (;;) {
+        if (s.closed) {
+          const causes = ['channel_full', 'encode_failed', 'fanout_failed'];
+          const counts = await Promise.all(
+            causes.map((cause) =>
+              metricSum(port, 'topgun_live_event_loss_disconnects_total', `cause="${cause}"`),
+            ),
+          );
+          throw new Error(
+            `S was disconnected; loss disconnects by cause: ${causes
+              .map((cause, n) => `${cause}=${counts[n]}`)
+              .join(', ')}`,
+          );
+        }
         const staged = await metricSum(port, 'topgun_live_stage_entries');
         const complete = [...s.views.values()].every((v) => v.size === w.ledger.size);
         if (staged === 0 && complete && Date.now() - s.lastFrameAt > 1_000) break;
