@@ -386,16 +386,20 @@ impl CrdtService {
             StampPolicy::Verbatim
         };
 
-        // Deliberately NO forgotten-client gate on the op path. Client-originated
-        // tags are regenerated server-side above, so a pruned tombstone's tag can
-        // never be re-presented here — the path is resurrection-proof by
-        // construction and a gate protects nothing. Worse, a gate keyed on the
-        // frontier's "unknown == forgotten" would silently drop writes from every
-        // device that has not yet completed its first ACK round (a fresh device
-        // flushing its pending oplog on connect), while still returning OP_ACK —
-        // the client then clears the op from its local oplog and the write is
-        // permanently lost on both sides. The verbatim-tag path (ORMapPushDiff)
-        // keeps its load-bearing gate.
+        // Deliberately NO forgotten-client gate on the op path. A client OR add
+        // keeps its tag (TG-OR-009), so an add replayed after its tombstone was
+        // pruned is applied again; that is decided, not overlooked. A device
+        // whose claim is live pins a tombstone until it has confirmed it, and
+        // holds it map-wide afterwards: its next walk pushes the tag back as the
+        // key's tombstone, which removes the replayed entry. Only a device with
+        // no live claim can bring a value back for good, and a gate cannot tell
+        // its replay from its first delivery of an offline add, which must be
+        // applied. A gate keyed on the frontier's "unknown == forgotten" would
+        // instead silently drop writes from every device that has not yet
+        // completed its first ACK round (a fresh device flushing its pending
+        // oplog on connect), while still returning OP_ACK — the client then
+        // clears the op from its local oplog and the write is permanently lost on
+        // both sides. The push path (ORMapPushDiff) keeps its load-bearing gate.
 
         self.apply_op_under_writer(op, partition_id, stamp, ctx.connection_id)
             .await?;
@@ -570,16 +574,16 @@ impl CrdtService {
 
     /// This path deliberately carries no forgotten-client gate on OR-bearing ops
     /// arriving over a direct client connection (see the inline comment above the
-    /// admission check inside this function's caller for the full reasoning):
-    /// client-originated tags are server-regenerated below, so a pruned
-    /// tombstone's tag can never be re-presented here, and gating on
+    /// `apply_op_under_writer` call in `handle_client_op` for the full
+    /// reasoning): a client OR add keeps its tag (TG-OR-009), so an add replayed
+    /// after its tombstone was pruned is applied, and the device that removed it
+    /// heals it with its next walk when its claim is live; gating on
     /// unknown-connection == forgotten would silently drop first-sync writes from
     /// any device that has not yet completed its first ACK round while still
     /// returning `OP_ACK` — turning that ack into permanent client-side data loss.
-    /// The verbatim-tag `ORMapPushDiff` sync path keeps the load-bearing gate
-    /// instead.
+    /// The `ORMapPushDiff` sync path keeps the load-bearing gate instead.
     /// Applies a single `ClientOp` to the `RecordStore` and returns the `ServerEventPayload`
-    /// to broadcast.
+    /// to broadcast, or `None` when the op changed no entry and owes no event.
     ///
     /// `sanitized_ts` — when `Some`, replaces client-provided timestamps in stored records.
     /// When `None` (a trusted origin), the client timestamp is used as-is.
@@ -604,7 +608,7 @@ impl CrdtService {
         op: &ClientOp,
         partition_id: u32,
         sanitized_ts: Option<&Timestamp>,
-    ) -> Result<ServerEventPayload, OperationError> {
+    ) -> Result<Option<ServerEventPayload>, OperationError> {
         let store = self
             .record_store_factory
             .get_or_create(&op.map_name, partition_id);
@@ -633,14 +637,14 @@ impl CrdtService {
                 crate::storage::record::sub_live_census_of(old);
             }
 
-            Ok(ServerEventPayload {
+            Ok(Some(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::REMOVE,
                 key: op.key.clone(),
                 record: None,
                 or_record: None,
                 or_tag: None,
-            })
+            }))
         } else if is_or_add {
             // Safe: matched Some(Some(_)) above
             let or_rec = op
@@ -649,13 +653,15 @@ impl CrdtService {
                 .and_then(|o| o.as_ref())
                 .expect("or_record is Some(Some(_))");
 
-            // Replace client timestamp with sanitized server timestamp if provided.
+            // A client origin's add keeps its tag, the OR identity the client
+            // holds, and takes the server stamp in place of the client's. The
+            // tag of that stamp is kept aside: the closure falls back to it for
+            // a tag the slot cannot take as it is (TG-OR-009).
             let mut stored_or_rec = or_rec.clone();
-            if let Some(ts) = sanitized_ts {
+            let minted_tag = sanitized_ts.map(|ts| {
                 stored_or_rec.timestamp = ts.clone();
-                // Regenerate tag from sanitized timestamp: "{millis}:{counter}:{node_id}"
-                stored_or_rec.tag = format!("{}:{}:{}", ts.millis, ts.counter, ts.node_id);
-            }
+                format!("{}:{}:{}", ts.millis, ts.counter, ts.node_id)
+            });
             // The broadcast carries the TTL as stored, so a `ttlMs: 0` reaches
             // subscribers as absent, the way it is kept (TG-TTL-001).
             stored_or_rec.ttl_ms = stored_ttl_ms(stored_or_rec.ttl_ms);
@@ -695,7 +701,11 @@ impl CrdtService {
             // zero-copy shape above and builds no witness at all, so the hot path
             // pays a predicate call rather than a clone.
             let witness_wanted = store.or_witness_wanted();
-            let mut merge_add = move |value: &mut RecordValue| {
+            // What the closure decided, carried out for the event: whether the
+            // entry went into the slot, and whether under the minted tag.
+            let mut added = false;
+            let mut under_minted_tag = false;
+            let mut merge_add = |value: &mut RecordValue| {
                 // Upgrade a legacy non-OrMap resident slot (an OrTombstones blob
                 // from an older server) to the unified OrMap shape first, matching
                 // the prior get -> read_or_map_state -> put path — otherwise the add
@@ -703,9 +713,44 @@ impl CrdtService {
                 // shape-change report is irrelevant on this path: the closure
                 // re-persists unconditionally below, so the write is already owed.
                 normalize_to_or_map(value);
-                let entry = new_entry_opt
+                let mut entry = new_entry_opt
                     .take()
                     .expect("OR_ADD merge closure runs exactly once");
+                // A client add is decided by its tag, on the slot as it is now.
+                // A tombstoned tag is left to the algebra, which suppresses it. A
+                // live tag holding an equal value is this add delivered again:
+                // nothing changes. A live tag holding another value is not
+                // replaced, and neither is the leaf taught a tag it cannot encode
+                // unambiguously: both take the minted tag, which goes through the
+                // algebra like any tag, so a slot never holds one tag twice.
+                if let (
+                    Some(minted),
+                    RecordValue::OrMap {
+                        records,
+                        tombstones,
+                    },
+                ) = (&minted_tag, &*value)
+                {
+                    if !tombstones.contains(&entry.tag) {
+                        match records.iter().find(|held| held.tag == entry.tag) {
+                            Some(held) if same_stored_value(&held.value, &entry.value) => {
+                                // Re-persisted all the same: when the first
+                                // delivery's write-through was cut or refused
+                                // after the engine mutation, this replay is the
+                                // one write certain to follow it.
+                                return MutateOutcome {
+                                    changed: true,
+                                    witness: None,
+                                };
+                            }
+                            None if or_tag_refusal(&entry.tag).is_none() => {}
+                            Some(_) | None => {
+                                entry.tag.clone_from(minted);
+                                under_minted_tag = true;
+                            }
+                        }
+                    }
+                }
                 // A tag survives the move so the applied entry can be found again
                 // afterwards; one `String`, and only when a consumer asked for a
                 // witness at all.
@@ -717,6 +762,7 @@ impl CrdtService {
                 // The apply consumes the delta, so the tag length is read first.
                 let tag_len = entry.tag.len() as u64;
                 let outcome = apply_or_delta(OrDelta::Add { entry }, value);
+                added = outcome.added;
                 // Live OR census, under the key's writer like the tombstone
                 // bytes: the accepted entry joins, the same-tag entries it
                 // replaced leave. Two calls, never a difference that could
@@ -776,14 +822,25 @@ impl CrdtService {
                 .await
                 .map_err(OperationError::Internal)?;
 
-            Ok(ServerEventPayload {
+            // A client add that changed no entry owes no event. The trusted
+            // branch keeps its event, as it always had.
+            if let Some(minted) = minted_tag {
+                if !added {
+                    return Ok(None);
+                }
+                if under_minted_tag {
+                    stored_or_rec.tag = minted;
+                }
+            }
+
+            Ok(Some(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::OR_ADD,
                 key: op.key.clone(),
                 record: None,
                 or_record: Some(stored_or_rec.clone()),
                 or_tag: Some(stored_or_rec.tag.clone()),
-            })
+            }))
         } else if is_or_remove {
             // Safe: matched Some(Some(_)) above
             let tag = op
@@ -888,14 +945,14 @@ impl CrdtService {
                 frontier.request_prune();
             }
 
-            Ok(ServerEventPayload {
+            Ok(Some(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::OR_REMOVE,
                 key: op.key.clone(),
                 record: None,
                 or_record: None,
                 or_tag: Some(tag.clone()),
-            })
+            }))
         } else {
             // LWW PUT: record may be None (no-op put with no value) or Some(Some(rec))
             let lww_rec = op.record.as_ref().and_then(|o| o.as_ref());
@@ -937,7 +994,7 @@ impl CrdtService {
                 None
             };
 
-            Ok(ServerEventPayload {
+            Ok(Some(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::PUT,
                 key: op.key.clone(),
@@ -945,7 +1002,7 @@ impl CrdtService {
                 record: broadcast_rec,
                 or_record: None,
                 or_tag: None,
-            })
+            }))
         }
     }
 
@@ -1002,20 +1059,23 @@ impl CrdtService {
             StampPolicy::Mint => Some(self.write_validator.sanitize_hlc()),
             StampPolicy::Verbatim => None,
         };
-        let event_payload = Arc::new(
-            self.apply_single_op(&key_guard, op, partition_id, sanitized_ts.as_ref())
-                .await?,
-        );
+        let event_payload = self
+            .apply_single_op(&key_guard, op, partition_id, sanitized_ts.as_ref())
+            .await?;
         #[cfg(test)]
         self.after_apply_park.pass(&op.map_name, &op.key).await;
-        self.query_registry.enqueue_fanout(
-            ticket,
-            Arc::clone(&event_payload),
-            exclude_connection_id,
-            Arc::clone(&self.connection_registry),
-            Arc::clone(&self.record_store_factory),
-        );
-        self.record_journal(&event_payload, sanitized_ts.as_ref(), None);
+        // An op that changed no entry is neither fanned out nor journaled; its
+        // lane ticket is given back when it is dropped.
+        if let Some(event_payload) = event_payload.map(Arc::new) {
+            self.query_registry.enqueue_fanout(
+                ticket,
+                Arc::clone(&event_payload),
+                exclude_connection_id,
+                Arc::clone(&self.connection_registry),
+                Arc::clone(&self.record_store_factory),
+            );
+            self.record_journal(&event_payload, sanitized_ts.as_ref(), None);
+        }
 
         drop(key_guard);
         #[cfg(test)]
@@ -1117,10 +1177,22 @@ impl CrdtService {
         let reason =
             std::collections::HashMap::from([("reason".to_string(), rmpv::Value::from("expired"))]);
         for (op, ticket) in removals.iter().zip(tickets) {
-            let event_payload = Arc::new(
-                self.apply_single_op(&key_guard, op, partition_id, None)
-                    .await?,
-            );
+            // A remove always comes back with its event; one that did not would
+            // be fanned out, journaled and counted nowhere, so it is not passed over
+            // in silence.
+            let Some(event_payload) = self
+                .apply_single_op(&key_guard, op, partition_id, None)
+                .await?
+                .map(Arc::new)
+            else {
+                debug_assert!(false, "an expiry removal came back without its event");
+                tracing::warn!(
+                    map = map_name,
+                    key,
+                    "expiry removal applied without an event: not fanned out or journaled"
+                );
+                continue;
+            };
             let kind = if op.or_tag.is_some() {
                 "or_tag"
             } else {
@@ -1260,10 +1332,12 @@ impl CrdtService {
     /// apply would store:
     ///
     /// - a whole-key remove and an LWW put store no tag: nothing is checked;
-    /// - an OR add stores the record's tag only when `regenerates` is `false`
-    ///   (the trusted branch); on a regenerating branch the server replaces the
-    ///   client's tag, so nothing is checked. A co-present `or_tag` is ignored,
-    ///   as the apply ignores it;
+    /// - an OR add's record tag is checked only when `regenerates` is `false`
+    ///   (the trusted branch). `true` (a client branch) checks nothing: the
+    ///   apply stores the client's tag unless it is inadmissible and the slot
+    ///   does not hold it, and then falls back to a minted tag, so no client add
+    ///   is refused for its tag (TG-OR-009). A co-present `or_tag` is ignored, as
+    ///   the apply ignores it;
     /// - an OR remove stores `or_tag` as a tombstone on every branch.
     ///
     /// `partition_id` is the partition the apply will use when the caller
@@ -1571,6 +1645,27 @@ pub(crate) fn normalize_to_or_map(value: &mut RecordValue) -> bool {
         tombstones,
     };
     true
+}
+
+/// Whether two values are the same value as stored: structural equality,
+/// with floats compared by bit pattern, so a `NaN` equals itself and `0.0`
+/// differs from `-0.0`.
+fn same_stored_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stored_value(a, b))
+        }
+        // Pairwise in iteration order, which is the key order of a `BTreeMap`;
+        // a map type without a sorted order would need a lookup per key.
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ka, va), (kb, vb))| ka == kb && same_stored_value(va, vb))
+        }
+        _ => a == b,
+    }
 }
 
 /// Why `tag` may not enter a slot as an OR-Map tag, or `None` when it may.
@@ -5938,6 +6033,10 @@ mod tests {
         armed: bool,
         observed: Mutex<Vec<WitnessObservation>>,
         data: Mutex<HashMap<(String, String), RecordValue>>,
+        /// Set, the next `add_with_witness` fails before it reaches the
+        /// backend, the way a write-through refused after the engine mutation
+        /// does; it is cleared by that failure.
+        fail_next_write: std::sync::atomic::AtomicBool,
     }
 
     impl WitnessSpyStore {
@@ -5950,6 +6049,15 @@ mod tests {
                 armed,
                 observed: Mutex::new(Vec::new()),
                 data: Mutex::new(HashMap::new()),
+                fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        /// In front of `inner`, forwarding every call to it.
+        fn over(inner: Arc<dyn MapDataStore>, armed: bool) -> Self {
+            Self {
+                inner: Some(inner),
+                ..Self::standalone(armed)
             }
         }
 
@@ -5998,6 +6106,12 @@ mod tests {
             now: i64,
             witness: Option<&OrDelta>,
         ) -> anyhow::Result<()> {
+            if self
+                .fail_next_write
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(anyhow::anyhow!("injected write-through failure"));
+            }
             let value = src.to_value();
             self.observed.lock().push(WitnessObservation {
                 map: map.to_string(),
@@ -6472,6 +6586,143 @@ mod tests {
             format!("{:?}", crate::storage::wal::WalStorePayload::Record(live)),
             "replaying the window over an empty base must reproduce the live semantic \
              set -- a resurrected suppressed add would differ here"
+        );
+    }
+
+    /// A replay that finds its add's entry live with an equal value changes no
+    /// entry, yet re-persists the slot: when the first apply's write-through
+    /// failed after the engine mutation, the entry is only in memory, and the
+    /// replay is the one write certain to follow. Its full-slot frame is what
+    /// recovery finds the entry in (TG-OR-009, TG-OR-003).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario: a WAL-backed store, a failed first apply, the replay, recovery
+    async fn a_replay_rewrites_the_slot_it_left_unchanged() {
+        use crate::storage::datastores::{WalBootstrap, WriteBehindConfig, WriteBehindDataStore};
+        use crate::storage::wal::segment::inspect;
+        use crate::storage::wal::{Wal, WalFsyncPolicy, WalOp, WalStorePayload, WalWriter};
+
+        const TAG: &str = "1700000000000:0:client-a";
+
+        fn replayable_add() -> Operation {
+            let mut ctx = make_ctx_for_key("k");
+            ctx.caller_origin = CallerOrigin::Anonymous;
+            Operation::ClientOp {
+                ctx,
+                payload: ClientOpMessage {
+                    payload: ClientOp {
+                        id: Some("add-k".to_string()),
+                        map_name: "m".to_string(),
+                        key: "k".to_string(),
+                        op_type: None,
+                        record: None,
+                        or_record: Some(Some(topgun_core::ORMapRecord {
+                            value: rmpv::Value::String("v".into()),
+                            timestamp: make_timestamp(),
+                            tag: TAG.to_string(),
+                            ttl_ms: None,
+                        })),
+                        or_tag: None,
+                        write_concern: None,
+                        timeout: None,
+                    },
+                },
+            }
+        }
+
+        let wal_dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn MapDataStore> = Arc::new(
+            crate::storage::map_data_store::WatermarkKeeping::new(NullDataStore),
+        );
+        let wal = WalWriter::open_over_store(
+            wal_dir.path().to_path_buf(),
+            WalFsyncPolicy::PerOp,
+            Arc::clone(&inner),
+        )
+        .unwrap();
+        let store = WriteBehindDataStore::new_with_wal(
+            inner,
+            WriteBehindConfig {
+                write_delay_ms: 60_000,
+                flush_interval_ms: 60_000,
+                shutdown_timeout_ms: 5_000,
+                or_delta_wal: true,
+                ..WriteBehindConfig::default()
+            },
+            Some(WalBootstrap {
+                wal: Arc::clone(&wal) as Arc<dyn Wal>,
+                sequence_start: 1,
+            }),
+        );
+        let spy = Arc::new(WitnessSpyStore::over(
+            Arc::clone(&store) as Arc<dyn MapDataStore>,
+            true,
+        ));
+        let (svc, factory, _frontier) = make_service_with_frontier_and_store(
+            Arc::clone(&spy) as Arc<dyn MapDataStore>,
+            Vec::new(),
+        );
+
+        spy.fail_next_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = Arc::clone(&svc).oneshot(replayable_add()).await;
+        let in_memory_after_first = read_or_map(&factory, "m", "k").await;
+        assert!(
+            first.is_err() && in_memory_after_first.0 == [TAG],
+            "precondition: the first apply mutates the engine and its write-through fails, so \
+             it is not acknowledged; got {first:?} with the slot {in_memory_after_first:?}"
+        );
+
+        let replay = Arc::clone(&svc).oneshot(replayable_add()).await;
+        assert!(replay.is_ok(), "the replay is acknowledged: {replay:?}");
+
+        let in_memory = factory
+            .get_or_create("m", hash_to_partition("k"))
+            .get("k", false)
+            .await
+            .unwrap()
+            .expect("the slot is resident")
+            .value;
+        let writes = spy.observations();
+        assert!(
+            matches!(
+                writes.as_slice(),
+                [write] if write.witness.is_none()
+                    && canonical_or_slot(&write.value) == canonical_or_slot(&in_memory)
+            ),
+            "the replay must make one write-through of the slot as memory holds it, carrying \
+             no witness; got {writes:?}"
+        );
+
+        let mut frames: Vec<_> = inspect::frames_on_disk(wal_dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|frame| frame.entry)
+            .filter(|entry| entry.map == "m" && entry.key == "k")
+            .collect();
+        frames.sort_by_key(|entry| entry.sequence);
+        // Every frame of the key is a whole slot (the failed first apply wrote
+        // none), so recovery's view is the newest one.
+        let mut recovered: Option<RecordValue> = None;
+        for frame in frames {
+            recovered = match frame.op {
+                WalOp::Store {
+                    value: WalStorePayload::Record(value),
+                } => Some(value),
+                WalOp::Remove => None,
+                other => panic!("the replay must frame the whole slot, got {other:?}"),
+            };
+        }
+        let recovered_tags: Vec<String> = match &recovered {
+            Some(RecordValue::OrMap { records, .. }) => {
+                records.iter().map(|entry| entry.tag.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            recovered_tags,
+            [TAG],
+            "recovery from the WAL frames written must find the entry the acknowledged replay \
+             left in memory; recovered {recovered:?}"
         );
     }
 
@@ -9472,10 +9723,9 @@ mod tests {
             })
             .await
             .expect("client_op must not error");
-        // The write lands (a live record exists). The op path re-stamps the OR tag
-        // from the sanitized server HLC, so the surviving tag is server-issued, not
-        // the client's "R1" — what matters for the data-loss guard is that the write
-        // is applied, never silently acked-and-dropped.
+        // The write lands (a live record exists), under the client's "R1"
+        // (TG-OR-009) — what matters for the data-loss guard is that the write is
+        // applied, never silently acked-and-dropped.
         assert_eq!(
             read_or_map(&factory, "m", "k1").await.0.len(),
             1,
@@ -10300,9 +10550,9 @@ mod tests {
     // A malicious HTTP client can send a forged HLC (millis = u64::MAX) that
     // would win Last-Write-Wins forever. The HttpClient-only middle arm in
     // handle_client_op / handle_op_batch must re-stamp the timestamp with a
-    // fresh server-side HLC (server node_id, plausible millis), and the OR_ADD
-    // tag must be regenerated from the sanitized timestamp. These tests assert
-    // on BOTH the stored RecordStore state and the broadcast ServerEventPayload.
+    // fresh server-side HLC (server node_id, plausible millis), while the OR_ADD
+    // keeps the client's tag (TG-OR-009). These tests assert on BOTH the stored
+    // RecordStore state and the broadcast ServerEventPayload.
     // -----------------------------------------------------------------------
 
     const FORGED_MILLIS: u64 = u64::MAX;
@@ -10476,10 +10726,10 @@ mod tests {
         );
     }
 
-    // AC2: HTTP-origin OR_ADD with a forged timestamp is re-stamped, and the
-    // regenerated OR tag derives from the sanitized timestamp.
+    // HTTP-origin OR_ADD with a forged timestamp is re-stamped, and the client's
+    // OR tag is kept (TG-OR-009).
     #[tokio::test]
-    async fn http_or_add_restamps_forged_timestamp_and_regenerates_tag() {
+    async fn http_or_add_restamps_forged_timestamp_and_keeps_its_tag() {
         let factory = make_factory();
         let conn_registry = Arc::new(ConnectionRegistry::new());
         let query_registry = Arc::new(QueryRegistry::new());
@@ -10494,7 +10744,8 @@ mod tests {
         let key = "item-http-1";
         let mut listener = subscribe_listener(&conn_registry, &query_registry, "tags");
 
-        // Forged tag derived from the forged timestamp; must NOT survive.
+        // The client's tag, built from the forged timestamp: the tag is the OR
+        // identity the client holds, so it is kept; the timestamp is not.
         let forged_tag = format!("{FORGED_MILLIS}:7:{FORGED_NODE_ID}");
         let or_rec = topgun_core::ORMapRecord {
             value: rmpv::Value::String("important".into()),
@@ -10521,7 +10772,7 @@ mod tests {
 
         svc.clone().oneshot(op).await.unwrap();
 
-        // Stored OR-Map: the surviving tag must be the re-stamped one, not the forgery.
+        // Stored OR-Map: one entry, under the client's tag, with a server stamp.
         let store = factory.get_or_create("tags", hash_to_partition(key));
         let stored_entry = match store.get(key, false).await.unwrap().map(|r| r.value) {
             Some(RecordValue::OrMap { mut records, .. }) => {
@@ -10530,9 +10781,9 @@ mod tests {
             }
             other => panic!("expected OrMap, got {other:?}"),
         };
-        assert_ne!(
+        assert_eq!(
             stored_entry.tag, forged_tag,
-            "stored tag must NOT be the forged tag"
+            "stored tag must be the client's tag"
         );
         assert_eq!(
             stored_entry.timestamp.node_id, SERVER_NODE_ID,
@@ -10542,19 +10793,9 @@ mod tests {
             stored_entry.timestamp.millis, FORGED_MILLIS,
             "stored OR timestamp must NOT keep the forged u64::MAX millis"
         );
-        // Tag is regenerated as "{millis}:{counter}:{node_id}" from the sanitized ts.
-        let expected_tag = format!(
-            "{}:{}:{}",
-            stored_entry.timestamp.millis,
-            stored_entry.timestamp.counter,
-            stored_entry.timestamp.node_id
-        );
-        assert_eq!(
-            stored_entry.tag, expected_tag,
-            "stored tag must derive from the sanitized timestamp"
-        );
+        let expected_tag = forged_tag;
 
-        // Broadcast ServerEventPayload carries the same re-stamped tag + timestamp.
+        // Broadcast ServerEventPayload carries the client's tag and the server stamp.
         let events = drain_server_events(&query_registry, &mut listener).await;
         let add_event = events
             .iter()
@@ -10563,7 +10804,7 @@ mod tests {
         assert_eq!(
             add_event.or_tag.as_deref(),
             Some(expected_tag.as_str()),
-            "broadcast or_tag must be the re-stamped tag"
+            "broadcast or_tag must be the client's tag"
         );
         let broadcast_or = add_event
             .or_record
@@ -10571,7 +10812,7 @@ mod tests {
             .expect("OR_ADD event must carry the or_record");
         assert_eq!(
             broadcast_or.tag, expected_tag,
-            "broadcast or_record.tag must be the re-stamped tag"
+            "broadcast or_record.tag must be the client's tag"
         );
         assert_eq!(
             broadcast_or.timestamp.node_id, SERVER_NODE_ID,
@@ -13815,9 +14056,10 @@ mod tests {
     }
 
     /// An inadmissible tag is refused at every admission site before anything of
-    /// its operation is applied, and only where the tag would be stored: a
-    /// regenerated `OR_ADD` and a whole-key REMOVE store no client tag and stay
-    /// accepted (TG-MRK-001).
+    /// its operation is applied, and only where the tag would be stored: a client
+    /// `OR_ADD`, whose inadmissible tag the slot does not hold is replaced by a
+    /// minted one (TG-OR-009), and a whole-key REMOVE store no inadmissible tag
+    /// and stay accepted (TG-MRK-001).
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one table over the eight admission sites plus the guards, asserted once
     async fn or_op_with_an_inadmissible_tag_is_refused_before_the_batch_applies() {
@@ -14048,9 +14290,9 @@ mod tests {
             }
         }
 
-        // (iv) Guard: over a client connection the server regenerates the tag, so
-        // neither the client's record tag nor a co-present `or_tag` is stored
-        // and nothing may be refused.
+        // (iv) Guard: a client add's inadmissible tag the slot does not hold is
+        // replaced by a minted one, and a co-present `or_tag` is ignored, so
+        // neither is stored and nothing may be refused (TG-OR-009).
         for (f, (form, form_name)) in forms.into_iter().enumerate() {
             checked += 1;
             let key = format!("iv-{f}");
@@ -14073,7 +14315,7 @@ mod tests {
             );
             if !regenerated_only || !tombstones.is_empty() {
                 problems.push(format!(
-                    "want one live record under the regenerated tag and no tombstone, got live \
+                    "want one live record under a minted tag and no tombstone, got live \
                      {live:?} / tombstones {tombstones:?}"
                 ));
             }
@@ -14991,7 +15233,7 @@ mod tests {
                         .await;
 
                     let apply_only = plain_probed_service().await;
-                    // The regenerating branches hand the apply a server stamp.
+                    // The client branches hand the apply a server stamp.
                     let stamp = (!matches!(via, Via::Trusted)).then(make_timestamp);
                     let applied = if as_batch {
                         let policy = if stamp.is_some() {
@@ -16979,6 +17221,729 @@ mod tests {
             ) {
                 per_key_order(ops, parks, preempted);
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // A client OR add keeps its tag (TG-OR-009): one add is one entry under
+    // the tag the client holds, a replay changes nothing, and a tag the slot
+    // holds with another value is never replaced.
+    // -----------------------------------------------------------------------
+    mod client_or_tag {
+        use super::*;
+        use crate::network::connection::OutboundMessage;
+        use topgun_core::messages::sync::OpBatchPayload;
+
+        const MAP: &str = "client-tags";
+        /// The node id `make_validator` mints under.
+        const SERVER_NODE: &str = "test-node";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Via {
+            Connection,
+            Http,
+            Anonymous,
+        }
+
+        /// The three client origins, each minting the stamp.
+        const VIAS: [Via; 3] = [Via::Connection, Via::Http, Via::Anonymous];
+        /// `false` sends a `CLIENT_OP`, `true` an `OP_BATCH` of one op.
+        const FORMS: [bool; 2] = [false, true];
+
+        /// A clock that never moves, so the stamps a service mints are known in
+        /// advance: `{millis}:0:test-node`, then `{millis}:1:test-node`, ...
+        struct PinnedClock(u64);
+
+        impl topgun_core::ClockSource for PinnedClock {
+            fn now(&self) -> u64 {
+                self.0
+            }
+        }
+
+        struct Rig {
+            svc: Arc<CrdtService>,
+            factory: Arc<RecordStoreFactory>,
+            query_registry: Arc<QueryRegistry>,
+            journal: Arc<JournalStore>,
+            /// Two authenticated client connections that subscribe to nothing.
+            writers: [ConnectionId; 2],
+            /// A connection subscribed to `MAP`, which receives every event.
+            listener: tokio::sync::mpsc::Receiver<OutboundMessage>,
+        }
+
+        /// A service with a journal, two writer connections and one listener.
+        /// `pinned_millis` pins the clock the service mints stamps from.
+        async fn rig(pinned_millis: Option<u64>) -> Rig {
+            let factory = make_factory();
+            let conn_registry = Arc::new(ConnectionRegistry::new());
+            let query_registry = Arc::new(QueryRegistry::new());
+            let journal = Arc::new(JournalStore::new(10_000));
+            let validator = match pinned_millis {
+                None => make_validator(),
+                Some(millis) => Arc::new(WriteAdmission::new(
+                    Arc::new(SecurityConfig::default()),
+                    Arc::new(Mutex::new(HLC::new(
+                        SERVER_NODE.to_string(),
+                        Box::new(PinnedClock(millis)),
+                    ))),
+                )),
+            };
+            let svc = Arc::new(
+                CrdtService::new(
+                    Arc::clone(&factory),
+                    Arc::clone(&conn_registry),
+                    validator,
+                    Arc::clone(&query_registry),
+                    Arc::new(SchemaService::new()),
+                )
+                .with_journal(Arc::clone(&journal)),
+            );
+            let listener = subscribe_listener(&conn_registry, &query_registry, MAP);
+            let mut writers = Vec::new();
+            for _ in 0..2 {
+                let (handle, _rx) = conn_registry.register(
+                    ConnectionKind::Client,
+                    &crate::network::config::ConnectionConfig::default(),
+                );
+                handle.metadata.write().await.authenticated = true;
+                writers.push(handle.id);
+            }
+            Rig {
+                svc,
+                factory,
+                query_registry,
+                journal,
+                writers: [writers[0], writers[1]],
+                listener,
+            }
+        }
+
+        fn or_add(
+            key: &str,
+            tag: &str,
+            value: rmpv::Value,
+            timestamp: Timestamp,
+            ttl_ms: Option<u64>,
+        ) -> ClientOp {
+            ClientOp {
+                id: Some(format!("add-{key}")),
+                map_name: MAP.to_string(),
+                key: key.to_string(),
+                op_type: None,
+                record: None,
+                or_record: Some(Some(topgun_core::ORMapRecord {
+                    value,
+                    timestamp,
+                    tag: tag.to_string(),
+                    ttl_ms,
+                })),
+                or_tag: None,
+                write_concern: None,
+                timeout: None,
+            }
+        }
+
+        fn or_remove(key: &str, tag: &str) -> ClientOp {
+            ClientOp {
+                id: Some(format!("rm-{key}")),
+                map_name: MAP.to_string(),
+                key: key.to_string(),
+                op_type: None,
+                record: None,
+                or_record: None,
+                or_tag: Some(Some(tag.to_string())),
+                write_concern: None,
+                timeout: None,
+            }
+        }
+
+        /// A client stamp, distinct per `counter`.
+        fn client_ts(counter: u32) -> Timestamp {
+            Timestamp {
+                millis: 1_700_000_000_000,
+                counter,
+                node_id: "client-a".to_string(),
+            }
+        }
+
+        fn text(value: &str) -> rmpv::Value {
+            rmpv::Value::String(value.into())
+        }
+
+        impl Rig {
+            /// Sends `op` from the client origin `via` (writer `writer` when it
+            /// is a connection) as a `CLIENT_OP` or an `OP_BATCH` of one op.
+            async fn send(
+                &self,
+                via: Via,
+                writer: usize,
+                as_batch: bool,
+                op: ClientOp,
+            ) -> Result<OperationResponse, OperationError> {
+                let ctx = match via {
+                    Via::Connection => {
+                        let mut ctx = make_ctx_for_key(&op.key);
+                        ctx.connection_id = Some(self.writers[writer]);
+                        ctx
+                    }
+                    Via::Http => make_http_ctx_for_key(&op.key),
+                    Via::Anonymous => make_anon_http_ctx_for_key(&op.key),
+                };
+                let operation = if as_batch {
+                    Operation::OpBatch {
+                        ctx,
+                        payload: OpBatchMessage {
+                            payload: OpBatchPayload {
+                                ops: vec![op],
+                                write_concern: None,
+                                timeout: None,
+                            },
+                        },
+                    }
+                } else {
+                    Operation::ClientOp {
+                        ctx,
+                        payload: ClientOpMessage { payload: op },
+                    }
+                };
+                Arc::clone(&self.svc).oneshot(operation).await
+            }
+
+            /// Sends a trusted op: no connection, a plain client origin, so the
+            /// stamp and the tag are kept as they arrive.
+            async fn send_trusted(&self, op: ClientOp) {
+                let ctx = make_ctx_for_key(&op.key);
+                Arc::clone(&self.svc)
+                    .oneshot(Operation::ClientOp {
+                        ctx,
+                        payload: ClientOpMessage { payload: op },
+                    })
+                    .await
+                    .expect("a trusted op is applied");
+            }
+
+            /// The entries and tombstones `key`'s slot holds.
+            async fn slot(&self, key: &str) -> (Vec<OrMapEntry>, Vec<String>) {
+                let store = self.factory.get_or_create(MAP, hash_to_partition(key));
+                match store.get(key, false).await.unwrap().map(|r| r.value) {
+                    Some(RecordValue::OrMap {
+                        records,
+                        tombstones,
+                    }) => (records, tombstones),
+                    None => (Vec::new(), Vec::new()),
+                    Some(other) => panic!("expected an OR slot, got {other:?}"),
+                }
+            }
+
+            /// The `OR_ADD` events the listener received for `key` since the
+            /// last call.
+            async fn or_add_events(&mut self, key: &str) -> Vec<ServerEventPayload> {
+                drain_server_events(&self.query_registry, &mut self.listener)
+                    .await
+                    .into_iter()
+                    .filter(|event| event.event_type == ServerEventType::OR_ADD && event.key == key)
+                    .collect()
+            }
+
+            /// The journal rows recorded for `key`.
+            fn journal_rows(&self, key: &str) -> usize {
+                self.journal
+                    .read(0, 10_000, Some(MAP), None)
+                    .0
+                    .into_iter()
+                    .filter(|event| event.key == key)
+                    .count()
+            }
+        }
+
+        fn is_minted(tag: &str) -> bool {
+            tag.ends_with(&format!(":{SERVER_NODE}")) && or_tag_refusal(tag).is_none()
+        }
+
+        fn assert_no_failures(failures: &[String], checked: usize) {
+            assert!(
+                failures.is_empty(),
+                "{} of {checked} sub-cases failed:\n  {}",
+                failures.len(),
+                failures.join("\n  ")
+            );
+        }
+
+        /// Every client origin and both message forms store the add under the
+        /// op's own tag, with the stamp the server minted in place of the
+        /// client's, and the event carries that tag.
+        #[tokio::test]
+        async fn a_client_or_add_is_stored_under_its_own_tag() {
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    checked += 1;
+                    let mut rig = rig(None).await;
+                    let key = format!("own-{via:?}-{as_batch}");
+                    let tag = "1700000000000:3:client-a";
+                    let forged = Timestamp {
+                        millis: u64::MAX,
+                        counter: 3,
+                        node_id: "client-a".to_string(),
+                    };
+                    let result = rig
+                        .send(via, 0, as_batch, or_add(&key, tag, text("v"), forged, None))
+                        .await;
+                    let (live, tombstones) = rig.slot(&key).await;
+                    let events = rig.or_add_events(&key).await;
+                    let stored_ok = matches!(
+                        live.as_slice(),
+                        [entry] if entry.tag == tag
+                            && entry.timestamp.node_id == SERVER_NODE
+                            && entry.timestamp.millis != u64::MAX
+                    );
+                    let event_ok = matches!(
+                        events.as_slice(),
+                        [event] if event.or_tag.as_deref() == Some(tag)
+                            && event.or_record.as_ref().is_some_and(|r| r.tag == tag)
+                    );
+                    if result.is_err() || !stored_ok || !tombstones.is_empty() || !event_ok {
+                        failures.push(format!(
+                            "{via:?} / batch={as_batch}: result {result:?}, live {:?}, \
+                             tombstones {tombstones:?}, events {:?}; want one entry under {tag:?} \
+                             with a server stamp, and one event carrying it",
+                            live.iter()
+                                .map(|e| (e.tag.clone(), e.timestamp.clone()))
+                                .collect::<Vec<_>>(),
+                            events.iter().map(|e| e.or_tag.clone()).collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
+        }
+
+        /// The same add delivered twice is one entry with the first delivery's
+        /// stamp and TTL, one journal row and one event; both deliveries are
+        /// acknowledged.
+        #[tokio::test]
+        async fn a_replayed_or_add_changes_nothing() {
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    checked += 1;
+                    let mut rig = rig(None).await;
+                    let key = format!("replay-{via:?}-{as_batch}");
+                    let tag = "1700000000000:0:client-a";
+                    let first = rig
+                        .send(
+                            via,
+                            0,
+                            as_batch,
+                            or_add(&key, tag, text("v"), client_ts(0), Some(60_000)),
+                        )
+                        .await;
+                    let (after_first, _) = rig.slot(&key).await;
+                    let second = rig
+                        .send(
+                            via,
+                            0,
+                            as_batch,
+                            or_add(&key, tag, text("v"), client_ts(9), Some(120_000)),
+                        )
+                        .await;
+                    let (live, tombstones) = rig.slot(&key).await;
+                    let events = rig.or_add_events(&key).await.len();
+                    let rows = rig.journal_rows(&key);
+                    let kept_first = match (after_first.as_slice(), live.as_slice()) {
+                        ([first], [now]) => {
+                            now.tag == tag
+                                && now.timestamp == first.timestamp
+                                && now.ttl_ms == Some(60_000)
+                        }
+                        _ => false,
+                    };
+                    if first.is_err()
+                        || second.is_err()
+                        || !kept_first
+                        || !tombstones.is_empty()
+                        || events != 1
+                        || rows != 1
+                    {
+                        failures.push(format!(
+                            "{via:?} / batch={as_batch}: results {first:?} / {second:?}, live {:?}, \
+                             tombstones {tombstones:?}, {events} events, {rows} journal rows; want \
+                             both acked, one entry under {tag:?} with the first stamp and TTL, one \
+                             event and one journal row",
+                            live.iter()
+                                .map(|e| (e.tag.clone(), e.timestamp.clone(), e.ttl_ms))
+                                .collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
+        }
+
+        /// Add, remove by the add's tag, the add again: the replay finds the tag
+        /// tombstoned and is suppressed, with no event and no journal row.
+        #[tokio::test]
+        async fn a_replayed_or_add_after_its_remove_stays_removed() {
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    checked += 1;
+                    let mut rig = rig(None).await;
+                    let key = format!("removed-{via:?}-{as_batch}");
+                    let tag = "1700000000000:0:client-a";
+                    let add = or_add(&key, tag, text("v"), client_ts(0), None);
+                    let mut results = vec![rig.send(via, 0, as_batch, add.clone()).await];
+                    results.push(rig.send(via, 0, as_batch, or_remove(&key, tag)).await);
+                    rig.or_add_events(&key).await;
+                    let rows_before = rig.journal_rows(&key);
+                    results.push(rig.send(via, 0, as_batch, add).await);
+                    let (live, tombstones) = rig.slot(&key).await;
+                    let events = rig.or_add_events(&key).await.len();
+                    let rows = rig.journal_rows(&key) - rows_before;
+                    if results.iter().any(Result::is_err)
+                        || !live.is_empty()
+                        || tombstones != [tag]
+                        || events != 0
+                        || rows != 0
+                    {
+                        failures.push(format!(
+                            "{via:?} / batch={as_batch}: results {results:?}, live {:?}, \
+                             tombstones {tombstones:?}, {events} events and {rows} journal rows \
+                             for the replay; want no live entry, {tag:?} a tombstone, no event, \
+                             no row",
+                            live.iter().map(|e| e.tag.clone()).collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
+        }
+
+        /// A float `NaN` value equals itself, so its replay changes nothing.
+        #[tokio::test]
+        async fn a_float_nan_value_replays_as_equal() {
+            let mut rig = rig(None).await;
+            let key = "nan";
+            let tag = "1700000000000:0:client-a";
+            for counter in [0, 1] {
+                rig.send(
+                    Via::Connection,
+                    0,
+                    false,
+                    or_add(
+                        key,
+                        tag,
+                        rmpv::Value::F64(f64::NAN),
+                        client_ts(counter),
+                        None,
+                    ),
+                )
+                .await
+                .expect("acked");
+            }
+            let (live, _) = rig.slot(key).await;
+            let tags: Vec<String> = live.iter().map(|e| e.tag.clone()).collect();
+            assert_eq!(
+                (
+                    tags,
+                    rig.or_add_events(key).await.len(),
+                    rig.journal_rows(key)
+                ),
+                (vec![tag.to_string()], 1, 1),
+                "a NaN value replayed under its tag must equal itself: (live tags, events, rows)"
+            );
+        }
+
+        /// `-0.0` is not the value `0.0`: an add of `-0.0` under the tag of a live
+        /// `0.0` is a different value and is stored beside it under a minted tag.
+        #[tokio::test]
+        async fn a_minus_zero_value_is_not_equal_to_zero() {
+            let mut rig = rig(None).await;
+            let key = "zero";
+            let tag = "1700000000000:0:client-a";
+            for (counter, value) in [(0, 0.0_f64), (1, -0.0_f64)] {
+                rig.send(
+                    Via::Connection,
+                    0,
+                    false,
+                    or_add(key, tag, rmpv::Value::F64(value), client_ts(counter), None),
+                )
+                .await
+                .expect("acked");
+            }
+            let (live, _) = rig.slot(key).await;
+            let mut kept = live
+                .iter()
+                .filter(|e| e.tag == tag)
+                .map(|e| match e.value {
+                    Value::Float(f) => f.to_bits(),
+                    _ => u64::MAX,
+                })
+                .collect::<Vec<_>>();
+            kept.sort_unstable();
+            let minus_zero_minted = live.iter().any(|e| {
+                is_minted(&e.tag)
+                    && matches!(e.value, Value::Float(f) if f.to_bits() == (-0.0_f64).to_bits())
+            });
+            assert!(
+                live.len() == 2 && kept == [0.0_f64.to_bits()] && minus_zero_minted,
+                "want 0.0 under the client's tag and -0.0 beside it under a minted tag, got {:?}",
+                live.iter()
+                    .map(|e| (e.tag.clone(), e.value.clone()))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                (rig.or_add_events(key).await.len(), rig.journal_rows(key)),
+                (2, 2),
+                "both adds changed the slot: (events, journal rows)"
+            );
+        }
+
+        /// Writer A adds `(V1, T)`; writer B sends `(V2, T)`. A's entry is kept and
+        /// B's value is stored beside it under a minted tag, which B's event
+        /// carries.
+        #[tokio::test]
+        async fn an_or_add_naming_a_live_tag_with_another_value_keeps_both() {
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    checked += 1;
+                    let mut rig = rig(None).await;
+                    let key = format!("foreign-{via:?}-{as_batch}");
+                    let tag = "1700000000000:0:client-a";
+                    let a = rig
+                        .send(
+                            Via::Connection,
+                            1,
+                            false,
+                            or_add(&key, tag, text("v1"), client_ts(0), None),
+                        )
+                        .await;
+                    rig.or_add_events(&key).await;
+                    let b = rig
+                        .send(
+                            via,
+                            0,
+                            as_batch,
+                            or_add(&key, tag, text("v2"), client_ts(1), None),
+                        )
+                        .await;
+                    let (live, tombstones) = rig.slot(&key).await;
+                    let events = rig.or_add_events(&key).await;
+                    let a_kept = live
+                        .iter()
+                        .any(|e| e.tag == tag && e.value == Value::String("v1".into()));
+                    let b_minted = live
+                        .iter()
+                        .find(|e| e.value == Value::String("v2".into()))
+                        .filter(|e| is_minted(&e.tag))
+                        .map(|e| e.tag.clone());
+                    let event_ok = matches!(
+                        (events.as_slice(), &b_minted),
+                        ([event], Some(minted)) if event.or_tag.as_deref() == Some(minted.as_str())
+                    );
+                    if a.is_err()
+                        || b.is_err()
+                        || live.len() != 2
+                        || !a_kept
+                        || b_minted.is_none()
+                        || !tombstones.is_empty()
+                        || !event_ok
+                    {
+                        failures.push(format!(
+                            "{via:?} / batch={as_batch}: results {a:?} / {b:?}, live {:?}, \
+                             tombstones {tombstones:?}, B's events {:?}; want (v1, {tag:?}) kept, \
+                             v2 under a minted tag, one event carrying it",
+                            live.iter()
+                                .map(|e| (e.tag.clone(), e.value.clone()))
+                                .collect::<Vec<_>>(),
+                            events.iter().map(|e| e.or_tag.clone()).collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
+        }
+
+        /// The tag minted for a different-value add goes through the algebra:
+        /// (i) held as a tombstone, the add is suppressed, with no event and no
+        /// journal row; (ii) held live, it is replaced, so the slot never holds
+        /// one tag twice.
+        #[tokio::test]
+        async fn a_minted_tag_the_slot_holds_is_never_held_twice() {
+            const PINNED: u64 = 1_800_000_000_000;
+            let minted = format!("{PINNED}:0:{SERVER_NODE}");
+            let tag = "1700000000000:0:client-a";
+            let mut failures = Vec::new();
+
+            // (i) The next minted tag is already a tombstone of the slot.
+            {
+                let mut rig = rig(Some(PINNED)).await;
+                let key = "minted-tombstoned";
+                rig.send_trusted(or_add(key, tag, text("v1"), client_ts(0), None))
+                    .await;
+                rig.send_trusted(or_remove(key, &minted)).await;
+                rig.or_add_events(key).await;
+                let rows_before = rig.journal_rows(key);
+                let result = rig
+                    .send(
+                        Via::Connection,
+                        0,
+                        false,
+                        or_add(key, tag, text("v2"), client_ts(1), None),
+                    )
+                    .await;
+                let (live, tombstones) = rig.slot(key).await;
+                let events = rig.or_add_events(key).await.len();
+                let rows = rig.journal_rows(key) - rows_before;
+                let live: Vec<(String, Value)> =
+                    live.into_iter().map(|e| (e.tag, e.value)).collect();
+                if result.is_err()
+                    || live != [(tag.to_string(), Value::String("v1".into()))]
+                    || tombstones != [minted.clone()]
+                    || events != 0
+                    || rows != 0
+                {
+                    failures.push(format!(
+                        "(i) minted tag {minted:?} tombstoned: result {result:?}, live {live:?}, \
+                         tombstones {tombstones:?}, {events} events, {rows} journal rows; want the \
+                         add suppressed with no event and no row"
+                    ));
+                }
+            }
+
+            // (ii) The next minted tag is already a live entry of the slot,
+            // written through the trusted branch.
+            {
+                let rig = rig(Some(PINNED)).await;
+                let key = "minted-live";
+                rig.send_trusted(or_add(key, tag, text("v1"), client_ts(0), None))
+                    .await;
+                rig.send_trusted(or_add(key, &minted, text("v0"), client_ts(1), None))
+                    .await;
+                let result = rig
+                    .send(
+                        Via::Connection,
+                        0,
+                        false,
+                        or_add(key, tag, text("v2"), client_ts(2), None),
+                    )
+                    .await;
+                let (live, tombstones) = rig.slot(key).await;
+                let under_minted: Vec<Value> = live
+                    .iter()
+                    .filter(|e| e.tag == minted)
+                    .map(|e| e.value.clone())
+                    .collect();
+                if result.is_err()
+                    || live.len() != 2
+                    || under_minted != [Value::String("v2".into())]
+                    || !tombstones.is_empty()
+                {
+                    failures.push(format!(
+                        "(ii) minted tag {minted:?} live: result {result:?}, live {:?}, \
+                         tombstones {tombstones:?}; want exactly one entry under it, holding v2",
+                        live.iter()
+                            .map(|e| (e.tag.clone(), e.value.clone()))
+                            .collect::<Vec<_>>()
+                    ));
+                }
+            }
+            assert_no_failures(&failures, 2);
+        }
+
+        /// A tag that is inadmissible but held by the slot (written before the
+        /// rule) decides the add by that tag: an equal live value is unchanged
+        /// and a tombstone suppresses it.
+        #[tokio::test]
+        async fn a_client_or_add_of_a_held_inadmissible_tag_is_decided_by_its_tag() {
+            // The shape a node whose id carried a separator wrote before the rule.
+            const LEGACY: &str = "1:0:n#1";
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    for held_live in [true, false] {
+                        checked += 1;
+                        let mut rig = rig(None).await;
+                        let key = format!("held-{via:?}-{as_batch}-{held_live}");
+                        let seeded = if held_live {
+                            live_or_slot(LEGACY)
+                        } else {
+                            RecordValue::OrMap {
+                                records: Vec::new(),
+                                tombstones: vec![LEGACY.to_string()],
+                            }
+                        };
+                        seed_slot(&rig.factory, MAP, &key, seeded).await;
+                        let before = slot_image(&rig.factory, MAP, &key).await;
+                        let result = rig
+                            .send(
+                                via,
+                                0,
+                                as_batch,
+                                or_add(&key, LEGACY, text("seeded"), client_ts(0), None),
+                            )
+                            .await;
+                        let after = slot_image(&rig.factory, MAP, &key).await;
+                        let events = rig.or_add_events(&key).await.len();
+                        let rows = rig.journal_rows(&key);
+                        if result.is_err() || after != before || events != 0 || rows != 0 {
+                            failures.push(format!(
+                                "{via:?} / batch={as_batch} / {}: result {result:?}, slot {after} \
+                                 (was {before}), {events} events, {rows} journal rows; want the \
+                                 slot unchanged, no event, no row",
+                                if held_live {
+                                    "held live"
+                                } else {
+                                    "held as a tombstone"
+                                }
+                            ));
+                        }
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
+        }
+
+        /// A client add whose tag is inadmissible and not held by the slot is
+        /// never refused: it is stored under a minted tag, as it always was.
+        #[tokio::test]
+        async fn a_client_or_add_with_an_inadmissible_tag_is_stored_under_a_minted_tag() {
+            let mut failures = Vec::new();
+            let mut checked = 0;
+            for via in VIAS {
+                for as_batch in FORMS {
+                    for (t, tag) in ["", "a|b", "a#b"].into_iter().enumerate() {
+                        checked += 1;
+                        let rig = rig(None).await;
+                        let key = format!("fallback-{via:?}-{as_batch}-{t}");
+                        let result = rig
+                            .send(
+                                via,
+                                0,
+                                as_batch,
+                                or_add(&key, tag, text("v"), client_ts(0), None),
+                            )
+                            .await;
+                        let (live, tombstones) = rig.slot(&key).await;
+                        let tags: Vec<String> = live.into_iter().map(|e| e.tag).collect();
+                        let minted_only = matches!(tags.as_slice(), [only] if is_minted(only));
+                        if result.is_err() || !minted_only || !tombstones.is_empty() {
+                            failures.push(format!(
+                                "{via:?} / batch={as_batch} / tag {tag:?}: result {result:?}, live \
+                                 {tags:?}, tombstones {tombstones:?}; want Ok and one entry under \
+                                 a minted tag"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert_no_failures(&failures, checked);
         }
     }
 }

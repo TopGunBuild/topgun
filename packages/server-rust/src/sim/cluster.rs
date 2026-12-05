@@ -3298,8 +3298,9 @@ mod tests {
             format!("live {:?} / tombstones {:?}", slot.0, slot.1)
         }
 
-        /// The context `SimCluster`'s own OR writes use: no connection id, so the
-        /// op keeps its tag verbatim instead of having it regenerated.
+        /// The context `SimCluster`'s own OR writes use: no connection id and a
+        /// trusted origin, so the op keeps its stamp and its tag verbatim and is
+        /// held to the trusted branch's tag admission.
         fn op_ctx(node: &SimNode, key: &str) -> OperationContext {
             let mut ctx = OperationContext::new(0, service_names::CRDT, zero_ts(node), 5000);
             ctx.partition_id = Some(topgun_core::hash_to_partition(key));
@@ -4747,5 +4748,88 @@ mod tests {
                 "{map}: the peer holds the stamp and TTL the writer stored"
             );
         }
+    }
+
+    /// A client OR add whose acknowledgement is lost to a partition is sent
+    /// again to a node across it, and once more to the first node after the
+    /// heal; the cluster ends with one entry, under the client's tag, on every
+    /// node (TG-OR-009). Each delivery arrives through a client origin, so the
+    /// server mints the stamp and decides the add by its tag.
+    #[tokio::test]
+    async fn a_client_or_add_replayed_across_a_partition_is_one_entry_under_its_tag() {
+        const MAP: &str = "replayed-across-partition";
+        const KEY: &str = "k";
+        const TAG: &str = "1700000000000:0:client-a";
+
+        async fn client_add(node: &SimNode) -> anyhow::Result<()> {
+            let ts = Timestamp {
+                millis: 1_700_000_000_000,
+                counter: 0,
+                node_id: "client-a".to_string(),
+            };
+            let mut ctx = OperationContext::new(0, service_names::CRDT, ts.clone(), 5000);
+            ctx.partition_id = Some(topgun_core::hash_to_partition(KEY));
+            // Anonymous HTTP sync: a client origin with no connection.
+            ctx.caller_origin = CallerOrigin::Anonymous;
+            let entry = OrMapEntry {
+                value: topgun_core::Value::String("v".to_string()),
+                tag: TAG.to_string(),
+                timestamp: ts,
+                ttl_ms: None,
+            };
+            let op = Operation::ClientOp {
+                ctx,
+                payload: ClientOpMessage {
+                    payload: or_add_client_op(MAP, KEY, &entry),
+                },
+            };
+            let mut svc = Arc::clone(&node.crdt_service);
+            Service::call(&mut svc, op).await?;
+            Ok(())
+        }
+
+        let mut cluster = SimCluster::new(3, 41);
+        cluster.start().expect("cluster start");
+
+        // Node 0 applies the add; its acknowledgement is lost when node 0 is
+        // cut off from the other two.
+        client_add(&cluster.nodes[0]).await.expect("first delivery");
+        cluster.inject_partition(&[0], &[1, 2]);
+        // The client fails over and sends the add again, to node 1.
+        client_add(&cluster.nodes[1])
+            .await
+            .expect("replay across the partition");
+        cluster
+            .sync_all(MAP, KEY)
+            .await
+            .expect("sync during the partition");
+
+        cluster.heal_partition();
+        // After the heal the client reaches node 0 again and replays once more.
+        client_add(&cluster.nodes[0])
+            .await
+            .expect("replay after the heal");
+        cluster
+            .sync_all(MAP, KEY)
+            .await
+            .expect("sync after the heal");
+
+        let mut held = Vec::new();
+        for idx in 0..3 {
+            let live: Vec<(String, topgun_core::Value)> =
+                match cluster.read(idx, MAP, KEY).await.expect("read") {
+                    Some(RecordValue::OrMap { records, .. }) => {
+                        records.into_iter().map(|e| (e.tag, e.value)).collect()
+                    }
+                    other => panic!("node {idx} holds {other:?}, want an OR slot"),
+                };
+            held.push(live);
+        }
+        let want = vec![(TAG.to_string(), topgun_core::Value::String("v".to_string()))];
+        assert_eq!(
+            held,
+            vec![want.clone(), want.clone(), want],
+            "every node must hold one entry, under the client's tag"
+        );
     }
 }

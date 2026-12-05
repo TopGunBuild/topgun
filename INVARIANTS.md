@@ -2630,6 +2630,71 @@ weaker than a test.
   keep).
 - **Status:** decided, **enforced** except the TODO-874 paths.
 
+### TG-OR-009: A client OR add is stored under its own tag, and an add whose tag the slot already holds changes no entry
+
+- **Scope:** the `OR_ADD` branch of `apply_single_op` (`service/domain/crdt.rs`) on the three
+  client branches of `handle_client_op` and `handle_op_batch` — a WebSocket connection, HTTP
+  `/sync` with a principal, anonymous HTTP `/sync` (`StampPolicy::Mint`). The trusted branch keeps
+  the caller's stamp and tag and replaces an entry of that tag, so a forwarded op converges on
+  every node.
+- **Statement:** the server mints the add's stamp and keeps the op's tag, value and TTL; the TTL
+  is anchored at the minted stamp. Decided on the key's slot, under the key's writer: (a) a tag the
+  slot holds as a tombstone suppresses the add; (b) a tag the slot holds live with a value equal
+  as stored — structural equality of the stored `Value`, floats by bit pattern — changes no entry
+  and keeps the stored stamp and TTL; (c) a tag the slot holds live with another value, and a tag
+  the slot does not hold that the leaf cannot take (empty, or holding `|` or `#`), are replaced by
+  the tag of the minted stamp; (d) otherwise the entry is added under the op's tag. Every entry
+  goes through `apply_or_delta`, so a minted tag the slot holds is suppressed (tombstone) or
+  replaced (live), and a slot never holds one tag twice. (a) and (b) send no event and record no
+  journal row, and re-persist the slot as a full snapshot; every outcome is acknowledged as a
+  success, and no client add is refused for its tag. The op path carries no forgotten-client gate.
+- **Not claimed:**
+  - An add replayed after its tombstone was pruned is applied again. From a device whose claim is
+    live (it confirmed the covering epoch on equal roots while the add was pending) it is fanned
+    out and journaled and stays live until that device's next walk pushes the tag back as the
+    key's tombstone. From a device with no live claim it stays, unless a healing client syncs the
+    map again — one that carries the `mirrorKeyTombstones` heal of the TS client and keeps its
+    tombstones in persistent storage.
+  - Two live clients configured with one `nodeId` can mint one tag for two adds: equal values
+    collapse into one entry, and an add of a tag the other removed is suppressed.
+  - A released client whose configured `nodeId` holds `|` or `#` makes inadmissible tags; its adds
+    keep a minted tag, and the duplicate its next walk pushes back.
+  - The fan-out of an add whose first apply was cut after its mutation (a panic, a timeout, a
+    write-through refused after the mutation): the replay changes nothing and sends no event.
+  - The per-add cost of a client whose tags do not ascend. An add under such a tag costs what the
+    trusted and push paths already pay for it: measured on a Mac (`or_write_path`, tags `r{i}`
+    against the server's ascending minted ones), 1.66–1.8× per add on slots of 10 000 and 20 000
+    entries, equal to the trusted arm sending the same tags. SDK tags
+    (`{millis}:{counter}:{nodeId}`) ascend.
+  - `ORMAP_PUSH_DIFF` with a known tag and another value keeps the stored value and drops the
+    pushed one; entries stored before this rule keep their server tag beside a client tag a walk
+    pushed; LWW ops, which are re-applied under a fresh stamp (TODO-1069).
+- **Maintaining code:** the tag decision at the head of the `OR_ADD` merge closure in
+  `crdt.rs::apply_single_op`, `same_stored_value`, `or_tag_refusal`, `apply_or_delta`, and the
+  `Option` event of `apply_single_op` that `apply_op_under_writer` neither fans out nor journals
+  when it is `None`.
+- **Enforcing test:** `a_client_or_add_is_stored_under_its_own_tag`,
+  `a_replayed_or_add_changes_nothing`, `a_replayed_or_add_after_its_remove_stays_removed`,
+  `a_replay_rewrites_the_slot_it_left_unchanged`, `a_float_nan_value_replays_as_equal`,
+  `a_minus_zero_value_is_not_equal_to_zero`, `an_or_add_naming_a_live_tag_with_another_value_keeps_both`,
+  `a_minted_tag_the_slot_holds_is_never_held_twice`,
+  `a_client_or_add_of_a_held_inadmissible_tag_is_decided_by_its_tag`,
+  `a_client_or_add_with_an_inadmissible_tag_is_stored_under_a_minted_tag` (`crdt.rs`);
+  `op_path_replay_from_a_tracked_lagging_device_is_suppressed`,
+  `op_path_replay_after_prune_from_a_confirmed_device_is_applied_then_healed_by_its_push`,
+  `op_path_replay_after_prune_from_an_untracked_device_is_applied` (`sim/tombstone_gc_proof.rs`);
+  `a_client_or_add_replayed_across_a_partition_is_one_entry_under_its_tag` (`sim/cluster.rs`, a
+  replay across a network partition and after its heal);
+  integration `tests/integration-rust/or-add-client-tag.test.ts`, and the client half of the prune
+  heal, `tests/integration-rust/lost-remove-heal.test.ts`.
+- **Violation consequence:** a client add the server stores under a tag the client does not hold
+  is pushed back as a second entry by the client's next walk, a remove the client issues before
+  that walk removes nothing on the server, and every resend of the add stores one more entry,
+  fans it out and journals it.
+- **Discovered by:** TODO-752 (a resent add duplicated), TODO-558 (an offline remove that removed
+  nothing), TODO-1069 (a replayed client op applied twice).
+- **Status:** decided, **enforced**; the residues above are stated, not prevented.
+
 ### TG-MRK-001: The OR-Map Merkle leaf hash is set-canonical (order-independent)
 
 - **Scope:** `merkle_leaf_hash` (`map_data_store.rs`), mirrored bit-identically by the TS client's
@@ -2818,9 +2883,11 @@ weaker than a test.
   `OP_REJECTED`. (b') If the exchange ends with `OP_REJECTED` frames and no ack, every id-bearing
   op is named in exactly one of them. (c) If the exchange ends in an `ERROR` frame, only the
   already-emitted `OP_REJECTED` verdicts exist; no op may be marked synced client-side; every
-  un-named op remains pending and is safe to re-send because a Permanent-failed sub-batch applied
-  nothing (TG-SYNC-003) and an accepted op's re-apply is LWW-idempotent (OR-Map re-apply is the
-  pre-existing hazard TODO-665 item 4 owns).
+  un-named op remains pending and is re-sent. A Permanent-failed sub-batch applied nothing
+  (TG-SYNC-003), but an accepted op may have been applied: an accepted **OR add** re-applied
+  changes nothing while its tag is live or tombstoned (TG-OR-009); an accepted **LWW** op
+  re-applied rewrites the key under a fresh server stamp and can undo a newer write another device
+  made meanwhile, and a re-applied REMOVE deletes a newer value (tracker TODO-1069).
   (d) `OP_REJECTED{permanent: true}` is terminal across exchanges: the client never re-sends that op.
 - **Stated residue — id-less ops are outside (b)/(b') by construction,** because the clauses say
   "id-bearing": an id-less op cannot be named; a non-SDK client whose id-less op is permanently
@@ -2905,9 +2972,11 @@ weaker than a test.
   assertions over the two Permanent classes that reach the apply layer — plus
   `transient_subbatch_yields_429_error_and_no_fallback`, which pins that a Transient failure enters
   no fallback at all; all in `websocket.rs`'s test module.
-- **Violation consequence:** double-apply on the fallback path. LWW re-apply is idempotent so the
-  damage is invisible there, but an OR-Map add re-applied under a fresh tag is a duplicate element
-  that no later remove will collect — silent divergence, discovered long after the write.
+- **Violation consequence:** double-apply on the fallback path. An OR add re-applied changes
+  nothing while its tag is live or tombstoned (TG-OR-009), but an LWW op re-applied rewrites the
+  key under a fresh server stamp and can undo a newer write another device made meanwhile, and a
+  re-applied REMOVE deletes a newer value — silent divergence, discovered long after the write
+  (tracker TODO-1069).
 - **Discovered by:** the per-op rejection work resolving TODO-662; it is the precondition R5's
   singleton re-dispatch is only safe under.
 - **Status:** decided, **enforced**.
@@ -3840,8 +3909,11 @@ weaker than a test.
 - **Not claimed:**
   - **A frame for a single-message request that failed** (tracker TODO-1089), or progress of a
     frame that holds an operation panicking every time (tracker TODO-1090).
-  - **That an OR add is applied once.** An OR add sent again after a panic that came behind its
-    mutation adds one more entry (trackers TODO-1069, TODO-1090).
+  - **That an LWW op is applied once**, or the fan-out a panic skipped. An OR add sent again
+    after a panic that came behind its mutation changes nothing (TG-OR-009), and nothing tells a
+    subscriber of the entry the panic did not announce; an OR-Map sync client receives it with its
+    next Merkle walk, a live-query subscriber with no walk is not shown to receive it. An LWW op
+    sent again is applied again (trackers TODO-1069, TODO-1090).
   - **The state a panic leaves half written:** a write in memory and not in the store (TODO-992), a
     subscriber that was not told, and, until a restart, a pinned WAL watermark of the partition or a
     pending entry sequence that holds tombstone pruning on the whole node (TODO-672); also a staging

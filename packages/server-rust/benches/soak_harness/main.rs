@@ -4643,10 +4643,10 @@ async fn run_churn_client(idx: usize, ctx: ChurnCtx) {
                 // bound over a long soak.
                 let persist_key = format!("ork-persist-{}", slot % ctx.or_keyspace.max(1));
                 let persist_tag = format!("pt-{idx}-{slot}");
-                // The no-loss ledger keys on the record VALUE, not the tag: the
-                // server re-stamps every OR add's HLC and regenerates the tag from
-                // it, so the client tag is never the persisted identity. The value
-                // is stored verbatim, so a stable unique value per (idx, slot)
+                // The no-loss ledger keys on the record VALUE, not the tag: a
+                // record may sit under a server-minted tag rather than the
+                // client's (see `observed_values`). The value is stored
+                // verbatim, so a stable unique value per (idx, slot)
                 // gives an identity that survives sanitization and crash recovery.
                 // `idx`<churn_clients and `slot`<keyspace, so this is collision-free
                 // across clients and slots and stable across re-adds of the slot.

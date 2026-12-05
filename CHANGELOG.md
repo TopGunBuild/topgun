@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (server): an OR-Map add is stored under the client's tag (`TG-OR-009`).** The server used
+  to store every OR-Map add under a tag of its own, which the client never learned except from its
+  next sync. An add that was sent again — a lost acknowledgement, a timeout, a reload — was stored
+  once more under yet another tag, and the client's next sync pushed its own tag back beside the
+  server's, so one add became several entries; and a remove made offline named the client's tag and
+  removed nothing on the server, so the value came back. Now an add keeps the client's tag: an add
+  is no longer duplicated by a resend or by the next sync, and a remove made offline removes it on
+  the server. This holds for adds made after the upgrade; an entry stored before it keeps its server
+  tag, which an offline remove names only after a sync. Nothing is newly refused: a client tag that
+  is empty or holds `|` or `#`, as an old client with such a `nodeId` makes, is replaced by a server
+  tag as before. A configured `nodeId` must be unique per live client instance.
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and

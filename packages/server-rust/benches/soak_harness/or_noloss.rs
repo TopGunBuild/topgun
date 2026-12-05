@@ -85,14 +85,14 @@ impl OrLedger {
 ///
 /// ## Why the no-loss ledger must key on value, not tag
 ///
-/// The server re-stamps every OR add's HLC (security: a forged client HLC must
-/// not win a future conflict) and, because the OR tag is derived from that HLC
-/// (`{millis}:{counter}:{node_id}`), it regenerates the tag as well. So the tag
-/// the *client* chose for an add is never the tag the server persists — keying a
-/// directional no-loss check on the client tag makes it vacuously red (the
-/// client tag is structurally absent from every recovered record). The record
-/// `value`, by contrast, is client-supplied and the server stores it verbatim,
-/// so it is the identity that actually survives sanitization and crash recovery.
+/// The server keeps the client's tag of an OR add (TG-OR-009), but not always:
+/// an inadmissible tag is replaced by one the server mints from its own stamp
+/// (`{millis}:{counter}:{node_id}`), and every record an earlier server stored
+/// carries such a minted tag. Keying a directional no-loss check on the client
+/// tag makes it vacuously red for every such record (the client tag is
+/// structurally absent from it). The record `value`, by contrast, is
+/// client-supplied and the server stores it verbatim under whatever tag, so it
+/// is the identity that survives every server version and crash recovery.
 /// The persistent keyspace therefore writes a stable unique value per owned slot
 /// and the ledger reconciles on that value.
 ///
@@ -100,15 +100,15 @@ impl OrLedger {
 ///
 /// ## Coverage limit: per-value, not per-add
 ///
-/// The server dedups OR records by tag and stamps a fresh tag on every add, so N
-/// re-adds of the same `(key, value)` are stored as N distinct records. This set
+/// The server dedups OR records by tag, so N re-adds of the same `(key, value)`
+/// under N distinct tags are stored as N distinct records. This set
 /// collapses them to one element, and the ledger likewise records the value once.
 /// The check therefore verifies that each acked VALUE survives recovery, not that
 /// each individual acked ADD does: losing M of N re-adds of the same value while
 /// at least one survives is not detected. The persistent keyspace writes one stable
 /// unique value per owned slot, so per-slot durability IS covered; closing the
-/// per-add gap needs the server-regenerated tag surfaced to the client (tracked in
-/// TODO-558), which is out of scope here.
+/// per-add gap needs a ledger keyed on the tag each add was sent with, which the
+/// server now keeps — a follow-up, out of scope here.
 pub fn observed_values(entry: &ORMapEntry) -> HashSet<String> {
     let tombstones: HashSet<&str> = entry.tombstones.iter().map(String::as_str).collect();
     entry

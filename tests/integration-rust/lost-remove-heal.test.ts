@@ -370,41 +370,20 @@ describe('Integration: a server that lost an acknowledged OR-Map remove', () => 
     server = await startServer(dataDir);
     let current = await connect(server.port);
     let map = current.getORMap<string, string>(MAP_NAME);
-    // One add at a time: an add still waiting for its acknowledgement is sent
-    // again with the next one, and the server stores every delivery under a
-    // fresh tag, which would only add duplicate records to the scenario.
+    // One add at a time, so every acknowledgement covers exactly one add.
     map.add(KEY_KEEPING_A_VALUE, REMOVED);
     await expectAllWritesAcked(current);
     map.add(KEY_KEEPING_A_VALUE, KEPT);
     await expectAllWritesAcked(current);
     map.add(KEY_EMPTIED, REMOVED);
     await expectAllWritesAcked(current);
-    await disconnect();
 
-    // --- 2. The client learns the tags the server stored the values under. ---
-    // The server stamps every added record with a tag of its own, so the tag
-    // the client created locally is not the one the server holds. A remove
-    // names tags; one issued now would name tags the server has never seen and
-    // remove nothing there. A sync walk brings the server's records to the
-    // client and the client's to the server, after which both name the same
-    // tags and a remove means the same thing on both sides.
-    current = await connect(server.port);
-    map = current.getORMap<string, string>(MAP_NAME);
-    expect(await walkSettledForBothKeys()).toBe(true);
-
+    // --- 2. The server holds every value under the tag the client holds. ---
+    // An acknowledged add is stored under the client's own tag, so no sync walk
+    // is needed for the removes below to name the server's tags: the server is
+    // read once, right after the acknowledgements, and must already match.
     const clientTags = (key: string): string[] => sorted(map.getRecordsMap(key)?.keys() ?? []);
-    // The client's half of the exchange is a push with no response, so the
-    // server is read until it holds the client's tags or the deadline passes.
-    const beforeSnapshot = await readServerUntil(
-      server.port,
-      (state) =>
-        KEYS.every(
-          (key) => JSON.stringify(state.get(key)?.tags ?? []) === JSON.stringify(clientTags(key)),
-        ),
-      SIGNAL_TIMEOUT_MS,
-    );
-    // Precondition: the client holds every record under the tag the server
-    // holds it under, so the removes below name the server's tags.
+    const beforeSnapshot = await readServer(server.port);
     for (const key of KEYS) {
       expect({ key, serverTags: beforeSnapshot.get(key)?.tags }).toEqual({
         key,

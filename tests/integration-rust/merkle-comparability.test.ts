@@ -329,11 +329,15 @@ describe('Integration: OR-Map push scoping during a forced-divergence walk', () 
  * own, and no bucket request or push after it.
  *
  * "Holds what the server holds" is a state, not "every write was acknowledged".
- * The server stores a client's OR add under a tag of its own and a client's LWW
- * put under a timestamp of its own, and the acknowledgement carries neither; the
- * writer learns them only from a sync walk. So the writing device is staged
- * through one reconciling reload before the reload that is asserted, and a
- * second device is staged by pulling everything through a walk.
+ * The server stores a client's OR add under the client's own tag, but a client's
+ * LWW put under a timestamp of its own, which the acknowledgement does not
+ * carry; the writer learns it only from a sync walk. So the writing device is
+ * staged through one reconciling reload before the reload that is asserted, and
+ * a second device is staged by pulling everything through a walk. The OR map
+ * diverges for that reload too: while the writing device is closed, another
+ * client adds a value to every OR key, the same value as the writing device's
+ * first one on K1 and K2, so the reload walks the OR map over several leaves and
+ * each of those removes names two tags, one per client.
  *
  * Every asserted reload is a new client over persisted storage, which claims no
  * confirmed epoch. The server answers such a device with a full resync once
@@ -383,7 +387,7 @@ describe('Integration: a converged client reconnects in sync', () => {
   const WALK_FRAME_TYPES = ['MERKLE_REQ_BUCKET', 'ORMAP_MERKLE_REQ_BUCKET', 'ORMAP_PUSH_DIFF'];
 
   /** Which client an observed call belongs to. */
-  type Owner = 'first' | 'second' | 'third' | 'fresh' | 'fresh-reload' | 'unowned';
+  type Owner = 'first' | 'other' | 'second' | 'third' | 'fresh' | 'fresh-reload' | 'unowned';
 
   interface HlcStamp {
     millis: number | bigint;
@@ -719,10 +723,9 @@ describe('Integration: a converged client reconnects in sync', () => {
     });
     const seededTags: string[] = [];
     // One write at a time, each acknowledged before the next. A write that is
-    // still pending is sent again with the next one, and the server stores an
-    // add it receives twice under two tags of its own, so a burst would leave a
-    // value with a number of server tags that depends on when the
-    // acknowledgements happened to arrive.
+    // still pending is sent again with the next one, and the server re-stamps an
+    // LWW put it receives twice, so a burst would leave stamps that depend on
+    // when the acknowledgements happened to arrive.
     const seed = async (write: () => { timestamp: HlcStamp; tag?: string }): Promise<void> => {
       const record = write();
       need(
@@ -754,7 +757,33 @@ describe('Integration: a converged client reconnects in sync', () => {
       ),
       'precondition: the seeding connection ran a sync round',
     );
+    // The server stored every seeded add under the tag the client holds.
+    await reach(
+      () => seededTags.every(observerSawAdd),
+      'precondition: the server did not store every seeded add under the client tag',
+    );
     await first.close();
+
+    // --- Another client writes every OR key while the writing device is closed. ---
+    const otherTags = new Map<string, string>();
+    recordedOps.mockClear();
+    const other = makeClient('other', new MemoryStorageAdapter(), deferredTokenReleased());
+    await other.start();
+    await reach(
+      () => other.getConnectionState() === SyncState.CONNECTED,
+      'precondition: the other client did not connect',
+    );
+    const otherOr = other.getORMap<string, string>(OR_MAP);
+    for (const key of OR_KEYS) {
+      const record = otherOr.add(key, key === K2 ? 'v1' : 'v');
+      otherTags.set(key, record.tag);
+      await expectAllWritesAcked(other);
+    }
+    await reach(
+      () => [...otherTags.values()].every(observerSawAdd),
+      "precondition: the server did not store every add of the other client under that client's tag",
+    );
+    await other.close();
 
     // --- The reconciling reload: one walk per map, and the push after the OR one. ---
     const second = await reload('second', storage);
@@ -763,11 +792,12 @@ describe('Integration: a converged client reconnects in sync', () => {
       storage,
       'precondition: client kept its own LWW timestamp (TODO-736)',
     );
-    // The server now holds the client's tag next to its own for every value,
-    // and the client merged the server's tag before it pushed.
-    await reach(
-      () => seededTags.every(observerSawAdd),
-      'precondition: the server did not take in every client tag from the reconciling push',
+    // The OR walk delivers the other client's adds of K1 and K2.
+    await leavesCovering(
+      'second',
+      OR_MAP,
+      [K1, K2],
+      `precondition: the reconciling walk did not deliver ${K1} and ${K2}`,
     );
     await Promise.all(leavesOf('second', OR_MAP).map((leaf) => leaf.done));
     r1EndSeq = seq;
@@ -781,17 +811,25 @@ describe('Integration: a converged client reconnects in sync', () => {
     );
     need(restored, `precondition: ${OR_MAP} was not restored before the removes`);
     await restored.done;
+    // The removes below name the other client's tags only if the walk taught
+    // them to this client first.
+    for (const key of [K1, K2]) {
+      need(
+        or.getRecordsMap(key)?.has(otherTags.get(key) ?? ''),
+        `precondition: the removing client does not hold the other client's tag of ${key}`,
+      );
+    }
 
     const removesStartSeq = seq;
     k1Removed = or.remove(K1, 'v');
     need(
       k1Removed.length === 2,
-      `precondition: remove on ${K1} returned ${k1Removed.length} tags, not the client's and the server's`,
+      `precondition: remove on ${K1} returned ${k1Removed.length} tags, not one per client`,
     );
     const k2Removed = or.remove(K2, 'v1');
     need(
       k2Removed.length === 2,
-      `precondition: remove on ${K2} returned ${k2Removed.length} tags, not the client's and the server's`,
+      `precondition: remove on ${K2} returned ${k2Removed.length} tags, not one per client`,
     );
     // The removes and their attribution are in storage once their ops are recorded.
     await Promise.all(recordedOps.mock.results.map((r) => r.value));

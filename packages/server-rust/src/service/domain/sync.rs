@@ -7487,8 +7487,9 @@ mod tests {
     ///
     /// An OR slot never holds one live tag twice — the push merge skips an
     /// inbound record whose tag is stored (`existing.tag == r.tag` in
-    /// `handle_ormap_push_diff`) and an op-path add is stored under a tag the
-    /// server regenerates — so a leaf hash over a tag set reflects the slot.
+    /// `handle_ormap_push_diff`) and an op-path add goes through
+    /// `apply_or_delta`, which replaces an entry of its tag (TG-OR-009) — so a
+    /// leaf hash over a tag set reflects the slot.
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::too_many_lines)] // six cases, each its own nested fn so one can be run first
     #[allow(clippy::items_after_statements)] // the cases sit under the constants they share
