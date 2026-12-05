@@ -463,6 +463,8 @@ impl Stream {
 /// The re-snapshot in flight on a connection, at most one.
 struct InFlight {
     id: RegistrationId,
+    /// Its registration's allocation, which its task reports the end of.
+    allocation: usize,
     /// Its encoded size plus the entry overhead, from its close until it ends.
     charge: u64,
     /// Its `QUERY_RESP` is in the channel or being written.
@@ -669,14 +671,15 @@ impl DeltaStage {
 
     /// The re-snapshot's close: `sub`'s stream stops dropping pushes. Its
     /// entries stay held until [`release`](Self::release). Returns the
-    /// stream's id; a stream it does not have is installed.
-    pub fn end_drop(&self, sub: &Arc<QuerySubscription>) -> RegistrationId {
+    /// stream's id, or `None` when `sub` has no stream: its registration was
+    /// removed, and nothing is to be sent for it.
+    pub fn end_drop(&self, sub: &Arc<QuerySubscription>) -> Option<RegistrationId> {
         let mut inner = self.inner.lock();
-        let id = Self::install_locked(&mut inner, sub);
+        let id = inner.find(sub)?;
         if let Some(stream) = inner.streams.get_mut(&id) {
             stream.marked = false;
         }
-        id
+        Some(id)
     }
 
     /// The re-snapshot of `id`, charged `encoded` bytes, is in the channel:
@@ -684,20 +687,13 @@ impl DeltaStage {
     pub fn hold_until_written(&self, id: RegistrationId, encoded: usize) {
         let mut inner = self.inner.lock();
         let cost = encoded as u64 + ENTRY_OVERHEAD;
-        let previous = match &mut inner.in_flight {
-            Some(f) if f.id == id => {
-                f.sent = true;
-                std::mem::replace(&mut f.charge, cost)
-            }
-            slot => {
-                *slot = Some(InFlight {
-                    id,
-                    charge: cost,
-                    sent: true,
-                });
-                0
-            }
+        // Only the re-snapshot whose request is in flight can close.
+        let Some(f) = inner.in_flight.as_mut().filter(|f| f.id == id) else {
+            debug_assert!(false, "a re-snapshot closed with no request in flight");
+            return;
         };
+        f.sent = true;
+        let previous = std::mem::replace(&mut f.charge, cost);
         let change = Change {
             in_flight_bytes: signed(cost) - signed(previous),
             ..Change::default()
@@ -721,11 +717,16 @@ impl DeltaStage {
         }
     }
 
-    /// The re-snapshot task ended without sending a `QUERY_RESP`.
-    pub fn resnapshot_ended(&self) {
+    /// The re-snapshot task of `registration` ended without sending a
+    /// `QUERY_RESP`.
+    pub fn resnapshot_ended(&self, registration: *const QuerySubscription) {
         let tx = self.tx.upgrade();
         let mut inner = self.inner.lock();
-        if inner.in_flight.as_ref().is_some_and(|f| !f.sent) {
+        if inner
+            .in_flight
+            .as_ref()
+            .is_some_and(|f| !f.sent && f.allocation == registration.cast::<()>() as usize)
+        {
             self.end_in_flight(&mut inner, tx.as_ref());
         }
     }
@@ -839,6 +840,7 @@ impl DeltaStage {
         };
         inner.in_flight = Some(InFlight {
             id,
+            allocation: stream.registration.as_ptr().cast::<()>() as usize,
             charge: 0,
             sent: false,
         });
@@ -1239,7 +1241,7 @@ mod tests {
         stage.mark(s);
         let request = requests.try_recv().expect("a request");
         assert_eq!(request.query_id, s.query_id);
-        let id = stage.end_drop(s);
+        let id = stage.end_drop(s).expect("a stream");
         stage.hold_until_written(id, encoded);
         id
     }
@@ -1275,7 +1277,7 @@ mod tests {
         assert!(requests.try_recv().is_ok());
         stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1))]);
         assert_eq!(stage.entries(), 0, "dropped while marked");
-        let id = stage.end_drop(&s);
+        let id = stage.end_drop(&s).expect("a stream");
         stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(2))]);
         assert_eq!(stage.entries(), 1, "kept after the close");
         stage.hold_until_written(id, 0);
@@ -1375,10 +1377,10 @@ mod tests {
         }
         assert_eq!(requests.try_recv().expect("the first").query_id, "a");
         assert!(requests.try_recv().is_err(), "b and c wait");
-        stage.resnapshot_ended();
+        stage.resnapshot_ended(Arc::as_ptr(&subs[0]));
         assert_eq!(requests.try_recv().expect("the second").query_id, "b");
         assert!(requests.try_recv().is_err());
-        let id = stage.end_drop(&subs[1]);
+        let id = stage.end_drop(&subs[1]).expect("a stream");
         stage.hold_until_written(id, 0);
         stage.release(id);
         assert_eq!(requests.try_recv().expect("the third").query_id, "c");

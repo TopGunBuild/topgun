@@ -403,6 +403,7 @@ impl ConnectionHandle {
     /// channel that run no writer. Past three quarters of the channel the
     /// stage's entries wait for a pump. A re-snapshot taken off counts as
     /// written, as the writer reports it.
+    #[cfg(test)]
     pub fn recv_pumped(&self, rx: &mut mpsc::Receiver<OutboundMessage>) -> Option<OutboundMessage> {
         self.pump();
         let msg = rx.try_recv().ok();
@@ -845,6 +846,8 @@ impl ConnectionRegistry {
                 .filter(|(bytes, _, _)| *bytes > 0)
                 .max_by(|a, b| a.0.cmp(&b.0).then(b.1 .0.cmp(&a.1 .0)))
                 .map(|(_, _, handle)| handle);
+            // The map's shard guards are gone here: the victim's stage lock is
+            // taken under none of them.
             let Some(victim) = victim else {
                 break;
             };
@@ -871,8 +874,9 @@ impl ConnectionRegistry {
     pub fn sample_stage_gauges(&self) {
         let mut oldest = Duration::ZERO;
         let mut depth = 0usize;
-        for entry in &self.connections {
-            let handle = entry.value();
+        // The handles are collected first: no stage lock is taken under a
+        // shard guard of the connection map.
+        for handle in self.connections() {
             if handle.kind != ConnectionKind::Client {
                 continue;
             }

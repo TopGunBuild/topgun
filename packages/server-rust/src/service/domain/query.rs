@@ -153,6 +153,8 @@ thread_local! {
     /// Whether [`encode_value`] fails on this thread, standing in for a
     /// serializer error no `rmpv::Value` triggers.
     static VALUE_ENCODE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a live snapshot's encode fails on this thread.
+    static SNAPSHOT_ENCODE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Encodes a `QUERY_UPDATE` value with the serializer the whole message would
@@ -987,6 +989,10 @@ pub struct QueryService {
     linear_engine_for_tests: bool,
     /// Set once the re-snapshot request drain is spawned (TG-LIVE-004).
     resnapshot_drain: std::sync::OnceLock<()>,
+    /// The hold a test may set inside a re-snapshot's close, before its
+    /// stream stops dropping pushes, with the query id.
+    #[cfg(test)]
+    close_hold: parking_lot::RwLock<Option<RouteHold>>,
     /// Re-snapshot tasks running per connection, and the most seen at once.
     #[cfg(test)]
     resnapshots_running: parking_lot::Mutex<(HashMap<ConnectionId, usize>, usize)>,
@@ -1143,6 +1149,8 @@ impl QueryService {
             coordinator: None,
             linear_engine_for_tests: false,
             resnapshot_drain: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            close_hold: parking_lot::RwLock::default(),
             #[cfg(test)]
             resnapshots_running: parking_lot::Mutex::default(),
             #[cfg(test)]
@@ -1429,7 +1437,9 @@ impl QueryService {
             (&map_name, connection_id, &query_id),
             CloseBy::Subscribe,
         );
-        guard.armed = false;
+        // A close that did not run leaves the registration to the guard, which
+        // removes it by identity; after a close that ran, that is a no-op.
+        guard.armed = closed.response.is_err();
         closed.response
     }
 
@@ -1462,7 +1472,14 @@ impl QueryService {
         // Serialized outside the lock: when nothing was captured, these bytes are
         // what is sent, so no serialization runs under the lock.
         let scan_msg = Message::QueryResp(QueryRespMessage { payload: snapshot });
-        let scan_bytes = match rmp_serde::to_vec_named(&scan_msg) {
+        let scan_bytes = rmp_serde::to_vec_named(&scan_msg);
+        #[cfg(test)]
+        let scan_bytes = if SNAPSHOT_ENCODE_FAILS.with(std::cell::Cell::get) {
+            Err(rmp_serde::encode::Error::Syntax("injected".to_string()))
+        } else {
+            scan_bytes
+        };
+        let scan_bytes = match scan_bytes {
             Ok(bytes) => bytes,
             Err(e) => {
                 closed.response = Err(OperationError::Internal(anyhow::anyhow!("{e}")));
@@ -1513,10 +1530,12 @@ impl QueryService {
                     overflow_reason = Some(OverflowReason::Buffer);
                     if let (Some(permit), Some(handle)) = (reserved.take(), given) {
                         handle.stage.discard_registration(&sub);
-                        if let Ok(bytes) =
-                            rmp_serde::to_vec_named(&overflow_frame(OverflowReason::Buffer))
-                        {
-                            permit.send(OutboundMessage::Binary(bytes));
+                        match rmp_serde::to_vec_named(&overflow_frame(OverflowReason::Buffer)) {
+                            Ok(bytes) => permit.send(OutboundMessage::Binary(bytes)),
+                            // The client would keep a query the server dropped.
+                            Err(_) => {
+                                handle.owed_event_lost(OwedLoss::EncodeFailed);
+                            }
                         }
                         closed.resnapshot = ResnapshotOutcome::Overflow;
                     } else {
@@ -1574,7 +1593,14 @@ impl QueryService {
             if resnapshot {
                 // From here the stream keeps the pushes of deliveries that
                 // route after this close, held until the frame is written.
-                let registration = handle.stage.end_drop(&sub);
+                #[cfg(test)]
+                self.pass_close_hold(query_id);
+                // `None`: an unsubscribe or a replacing subscribe, which take
+                // no buffer lock, removed the registration and discarded its
+                // stream after the check above; nothing is sent for it.
+                let Some(registration) = handle.stage.end_drop(&sub) else {
+                    return Closing::Sealed;
+                };
                 handle.stage.hold_until_written(registration, bytes.len());
                 permit.send(OutboundMessage::Resnapshot {
                     bytes,
@@ -1621,6 +1647,11 @@ impl QueryService {
         self.resnapshot_drain.get_or_init(|| {
             if let Some(requests) = self.connection_registry.take_resnapshot_requests() {
                 tokio::spawn(resnapshot_drain(Arc::downgrade(self), requests));
+            } else {
+                tracing::error!(
+                    "the re-snapshot requests of this connection registry are drained by \
+                     another query service; this one's overflowing live queries wait on it"
+                );
             }
         });
     }
@@ -1639,7 +1670,7 @@ impl QueryService {
         });
         let Some(sub) = current else {
             ResnapshotOutcome::Abandoned.count();
-            handle.stage.resnapshot_ended();
+            handle.stage.resnapshot_ended(request.registration.as_ptr());
             return;
         };
         tokio::spawn(async move {
@@ -1650,7 +1681,7 @@ impl QueryService {
             self.count_running(handle.id, false);
             outcome.count();
             if outcome != ResnapshotOutcome::Sent {
-                handle.stage.resnapshot_ended();
+                handle.stage.resnapshot_ended(Arc::as_ptr(&sub));
             }
         });
     }
@@ -1713,6 +1744,15 @@ impl QueryService {
         match closed.response {
             Err(error) => self.resnapshot_failed(handle, sub, &error),
             Ok(_) => closed.resnapshot,
+        }
+    }
+
+    /// Runs the test's hold inside a re-snapshot's close.
+    #[cfg(test)]
+    fn pass_close_hold(&self, query_id: &str) {
+        let hold = self.close_hold.read().clone();
+        if let Some(hold) = hold {
+            hold(query_id);
         }
     }
 
@@ -5845,6 +5885,78 @@ mod tests {
             "no older value follows the re-snapshot"
         );
         assert!(!s.is_cancelled());
+    }
+
+    /// A live subscribe whose snapshot cannot be encoded answers with the error
+    /// and leaves no registration behind (TG-LIVE-001(d)).
+    #[test]
+    fn a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let fx = live();
+            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(true));
+            let answer = Arc::clone(&fx.svc)
+                .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                .await;
+            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(false));
+            assert!(answer.is_err(), "the encode error is the answer");
+            assert!(
+                fx.registry
+                    .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                    .is_none(),
+                "no registration with an open buffer is left"
+            );
+        });
+    }
+
+    /// An unsubscribe that removes the registration while its re-snapshot's
+    /// close runs (it takes no buffer lock) leaves no stream and gets no
+    /// `QUERY_RESP`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resnapshot_close_whose_registration_is_removed_meanwhile_sends_nothing() {
+        let mut fx = live();
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k1", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+            .expect("registered");
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let svc = Arc::downgrade(&fx.svc);
+        let s_id = fx.s;
+        *fx.svc.close_hold.write() = Some(Arc::new(move |query_id: &str| {
+            let Some(svc) = svc.upgrade() else { return };
+            let Operation::QueryUnsubscribe { ctx, payload } = query_unsubscribe(s_id, query_id)
+            else {
+                return;
+            };
+            let _ = svc.handle_query_unsubscribe(&ctx, &payload);
+            let _ = ran_tx.send(());
+        }));
+        s.stage.mark(&sub);
+        tokio::task::spawn_blocking(move || {
+            ran_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the close ran")
+        })
+        .await
+        .expect("join");
+        fx.registry.fence_lanes().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !s.stage.has_stream(&sub),
+            "no stream of the removed registration"
+        );
+        let frames = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+        assert!(frames.is_empty(), "nothing is sent for it: {frames:?}");
     }
 
     /// Three marked registrations of one connection are re-snapshotted one at
