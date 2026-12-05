@@ -45,7 +45,7 @@ TopGun provides two primary CRDT-based data structures: **LWW-Map** (Last-Write-
 
 ## LWW-Map (Last-Write-Wins)
 
-The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by accepting the update with the highest timestamp (Last-Write-Wins).
+The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by keeping the write that reaches the server last (Last-Write-Wins).
 
 <div className="bg-yellow-50 dark:bg-yellow-900/20 border-l-4 border-yellow-500 p-4 my-6 not-prose">
   <p className="text-sm text-yellow-800 dark:text-yellow-200">
