@@ -5945,7 +5945,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             ran_rx
                 .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the close ran")
+                .expect("the close ran");
         })
         .await
         .expect("join");
