@@ -16,12 +16,12 @@ This guide covers common issues you may encounter when using TopGun, organized b
 
 **Symptom:** After going offline and reconnecting, some of your local changes appear to revert to an older state.
 
-**Cause:** TopGun uses Hybrid Logical Clocks (HLC) to order writes. Each write carries a timestamp of `{millis, counter, nodeId}`. When two clients write to the same field, the write with the higher HLC timestamp wins (Last-Write-Wins semantics). If your local clock is behind the server or another client, your writes may have lower timestamps.
+**Cause:** The server orders writes from clients by when they reach it. A client's write carries an HLC timestamp of `{millis, counter, nodeId}`, but the server does not keep it: it stamps the write with its own clock when it applies it, so a client cannot win by sending a timestamp from the future. When two clients write the same key, the write that reached the server last wins (Last-Write-Wins), even if it was made earlier while offline. A change of yours reverts when another client's write to the same key reached the server after yours, for example a second device that replays its own offline queue later.
 
 **Solutions:**
-- Ensure system clocks are reasonably synchronized (NTP). TopGun tolerates moderate clock skew, but large drift (minutes+) can cause unexpected ordering
+- Remember that LWW is per key, not per field. `set(key, value)` (and `useMutation().update`) replaces the whole value stored under the key, so two clients that change different fields of one object still overwrite each other. Store fields that are edited independently under keys of their own. To change one field of a value, read the value and write it back whole with your change; writing only the changed field drops the rest
+- Use `ORMap` for collections that several clients add to and remove from (see below)
 - Check that `nodeId` is unique per client instance -- duplicate node IDs cause HLC collisions. A custom `nodeId` must also not contain `:`, `|` or `#` -- the client throws at construction if it does
-- Remember that LWW is per-field, not per-record. Only the conflicting fields revert; other fields retain their values
 
 ### Concurrent edits lost
 
