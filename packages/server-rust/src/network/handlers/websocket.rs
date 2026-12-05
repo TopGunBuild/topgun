@@ -6949,4 +6949,106 @@ mod writer_tests {
         server.read_exact(&mut up).await.expect("read");
         assert_eq!((&down, &up), (b"down", b"up"));
     }
+
+    // ---- A re-snapshot holds its registration's updates until its last CHUNK (TG-LIVE-004) ----
+
+    /// A re-snapshot longer than two `CHUNK`s, with an update of its
+    /// registration staged behind it and small messages queued after it: the
+    /// update reaches the wire only after the re-snapshot's last `CHUNK`.
+    #[tokio::test]
+    async fn a_held_update_is_written_after_the_last_chunk_of_its_resnapshot() {
+        use crate::query::delta_buffer::DeltaBuffer;
+        use crate::query::window::LiveWindow;
+        use crate::service::domain::query::QuerySubscription;
+
+        let (tx, rx) = mpsc::channel(256);
+        let (requests, _requests_rx) = mpsc::unbounded_channel();
+        let stage = Arc::new(DeltaStage::new(
+            ConnectionId(0),
+            tx.downgrade(),
+            Arc::default(),
+            requests,
+        ));
+        let sub = Arc::new(QuerySubscription {
+            query_id: "held".to_string(),
+            connection_id: ConnectionId(0),
+            map_name: "m".to_string(),
+            query: topgun_core::messages::base::Query::default(),
+            live_window: Arc::new(LiveWindow::new(Vec::new(), None)),
+            fields: None,
+            delta_buffer: Arc::new(DeltaBuffer::new(4)),
+        });
+        stage.install(&sub);
+        stage.mark(&sub);
+        let registration = stage.end_drop(&sub).expect("a stream");
+        let resp = big_passable(0, 3 * C);
+        stage.hold_until_written(registration, resp.len());
+        tx.try_send(OutboundMessage::Resnapshot {
+            bytes: resp,
+            registration,
+        })
+        .expect("slot");
+        for id in 0..4 {
+            tx.try_send(OutboundMessage::Binary(small(id)))
+                .expect("slot");
+        }
+        let value = Bytes::from(rmp_serde::to_vec_named(&rmpv::Value::from(7)).expect("encodes"));
+        stage.push(&tx, &sub, [("k", ChangeEventType::UPDATE, value)]);
+        assert_eq!(stage.entries(), 1, "held until the re-snapshot is written");
+
+        let frames: Recorded = Arc::default();
+        let sink = RecordingSink {
+            frames: Arc::clone(&frames),
+            refill: None,
+            refills_left: 0,
+            next_id: 0,
+            in_answer: false,
+            last_header: false,
+        };
+        let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
+        let writer = tokio::spawn(outbound_task(sink, rx, framing, Arc::clone(&stage)));
+        let is_update = |bytes: &[u8]| {
+            matches!(
+                rmp_serde::from_slice::<TopGunMessage>(bytes),
+                Ok(TopGunMessage::QueryUpdate { .. })
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !recorded_messages(&frames.lock())
+                .iter()
+                .any(|(m, _)| is_update(m))
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the update is written once the hold ends");
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("the writer ends")
+            .expect("join");
+
+        let messages = recorded_messages(&frames.lock());
+        let resp_at = messages
+            .iter()
+            .position(|(_, chunks)| !chunks.is_empty())
+            .expect("the re-snapshot went out as CHUNKs");
+        let update_at = messages
+            .iter()
+            .position(|(m, _)| is_update(m))
+            .expect("the update");
+        assert!(
+            messages[resp_at].1.len() > 2,
+            "more than two CHUNKs, so a gap lies between them"
+        );
+        assert!(
+            update_at > resp_at,
+            "the update was written before the re-snapshot's last CHUNK"
+        );
+        assert!(
+            messages[..resp_at].iter().any(|(m, _)| !is_update(m)),
+            "small messages passed the re-snapshot, so its gaps were taken"
+        );
+    }
 }
