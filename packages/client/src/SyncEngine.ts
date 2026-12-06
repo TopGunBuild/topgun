@@ -71,6 +71,7 @@ import {
   MessageRouter,
   registerClientMessageHandlers,
 } from './sync';
+import { OpOrigins } from './sync/OpOrigins';
 import type {
   SearchResult,
   SqlQueryResult,
@@ -108,6 +109,14 @@ export interface OpLogEntry {
    * acknowledgement that excludes the refused op.
    */
   rejected?: boolean;
+  /**
+   * The origin of the engine that wrote this row (32 lowercase hex), set when the
+   * row is built and kept for its life: a resend, by this engine or by another
+   * on the same store, carries the origin of the row (TG-SYNC-004 (e)). Absent
+   * on rows written before origins existed, or by an engine without a
+   * randomness source; such an op is sent without one.
+   */
+  opOrigin?: string;
 }
 
 /**
@@ -228,6 +237,8 @@ const orMapMarkerKey = (mapName: string): string => `__sys__:${mapName}:ormap`;
 // so it is never matched as a held-map name by the enumeration regex.
 const ORMAP_BACKFILL_DONE_KEY = '__sys__:ormapBackfillDone';
 
+/** The least time between two floors frames sent because a floor rose. */
+const FLOORS_INTERVAL_MS = 1_000;
 /** The longest delay setTimeout honours; a longer one runs at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 /** `AUTH_FAIL.code` of a token the server refused as expired (TG-AUTH-001). */
@@ -346,6 +357,20 @@ export class SyncEngine {
   private inFlightBatchesAfterPrune = 0;
 
   private opLog: OpLogEntry[] = [];
+  /**
+   * The origin new rows carry, and the floor of each origin this engine minted
+   * (TG-SYNC-004 (e)). A floor goes to the server in a floors frame: an
+   * OP_BATCH with no ops, which every server answers with nothing.
+   */
+  private readonly opOrigins = new OpOrigins(() => this.onFloorRise());
+  /** Set by every opened socket; its first admission sends every floor once. */
+  private floorsOwed = false;
+  /** A floor rose since the last floors frame. */
+  private floorsDirty = false;
+  private floorsTimer: ReturnType<typeof setTimeout> | null = null;
+  private floorsSentAt = -Infinity;
+  /** Latch: that ops go out without an origin is said once per engine. */
+  private noOriginWarned = false;
   /**
    * The batches handed to the transport, oldest first (Map iteration is
    * insertion-ordered): the id of a batch's LAST op, as sent, mapped to the ids
@@ -571,7 +596,10 @@ export class SyncEngine {
       opLog: this.opLog, // Pass reference, not copy
       // Durable drop: when drop-oldest evicts an unsynced op from the in-memory opLog, also
       // delete it from storage so it cannot resurrect on the next reload (memory/disk agree).
-      onOpDropped: (opId: string) => this.retireRows([opId]),
+      onOpDropped: (opId: string) => {
+        this.opOrigins.notAccepted(opId);
+        this.retireRows([opId]);
+      },
     });
 
     // Merge topic queue config with defaults to ensure consistent backpressure behavior
@@ -772,6 +800,8 @@ export class SyncEngine {
    * Called when connection is established (initial or reconnect).
    */
   private handleConnectionEstablished(): void {
+    // A new socket may reach a server that restarted and forgot every floor.
+    this.floorsOwed = true;
     this.handshakeAuth = 'none';
     this.authOptionalOwed = false;
     this.handshakeToken = null;
@@ -1109,6 +1139,9 @@ export class SyncEngine {
       // they project to 'pending' or 'local-only' immediately on engine boot.
       this.recordSyncStateTracker.onAppend(restored);
     }
+    // In the step that ends the load: an own op committed while the load ran was
+    // erased from memory and can never be settled here, so its origin is replaced.
+    this.opOrigins.loadFinished(this.opLog.map((op) => op.id));
 
     if (droppedInvalidName > 0) {
       logger.warn(
@@ -1489,6 +1522,14 @@ export class SyncEngine {
         timestamp: data.timestamp,
         synced: false,
       };
+      const opOrigin = this.opOrigins.current;
+      if (opOrigin !== undefined) opLogEntry.opOrigin = opOrigin;
+      else if (!this.noOriginWarned) {
+        this.noOriginWarned = true;
+        logger.warn(
+          'crypto.getRandomValues is not available: operations are sent without an origin',
+        );
+      }
 
       // Stamp the eager OR-Map existence marker in the SAME transaction as the first
       // durable OR write for this map (local-write seam). Bundling it into `mutations`
@@ -1510,13 +1551,22 @@ export class SyncEngine {
       // consistent (no op-without-record in either layer) — and we rethrow so the caller's
       // .catch surfaces the durability failure. The atomic commitWrite keeps the (record, op)
       // pair crash-consistent on disk; the bare appendOpLog path is for ops with no KV write.
-      const id =
-        mutations && mutations.length > 0
-          ? // eslint-disable-next-line @typescript-eslint/no-explicit-any -- adapter OpLogEntry (numeric id/synced) differs from the engine's; the adapter stores it opaquely
-            await this.storageAdapter.commitWrite(mutations, opLogEntry as any)
-          : // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.appendOpLog accepts any; the op log entry is typed internally but the adapter interface is backend-agnostic
-            await this.storageAdapter.appendOpLog(opLogEntry as any);
+      const commit = this.opOrigins.commitStarted(opOrigin);
+      let id: number;
+      try {
+        id =
+          mutations && mutations.length > 0
+            ? // eslint-disable-next-line @typescript-eslint/no-explicit-any -- adapter OpLogEntry (numeric id/synced) differs from the engine's; the adapter stores it opaquely
+              await this.storageAdapter.commitWrite(mutations, opLogEntry as any)
+            : // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.appendOpLog accepts any; the op log entry is typed internally but the adapter interface is backend-agnostic
+              await this.storageAdapter.appendOpLog(opLogEntry as any);
+      } catch (err) {
+        // A rejected commit may have written its row all the same.
+        this.opOrigins.commitRejected(commit);
+        throw err;
+      }
       opLogEntry.id = String(id);
+      this.opOrigins.commitReturned(commit, opLogEntry.id);
       // Commit succeeded and the marker (if any) is now durable — arm the guard so we
       // don't re-stamp it on every subsequent write to this map.
       if (stampingOrMapMarker) {
@@ -2498,6 +2548,11 @@ export class SyncEngine {
 
     this.syncPendingOperations();
 
+    if (this.floorsOwed) {
+      this.floorsOwed = false;
+      this.sendFloors();
+    }
+
     // Flush any queued topic messages from offline period (delegates to TopicManager)
     this.topicManager.flushTopicQueue();
 
@@ -2555,6 +2610,40 @@ export class SyncEngine {
     this.authToken = null; // Clear invalid token
     // Stay in AUTHENTICATING or go to ERROR depending on severity
     // For now, let the connection close naturally or retry with new token
+  }
+
+  /**
+   * Send every floor in one floors frame, an OP_BATCH with no ops; callers send
+   * it only while authenticated. It is not a batch: no ack is awaited and nothing
+   * is recorded.
+   */
+  private sendFloors(): void {
+    const floors = this.opOrigins.floors();
+    if (Object.keys(floors).length === 0) return;
+    this.floorsDirty = false;
+    this.floorsSentAt = performance.now();
+    // A frame the transport refused is owed still: it goes again a second later.
+    if (!this.sendMessage({ type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } })) {
+      this.onFloorRise();
+    }
+  }
+
+  /** A floor rose: report it within a second, at most one frame a second. */
+  private onFloorRise(): void {
+    this.floorsDirty = true;
+    if (this.floorsTimer || this.closed) return;
+    const fire = () => {
+      this.floorsTimer = null;
+      if (!this.floorsDirty || this.closed || !this.isAuthenticated()) return;
+      const wait = this.floorsSentAt + FLOORS_INTERVAL_MS - performance.now();
+      if (wait > 0) {
+        this.floorsTimer = unrefTimer(setTimeout(fire, wait));
+        return;
+      }
+      this.sendFloors();
+    };
+    const wait = Math.max(0, this.floorsSentAt + FLOORS_INTERVAL_MS - performance.now());
+    this.floorsTimer = unrefTimer(setTimeout(fire, wait));
   }
 
   private handleOpAck(message: OpAckMessage): void {
@@ -2690,6 +2779,7 @@ export class SyncEngine {
     // restart), op-log compaction and the backpressure release, and none of that
     // is visible to a pending-count assertion, because a synced-but-unspliced op
     // already counts as zero pending.
+    this.opOrigins.accepted(acceptedIds);
     this.retireRows(acceptedIds);
 
     // Compaction (in-memory): splice acked ops out of opLog so it holds only pending ops.
@@ -2740,6 +2830,7 @@ export class SyncEngine {
   private onRowsDeleted(rowIds: number[]): void {
     const deleted = new Set(rowIds.map(String));
     for (const id of deleted) this.retiring.delete(id);
+    this.opOrigins.deleted(deleted);
     // A refused op leaves memory only now, after its row: the reverse would let it
     // come back with the next load. An unflagged copy a load put back stays pending.
     for (let i = this.opLog.length - 1; i >= 0; i--) {
@@ -3393,6 +3484,7 @@ export class SyncEngine {
           `REPLACE resync aborted: subsumed pending op ${op.id} has a non-numeric id (cannot durably delete)`,
         );
       }
+      this.opOrigins.notAccepted(op.id);
       // Durable delete FIRST; do NOT swallow failure — an unresolved rejection
       // propagates out of REPLACE (aborting it), leaving this op in BOTH memory and
       // disk so state never diverges.
@@ -3474,6 +3566,8 @@ export class SyncEngine {
     this.clearResendTimer();
     this.clearRefresh();
     this.stopExpiryRecovery();
+    if (this.floorsTimer) clearTimeout(this.floorsTimer);
+    this.floorsTimer = null;
 
     // One last attempt for every row that waits for its delete: at once, or after
     // the delete in flight.
@@ -4150,6 +4244,8 @@ export class SyncEngine {
       logger.debug({ opId }, 'Duplicate refusal for an already-retired op — ignored');
       return;
     }
+    // By id: the op may be gone from memory, and its origin is the one it was issued under.
+    this.opOrigins.notAccepted(opId);
 
     if (op) {
       // Sticky terminal flag, set on the SAME object the op log holds: an

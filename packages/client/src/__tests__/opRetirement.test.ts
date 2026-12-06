@@ -118,7 +118,7 @@ function pendingOp(id: string) {
 
 type Transport = 'websocket' | 'http' | 'none';
 
-/** A connection provider whose events the test emits; every OP_BATCH it is handed is logged. */
+/** A connection provider whose events the test emits; every OP_BATCH with ops it is handed is logged. */
 function providerMock(transport: Transport) {
   const handlers = new Map<string, Set<(...args: unknown[]) => void>>();
   const emit = (event: string, ...args: unknown[]) =>
@@ -143,7 +143,8 @@ function providerMock(transport: Transport) {
         type?: string;
         payload: { ops: Array<{ id: string }> };
       };
-      if (message?.type === 'OP_BATCH') {
+      // A floors frame (an op-less OP_BATCH) carries no op and is not a batch.
+      if (message?.type === 'OP_BATCH' && message.payload.ops.length > 0) {
         frames.push(message.payload.ops.map((op) => op.id));
         sentAt.push(performance.now());
       }

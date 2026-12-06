@@ -5,6 +5,7 @@ import {
   LWWRecordSchema,
   ORMapRecordSchema,
   ClientOpSchema,
+  OpOriginFloorsSchema,
   WriteConcernSchema,
 } from './base-schemas';
 
@@ -21,6 +22,8 @@ export const OpBatchMessageSchema = z.object({
     ops: z.array(ClientOpSchema),
     writeConcern: WriteConcernSchema.optional(),
     timeout: z.number().optional(),
+    // Sent only in an op-less batch, the floors frame.
+    opOriginFloors: OpOriginFloorsSchema.optional(),
   }),
 });
 export type OpBatchMessage = z.infer<typeof OpBatchMessageSchema>;

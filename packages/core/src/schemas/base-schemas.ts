@@ -110,6 +110,21 @@ export const QuerySchema = z.object({
 export type Query = z.infer<typeof QuerySchema>;
 
 // --- Client Operation Types ---
+/**
+ * The origin of an op: 32 lowercase hex characters naming the client engine
+ * incarnation that wrote the op's row (TG-SYNC-004 (e)).
+ */
+export const OpOriginSchema = z.string().regex(/^[0-9a-f]{32}$/);
+
+/**
+ * Floors per own origin: every op of that origin whose id is below the floor was
+ * accepted on an ack the reporting client received (TG-SYNC-004 (e)).
+ */
+export const OpOriginFloorsSchema = z.record(
+  OpOriginSchema,
+  z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+);
+
 export const ClientOpSchema = z.object({
   id: z.string().optional(),
   mapName: z.string(),
@@ -120,6 +135,7 @@ export const ClientOpSchema = z.object({
   orTag: z.string().nullable().optional(),
   writeConcern: WriteConcernSchema.optional(),
   timeout: z.number().optional(),
+  opOrigin: OpOriginSchema.optional(),
 });
 export type ClientOp = z.infer<typeof ClientOpSchema>;
 

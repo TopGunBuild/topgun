@@ -43,7 +43,7 @@ interface Sent {
   ids: string[];
 }
 
-/** A connection provider whose events the test emits; every OP_BATCH it is handed is logged. */
+/** A connection provider whose events the test emits; every OP_BATCH with ops it is handed is logged. */
 function providerMock(extra: Record<string, unknown> = {}) {
   const handlers = new Map<string, Set<(...args: any[]) => void>>();
   const emit = (event: string, ...args: unknown[]) =>
@@ -65,7 +65,8 @@ function providerMock(extra: Record<string, unknown> = {}) {
     off: jest.fn(),
     send: jest.fn().mockImplementation((data: Uint8Array) => {
       const message = deserialize(data) as any;
-      if (message?.type === 'OP_BATCH') {
+      // A floors frame (an op-less OP_BATCH) carries no op and is not a batch.
+      if (message?.type === 'OP_BATCH' && message.payload.ops.length > 0) {
         sent.push({ at: performance.now(), ids: message.payload.ops.map((o: any) => o.id) });
       }
     }),

@@ -12,6 +12,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { pack } from 'msgpackr';
 import { QueryRespMessageSchema } from '../schemas';
+import { serialize } from '../serializer';
 
 // Fixture output directory (relative to repo root)
 const FIXTURES_DIR = path.resolve(__dirname, '../../../../packages/core-rust/tests/fixtures');
@@ -877,5 +878,72 @@ describe('Cross-language fixture generation', () => {
   test('generated at least 40 fixtures', () => {
     const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith('.msgpack'));
     expect(files.length).toBeGreaterThanOrEqual(40);
+  });
+});
+
+/**
+ * The bytes the client sends for ops and floors that carry an op origin, as the
+ * Rust test `op_origin_fields_ignored.rs` embeds them in hex: that test proves a
+ * server decodes them to the same message as without the fields. Compared in
+ * memory; nothing is written to the fixtures directory.
+ */
+describe('Op origin fields, bytes embedded in the Rust decode test', () => {
+  const origin = '0123456789abcdef0123456789abcdef';
+  const floors = { [origin]: 7, ['f'.repeat(32)]: 2 ** 33 };
+  const op = {
+    id: '1',
+    mapName: 'notes',
+    key: 'k1',
+    opType: 'PUT',
+    record: { value: 'v', timestamp },
+  };
+  const clientHlc = timestamp2;
+
+  const cases: Record<string, { with: unknown; without: unknown }> = {
+    CLIENT_OP: {
+      with: { type: 'CLIENT_OP', payload: { ...op, opOrigin: origin, opOriginFloors: floors } },
+      without: { type: 'CLIENT_OP', payload: op },
+    },
+    OP_BATCH: {
+      with: {
+        type: 'OP_BATCH',
+        payload: { ops: [{ ...op, opOrigin: origin }], opOriginFloors: floors },
+      },
+      without: { type: 'OP_BATCH', payload: { ops: [op] } },
+    },
+    OP_BATCH_EMPTY: {
+      with: { type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } },
+      without: { type: 'OP_BATCH', payload: { ops: [] } },
+    },
+    HTTP_SYNC_REQUEST: {
+      with: {
+        clientId: 'client-1',
+        clientHlc,
+        operations: [{ ...op, opOrigin: origin }],
+        opOriginFloors: floors,
+      },
+      without: { clientId: 'client-1', clientHlc, operations: [op] },
+    },
+  };
+
+  const rustSource = fs.readFileSync(
+    path.resolve(__dirname, '../../../../packages/core-rust/tests/op_origin_fields_ignored.rs'),
+    'utf8',
+  );
+  const embedded = (name: string): string | undefined => {
+    const match = new RegExp(`const ${name}: &str =\\s*"([0-9a-f]+)";`).exec(rustSource);
+    return match?.[1];
+  };
+  const hex = (value: unknown) => Buffer.from(serialize(value)).toString('hex');
+
+  test.each(Object.keys(cases))('%s bytes match the hex in the Rust test', (name) => {
+    expect(embedded(`${name}_WITH`)).toBe(hex(cases[name].with));
+    expect(embedded(`${name}_WITHOUT`)).toBe(hex(cases[name].without));
+  });
+
+  test('a floor below 2^32 packs as a msgpack uint, one at or above it as a float64', () => {
+    const bytes = hex(cases.OP_BATCH_EMPTY.with);
+    expect(bytes).toContain(`d920${Buffer.from(origin).toString('hex')}07`);
+    expect(bytes).toContain('cb4200000000000000');
   });
 });

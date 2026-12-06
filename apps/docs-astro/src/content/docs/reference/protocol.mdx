@@ -66,6 +66,16 @@ export const opBatchCode = `{
   }
 }`;
 
+export const floorsFrameCode = `{
+  "type": "OP_BATCH",
+  "payload": {
+    "ops": [],
+    "opOriginFloors": {
+      "3f2a9c0e5b1d47e8a6c4f09b2d7e8a13": 42
+    }
+  }
+}`;
+
 export const chunkCode = `// One CHUNK message (binary MsgPack frame), keys in this order:
 {
   "type": "CHUNK",
@@ -428,6 +438,11 @@ The TypeScript client sends `PING` every 5 s (`heartbeat.intervalMs`) and the se
     <h4 className="font-mono text-sm text-brand mb-2">OP_BATCH</h4>
     <p className="text-xs text-neutral-300 mb-2">Batch of client operations. Maps to Rust <code>OpBatchMessage &#123; payload: OpBatchPayload &#125;</code>.</p>
     <pre className="text-xs text-neutral-300 overflow-x-auto">{opBatchCode}</pre>
+  </div>
+  <div className="bg-card border border-card-border rounded-lg p-4">
+    <h4 className="font-mono text-sm text-brand mb-2">opOrigin and floors frames</h4>
+    <p className="text-xs text-neutral-300 mb-2">Every operation the TypeScript client sends carries <code>opOrigin</code>: 32 lowercase hex characters naming the client instance that wrote it. It is stored with the operation, so a resend — after a lost acknowledgement, a reconnect or a reload — carries the same value. The client also sends floors frames: an <code>OP_BATCH</code> with no operations and an <code>opOriginFloors</code> map from origin to floor, once on each new connection and when a floor rises (at most once a second). A floor says that every operation of that origin whose id is below it was accepted on an acknowledgement this client received. Over HTTP the map travels as <code>opOriginFloors</code> on the request body. The server does not use either field yet: it applies operations exactly as before and answers a floors frame with nothing, like any empty <code>OP_BATCH</code>.</p>
+    <pre className="text-xs text-neutral-300 overflow-x-auto">{floorsFrameCode}</pre>
   </div>
   <div className="bg-card border border-card-border rounded-lg p-4">
     <h4 className="font-mono text-sm text-green-600 dark:text-green-400 mb-2">OP_ACK</h4>
