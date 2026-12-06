@@ -218,6 +218,29 @@ async function lossCount(port: number): Promise<number> {
   return Number(line.slice(LOSS_SERIES.length + 1));
 }
 
+/** The live-delivery series of `/metrics`: loss by cause, re-snapshots by outcome, the stage. */
+async function liveSeries(port: number): Promise<Map<string, number>> {
+  const text = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+  const out = new Map<string, number>();
+  for (const line of text.split('\n')) {
+    if (!/^topgun_live_(event_loss_disconnects_total|resnapshots_total|stage_)/.test(line))
+      continue;
+    const at = line.lastIndexOf(' ');
+    out.set(line.slice(0, at), Number(line.slice(at + 1)));
+  }
+  return out;
+}
+
+/** The series of `after` that differ from `before`, as their differences. */
+function diffSeries(
+  before: Map<string, number>,
+  after: Map<string, number>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of after) if (v !== (before.get(k) ?? 0)) out[k] = v - (before.get(k) ?? 0);
+  return out;
+}
+
 let opSeq = 0;
 
 /** Writes `ops` as one OP_BATCH and waits for its OP_ACK. */
@@ -619,9 +642,9 @@ describe('Integration: small messages pass a long answer on a slow link (Rust Se
       RUNS * 180_000,
     );
 
-    test('H: a client that stops reading mid-transfer is still disconnected by the owed-loss rule', async () => {
+    test('H: a client that stops reading mid-transfer is not disconnected; its updates wait in its stage', async () => {
       const sentinel = path.join(os.tmpdir(), `overtake-h-${process.pid}-${Date.now()}`);
-      const lossBefore = await lossCount(port);
+      const before = await liveSeries(port);
       const { s, connectedAt } = await open(1);
       await sleep(Math.max(0, connectedAt + 3_000 - Date.now()));
       let stopWrites = false;
@@ -630,47 +653,52 @@ describe('Integration: small messages pass a long answer on a slow link (Rust Se
       const unblocked = s.next('unblocked');
       s.send({ type: 'block', sentinel, maxMs: 45_000 });
       const blockedAt = Date.now();
-      let lossAt: number | null = null;
-      // The largest upstream buffer seen while the blocked connection is open.
+      // The largest upstream buffer and stage seen while the connection is blocked.
       let worst: BufferSample | null = null;
-      while (Date.now() < blockedAt + 30_000) {
+      let stagePeak = 0;
+      while (Date.now() < blockedAt + 40_000) {
         const sample = LINUX ? upstreamBuffer(proxy!) : null;
         if (sample !== null && (worst === null || sample.rb > worst.rb)) worst = sample;
-        if ((await lossCount(port)) > lossBefore) {
-          lossAt = Date.now();
-          break;
-        }
+        stagePeak = Math.max(
+          stagePeak,
+          (await liveSeries(port)).get('topgun_live_stage_entries') ?? 0,
+        );
         await sleep(500);
       }
-      await sleep(Math.max(0, blockedAt + 40_000 - Date.now()));
+      const atUnblock = await liveSeries(port);
       stopWrites = true;
       const written = await writes;
       fs.writeFileSync(sentinel, '');
       const { found } = await unblocked;
       fs.rmSync(sentinel, { force: true });
-      const reconnected = await poll(
-        () =>
-          (s.status?.changes ?? []).some((c) => c.to === SyncState.CONNECTED && c.at > blockedAt),
-        60_000,
-      );
-      const converged = reconnected && (await converge(s, 120_000));
-      record({
+      const converged = await converge(s, 120_000);
+      const after = await liveSeries(port);
+      const disconnects = disconnectsOf(s.status).filter((c) => c.at > blockedAt);
+      const entry = {
         case: 'H',
         written,
         found,
-        lossMs: lossAt === null ? null : lossAt - blockedAt,
         upstreamRb: worst?.rb ?? null,
-        reconnected,
+        stagePeak,
+        disconnects,
         converged,
-      });
+        delta: {
+          atUnblock: diffSeries(before, atUnblock),
+          after: diffSeries(before, after),
+        },
+      };
+      record(entry);
       // On macOS the child's receive buffer is auto-tuned too, so a child that
       // stops reading can absorb the live traffic of the whole block.
       if (LINUX) {
         checkUpstreamBuffer(worst);
-        expect(lossAt).not.toBeNull();
-        expect(lossAt! - blockedAt).toBeLessThanOrEqual(30_000);
-        expect(reconnected).toBe(true);
-        expect(converged).toBe(true);
+        const lost = [...after.entries()].some(
+          ([k, v]) =>
+            k.startsWith('topgun_live_event_loss_disconnects_total') && v > (before.get(k) ?? 0),
+        );
+        if (stagePeak === 0 || lost || disconnects.length > 0 || !converged) {
+          throw new Error(`H: ${JSON.stringify(entry)}`);
+        }
       }
     }, 300_000);
   }
