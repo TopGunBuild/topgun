@@ -16,6 +16,13 @@ export interface OpLogEntry {
   timestamp?: any; // Raw timestamp object if needed
   synced: number; // 0 or 1
   mapName: string; // Added mapName for filtering
+  /**
+   * The origin of the engine that wrote the row (32 lowercase hex). Stored and
+   * returned as given, like every field of the row: a resend carries the origin
+   * of its row. An adapter that drops it costs nothing but de-duplication: the
+   * op is sent without an origin.
+   */
+  opOrigin?: string;
 }
 
 /**
@@ -64,6 +71,10 @@ export interface IStorageAdapter {
    * Appends an op and returns its row id. A row id is never issued twice in the life of
    * the store, deleted rows included: a late or retried delete of a row whose id was
    * issued again would remove another, unsent write. (SQLite needs `AUTOINCREMENT`.)
+   *
+   * A call may reject after its row was committed (a timeout on the JavaScript side, a
+   * worker or bridge whose outcome is unknown): the engine does not rely on a rejected
+   * call leaving no row, and reports no op origin floor that such a row could be below.
    */
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
   getPendingOps(): Promise<OpLogEntry[]>;
@@ -98,6 +109,9 @@ export interface IStorageAdapter {
    * Adapters that cannot span stores in one transaction MUST still implement the method as
    * an awaited sequential best-effort commit (op appended last so a partial failure leaves a
    * record without an op rather than the reverse).
+   *
+   * As for {@link appendOpLog}, a call that rejects after its op row was committed is safe:
+   * the engine reports no op origin floor that row could be below.
    */
   commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number>;
 
