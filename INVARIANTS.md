@@ -3014,21 +3014,22 @@ weaker than a test.
   (accepted, permanently refused, dropped by `drop-oldest`) leaves the retiring set only when the
   adapter call that deleted its row has resolved; a delete that fails is retried, with no new ack
   needed, until it succeeds or the engine closes, and `close()` makes one last attempt.
-  (e) *Client.* Every op row carries `opOrigin`, 32 lowercase hex characters naming the engine
-  that wrote the row (16 bytes of `crypto.getRandomValues`; without that source the engine has no
-  origin and its rows carry none), and an op is sent with the origin of its row, never the sending
+  (e) *Client.* Every op row carries `opOrigin`, 32 lowercase hex characters naming the engine that
+  wrote the row (16 bytes of `crypto.getRandomValues`; without that source the engine has no origin
+  and its rows carry none), and an op is sent with the origin of its row, never the sending
   engine's. For each origin it minted the engine reports a floor in a floors frame, an `OP_BATCH`
-  with no ops and an `opOriginFloors` map (over HTTP, `opOriginFloors` on the request body), at
-  the first admission of every socket and within a second of a rise: every op whose row carries
-  that origin and whose id is a decimal id below the floor was accepted by the server on an ack
-  this engine received. An issued id settles only when an ack of this engine flipped its op and the
-  adapter call that deleted its row resolved; a refused, dropped or discarded id never settles, and
-  retiring an op of the current origin that way replaces the origin, as does a load that erased
-  an issued op of it. While a commit of an origin is unreturned its floor is at most `M₀ + 1`, `M₀`
-  the largest id issued to the engine before the oldest such commit started; a commit that rejects
-  freezes its origin's floor for the engine's life, because the adapter may have written the row
-  all the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and
-  a reported floor never decreases. The server reads neither field yet; this meaning is fixed for
+  with no ops and an `opOriginFloors` map (over HTTP, `opOriginFloors` on the request body), at the
+  first admission of every socket and, while authenticated, within a second of a rise (otherwise at
+  the next admission): every op whose row carries that origin and whose id is a decimal id below the
+  floor was accepted by the server on an ack this engine received. An issued id settles only when an
+  ack of this engine flipped its op and the adapter call that deleted its row resolved; a refused,
+  dropped or discarded id never settles, and retiring an op of the current origin that way replaces
+  the origin, as do a rejected commit of a row of the current origin and a load that erased an
+  issued op of it. While a commit of an origin is unreturned its floor is at most `M₀ + 1`, `M₀` the
+  largest id issued to the engine before the oldest such commit started; a commit that rejects
+  freezes its origin's floor for the engine's life, because the adapter may have written the row all
+  the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
+  reported floor never decreases. The server reads neither field yet; this meaning is fixed for
   every client that sends it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
