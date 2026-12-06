@@ -14,13 +14,14 @@ function ProfileList() {
   const { data: profiles } = useQuery<UserProfile>('profiles');
   const { update } = useMutation<UserProfile>('profiles');
 
-  const setOnline = (profileId: string) =>
-    update(profileId, { status: 'online' });
+  // update() replaces the whole value under the key, so write the full profile back
+  const setOnline = ({ _key, ...profile }: (typeof profiles)[number]) =>
+    update(_key, { ...profile, status: 'online' });
 
   return (
     <ul>
       {profiles.map(p => (
-        <li key={p._key} onClick={() => setOnline(p._key)}>
+        <li key={p._key} onClick={() => setOnline(p)}>
           {p.name} — {p.status}
         </li>
       ))}
@@ -44,7 +45,7 @@ TopGun provides two primary CRDT-based data structures: **LWW-Map** (Last-Write-
 
 ## LWW-Map (Last-Write-Wins)
 
-The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by accepting the update with the highest timestamp (Last-Write-Wins).
+The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by keeping the write that reaches the server last (Last-Write-Wins).
 
 <div className="bg-yellow-50 dark:bg-yellow-900/20 border-l-4 border-yellow-500 p-4 my-6 not-prose">
   <p className="text-sm text-yellow-800 dark:text-yellow-200">
@@ -54,8 +55,8 @@ The **LWW-Map** is the default map structure in TopGun. As the name suggests, it
 
 ### How it works
 
-- Each key holds a single value and a timestamp.
-- When two nodes update the same key, the one with the later timestamp wins.
+- Each key holds a single value and a timestamp. A write replaces the whole value; fields are not merged.
+- When two clients update the same key, the write that reaches the server last wins. The server stamps each client write with its own clock as it applies it, so the order is the order of arrival, not of the clients' clocks: an edit made offline an hour ago and synced now replaces an edit made a minute ago.
 - The collection pattern uses stable UUID keys (e.g., one profile per user) so concurrent updates to different profiles never collide.
 
 ### Usage

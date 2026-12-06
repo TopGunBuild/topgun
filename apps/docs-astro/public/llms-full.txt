@@ -719,7 +719,7 @@ TopGun provides two primary CRDT-based data structures: **LWW-Map** (Last-Write-
 
 ## LWW-Map (Last-Write-Wins)
 
-The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by accepting the update with the highest timestamp (Last-Write-Wins).
+The **LWW-Map** is the default map structure in TopGun. As the name suggests, it resolves conflicts by keeping the write that reaches the server last (Last-Write-Wins).
 
   <p className="text-sm text-yellow-800 dark:text-yellow-200">
     <strong>Use when:</strong> Each item in the collection is a unique entity identified by a stable key (e.g., a user profile by UUID, a document by ID). The LWW-Map is collection-oriented — `useQuery<T>(mapName)` returns an array of all items, each with a `_key` property.
@@ -727,8 +727,8 @@ The **LWW-Map** is the default map structure in TopGun. As the name suggests, it
 
 ### How it works
 
-- Each key holds a single value and a timestamp.
-- When two nodes update the same key, the one with the later timestamp wins.
+- Each key holds a single value and a timestamp. A write replaces the whole value; fields are not merged.
+- When two clients update the same key, the write that reaches the server last wins. The server stamps each client write with its own clock as it applies it, so the order is the order of arrival, not of the clients' clocks: an edit made offline an hour ago and synced now replaces an edit made a minute ago.
 - The collection pattern uses stable UUID keys (e.g., one profile per user) so concurrent updates to different profiles never collide.
 
 ### Usage

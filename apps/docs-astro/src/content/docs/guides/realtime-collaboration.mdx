@@ -77,7 +77,7 @@ Topics are ephemeral — if a user is offline when a cursor event fires, they mi
 
 ## Live edits
 
-For persistent shared state (document text, shared notes, task lists), use a shared map. Each user writes to their own key or a shared key. Concurrent writes to the same key resolve automatically: the write with the highest HLC timestamp wins (Last-Write-Wins semantics).
+For persistent shared state (document text, shared notes, task lists), use a shared map. Each user writes to their own key or a shared key. Concurrent writes to the same key resolve automatically: the server stamps each client write with its own HLC as it applies it, and the write that reached the server last wins (Last-Write-Wins semantics). A write replaces the whole value under the key, so prefer a key per user or per field over one shared object.
 
 export const liveEditsCode = `import { useQuery, useMutation } from '@topgunbuild/react';
 
