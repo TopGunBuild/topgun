@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod connection;
+pub mod delta_stage;
 pub mod handlers;
 pub mod middleware;
 pub mod module;

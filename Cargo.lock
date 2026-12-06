@@ -4682,6 +4682,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "indexmap",
  "jsonwebtoken",
  "madsim",
  "metrics",

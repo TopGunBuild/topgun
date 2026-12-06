@@ -27,6 +27,23 @@
  * W writes every key once, rewrites each once and removes 500; the outcome is
  * recorded, not asserted.
  *
+ * Stage arms (TG-LIVE-004, every run on a fresh server): S is a raw
+ * connection of the test holding 400 live queries of map `M2`, each over every
+ * value; W writes distinct keys of `M2`, one op per OP_BATCH, each acked. Every
+ * write then owes S 400 QUERY_UPDATEs, which the server stages once S's queue
+ * is three quarters full, and one SERVER_EVENT, which takes a slot of the
+ * queue's reserved quarter (64). S stops reading; W writes one key at a time
+ * until `topgun_live_stage_entries` first reads above 0, then 55 more: the
+ * stage passes its 20 000 entries within 50 of them, while at most 55 of the
+ * 64 reserved slots are taken. S then resumes. Over that span the server
+ * re-snapshots the queries whose streams overflowed instead of disconnecting
+ * S, and once S has settled each of its 400 views equals a fresh query.
+ * The second arm runs the same on a chunk-capable connection with ~2 KiB
+ * values, so a re-snapshot's QUERY_RESP is longer than a CHUNK, and W updates
+ * one row after a re-snapshot is queued and before S resumes: every view must
+ * end with the update. That an update never passes a re-snapshot on the wire is
+ * shown by the writer test `a_held_update_is_written_after_the_last_chunk_of_its_resnapshot`.
+ *
  * Environment:
  *
  * - RUST_SERVER_BINARY  — the server to launch (default `target/release/topgun-server`);
@@ -44,6 +61,8 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { TopGunClient, SyncState } from '@topgunbuild/client';
+import { deserialize, serialize } from '@topgunbuild/core';
+import WebSocket from 'ws';
 
 import { createTestToken, MemoryStorageAdapter } from './helpers';
 import { TestClient } from './helpers/test-client';
@@ -528,6 +547,302 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
         expect(freshSearch.length).toBeGreaterThan(0);
         expect(searchEqual).toBe(true);
       }
+    }, 240_000);
+  }
+});
+
+const STAGE_MAP = 'live_stage_m2';
+const STAGE_QUERIES = 400;
+const STAGE_EXTRA_WRITES = 55;
+const STAGE_FILL_CEILING = 5_000;
+const CHUNK_LEN = 65_536;
+
+/** The sum of every series of `name` on the server's `/metrics`. */
+async function metricSum(port: number, name: string, label?: string): Promise<number> {
+  const text = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+  let sum = 0;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith(name)) continue;
+    const rest = line.slice(name.length);
+    if (rest[0] !== ' ' && rest[0] !== '{') continue;
+    if (label !== undefined && !rest.startsWith(`{${label}}`)) continue;
+    sum += Number(rest.slice(rest.lastIndexOf(' ') + 1));
+  }
+  return sum;
+}
+
+/**
+ * S of the stage arms: a raw connection holding `STAGE_QUERIES` live queries of
+ * `STAGE_MAP`, each over every value, that keeps every query's view the way a
+ * client does — a QUERY_RESP replaces it, ENTER and UPDATE upsert, LEAVE
+ * removes — in arrival order, and reassembles CHUNKs.
+ */
+class StageSubscriber {
+  readonly views = new Map<string, Map<string, string>>();
+  readonly answers = new Map<string, number>();
+  errors: string[] = [];
+  resnapshots = 0;
+  largestResnapshot = 0;
+  closed = false;
+  lastFrameAt = Date.now();
+  private chunks: Buffer[] = [];
+  private readonly ws: WebSocket;
+  private readonly heartbeat: ReturnType<typeof setInterval>;
+
+  constructor(port: number, chunked: boolean) {
+    this.ws = new WebSocket(`ws://localhost:${port}/ws${chunked ? '?tg_chunks=1' : ''}`);
+    this.ws.binaryType = 'nodebuffer';
+    this.ws.on('message', (data: Buffer) => this.frame(data));
+    this.ws.on('close', () => {
+      this.closed = true;
+    });
+    this.ws.on('error', () => undefined);
+    this.heartbeat = setInterval(() => this.send({ type: 'PING', timestamp: Date.now() }), 5_000);
+  }
+
+  private send(message: unknown): void {
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(serialize(message));
+  }
+
+  private frame(data: Buffer): void {
+    this.lastFrameAt = Date.now();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded protocol frames
+    const message = deserialize(data) as any;
+    if (message.type === 'CHUNK') {
+      this.chunks.push(Buffer.from(message.data));
+      if (message.last) {
+        const whole = Buffer.concat(this.chunks);
+        this.chunks = [];
+        this.handle(deserialize(whole), whole.length);
+      }
+      return;
+    }
+    this.handle(message, data.length);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded protocol frames
+  private handle(message: any, size: number): void {
+    switch (message.type) {
+      case 'AUTH_REQUIRED':
+        this.send({ type: 'AUTH', token: createTestToken('stage-subscriber', ['ADMIN']) });
+        break;
+      case 'AUTH_ACK':
+        for (let q = 0; q < STAGE_QUERIES; q++) {
+          this.send({
+            type: 'QUERY_SUB',
+            payload: { queryId: `q${q}`, mapName: STAGE_MAP, query: {} },
+          });
+        }
+        break;
+      case 'QUERY_RESP': {
+        const { queryId, results, code } = message.payload;
+        if (code !== undefined && code !== null) {
+          this.errors.push(`${queryId}: ${code}`);
+          break;
+        }
+        const n = (this.answers.get(queryId) ?? 0) + 1;
+        this.answers.set(queryId, n);
+        if (n > 1) {
+          this.resnapshots += 1;
+          this.largestResnapshot = Math.max(this.largestResnapshot, size);
+        }
+        this.views.set(
+          queryId,
+          new Map(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded rows
+            (results ?? []).map((r: any) => [r.key as string, canonical(r.value)]),
+          ),
+        );
+        break;
+      }
+      case 'QUERY_UPDATE': {
+        const { queryId, key: k, value: v, changeType } = message.payload;
+        const view = this.views.get(queryId);
+        if (!view) break;
+        if (changeType === 'LEAVE') view.delete(k);
+        else view.set(k, canonical(v));
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  ready(): boolean {
+    return this.answers.size === STAGE_QUERIES;
+  }
+
+  pause(): void {
+    this.ws.pause();
+  }
+
+  resume(): void {
+    this.ws.resume();
+  }
+
+  close(): void {
+    clearInterval(this.heartbeat);
+    this.ws.close();
+  }
+}
+
+/** W of the stage arms: one PUT per OP_BATCH, acked, with a ledger. */
+class StageWriter {
+  readonly ledger = new Map<string, string>();
+  private n = 0;
+
+  constructor(
+    private readonly raw: TestClient,
+    private readonly pad: string,
+  ) {}
+
+  async put(k: string): Promise<void> {
+    const id = `sw-${this.n}`;
+    const v = { n: this.n, pad: this.pad };
+    this.n += 1;
+    this.raw.messages.length = 0;
+    this.raw.send({
+      type: 'OP_BATCH',
+      payload: {
+        ops: [
+          {
+            id,
+            mapName: STAGE_MAP,
+            opType: 'PUT',
+            key: k,
+            record: { value: v, timestamp: { millis: Date.now(), counter: 0, nodeId: 'sw' } },
+          },
+        ],
+      },
+    });
+    const frame = await firstFrame(this.raw, ['OP_ACK', 'OP_REJECTED', 'ERROR'], ACK_WAIT_MS);
+    if (frame?.type !== 'OP_ACK' || frame.payload?.lastId !== id) {
+      throw new Error(`put ${k}: ${JSON.stringify(frame)?.slice(0, 400) ?? 'no ack'}`);
+    }
+    this.ledger.set(k, canonical(v));
+  }
+}
+
+describe('Integration: a subscriber whose stage overflows is re-snapshotted, not disconnected (TG-LIVE-004)', () => {
+  let server: SpawnedBinary | null = null;
+  let subscriber: StageSubscriber | null = null;
+  const raws: TestClient[] = [];
+
+  afterEach(async () => {
+    subscriber?.close();
+    subscriber = null;
+    for (const raw of raws.splice(0)) raw.close();
+    await server?.stop('SIGTERM', 10_000).catch(() => undefined);
+    server = null;
+  });
+
+  for (const chunked of [false, true]) {
+    const arm = chunked ? 'chunked, an update queued behind a long re-snapshot' : 'whole messages';
+    test(`stage overflow re-snapshots: ${arm}`, async () => {
+      if (!fs.existsSync(BINARY)) {
+        throw new Error(`no server binary at ${BINARY}: build it or set RUST_SERVER_BINARY`);
+      }
+      server = await spawnBinary({ binaryPath: BINARY, label: `live-event-loss stage ${arm}` });
+      if (server.port === null)
+        throw new Error(`the server did not start: ${server.stderr().slice(-2000)}`);
+      const port = server.port;
+
+      const s = new StageSubscriber(port, chunked);
+      subscriber = s;
+      await until(`S holds ${STAGE_QUERIES} live queries`, () => s.ready(), STEP_WAIT_MS);
+      const raw = await connectWithin(port, 'stage-writer', STEP_WAIT_MS);
+      raws.push(raw);
+      const w = new StageWriter(raw, chunked ? 'y'.repeat(2_000) : '');
+
+      const lossesBefore = await metricSum(port, 'topgun_live_event_loss_disconnects_total');
+      const sentBefore = await metricSum(port, 'topgun_live_resnapshots_total', 'outcome="sent"');
+      s.pause();
+      let i = 0;
+      while ((await metricSum(port, 'topgun_live_stage_entries')) === 0) {
+        if (i >= STAGE_FILL_CEILING) throw new Error('the stage never held an entry');
+        await w.put(key(i));
+        i += 1;
+      }
+      for (let extra = 0; extra < STAGE_EXTRA_WRITES; extra++) {
+        await w.put(key(i));
+        i += 1;
+      }
+      if (chunked) {
+        // A re-snapshot is queued while S reads nothing.
+        const deadline = Date.now() + STEP_WAIT_MS;
+        while (
+          (await metricSum(port, 'topgun_live_resnapshots_total', 'outcome="sent"')) <= sentBefore
+        ) {
+          if (Date.now() > deadline) throw new Error('no re-snapshot was queued');
+          await sleep(25);
+        }
+        // Owed to the re-snapshotted query after its QUERY_RESP.
+        await w.put(key(0));
+      }
+      s.resume();
+
+      // Settle: the stage empty, every view as long as the ledger, nothing new for 1 s.
+      const deadline = Date.now() + SETTLE_CEILING_MS;
+      for (;;) {
+        if (s.closed) {
+          const causes = ['channel_full', 'encode_failed', 'fanout_failed'];
+          const counts = await Promise.all(
+            causes.map((cause) =>
+              metricSum(port, 'topgun_live_event_loss_disconnects_total', `cause="${cause}"`),
+            ),
+          );
+          throw new Error(
+            `S was disconnected; loss disconnects by cause: ${causes
+              .map((cause, n) => `${cause}=${counts[n]}`)
+              .join(', ')}`,
+          );
+        }
+        const staged = await metricSum(port, 'topgun_live_stage_entries');
+        const complete = [...s.views.values()].every((v) => v.size === w.ledger.size);
+        if (staged === 0 && complete && Date.now() - s.lastFrameAt > 1_000) break;
+        if (Date.now() > deadline) {
+          throw new Error(
+            `S did not settle: ${staged} staged, ${s.resnapshots} re-snapshots, errors ${s.errors.slice(0, 3)}`,
+          );
+        }
+        await sleep(100);
+      }
+
+      const lossesAfter = await metricSum(port, 'topgun_live_event_loss_disconnects_total');
+      const sentAfter = await metricSum(port, 'topgun_live_resnapshots_total', 'outcome="sent"');
+      raw.messages.length = 0;
+      raw.send({
+        type: 'QUERY_SUB',
+        payload: { queryId: 'fresh', mapName: STAGE_MAP, query: {}, snapshotOnly: true },
+      });
+      const fresh = await firstFrame(raw, ['QUERY_RESP'], STEP_WAIT_MS);
+      const freshMap = new Map<string, string>(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded rows
+        (fresh?.payload?.results ?? []).map((r: any) => [r.key as string, canonical(r.value)]),
+      );
+      const same = (a: Map<string, string>, b: Map<string, string>) =>
+        a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+      const mismatched = [...s.views].filter(([, view]) => !same(view, freshMap)).map(([q]) => q);
+      process.stderr.write(
+        `[live-event-loss stage] ${JSON.stringify({
+          arm,
+          writes: i,
+          resnapshotsSent: sentAfter - sentBefore,
+          resnapshotsSeen: s.resnapshots,
+          largestResnapshot: s.largestResnapshot,
+          losses: lossesAfter - lossesBefore,
+          mismatched: mismatched.length,
+          errors: s.errors.length,
+        })}\n`,
+      );
+
+      expect(s.closed).toBe(false);
+      expect(lossesAfter).toBe(lossesBefore);
+      expect(sentAfter).toBeGreaterThan(sentBefore);
+      expect(s.errors).toEqual([]);
+      expect(same(freshMap, w.ledger)).toBe(true);
+      expect(mismatched).toEqual([]);
+      if (chunked) expect(s.largestResnapshot).toBeGreaterThan(CHUNK_LEN);
     }, 240_000);
   }
 });

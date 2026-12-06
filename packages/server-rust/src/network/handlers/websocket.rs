@@ -45,6 +45,7 @@ use super::decode;
 use super::AppState;
 use crate::network::config::ConnectionConfig;
 use crate::network::connection::{ConnectionHandle, ConnectionId};
+use crate::network::delta_stage::{DeltaStage, RegistrationId};
 use crate::network::device_identity::{
     frontier_client_id, guest_credential_key, guest_present_or_mint, DeviceIdentityStore,
 };
@@ -266,7 +267,12 @@ async fn handle_socket(
     // channel in queue order. Its framing is fixed here for the connection's
     // whole lifetime.
     let framing = OutboundFraming::new(&state.config.connection, chunked);
-    let outbound_handle = tokio::spawn(outbound_task(sender, rx, framing));
+    let outbound_handle = tokio::spawn(outbound_task(
+        sender,
+        rx,
+        framing,
+        Arc::clone(&handle.stage),
+    ));
 
     // Tracks auth state for phase switching. AtomicBool avoids RwLock
     // contention in Phase 2 — set once in Phase 1, read once to decide
@@ -2093,25 +2099,34 @@ async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>) {
 /// On a chunk-capable connection a message longer than the chunk length is a
 /// run of `CHUNK` messages (`TG-WS-002`), and [`interleaving_writer`] lets
 /// small messages pass a long answer between its `CHUNK`s (`TG-WS-004`).
+///
+/// The writer pumps the connection's delta stage before every await of the
+/// queue, under the lock a push also takes after it inserts, so an entry
+/// staged while the queue was full is pumped by one of the two (TG-LIVE-004).
 async fn outbound_task<S>(
     mut sender: S,
     mut rx: mpsc::Receiver<OutboundMessage>,
     framing: OutboundFraming,
+    stage: Arc<DeltaStage>,
 ) where
     S: Sink<Message> + Unpin,
 {
     if let Some(chunk_len) = framing.chunk_len {
-        let _ = interleaving_writer(&mut sender, &mut rx, framing, chunk_len).await;
+        let _ = interleaving_writer(&mut sender, &mut rx, framing, chunk_len, &stage).await;
     } else {
-        while let Some(msg) = rx.recv().await {
-            if send_outbound_message(&mut sender, msg, framing)
+        loop {
+            stage.pump();
+            let Some(msg) = rx.recv().await else {
+                break;
+            };
+            if send_releasing(&mut sender, msg, framing, &stage)
                 .await
                 .is_err()
             {
                 break;
             }
             while let Ok(msg) = rx.try_recv() {
-                if send_outbound_message(&mut sender, msg, framing)
+                if send_releasing(&mut sender, msg, framing, &stage)
                     .await
                     .is_err()
                 {
@@ -2176,13 +2191,35 @@ fn passable(payload: &[u8]) -> bool {
         .is_some_and(|name| PASSABLE_TYPES.contains(&name))
 }
 
+/// Writes one whole message; a re-snapshot is released once its last byte is
+/// written (TG-LIVE-004).
+async fn send_releasing<S>(
+    sender: &mut S,
+    msg: OutboundMessage,
+    framing: OutboundFraming,
+    stage: &DeltaStage,
+) -> Result<(), ()>
+where
+    S: Sink<Message> + Unpin,
+{
+    let release = match &msg {
+        OutboundMessage::Resnapshot { registration, .. } => Some(*registration),
+        _ => None,
+    };
+    send_outbound_message(sender, msg, framing).await?;
+    if let Some(registration) = release {
+        stage.release(registration);
+    }
+    Ok(())
+}
+
 /// A message longer than the chunk length that the interleaving writer has
-/// dequeued but not started.
+/// dequeued but not started, with the re-snapshot it releases once written.
 enum WaitingLarge {
     /// May be passed by small messages once it is sent.
-    Passable(Bytes),
+    Passable(Bytes, Option<RegistrationId>),
     /// Sent as all of its `CHUNK`s with nothing between them.
-    Ordered(Bytes),
+    Ordered(Bytes, Option<RegistrationId>),
 }
 
 /// The state of [`interleaving_writer`].
@@ -2208,7 +2245,7 @@ impl Interleave {
     fn stopped(&self) -> bool {
         self.close.is_some()
             || self.waiting.len() >= MAX_WAITING_LARGE
-            || matches!(self.waiting.back(), Some(WaitingLarge::Ordered(_)))
+            || matches!(self.waiting.back(), Some(WaitingLarge::Ordered(..)))
     }
 
     /// Takes one dequeued message: a small one is written at once, a large one
@@ -2221,28 +2258,40 @@ impl Interleave {
         msg: OutboundMessage,
         framing: OutboundFraming,
         chunk_len: usize,
+        stage: &DeltaStage,
     ) -> Result<(), ()>
     where
         S: Sink<Message> + Unpin,
     {
         let idle = self.active.is_none();
-        // A large message of either binary variant must reach the arms below:
+        // A large message of any binary variant must reach the arms below:
         // `send_outbound_message` would write all of its `CHUNK`s at once, also
         // between the `CHUNK`s of the active message (`TG-WS-004`).
-        let data = match msg {
-            OutboundMessage::Binary(data) if data.len() > chunk_len => Bytes::from(data),
-            OutboundMessage::Shared(data) if data.len() > chunk_len => data,
+        let (data, release) = match msg {
+            OutboundMessage::Binary(data) if data.len() > chunk_len => (Bytes::from(data), None),
+            OutboundMessage::Shared(data) if data.len() > chunk_len => (data, None),
+            OutboundMessage::Resnapshot {
+                bytes,
+                registration,
+            } if bytes.len() > chunk_len => (Bytes::from(bytes), Some(registration)),
             close @ OutboundMessage::Close(_) if !idle => {
                 self.close = Some(close);
                 return Ok(());
             }
-            msg => return send_outbound_message(sender, msg, framing).await,
+            msg => return send_releasing(sender, msg, framing, stage).await,
         };
         match (passable(&data), idle) {
-            (true, true) => self.active = Some(chunk_frames(data, chunk_len)),
-            (true, false) => self.waiting.push_back(WaitingLarge::Passable(data)),
-            (false, true) => write_frames(sender, chunk_frames(data, chunk_len)).await?,
-            (false, false) => self.waiting.push_back(WaitingLarge::Ordered(data)),
+            (true, true) => self.active = Some(chunk_frames(data, chunk_len).releasing(release)),
+            (true, false) => self
+                .waiting
+                .push_back(WaitingLarge::Passable(data, release)),
+            (false, true) => {
+                write_frames(sender, chunk_frames(data, chunk_len)).await?;
+                if let Some(registration) = release {
+                    stage.release(registration);
+                }
+            }
+            (false, false) => self.waiting.push_back(WaitingLarge::Ordered(data, release)),
         }
         Ok(())
     }
@@ -2263,11 +2312,16 @@ impl Interleave {
 /// message or a `Close` stops dequeuing, so nothing queued after it passes it.
 /// While a message is active the writer never awaits the queue, only the
 /// socket, so the transfer advances whenever the socket takes bytes.
+///
+/// The delta stage is pumped before every await of the queue and after each
+/// gap; a re-snapshot is released once its last `CHUNK` is written
+/// (TG-LIVE-004).
 async fn interleaving_writer<S>(
     sender: &mut S,
     rx: &mut mpsc::Receiver<OutboundMessage>,
     framing: OutboundFraming,
     chunk_len: usize,
+    deltas: &DeltaStage,
 ) -> Result<(), ()>
 where
     S: Sink<Message> + Unpin,
@@ -2278,38 +2332,48 @@ where
             if let Some(close) = state.close.take() {
                 return send_outbound_message(sender, close, framing).await;
             }
+            deltas.pump();
             let Some(msg) = rx.recv().await else {
                 return Ok(());
             };
-            state.take(sender, msg, framing, chunk_len).await?;
+            state.take(sender, msg, framing, chunk_len, deltas).await?;
             // A passable message that became active is written next; what is
             // queued behind it is taken only in the gaps between its CHUNKs.
             while state.active.is_none() {
                 let Ok(msg) = rx.try_recv() else { break };
-                state.take(sender, msg, framing, chunk_len).await?;
+                state.take(sender, msg, framing, chunk_len, deltas).await?;
             }
             continue;
         };
 
         write_chunk(sender, active).await?;
         let finished = active.is_finished();
+        if finished {
+            if let Some(registration) = active.release {
+                deltas.release(registration);
+            }
+        }
         if !state.stopped() {
             for _ in 0..rx.len() {
                 let Ok(msg) = rx.try_recv() else { break };
-                state.take(sender, msg, framing, chunk_len).await?;
+                state.take(sender, msg, framing, chunk_len, deltas).await?;
                 if state.stopped() {
                     break;
                 }
             }
         }
+        deltas.pump();
         if finished {
             state.active = None;
             match state.waiting.pop_front() {
-                Some(WaitingLarge::Passable(data)) => {
-                    state.active = Some(chunk_frames(data, chunk_len));
+                Some(WaitingLarge::Passable(data, release)) => {
+                    state.active = Some(chunk_frames(data, chunk_len).releasing(release));
                 }
-                Some(WaitingLarge::Ordered(data)) => {
+                Some(WaitingLarge::Ordered(data, release)) => {
                     write_frames(sender, chunk_frames(data, chunk_len)).await?;
+                    if let Some(registration) = release {
+                        deltas.release(registration);
+                    }
                 }
                 None => {}
             }
@@ -2412,7 +2476,9 @@ where
     S: Sink<Message> + Unpin,
 {
     let data = match msg {
-        OutboundMessage::Binary(data) => Bytes::from(data),
+        OutboundMessage::Binary(data) | OutboundMessage::Resnapshot { bytes: data, .. } => {
+            Bytes::from(data)
+        }
         OutboundMessage::Shared(data) => data,
         OutboundMessage::Close(reason) => {
             let close_frame = reason.map(|r| CloseFrame {
@@ -2513,6 +2579,7 @@ fn chunk_frames(payload: Bytes, chunk_len: usize) -> ChunkFrames {
         rest: payload,
         chunk_len,
         data: None,
+        release: None,
     }
 }
 
@@ -2523,9 +2590,18 @@ struct ChunkFrames {
     chunk_len: usize,
     /// The data frame of the `CHUNK` whose header was just yielded.
     data: Option<Frame>,
+    /// The re-snapshot these `CHUNK`s carry, released once the last is
+    /// written (TG-LIVE-004).
+    release: Option<RegistrationId>,
 }
 
 impl ChunkFrames {
+    /// The same frames, releasing `release` once written.
+    fn releasing(mut self, release: Option<RegistrationId>) -> Self {
+        self.release = release;
+        self
+    }
+
     /// Whether every `CHUNK` has been yielded.
     fn is_finished(&self) -> bool {
         self.rest.is_empty() && self.data.is_none()
@@ -5164,6 +5240,17 @@ mod writer_tests {
     const OP_CLOSE: u8 = 0x8;
     const OP_PONG: u8 = 0xA;
 
+    /// An empty delta stage over `tx`'s channel, for a writer driven without a
+    /// connection.
+    fn writer_stage(tx: &mpsc::Sender<OutboundMessage>) -> Arc<DeltaStage> {
+        Arc::new(DeltaStage::new(
+            ConnectionId(0),
+            tx.downgrade(),
+            Arc::default(),
+            mpsc::unbounded_channel().0,
+        ))
+    }
+
     /// A payload whose every byte depends on its message and its position, so
     /// a lost, doubled or reordered byte is seen.
     fn payload(message: usize, len: usize) -> Vec<u8> {
@@ -5410,7 +5497,7 @@ mod writer_tests {
             tx.try_send(msg).expect("the queue holds every input");
         }
         let framing = OutboundFraming::new(&connection, chunked);
-        let writer = tokio::spawn(outbound_task(sink, rx, framing));
+        let writer = tokio::spawn(outbound_task(sink, rx, framing, writer_stage(&tx)));
         let (client_sink, client_stream) = client.split();
         Harness {
             tx,
@@ -6603,6 +6690,7 @@ mod writer_tests {
     async fn a_gap_takes_only_the_messages_ready_when_it_began() {
         let p = big_passable(0, 3 * C);
         let (tx, rx) = mpsc::channel(256);
+        let stage = writer_stage(&tx);
         tx.try_send(OutboundMessage::Binary(p.clone()))
             .expect("slot");
         for id in 0..255 {
@@ -6619,9 +6707,12 @@ mod writer_tests {
             last_header: false,
         };
         let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
-        tokio::time::timeout(Duration::from_secs(10), outbound_task(sink, rx, framing))
-            .await
-            .expect("the writer ends once every sender is gone");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            outbound_task(sink, rx, framing, stage),
+        )
+        .await
+        .expect("the writer ends once every sender is gone");
 
         let frames = frames.lock().clone();
         let messages = recorded_messages(&frames);
@@ -6726,6 +6817,7 @@ mod writer_tests {
                 };
                 tx.try_send(msg).expect("slot");
             }
+            let stage = writer_stage(&tx);
             drop(tx);
             let sink = RecordingSink {
                 frames: Arc::clone(&frames),
@@ -6736,7 +6828,7 @@ mod writer_tests {
                 last_header: false,
             };
             let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
-            outbound_task(sink, rx, framing).await;
+            outbound_task(sink, rx, framing, stage).await;
         });
         let frames = frames.lock().clone();
         let closed_last = frames
@@ -6856,5 +6948,107 @@ mod writer_tests {
         client.read_exact(&mut down).await.expect("read");
         server.read_exact(&mut up).await.expect("read");
         assert_eq!((&down, &up), (b"down", b"up"));
+    }
+
+    // ---- A re-snapshot holds its registration's updates until its last CHUNK (TG-LIVE-004) ----
+
+    /// A re-snapshot longer than two `CHUNK`s, with an update of its
+    /// registration staged behind it and small messages queued after it: the
+    /// update reaches the wire only after the re-snapshot's last `CHUNK`.
+    #[tokio::test]
+    async fn a_held_update_is_written_after_the_last_chunk_of_its_resnapshot() {
+        use crate::query::delta_buffer::DeltaBuffer;
+        use crate::query::window::LiveWindow;
+        use crate::service::domain::query::QuerySubscription;
+
+        let (tx, rx) = mpsc::channel(256);
+        let (requests, _requests_rx) = mpsc::unbounded_channel();
+        let stage = Arc::new(DeltaStage::new(
+            ConnectionId(0),
+            tx.downgrade(),
+            Arc::default(),
+            requests,
+        ));
+        let sub = Arc::new(QuerySubscription {
+            query_id: "held".to_string(),
+            connection_id: ConnectionId(0),
+            map_name: "m".to_string(),
+            query: topgun_core::messages::base::Query::default(),
+            live_window: Arc::new(LiveWindow::new(Vec::new(), None)),
+            fields: None,
+            delta_buffer: Arc::new(DeltaBuffer::new(4)),
+        });
+        stage.install(&sub);
+        stage.mark(&sub);
+        let registration = stage.end_drop(&sub).expect("a stream");
+        let resp = big_passable(0, 3 * C);
+        stage.hold_until_written(registration, resp.len());
+        tx.try_send(OutboundMessage::Resnapshot {
+            bytes: resp,
+            registration,
+        })
+        .expect("slot");
+        for id in 0..4 {
+            tx.try_send(OutboundMessage::Binary(small(id)))
+                .expect("slot");
+        }
+        let value = Bytes::from(rmp_serde::to_vec_named(&rmpv::Value::from(7)).expect("encodes"));
+        stage.push(&tx, &sub, [("k", ChangeEventType::UPDATE, value)]);
+        assert_eq!(stage.entries(), 1, "held until the re-snapshot is written");
+
+        let frames: Recorded = Arc::default();
+        let sink = RecordingSink {
+            frames: Arc::clone(&frames),
+            refill: None,
+            refills_left: 0,
+            next_id: 0,
+            in_answer: false,
+            last_header: false,
+        };
+        let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
+        let writer = tokio::spawn(outbound_task(sink, rx, framing, Arc::clone(&stage)));
+        let is_update = |bytes: &[u8]| {
+            matches!(
+                rmp_serde::from_slice::<TopGunMessage>(bytes),
+                Ok(TopGunMessage::QueryUpdate { .. })
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !recorded_messages(&frames.lock())
+                .iter()
+                .any(|(m, _)| is_update(m))
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the update is written once the hold ends");
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("the writer ends")
+            .expect("join");
+
+        let messages = recorded_messages(&frames.lock());
+        let resp_at = messages
+            .iter()
+            .position(|(_, chunks)| !chunks.is_empty())
+            .expect("the re-snapshot went out as CHUNKs");
+        let update_at = messages
+            .iter()
+            .position(|(m, _)| is_update(m))
+            .expect("the update");
+        assert!(
+            messages[resp_at].1.len() > 2,
+            "more than two CHUNKs, so a gap lies between them"
+        );
+        assert!(
+            update_at > resp_at,
+            "the update was written before the re-snapshot's last CHUNK"
+        );
+        assert!(
+            messages[..resp_at].iter().any(|(m, _)| !is_update(m)),
+            "small messages passed the re-snapshot, so its gaps were taken"
+        );
     }
 }

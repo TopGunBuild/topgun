@@ -329,6 +329,11 @@ async fn main() {
                     Some(flag_value(&args, i, "--slow-reader-subs"));
                 i += 2;
             }
+            "--slow-reader-stop-ms" => {
+                open_loop_config.subs.slow_reader_stop_ms =
+                    flag_value(&args, i, "--slow-reader-stop-ms");
+                i += 2;
+            }
             "--slow-reader-frame-us" => {
                 open_loop_config.subs.slow_reader_frame_us =
                     flag_value(&args, i, "--slow-reader-frame-us");

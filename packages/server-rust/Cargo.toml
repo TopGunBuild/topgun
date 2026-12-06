@@ -88,6 +88,8 @@ bytes = "1"
 http = "1"
 rand = "0.9"
 ahash = "0.8"
+# The insertion-ordered map of a live query's delta stream (TG-LIVE-004).
+indexmap = "2"
 ordered-float = "4"
 regex = "1"
 redb = { version = "2", optional = true }

@@ -21,9 +21,10 @@
  * - G: a write to `overtake-small`, live-queried by the child as a second
  *   query, 8 s into the transfer reaches the child while the 4 000 seeded keys
  *   have not all arrived.
- * - H: a child that stops reading mid-transfer while writes go on at 20/s is
- *   disconnected by the owed-loss rule (TG-LIVE-003) within 30 s, and once it
- *   reads again its rows converge to the fresh rows.
+ * - H: a child that stops reading mid-transfer while writes go on at 20/s holds
+ *   its query updates in its stage (TG-LIVE-004) but is still disconnected by
+ *   its owed SERVER_EVENTs (TG-LIVE-003) within 60 s, and once it reads again its
+ *   rows converge to the fresh rows.
  *
  * Latency bound. In the worst case the bytes ahead of a small message queued at
  * the server are the rest of one CHUNK (C + 64), the server socket's unsent
@@ -216,6 +217,29 @@ async function lossCount(port: number): Promise<number> {
   const line = text.split('\n').find((l) => l.startsWith(`${LOSS_SERIES} `));
   if (line === undefined) throw new Error(`/metrics has no series ${LOSS_SERIES}`);
   return Number(line.slice(LOSS_SERIES.length + 1));
+}
+
+/** The live-delivery series of `/metrics`: loss by cause, re-snapshots by outcome, the stage. */
+async function liveSeries(port: number): Promise<Map<string, number>> {
+  const text = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+  const out = new Map<string, number>();
+  for (const line of text.split('\n')) {
+    if (!/^topgun_live_(event_loss_disconnects_total|resnapshots_total|stage_)/.test(line))
+      continue;
+    const at = line.lastIndexOf(' ');
+    out.set(line.slice(0, at), Number(line.slice(at + 1)));
+  }
+  return out;
+}
+
+/** The series of `after` that differ from `before`, as their differences. */
+function diffSeries(
+  before: Map<string, number>,
+  after: Map<string, number>,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of after) if (v !== (before.get(k) ?? 0)) out[k] = v - (before.get(k) ?? 0);
+  return out;
 }
 
 let opSeq = 0;
@@ -619,30 +643,38 @@ describe('Integration: small messages pass a long answer on a slow link (Rust Se
       RUNS * 180_000,
     );
 
-    test('H: a client that stops reading mid-transfer is still disconnected by the owed-loss rule', async () => {
+    // A write reaches a live-query subscriber twice: as a QUERY_UPDATE, which waits
+    // in the connection's stage (TG-LIVE-004), and as a SERVER_EVENT, which is owed
+    // and still disconnects a reader too slow for it (TG-LIVE-003). Only the events
+    // fill the queue now, so the loss comes later than when both did: in the first
+    // run after the stage it came between 30 and 40 s into the block.
+    test('H: a client that stops reading mid-transfer is still disconnected by its owed live events', async () => {
       const sentinel = path.join(os.tmpdir(), `overtake-h-${process.pid}-${Date.now()}`);
-      const lossBefore = await lossCount(port);
+      const before = await liveSeries(port);
       const { s, connectedAt } = await open(1);
       await sleep(Math.max(0, connectedAt + 3_000 - Date.now()));
       let stopWrites = false;
       const writes = writeAt(writer, 20, `h-${Date.now()}`, () => stopWrites);
       await sleep(Math.max(0, connectedAt + 8_000 - Date.now()));
       const unblocked = s.next('unblocked');
-      s.send({ type: 'block', sentinel, maxMs: 45_000 });
+      s.send({ type: 'block', sentinel, maxMs: 80_000 });
       const blockedAt = Date.now();
       let lossAt: number | null = null;
-      // The largest upstream buffer seen while the blocked connection is open.
+      // The largest upstream buffer and stage seen while the connection is blocked.
       let worst: BufferSample | null = null;
-      while (Date.now() < blockedAt + 30_000) {
+      let stagePeak = 0;
+      while (Date.now() < blockedAt + 60_000) {
         const sample = LINUX ? upstreamBuffer(proxy!) : null;
         if (sample !== null && (worst === null || sample.rb > worst.rb)) worst = sample;
-        if ((await lossCount(port)) > lossBefore) {
+        const now = await liveSeries(port);
+        stagePeak = Math.max(stagePeak, now.get('topgun_live_stage_entries') ?? 0);
+        if ((now.get(LOSS_SERIES) ?? 0) > (before.get(LOSS_SERIES) ?? 0)) {
           lossAt = Date.now();
           break;
         }
         await sleep(500);
       }
-      await sleep(Math.max(0, blockedAt + 40_000 - Date.now()));
+      await sleep(Math.max(0, Math.min(blockedAt + 60_000, (lossAt ?? 0) + 5_000) - Date.now()));
       stopWrites = true;
       const written = await writes;
       fs.writeFileSync(sentinel, '');
@@ -654,23 +686,25 @@ describe('Integration: small messages pass a long answer on a slow link (Rust Se
         60_000,
       );
       const converged = reconnected && (await converge(s, 120_000));
-      record({
+      const entry = {
         case: 'H',
         written,
         found,
         lossMs: lossAt === null ? null : lossAt - blockedAt,
         upstreamRb: worst?.rb ?? null,
+        stagePeak,
         reconnected,
         converged,
-      });
+        delta: diffSeries(before, await liveSeries(port)),
+      };
+      record(entry);
       // On macOS the child's receive buffer is auto-tuned too, so a child that
       // stops reading can absorb the live traffic of the whole block.
       if (LINUX) {
         checkUpstreamBuffer(worst);
-        expect(lossAt).not.toBeNull();
-        expect(lossAt! - blockedAt).toBeLessThanOrEqual(30_000);
-        expect(reconnected).toBe(true);
-        expect(converged).toBe(true);
+        if (lossAt === null || stagePeak === 0 || !reconnected || !converged) {
+          throw new Error(`H: ${JSON.stringify(entry)}`);
+        }
       }
     }, 300_000);
   }

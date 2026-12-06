@@ -44,9 +44,9 @@ use tracing::Instrument;
 use crate::query::sub_index::Step;
 
 use crate::network::connection::{
-    encode_query_update, BroadcastOutcome, ConnectionId, ConnectionRegistry, OutboundMessage,
-    OwedLoss,
+    ConnectionHandle, ConnectionId, ConnectionRegistry, OutboundMessage, OwedLoss,
 };
+use crate::network::delta_stage::{ResnapshotOutcome, ResnapshotRequest};
 use crate::service::domain::fanout_lane::{FanoutLanes, LaneTicket};
 use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
@@ -153,10 +153,13 @@ thread_local! {
     /// Whether [`encode_value`] fails on this thread, standing in for a
     /// serializer error no `rmpv::Value` triggers.
     static VALUE_ENCODE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a live snapshot's encode fails on this thread.
+    static SNAPSHOT_ENCODE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Encodes a `QUERY_UPDATE` value with the serializer the whole message would
-/// use, as [`encode_query_update`] requires; `None` (logged) if it fails.
+/// use, as [`encode_query_update`](crate::network::connection::encode_query_update)
+/// requires; `None` (logged) if it fails.
 fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes> {
     #[cfg(test)]
     VALUE_ENCODES.with(|n| n.set(n.get() + 1));
@@ -175,8 +178,8 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
                 key,
                 kind = "query_update",
                 %error,
-                "a live event owed to subscribers could not be encoded; \
-                 disconnecting them"
+                "a live query update could not be encoded; \
+                 re-snapshotting the subscriptions it was owed to"
             );
             None
         }
@@ -186,6 +189,10 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 // ---------------------------------------------------------------------------
 // QueryRegistry
 // ---------------------------------------------------------------------------
+
+/// A test's hold between a delivery's `route` and its window apply.
+#[cfg(test)]
+type RouteHold = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// In-memory registry of standing query subscriptions.
 ///
@@ -200,6 +207,14 @@ pub struct QueryRegistry {
     subscriptions: DashMap<String, Arc<MapIndex>>,
     /// The lanes that deliver the writes of this registry's maps (TG-FAN-001).
     lanes: FanoutLanes,
+    /// Registrations a test registered with an inactive buffer: live at once,
+    /// with no subscribe whose close installs their stream.
+    #[cfg(test)]
+    live_at_register: parking_lot::Mutex<Vec<std::sync::Weak<QuerySubscription>>>,
+    /// The hold a test may set between a delivery's `route` and its window
+    /// apply, with the delivery's key.
+    #[cfg(test)]
+    route_hold: parking_lot::RwLock<Option<RouteHold>>,
 }
 
 impl QueryRegistry {
@@ -210,6 +225,10 @@ impl QueryRegistry {
         Self {
             subscriptions: DashMap::new(),
             lanes: FanoutLanes::new(),
+            #[cfg(test)]
+            live_at_register: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            route_hold: parking_lot::RwLock::default(),
         }
     }
 
@@ -346,6 +365,10 @@ impl QueryRegistry {
             .or_default()
             .register(&sub, placement, capturing);
         replaced.detach();
+        #[cfg(test)]
+        if !capturing {
+            self.live_at_register.lock().push(Arc::downgrade(&sub));
+        }
     }
 
     /// Removes `connection_id`'s subscription `query_id`. Returns `true` if
@@ -491,8 +514,8 @@ impl QueryRegistry {
             .filter(|r| lww_is_live(&r.timestamp, r.ttl_ms, now))
             .and_then(|r| r.value.as_ref());
         // The written key's value encoded once per projection, shared by every
-        // subscription that sends it; `None` is a failed encode, which every one
-        // of them loses (`TG-LIVE-003`).
+        // subscription that sends it; `None` is a failed encode, which marks
+        // every one of them for re-snapshot (TG-LIVE-004).
         let mut written: HashMap<Option<&[String]>, Option<Bytes>> = HashMap::new();
         let candidates = index.candidates(key, new_value);
         for sub in candidates.iter() {
@@ -500,6 +523,8 @@ impl QueryRegistry {
             if sub.delta_buffer.route(key, new_record, matches) {
                 continue;
             }
+            #[cfg(test)]
+            self.pass_route_hold(key);
             if exclude == Some(sub.connection_id) {
                 continue;
             }
@@ -516,7 +541,10 @@ impl QueryRegistry {
             if handle.owed_closed() {
                 continue;
             }
-            for delta in deltas {
+            #[cfg(test)]
+            self.install_live_at_register(&handle, sub);
+            let mut encoded = Vec::with_capacity(deltas.len());
+            for delta in &deltas {
                 // Only the written key's ENTER or UPDATE carries the same value in
                 // every window (the write's, projected); a promoted row carries the
                 // value its own window retained, which can differ per window (the
@@ -531,19 +559,53 @@ impl QueryRegistry {
                 } else {
                     encode_value(map_name, &delta.key, &delta.value)
                 };
-                let outcome = match value {
-                    Some(value) => handle.try_send_owed(OutboundMessage::Binary(
-                        encode_query_update(&sub.query_id, &delta.key, &value, &delta.event),
-                    )),
-                    None => handle.owed_event_lost(OwedLoss::EncodeFailed),
-                };
-                // After a loss the rest of this subscription's deltas would only
-                // land on a connection that is being disconnected.
-                if outcome != BroadcastOutcome::Sent {
+                let Some(value) = value else {
                     break;
-                }
+                };
+                encoded.push((delta.key.as_str(), delta.event.clone(), value));
+            }
+            if encoded.len() == deltas.len() {
+                connections.push_query_updates(&handle, sub, encoded);
+            } else {
+                handle.stage.mark(sub);
             }
         }
+    }
+
+    /// Installs the stream of a registration a test registered live, with no
+    /// subscribe to install it, while it is still registered.
+    #[cfg(test)]
+    fn install_live_at_register(&self, handle: &ConnectionHandle, sub: &Arc<QuerySubscription>) {
+        if handle.stage.has_stream(sub) {
+            return;
+        }
+        let listed = self
+            .live_at_register
+            .lock()
+            .iter()
+            .any(|listed| std::ptr::eq(listed.as_ptr(), Arc::as_ptr(sub)));
+        let current = self
+            .get_subscription(&sub.map_name, sub.connection_id, &sub.query_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, sub));
+        if listed && current {
+            handle.stage.install(sub);
+        }
+    }
+
+    /// Runs the test's hold between a delivery's `route` and its window apply.
+    #[cfg(test)]
+    fn pass_route_hold(&self, key: &str) {
+        let hold = self.route_hold.read().clone();
+        if let Some(hold) = hold {
+            hold(key);
+        }
+    }
+
+    /// Sets the hold every delivery passes between its `route` and its window
+    /// apply.
+    #[cfg(test)]
+    pub(crate) fn set_route_hold(&self, hold: Option<RouteHold>) {
+        *self.route_hold.write() = hold;
     }
 
     /// Looks up `connection_id`'s subscription `query_id` on `map_name`.
@@ -758,6 +820,139 @@ impl PageCursor {
     }
 }
 
+/// Which close [`QueryService::deliver_live_snapshot`] runs.
+enum CloseBy<'a> {
+    /// A live subscribe's.
+    Subscribe,
+    /// A re-snapshot's, with the slot it reserved first and its connection.
+    Resnapshot {
+        permit: tokio::sync::mpsc::Permit<'a, OutboundMessage>,
+        handle: &'a Arc<ConnectionHandle>,
+    },
+}
+
+/// What a close did.
+struct Closed {
+    /// A subscribe's answer on the response path.
+    response: Result<OperationResponse, OperationError>,
+    /// A re-snapshot's outcome.
+    resnapshot: ResnapshotOutcome,
+}
+
+/// Drains the stages' re-snapshot requests, each started as its own task,
+/// and samples once a second the gauges that walk the connections. Ends
+/// with its service.
+async fn resnapshot_drain(
+    svc: std::sync::Weak<QueryService>,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<ResnapshotRequest>,
+) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let (Some(request), Some(svc)) = (request, svc.upgrade()) else {
+                    return;
+                };
+                svc.start_resnapshot(&request);
+            }
+            _ = tick.tick() => {
+                let Some(svc) = svc.upgrade() else {
+                    return;
+                };
+                svc.connection_registry.sample_stage_gauges();
+            }
+        }
+    }
+}
+
+/// What a scan read: its rows, clamped and unprojected, and whether more
+/// rows follow them.
+struct Scanned {
+    results: Vec<QueryResultEntry>,
+    has_more: Option<bool>,
+}
+
+/// The snapshot page of `scanned`: seeds `window`, a live query's, from its
+/// rows (before the projection, so sort fields are present), projects them
+/// to `fields`, and computes the page cursor and the cursor status at the
+/// current time.
+fn snapshot_page(
+    query_id: &str,
+    query: &Query,
+    fields: Option<&[String]>,
+    input_cursor: Option<&crate::query::cursor::CursorData>,
+    scanned: Scanned,
+    window: Option<&LiveWindow>,
+) -> (QueryRespPayload, PageCursor) {
+    let Scanned {
+        mut results,
+        has_more,
+    } = scanned;
+    let (predicate_hash, sort_hash) = cursor_query_hashes(query);
+    let sort_values_template: Vec<SortValue> = query
+        .sort
+        .as_ref()
+        .map(|sf| {
+            sf.iter()
+                .map(|f| SortValue {
+                    field: f.field.clone(),
+                    value: serde_json::Value::Null,
+                    direction: f.direction.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(window) = window {
+        let _ = window.apply_batch(
+            results
+                .iter()
+                .map(|entry| (entry.key.as_str(), Some(&entry.value), true)),
+        );
+    }
+
+    if let Some(proj_fields) = fields {
+        for entry in &mut results {
+            entry.value = project_fields(proj_fields, &entry.value);
+        }
+    }
+
+    // Cursor emission.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+
+    let page_cursor = PageCursor {
+        limit: query.limit,
+        template: sort_values_template,
+        predicate_hash,
+        sort_hash,
+        now_ms,
+    };
+    let next_cursor = page_cursor.next(has_more, results.last());
+
+    let cursor_status = Some(classify_cursor_status(
+        input_cursor,
+        now_ms,
+        predicate_hash,
+        sort_hash,
+    ));
+
+    let snapshot = QueryRespPayload {
+        query_id: query_id.to_string(),
+        results,
+        next_cursor,
+        has_more,
+        cursor_status,
+        // Per-query Merkle is retired for full-scans; root hash is omitted.
+        merkle_root_hash: None,
+        ..Default::default()
+    };
+    (snapshot, page_cursor)
+}
+
 // ---------------------------------------------------------------------------
 // QueryService
 // ---------------------------------------------------------------------------
@@ -792,6 +987,15 @@ pub struct QueryService {
     /// the DAG. Set via `with_linear_engine_for_tests()` only where a unit test
     /// must exercise the linear path.
     linear_engine_for_tests: bool,
+    /// Set once the re-snapshot request drain is spawned (TG-LIVE-004).
+    resnapshot_drain: std::sync::OnceLock<()>,
+    /// The hold a test may set inside a re-snapshot's close, before its
+    /// stream stops dropping pushes, with the query id.
+    #[cfg(test)]
+    close_hold: parking_lot::RwLock<Option<RouteHold>>,
+    /// Re-snapshot tasks running per connection, and the most seen at once.
+    #[cfg(test)]
+    resnapshots_running: parking_lot::Mutex<(HashMap<ConnectionId, usize>, usize)>,
     #[cfg(test)]
     /// The hold a test may arm right after a live subscribe registers, before
     /// its scan.
@@ -944,6 +1148,11 @@ impl QueryService {
             sql_query_backend,
             coordinator: None,
             linear_engine_for_tests: false,
+            resnapshot_drain: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            close_hold: parking_lot::RwLock::default(),
+            #[cfg(test)]
+            resnapshots_running: parking_lot::Mutex::default(),
             #[cfg(test)]
             register_hold: DrainHold::default(),
             #[cfg(test)]
@@ -1039,6 +1248,7 @@ impl Service<Operation> for Arc<QueryService> {
             async move {
                 match op {
                     Operation::QuerySubscribe { ctx, payload } => {
+                        svc.ensure_resnapshot_drain();
                         svc.handle_query_subscribe(&ctx, &payload).await
                     }
                     Operation::QueryUnsubscribe { ctx, payload } => {
@@ -1175,6 +1385,11 @@ impl QueryService {
                 fields: fields.clone(),
                 delta_buffer: Arc::clone(&delta_buffer),
             });
+            // A registration this one replaced takes its staged updates with
+            // it; this one's stream is installed by its close (TG-LIVE-004).
+            if let Some(handle) = self.connection_registry.get(connection_id) {
+                handle.stage.discard(Some(&map_name), &query_id);
+            }
             let guard = SubscribeGuard {
                 registry: Arc::clone(&self.query_registry),
                 map_name: map_name.clone(),
@@ -1188,28 +1403,424 @@ impl QueryService {
             Some((live_window, delta_buffer, guard))
         };
 
-        // Stream the snapshot (no per-query Merkle on the full-scan path).
-        // Per-query Merkle is retired for full-scans (SPEC-322c SYNC/QUERY separation).
-        // The map-level Merkle tree-walk SYNC is a separate track.
+        let scanned = self
+            .scan(&query_id, &map_name, &query, live.is_some())
+            .await?;
+        let (snapshot, page_cursor) = snapshot_page(
+            &query_id,
+            &query,
+            fields.as_deref(),
+            input_cursor.as_ref(),
+            scanned,
+            live.as_ref().map(|(window, _, _)| window.as_ref()),
+        );
 
-        // Capture cursor-emission inputs before `query` is moved into QuerySubscription.
-        let (predicate_hash, sort_hash) = cursor_query_hashes(&query);
-        let query_limit = query.limit;
-        let sort_values_template: Vec<SortValue> = query
-            .sort
-            .as_ref()
-            .map(|sf| {
-                sf.iter()
-                    .map(|f| SortValue {
-                        field: f.field.clone(),
-                        value: serde_json::Value::Null,
-                        direction: f.direction.clone(),
-                    })
-                    .collect()
+        let Some((_, delta_buffer, mut guard)) = live else {
+            return Ok(OperationResponse::Message(Box::new(Message::QueryResp(
+                QueryRespMessage { payload: snapshot },
+            ))));
+        };
+
+        // Every write the scan read took its lane ticket before its apply: once
+        // the fence passes, each is delivered, and captured if its delivery ran
+        // while the buffer was open, so no queued older value of a key can be
+        // folded over a newer one the scan read (TG-LIVE-001, TG-FAN-001).
+        self.query_registry.fence_lanes().await;
+        #[cfg(test)]
+        self.query_registry
+            .probe(&map_name, Step::Fenced, &query_id);
+
+        let closed = self.deliver_live_snapshot(
+            snapshot,
+            &page_cursor,
+            &delta_buffer,
+            (&map_name, connection_id, &query_id),
+            CloseBy::Subscribe,
+        );
+        // A close that did not run leaves the registration to the guard, which
+        // removes it by identity; after a close that ran, that is a no-op.
+        guard.armed = closed.response.is_err();
+        closed.response
+    }
+
+    /// Delivers a live subscribe's or a re-snapshot's snapshot (TG-LIVE-001,
+    /// TG-LIVE-004): closes the buffer and, under its lock, either enqueues
+    /// the snapshot with the captured writes folded in, or refuses the
+    /// registration.
+    ///
+    /// A subscribe reserves its slot here and answers an overflow on the
+    /// response path; its delivery installs the registration's stream. A
+    /// re-snapshot sends through the slot it reserved first: a buffer overflow
+    /// as one coded `QUERY_SNAPSHOT_OVERFLOW`, its snapshot as a
+    /// [`OutboundMessage::Resnapshot`], ending its stream's drop and holding
+    /// the stream until the frame is written.
+    #[allow(clippy::too_many_lines)]
+    fn deliver_live_snapshot(
+        &self,
+        snapshot: QueryRespPayload,
+        page_cursor: &PageCursor,
+        delta_buffer: &Arc<DeltaBuffer>,
+        (map_name, connection_id, query_id): (&str, ConnectionId, &str),
+        by: CloseBy<'_>,
+    ) -> Closed {
+        let resnapshot = matches!(by, CloseBy::Resnapshot { .. });
+        let mut closed = Closed {
+            response: Ok(OperationResponse::Empty),
+            resnapshot: ResnapshotOutcome::Abandoned,
+        };
+
+        // Serialized outside the lock: when nothing was captured, these bytes are
+        // what is sent, so no serialization runs under the lock.
+        let scan_msg = Message::QueryResp(QueryRespMessage { payload: snapshot });
+        let scan_bytes = rmp_serde::to_vec_named(&scan_msg);
+        #[cfg(test)]
+        let scan_bytes = if SNAPSHOT_ENCODE_FAILS.with(std::cell::Cell::get) {
+            Err(rmp_serde::encode::Error::Syntax("injected".to_string()))
+        } else {
+            scan_bytes
+        };
+        let scan_bytes = match scan_bytes {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                closed.response = Err(OperationError::Internal(anyhow::anyhow!("{e}")));
+                return closed;
+            }
+        };
+        let Message::QueryResp(QueryRespMessage { payload: snapshot }) = scan_msg else {
+            closed.response = Err(OperationError::Internal(anyhow::anyhow!(
+                "a live snapshot is a QUERY_RESP"
+            )));
+            return closed;
+        };
+
+        let mut overflow_reason: Option<OverflowReason> = None;
+        let remove = || {
+            self.query_registry
+                .remove_if_same(map_name, connection_id, query_id, delta_buffer);
+        };
+        let overflow_frame = |reason: OverflowReason| {
+            Message::QueryResp(QueryRespMessage {
+                payload: QueryRespPayload {
+                    query_id: query_id.to_string(),
+                    error: Some(reason.error().to_string()),
+                    code: Some(QUERY_SNAPSHOT_OVERFLOW.to_string()),
+                    ..Default::default()
+                },
             })
-            .unwrap_or_default();
+        };
+        let (mut reserved, given) = match by {
+            CloseBy::Subscribe => (None, None),
+            CloseBy::Resnapshot { permit, handle } => (Some(permit), Some(handle)),
+        };
 
-        let stores = self.record_store_factory.get_all_for_map(&map_name);
+        // Nothing below awaits: every writer of this map waits on the buffer lock.
+        delta_buffer.close(|captured| {
+            // An unsubscribe or a disconnect removed this registration during the
+            // scan (or a resubscribe replaced it): send nothing and remove nothing.
+            let Some(sub) = self
+                .query_registry
+                .get_subscription(map_name, connection_id, query_id)
+                .filter(|sub| Arc::ptr_eq(&sub.delta_buffer, delta_buffer))
+            else {
+                return Closing::Sealed;
+            };
+            let entries = match captured {
+                Captured::Overflowed => {
+                    remove();
+                    overflow_reason = Some(OverflowReason::Buffer);
+                    if let (Some(permit), Some(handle)) = (reserved.take(), given) {
+                        handle.stage.discard_registration(&sub);
+                        match rmp_serde::to_vec_named(&overflow_frame(OverflowReason::Buffer)) {
+                            Ok(bytes) => permit.send(OutboundMessage::Binary(bytes)),
+                            // The client would keep a query the server dropped.
+                            Err(_) => {
+                                handle.owed_event_lost(OwedLoss::EncodeFailed);
+                            }
+                        }
+                        closed.resnapshot = ResnapshotOutcome::Overflow;
+                    } else {
+                        closed.response = Ok(OperationResponse::Messages(vec![
+                            Message::QueryResp(QueryRespMessage { payload: snapshot }),
+                            overflow_frame(OverflowReason::Buffer),
+                        ]));
+                    }
+                    return Closing::Sealed;
+                }
+                Captured::Entries(entries) => entries,
+            };
+            let Some(handle) = given
+                .map(Arc::clone)
+                .or_else(|| self.connection_registry.get(connection_id))
+            else {
+                remove();
+                return Closing::Sealed;
+            };
+            // Reserved before the fold, so a full or closed channel skips a fold
+            // whose output would be discarded.
+            let permit = match reserved.take() {
+                Some(permit) => permit,
+                None => match handle.tx.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(TrySendError::Full(())) => {
+                        remove();
+                        overflow_reason = Some(OverflowReason::Channel);
+                        closed.response = Ok(OperationResponse::Messages(vec![
+                            Message::QueryResp(QueryRespMessage { payload: snapshot }),
+                            overflow_frame(OverflowReason::Channel),
+                        ]));
+                        return Closing::Sealed;
+                    }
+                    Err(TrySendError::Closed(())) => {
+                        remove();
+                        return Closing::Sealed;
+                    }
+                },
+            };
+            let bytes = if entries.is_empty() {
+                scan_bytes
+            } else {
+                let now = self.record_store_factory.now_ms();
+                match folded_snapshot_frame(snapshot, page_cursor, &sub, &entries, now) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        remove();
+                        handle.stage.discard_registration(&sub);
+                        closed.response = Err(OperationError::Internal(anyhow::anyhow!("{e}")));
+                        return Closing::Sealed;
+                    }
+                }
+            };
+            if resnapshot {
+                // From here the stream keeps the pushes of deliveries that
+                // route after this close, held until the frame is written.
+                #[cfg(test)]
+                self.pass_close_hold(query_id);
+                // `None`: an unsubscribe or a replacing subscribe, which take
+                // no buffer lock, removed the registration and discarded its
+                // stream after the check above; nothing is sent for it.
+                let Some(registration) = handle.stage.end_drop(&sub) else {
+                    return Closing::Sealed;
+                };
+                handle.stage.hold_until_written(registration, bytes.len());
+                permit.send(OutboundMessage::Resnapshot {
+                    bytes,
+                    registration,
+                });
+                closed.resnapshot = ResnapshotOutcome::Sent;
+            } else {
+                handle.stage.install(&sub);
+                permit.send(OutboundMessage::Binary(bytes));
+                // An unsubscribe that removed the registration after the check
+                // above may have discarded before the install.
+                if !self.is_current(&sub) {
+                    handle.stage.discard_registration(&sub);
+                }
+            }
+            #[cfg(test)]
+            self.query_registry.probe(map_name, Step::Folded, query_id);
+            // After the fold, whose keys are in the reverse index by now, and
+            // before the buffer stops capturing (TG-LIVE-005).
+            self.query_registry.clear_capturing(&sub);
+            Closing::Live
+        });
+
+        if let Some(reason) = overflow_reason {
+            metrics::counter!("topgun_query_snapshot_overflow_total", "reason" => reason.label())
+                .increment(1);
+        }
+        closed
+    }
+
+    /// Whether `sub` is still its `(map, connection, query id)`'s
+    /// registration.
+    fn is_current(&self, sub: &Arc<QuerySubscription>) -> bool {
+        self.query_registry
+            .get_subscription(&sub.map_name, sub.connection_id, &sub.query_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, sub))
+    }
+
+    /// Spawns, once, the task that drains the stages' re-snapshot requests
+    /// and samples the gauges that walk the connections (TG-LIVE-004). Called
+    /// at a live subscribe, on a runtime thread: no request can come before
+    /// the first registration.
+    fn ensure_resnapshot_drain(self: &Arc<Self>) {
+        self.resnapshot_drain.get_or_init(|| {
+            if let Some(requests) = self.connection_registry.take_resnapshot_requests() {
+                tokio::spawn(resnapshot_drain(Arc::downgrade(self), requests));
+            } else {
+                tracing::error!(
+                    "the re-snapshot requests of this connection registry are drained by \
+                     another query service; this one's overflowing live queries wait on it"
+                );
+            }
+        });
+    }
+
+    /// Starts the re-snapshot `request` asks for, if its registration is
+    /// still the current one.
+    fn start_resnapshot(self: Arc<Self>, request: &ResnapshotRequest) {
+        let Some(handle) = self.connection_registry.get(request.connection_id) else {
+            // The stage ends with the connection.
+            return;
+        };
+        let current = request.registration.upgrade().filter(|sub| {
+            self.query_registry
+                .get_subscription(&request.map_name, request.connection_id, &request.query_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, sub))
+        });
+        let Some(sub) = current else {
+            ResnapshotOutcome::Abandoned.count();
+            handle.stage.resnapshot_ended(request.registration.as_ptr());
+            return;
+        };
+        tokio::spawn(async move {
+            #[cfg(test)]
+            self.count_running(handle.id, true);
+            let outcome = self.resnapshot(&handle, &sub).await;
+            #[cfg(test)]
+            self.count_running(handle.id, false);
+            outcome.count();
+            if outcome != ResnapshotOutcome::Sent {
+                handle.stage.resnapshot_ended(Arc::as_ptr(&sub));
+            }
+        });
+    }
+
+    /// Re-snapshots `sub`, whose stream was discarded and marked: a fresh
+    /// `QUERY_RESP` of the same query id, built as a subscribe builds its
+    /// snapshot (TG-LIVE-004, TG-LIVE-001).
+    async fn resnapshot(
+        &self,
+        handle: &Arc<ConnectionHandle>,
+        sub: &Arc<QuerySubscription>,
+    ) -> ResnapshotOutcome {
+        // 1. A slot for the frame, waited for as long as the connection lives.
+        let permit = tokio::select! {
+            permit = handle.tx.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return ResnapshotOutcome::Abandoned,
+            },
+            () = handle.cancel.cancelled() => return ResnapshotOutcome::Abandoned,
+        };
+        // 2. Every write delivered from here is captured, not pushed.
+        sub.delta_buffer.activate();
+        // 3. Every write of the map is a candidate, whatever its value, so a
+        // write that moves a row out of the predicate between the scan and
+        // the seed is captured (TG-LIVE-005).
+        self.query_registry.mark_capturing(sub);
+        // 4. The window is rebuilt from the scan.
+        self.query_registry.reset_tracking(sub);
+        if !self.is_current(sub) {
+            return ResnapshotOutcome::Abandoned;
+        }
+        // 5. The scan.
+        let input_cursor = sub.query.cursor.as_deref().and_then(decode_cursor);
+        let scanned = match self
+            .scan(&sub.query_id, &sub.map_name, &sub.query, true)
+            .await
+        {
+            Ok(scanned) => scanned,
+            Err(error) => return self.resnapshot_failed(handle, sub, &error),
+        };
+        // 6. The seed.
+        let (snapshot, page_cursor) = snapshot_page(
+            &sub.query_id,
+            &sub.query,
+            sub.fields.as_deref(),
+            input_cursor.as_ref(),
+            scanned,
+            Some(&sub.live_window),
+        );
+        // 7. Every write the scan read is delivered, or captured.
+        self.query_registry.fence_lanes().await;
+        // 8. The close.
+        let closed = self.deliver_live_snapshot(
+            snapshot,
+            &page_cursor,
+            &sub.delta_buffer,
+            (&sub.map_name, sub.connection_id, &sub.query_id),
+            CloseBy::Resnapshot { permit, handle },
+        );
+        match closed.response {
+            Err(error) => self.resnapshot_failed(handle, sub, &error),
+            Ok(_) => closed.resnapshot,
+        }
+    }
+
+    /// Runs the test's hold inside a re-snapshot's close.
+    #[cfg(test)]
+    fn pass_close_hold(&self, query_id: &str) {
+        let hold = self.close_hold.read().clone();
+        if let Some(hold) = hold {
+            hold(query_id);
+        }
+    }
+
+    /// Counts a re-snapshot task of `connection` that begins or ends.
+    #[cfg(test)]
+    fn count_running(&self, connection: ConnectionId, begins: bool) {
+        let mut running = self.resnapshots_running.lock();
+        let (per_connection, most) = &mut *running;
+        let n = per_connection.entry(connection).or_default();
+        if begins {
+            *n += 1;
+            *most = (*most).max(*n);
+        } else {
+            *n -= 1;
+        }
+    }
+
+    /// The most re-snapshot tasks of one connection seen running at once.
+    #[cfg(test)]
+    fn most_resnapshots_running(&self) -> usize {
+        self.resnapshots_running.lock().1
+    }
+
+    /// A re-snapshot that cannot be built: the client would keep a view it is
+    /// never told about, so its registration is removed and it is
+    /// disconnected (TG-LIVE-003).
+    fn resnapshot_failed(
+        &self,
+        handle: &ConnectionHandle,
+        sub: &Arc<QuerySubscription>,
+        error: &OperationError,
+    ) -> ResnapshotOutcome {
+        tracing::error!(
+            map = %sub.map_name,
+            query_id = %sub.query_id,
+            %error,
+            "a live query's re-snapshot could not be built; disconnecting its client"
+        );
+        sub.delta_buffer.seal();
+        self.query_registry.remove_if_same(
+            &sub.map_name,
+            sub.connection_id,
+            &sub.query_id,
+            &sub.delta_buffer,
+        );
+        handle.stage.discard_registration(sub);
+        handle.owed_event_lost(OwedLoss::EncodeFailed);
+        ResnapshotOutcome::Abandoned
+    }
+
+    /// The scan of a subscribe and of a re-snapshot: the query's rows with the
+    /// engine the service runs (the linear test engine, the coordinator or the
+    /// local DAG), clamped to `max_query_records`, unprojected, and whether
+    /// more follow. A live scan passes the test's and the fault build's holds
+    /// after it, with its buffer active.
+    #[cfg_attr(not(any(test, feature = "fault-injection")), allow(unused_variables))]
+    async fn scan(
+        &self,
+        query_id: &str,
+        map_name: &str,
+        query: &Query,
+        live: bool,
+    ) -> Result<Scanned, OperationError> {
+        // Stream the snapshot (no per-query Merkle on the full-scan path).
+        // Per-query Merkle is retired for full-scans (SYNC/QUERY separation).
+        // The map-level Merkle tree-walk SYNC is a separate track.
+        let query_limit = query.limit;
+        let stores = self.record_store_factory.get_all_for_map(map_name);
 
         let mut coordinator_has_more = false;
         let mut local_has_more = false;
@@ -1235,7 +1846,7 @@ impl QueryService {
                 self.index_observer_factory.as_ref(),
                 query.predicate.as_ref(),
             ) {
-                if let Some(registry) = factory.get_registry(&map_name) {
+                if let Some(registry) = factory.get_registry(map_name) {
                     let entry_map: std::collections::HashMap<&str, &rmpv::Value> =
                         entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
                     let all_keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
@@ -1255,10 +1866,10 @@ impl QueryService {
             } else {
                 entries
             };
-            predicate_execute_query(entries, &query)
+            predicate_execute_query(entries, query)
         } else if let Some(ref coordinator) = self.coordinator {
             let dist_result = coordinator
-                .execute_distributed(&query, &map_name)
+                .execute_distributed(query, map_name)
                 .await
                 .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
             coordinator_has_more = dist_result.has_more;
@@ -1266,8 +1877,8 @@ impl QueryService {
         } else {
             let partition_ids: Vec<u32> = stores.iter().map(|s| s.partition_id()).collect();
             let raw = run_dag_local(
-                &query,
-                &map_name,
+                query,
+                map_name,
                 partition_ids,
                 Arc::clone(&self.record_store_factory),
                 &crate::dag::types::QueryConfig::default(),
@@ -1308,195 +1919,14 @@ impl QueryService {
         };
 
         #[cfg(test)]
-        if live.is_some() {
-            self.scan_hold.pass(&query_id).await;
+        if live {
+            self.scan_hold.pass(query_id).await;
         }
         #[cfg(feature = "fault-injection")]
-        if live.is_some() {
-            fault_query_hold(&query_id).await;
+        if live {
+            fault_query_hold(query_id).await;
         }
-
-        // Seed the window from the snapshot page, before field projection so
-        // sort-field values are present for ordering.
-        if let Some((live_window, _, _)) = &live {
-            let _ = live_window.apply_batch(
-                results
-                    .iter()
-                    .map(|entry| (entry.key.as_str(), Some(&entry.value), true)),
-            );
-        }
-
-        // Apply field projection.
-        if let Some(ref proj_fields) = fields {
-            for entry in &mut results {
-                entry.value = project_fields(proj_fields, &entry.value);
-            }
-        }
-
-        // Cursor emission.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-
-        let page_cursor = PageCursor {
-            limit: query_limit,
-            template: sort_values_template,
-            predicate_hash,
-            sort_hash,
-            now_ms,
-        };
-        let next_cursor = page_cursor.next(has_more, results.last());
-
-        let cursor_status = Some(classify_cursor_status(
-            input_cursor.as_ref(),
-            now_ms,
-            predicate_hash,
-            sort_hash,
-        ));
-
-        let snapshot = QueryRespPayload {
-            query_id: query_id.clone(),
-            results,
-            next_cursor,
-            has_more,
-            cursor_status,
-            // Per-query Merkle is retired for full-scans; root hash is omitted.
-            merkle_root_hash: None,
-            ..Default::default()
-        };
-
-        let Some((_, delta_buffer, mut guard)) = live else {
-            return Ok(OperationResponse::Message(Box::new(Message::QueryResp(
-                QueryRespMessage { payload: snapshot },
-            ))));
-        };
-
-        // Every write the scan read took its lane ticket before its apply: once
-        // the fence passes, each is delivered, and captured if its delivery ran
-        // while the buffer was open, so no queued older value of a key can be
-        // folded over a newer one the scan read (TG-LIVE-001, TG-FAN-001).
-        self.query_registry.fence_lanes().await;
-        #[cfg(test)]
-        self.query_registry
-            .probe(&map_name, Step::Fenced, &query_id);
-
-        self.deliver_live_snapshot(snapshot, &page_cursor, &delta_buffer, &mut guard)
-    }
-
-    /// Delivers a live subscribe's snapshot (TG-LIVE-001): closes the buffer
-    /// and, under its lock, either enqueues the snapshot with the captured
-    /// writes folded in, or refuses the registration. Disarms the guard once
-    /// the registration is delivered or removed.
-    fn deliver_live_snapshot(
-        &self,
-        snapshot: QueryRespPayload,
-        page_cursor: &PageCursor,
-        delta_buffer: &Arc<DeltaBuffer>,
-        guard: &mut SubscribeGuard,
-    ) -> Result<OperationResponse, OperationError> {
-        let map_name = guard.map_name.as_str();
-        let connection_id = guard.connection_id;
-        let query_id = guard.query_id.as_str();
-
-        // Serialized outside the lock: when nothing was captured, these bytes are
-        // what is sent, so no serialization runs under the lock.
-        let scan_msg = Message::QueryResp(QueryRespMessage { payload: snapshot });
-        let scan_bytes = rmp_serde::to_vec_named(&scan_msg)
-            .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
-        let Message::QueryResp(QueryRespMessage { payload: snapshot }) = scan_msg else {
-            return Err(OperationError::Internal(anyhow::anyhow!(
-                "a live snapshot is a QUERY_RESP"
-            )));
-        };
-
-        let mut outcome: Result<OperationResponse, OperationError> = Ok(OperationResponse::Empty);
-        let mut overflow_reason: Option<OverflowReason> = None;
-        let remove = || {
-            self.query_registry
-                .remove_if_same(map_name, connection_id, query_id, delta_buffer);
-        };
-        let overflow = |snapshot: QueryRespPayload, reason: OverflowReason| {
-            OperationResponse::Messages(vec![
-                Message::QueryResp(QueryRespMessage { payload: snapshot }),
-                Message::QueryResp(QueryRespMessage {
-                    payload: QueryRespPayload {
-                        query_id: query_id.to_string(),
-                        error: Some(reason.error().to_string()),
-                        code: Some(QUERY_SNAPSHOT_OVERFLOW.to_string()),
-                        ..Default::default()
-                    },
-                }),
-            ])
-        };
-
-        // Nothing below awaits: every writer of this map waits on the buffer lock.
-        delta_buffer.close(|captured| {
-            // An unsubscribe or a disconnect removed this registration during the
-            // scan (or a resubscribe replaced it): send nothing and remove nothing.
-            let Some(sub) = self
-                .query_registry
-                .get_subscription(map_name, connection_id, query_id)
-                .filter(|sub| Arc::ptr_eq(&sub.delta_buffer, delta_buffer))
-            else {
-                return Closing::Sealed;
-            };
-            let entries = match captured {
-                Captured::Overflowed => {
-                    remove();
-                    overflow_reason = Some(OverflowReason::Buffer);
-                    outcome = Ok(overflow(snapshot, OverflowReason::Buffer));
-                    return Closing::Sealed;
-                }
-                Captured::Entries(entries) => entries,
-            };
-            let Some(handle) = self.connection_registry.get(connection_id) else {
-                remove();
-                return Closing::Sealed;
-            };
-            // Reserved before the fold, so a full or closed channel skips a fold
-            // whose output would be discarded.
-            let permit = match handle.tx.try_reserve() {
-                Ok(permit) => permit,
-                Err(TrySendError::Full(())) => {
-                    remove();
-                    overflow_reason = Some(OverflowReason::Channel);
-                    outcome = Ok(overflow(snapshot, OverflowReason::Channel));
-                    return Closing::Sealed;
-                }
-                Err(TrySendError::Closed(())) => {
-                    remove();
-                    return Closing::Sealed;
-                }
-            };
-            let bytes = if entries.is_empty() {
-                scan_bytes
-            } else {
-                let now = self.record_store_factory.now_ms();
-                match folded_snapshot_frame(snapshot, page_cursor, &sub, &entries, now) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        remove();
-                        outcome = Err(OperationError::Internal(anyhow::anyhow!("{e}")));
-                        return Closing::Sealed;
-                    }
-                }
-            };
-            permit.send(OutboundMessage::Binary(bytes));
-            #[cfg(test)]
-            self.query_registry.probe(map_name, Step::Folded, query_id);
-            // After the fold, whose keys are in the reverse index by now, and
-            // before the buffer stops capturing (TG-LIVE-005).
-            self.query_registry.clear_capturing(&sub);
-            Closing::Live
-        });
-        guard.armed = false;
-
-        if let Some(reason) = overflow_reason {
-            metrics::counter!("topgun_query_snapshot_overflow_total", "reason" => reason.label())
-                .increment(1);
-        }
-        outcome
+        Ok(Scanned { results, has_more })
     }
 
     /// Handles a `QueryUnsubscribe` operation: removes the calling
@@ -1512,6 +1942,10 @@ impl QueryService {
             let _ = self
                 .query_registry
                 .unregister(connection_id, &payload.payload.query_id);
+            // Its staged updates go with it (TG-LIVE-004).
+            if let Some(handle) = self.connection_registry.get(connection_id) {
+                handle.stage.discard(None, &payload.payload.query_id);
+            }
         }
         Ok(OperationResponse::Empty)
     }
@@ -5110,9 +5544,8 @@ mod tests {
     }
 
     /// S's live query over every value, its snapshot drained; then S's queue
-    /// is left with one free slot and W writes one matching key: the
-    /// `SERVER_EVENT` takes the slot and the `QUERY_UPDATE` is lost.
-    async fn lose_a_query_update(fx: &mut Live) -> Arc<ConnectionHandle> {
+    /// is filled and W writes one matching key: the `SERVER_EVENT` is lost.
+    async fn lose_a_server_event(fx: &mut Live) -> Arc<ConnectionHandle> {
         fx.spawn_subscribe(None)
             .await
             .expect("join")
@@ -5120,22 +5553,439 @@ mod tests {
         let _ = binary_frames(&mut fx.s_rx);
         let s = fx.conns.get(fx.s).expect("s registered");
         fill_queue(&s);
-        assert!(fx.s_rx.try_recv().is_ok(), "one slot freed");
         fx.client(fx.w, put("k1", v(1))).await;
         s
     }
 
+    /// Reads `rx` as S's writer would, pumping its stage and releasing a
+    /// re-snapshot once taken off, until `query_id`'s next `QUERY_RESP`; returns
+    /// `query_id`'s frames up to and including it.
+    async fn read_until_snapshot(
+        handle: &ConnectionHandle,
+        rx: &mut Rx,
+        query_id: &str,
+    ) -> Vec<Message> {
+        let mut frames = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let Some(frame) = handle.recv_pumped(rx) else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    continue;
+                };
+                let Some(bytes) = frame.payload() else {
+                    continue;
+                };
+                let msg: Message = rmp_serde::from_slice(bytes).expect("decodes");
+                let (id, resp) = match &msg {
+                    Message::QueryResp(resp) => (resp.payload.query_id.clone(), true),
+                    Message::QueryUpdate { payload } => (payload.query_id.clone(), false),
+                    _ => continue,
+                };
+                if id == query_id {
+                    frames.push(msg);
+                    if resp {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a QUERY_RESP arrives");
+        frames
+    }
+
+    /// Everything still on `rx` and in S's stage, read as S's writer would.
+    fn read_rest(handle: &ConnectionHandle, rx: &mut Rx, query_id: &str) -> Vec<Message> {
+        let mut frames = Vec::new();
+        while let Some(frame) = handle.recv_pumped(rx) {
+            let Some(bytes) = frame.payload() else {
+                continue;
+            };
+            let msg: Message = rmp_serde::from_slice(bytes).expect("decodes");
+            let id = match &msg {
+                Message::QueryResp(resp) => resp.payload.query_id.as_str(),
+                Message::QueryUpdate { payload } => payload.query_id.as_str(),
+                _ => continue,
+            };
+            if id == query_id {
+                frames.push(msg);
+            }
+        }
+        frames
+    }
+
+    /// The rows a client holds after applying `frames` to `view`: a
+    /// `QUERY_RESP` replaces them, ENTER and UPDATE upsert, LEAVE removes.
+    fn apply_frames(view: &mut BTreeMap<String, rmpv::Value>, frames: &[Message]) {
+        for frame in frames {
+            match frame {
+                Message::QueryResp(resp) => {
+                    assert_eq!(resp.payload.code, None, "a re-snapshot carries no code");
+                    *view = resp
+                        .payload
+                        .results
+                        .iter()
+                        .map(|e| (e.key.clone(), e.value.clone()))
+                        .collect();
+                }
+                Message::QueryUpdate { payload } => {
+                    if payload.change_type == ChangeEventType::LEAVE {
+                        view.remove(&payload.key);
+                    } else {
+                        view.insert(payload.key.clone(), payload.value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Marks S's live query `query_id` for re-snapshot, as an overflow of its
+    /// stage would.
+    fn mark_for_resnapshot(fx: &Live, query_id: &str) {
+        let sub = fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, query_id)
+            .expect("registered");
+        fx.conns.get(fx.s).expect("s").stage.mark(&sub);
+    }
+
+    /// `{"v": n}` only.
+    fn v_is(n: i64) -> Query {
+        Query {
+            predicate: Some(PredicateNode {
+                op: PredicateOp::Eq,
+                attribute: Some("v".to_string()),
+                value: Some(rmpv::Value::from(n)),
+                ..Default::default()
+            }),
+            ..Query::default()
+        }
+    }
+
+    /// A stage that overflows re-snapshots the subscriber, which keeps its
+    /// connection: its view is a fresh query's and later writes follow it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_live_update_lost_on_a_full_queue_disconnects_the_subscriber() {
+    async fn a_live_update_on_a_full_queue_resnapshots_the_subscriber() {
         let mut fx = live_over(make_factory(), 8);
-        let s = lose_a_query_update(&mut fx).await;
-        assert!(s.is_cancelled(), "the lost QUERY_UPDATE disconnects S");
-        assert!(s.owed_closed());
-        let frames = binary_frames(&mut fx.s_rx);
-        assert!(
-            matches!(&frames[..], [Message::ServerEvent { .. }]),
-            "the SERVER_EVENT was sent, the QUERY_UPDATE was the loss: {frames:?}"
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s registered");
+        fx.conns.stage_budget().set_limits(
+            1,
+            crate::network::delta_stage::STAGE_MAX_BYTES,
+            crate::network::delta_stage::NODE_STAGE_BUDGET,
         );
+        // Three quarters of the queue: updates are staged, SERVER_EVENTs fit.
+        for _ in 0..6 {
+            assert!(s.try_send(OutboundMessage::Close(None)));
+        }
+        fx.client(fx.w, put("k1", v(1))).await;
+        assert_eq!(s.stage.entries(), 1, "the update waits in the stage");
+        fx.client(fx.w, put("k2", v(2))).await;
+        assert!(!s.is_cancelled(), "a full queue does not disconnect S");
+        assert!(!s.owed_closed());
+
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &frames);
+        assert!(
+            matches!(frames.last(), Some(Message::QueryResp(_))),
+            "{frames:?}"
+        );
+        assert_eq!(view, fx.fresh_rows(Query::default()).await);
+
+        fx.client(fx.w, put("k3", v(3))).await;
+        let later = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+        assert!(
+            matches!(&later[..], [Message::QueryUpdate { payload }] if payload.key == "k3"),
+            "a later write is an update after the re-snapshot: {later:?}"
+        );
+        assert!(!s.is_cancelled());
+    }
+
+    /// A write made during the re-snapshot's scan is in its `QUERY_RESP`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_during_the_resnapshot_scan_is_in_it() {
+        let mut fx = live();
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k1", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(&fx, LIVE_ID);
+        hold.wait_reached().await;
+        fx.client(fx.w, put("k2", v(2))).await;
+        hold.release();
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &frames);
+        assert_eq!(view.get("k2"), Some(&v(2)), "{frames:?}");
+        assert_eq!(view, fx.fresh_rows(Query::default()).await);
+    }
+
+    /// A placed subscription: a write that moves a row the re-snapshot's scan
+    /// read out of the filter, delivered between the scan and the seed, is
+    /// captured, so the row is not in the `QUERY_RESP`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves() {
+        let mut fx = live();
+        fx.spawn_subscribe_query(v_is(1))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(&fx, LIVE_ID);
+        hold.wait_reached().await;
+        fx.client(fx.w, put("k", v(2))).await;
+        hold.release();
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &frames);
+        assert!(view.is_empty(), "k left the filter: {frames:?}");
+        fx.client(fx.w, put("k", v(1))).await;
+        apply_frames(&mut view, &read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        assert_eq!(view.get("k"), Some(&v(1)), "k enters again");
+    }
+
+    /// A delivery whose structure read came before the re-snapshot marked
+    /// its subscription capturing, and whose reverse-index read comes after
+    /// the reset, loses nothing: its write is older than the scan's read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset() {
+        let mut fx = live();
+        fx.spawn_subscribe_query(v_is(1))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+        let probe: crate::query::sub_index::Probe = Arc::new(move |step, key| {
+            if step == Step::StructureRead && key == "k" {
+                let taken = gate.lock().expect("gate").take();
+                if let Some((reached, release)) = taken {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+            }
+        });
+        *fx.registry.index(LIVE_MAP).expect("indexed").probe.write() = Some(probe);
+        fx.client_queued(fx.w, put("k", v(2))).await;
+        tokio::task::spawn_blocking(move || reached_rx.recv().expect("parked"))
+            .await
+            .expect("join");
+
+        let fences = fx.registry.fanout_fences_begun();
+        mark_for_resnapshot(&fx, LIVE_ID);
+        fx.registry.wait_fanout_fences_begun(fences + 1).await;
+        release_tx.send(()).expect("release");
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &frames);
+        assert!(view.is_empty(), "k left the filter: {frames:?}");
+        assert_eq!(view, fx.fresh_rows(v_is(1)).await);
+    }
+
+    /// A delivery that routed before the re-snapshot's buffer opened, parked
+    /// before its window apply, pushes after the seed: the push is dropped, so
+    /// the client ends at the newer value the `QUERY_RESP` carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_routed_before_the_resnapshot_cannot_follow_it() {
+        let mut fx = live();
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k", v(0))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+        fx.registry.set_route_hold(Some(Arc::new(move |key: &str| {
+            if key == "k" {
+                let taken = gate.lock().expect("gate").take();
+                if let Some((reached, release)) = taken {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+            }
+        })));
+        fx.client_queued(fx.w, put("k", v(1))).await;
+        tokio::task::spawn_blocking(move || reached_rx.recv().expect("parked"))
+            .await
+            .expect("join");
+        fx.client_queued(fx.w, put("k", v(2))).await;
+
+        let fences = fx.registry.fanout_fences_begun();
+        mark_for_resnapshot(&fx, LIVE_ID);
+        fx.registry.wait_fanout_fences_begun(fences + 1).await;
+        release_tx.send(()).expect("release");
+        let mut view = BTreeMap::new();
+        apply_frames(
+            &mut view,
+            &read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await,
+        );
+        fx.registry.fence_lanes().await;
+        apply_frames(&mut view, &read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            view.get("k"),
+            Some(&v(2)),
+            "the client ends at the newer value"
+        );
+        assert_eq!(view, fx.fresh_rows(Query::default()).await);
+    }
+
+    /// The entries a mark discards are never sent: no older value follows the
+    /// re-snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn entries_discarded_at_the_mark_never_follow_the_resnapshot() {
+        let mut fx = live_over(make_factory(), 16);
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        for _ in 0..12 {
+            assert!(s.try_send(OutboundMessage::Close(None)));
+        }
+        fx.client(fx.w, put("k", v(1))).await;
+        assert_eq!(s.stage.entries(), 1, "the update waits in the stage");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(&fx, LIVE_ID);
+        hold.wait_reached().await;
+        fx.client(fx.w, put("k", v(3))).await;
+        hold.release();
+        let mut view = BTreeMap::new();
+        apply_frames(
+            &mut view,
+            &read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await,
+        );
+        fx.registry.fence_lanes().await;
+        apply_frames(&mut view, &read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            view.get("k"),
+            Some(&v(3)),
+            "no older value follows the re-snapshot"
+        );
+        assert!(!s.is_cancelled());
+    }
+
+    /// A live subscribe whose snapshot cannot be encoded answers with the error
+    /// and leaves no registration behind (TG-LIVE-001(d)).
+    #[test]
+    fn a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let fx = live();
+            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(true));
+            let answer = Arc::clone(&fx.svc)
+                .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                .await;
+            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(false));
+            assert!(answer.is_err(), "the encode error is the answer");
+            assert!(
+                fx.registry
+                    .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                    .is_none(),
+                "no registration with an open buffer is left"
+            );
+        });
+    }
+
+    /// An unsubscribe that removes the registration while its re-snapshot's
+    /// close runs (it takes no buffer lock) leaves no stream and gets no
+    /// `QUERY_RESP`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resnapshot_close_whose_registration_is_removed_meanwhile_sends_nothing() {
+        let mut fx = live();
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put("k1", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+            .expect("registered");
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let svc = Arc::downgrade(&fx.svc);
+        let s_id = fx.s;
+        *fx.svc.close_hold.write() = Some(Arc::new(move |query_id: &str| {
+            let Some(svc) = svc.upgrade() else { return };
+            let Operation::QueryUnsubscribe { ctx, payload } = query_unsubscribe(s_id, query_id)
+            else {
+                return;
+            };
+            let _ = svc.handle_query_unsubscribe(&ctx, &payload);
+            let _ = ran_tx.send(());
+        }));
+        s.stage.mark(&sub);
+        tokio::task::spawn_blocking(move || {
+            ran_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the close ran");
+        })
+        .await
+        .expect("join");
+        fx.registry.fence_lanes().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !s.stage.has_stream(&sub),
+            "no stream of the removed registration"
+        );
+        let frames = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+        assert!(frames.is_empty(), "nothing is sent for it: {frames:?}");
+    }
+
+    /// Three marked registrations of one connection are re-snapshotted one at
+    /// a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_resnapshot_runs_per_connection_at_a_time() {
+        let mut fx = live();
+        let ids = ["q0", "q1", "q2"];
+        for id in ids {
+            Arc::clone(&fx.svc)
+                .oneshot(fx.subscribe_op(id, LIVE_MAP, None))
+                .await
+                .expect("subscribes");
+        }
+        fx.client(fx.w, put("k", v(1))).await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut hold = fx.svc.test_hold_after_scan("q0");
+        for id in ids {
+            mark_for_resnapshot(&fx, id);
+        }
+        hold.wait_reached().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        hold.release();
+        for id in ids {
+            let frames = read_until_snapshot(&s, &mut fx.s_rx, id).await;
+            assert!(matches!(frames.last(), Some(Message::QueryResp(_))));
+        }
+        assert_eq!(fx.svc.most_resnapshots_running(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5188,7 +6038,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection() {
         let mut fx = live_over(make_factory(), 8);
-        let s = lose_a_query_update(&mut fx).await;
+        let s = lose_a_server_event(&mut fx).await;
         assert!(s.is_cancelled());
         while fx.s_rx.try_recv().is_ok() {}
         for key in ["k2", "k3", "k4"] {
@@ -7575,24 +8425,62 @@ mod tests {
         assert_eq!(promoted(&mut other_rx), [v(5)], "the other window");
     }
 
+    /// A value that fails to encode on the lane marks every subscription
+    /// that shares it for re-snapshot; each is re-snapshotted and none is
+    /// disconnected.
     #[test]
-    fn a_failed_encode_disconnects_every_subscription_that_shares_the_value() {
-        let registry = QueryRegistry::new();
-        let connections = ConnectionRegistry::new();
-        let mut subscribers = Vec::new();
-        for i in 0..3 {
-            let (conn, rx) = connections.register(ConnectionKind::Client, &test_config());
-            live_on_m(&registry, conn.id, &format!("q{i}"), Query::default(), None);
-            subscribers.push((conn, rx));
-        }
-        VALUE_ENCODE_FAILS.with(|fails| fails.set(true));
-        write_m(&registry, &connections, "k1", Some(ab()), None);
-        VALUE_ENCODE_FAILS.with(|fails| fails.set(false));
-        for (conn, rx) in &mut subscribers {
-            assert!(conn.is_cancelled(), "every subscriber is disconnected");
-            assert!(conn.owed_closed());
-            assert!(binary_frames(rx).is_empty());
-        }
+    fn a_failed_encode_resnapshots_every_subscription_that_shares_the_value() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let mut fx = live();
+                let ids = ["q0", "q1", "q2"];
+                for id in ids {
+                    Arc::clone(&fx.svc)
+                        .oneshot(fx.subscribe_op(id, LIVE_MAP, None))
+                        .await
+                        .expect("subscribes");
+                }
+                let _ = binary_frames(&mut fx.s_rx);
+                // The lane's thread only: the encode of "bad" fails there.
+                fx.registry.set_route_hold(Some(Arc::new(|key: &str| {
+                    VALUE_ENCODE_FAILS.with(|fails| fails.set(key == "bad"));
+                })));
+                fx.client(fx.w, put("bad", v(1))).await;
+                let s = fx.conns.get(fx.s).expect("s");
+                for id in ids {
+                    let frames = read_until_snapshot(&s, &mut fx.s_rx, id).await;
+                    let Some(Message::QueryResp(resp)) = frames.last() else {
+                        panic!("a re-snapshot of {id}: {frames:?}");
+                    };
+                    assert_eq!(resp.payload.code, None);
+                    assert!(resp.payload.results.iter().any(|e| e.key == "bad"));
+                }
+                assert!(!s.is_cancelled(), "no subscriber is disconnected");
+                assert!(!s.owed_closed());
+            });
+        });
+        let out = render.render();
+        let series = |name: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().parse::<u64>().expect("a counter"))
+        };
+        assert_eq!(
+            series("topgun_live_resnapshots_total{outcome=\"sent\"} "),
+            Some(3),
+            "{out}"
+        );
+        assert_eq!(
+            series("topgun_live_event_loss_disconnects_total{cause=\"encode_failed\"} "),
+            Some(0),
+            "{out}"
+        );
     }
 
     #[test]
