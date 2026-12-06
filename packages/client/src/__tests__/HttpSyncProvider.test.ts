@@ -688,22 +688,27 @@ describe('HttpSyncProvider', () => {
           operations?: Array<{ opOrigin?: string }>;
         }>(new Uint8Array(call[1].body)),
       );
-    const lastBody = () => bodies()[bodies().length - 1];
-    const poll = () => new Promise((r) => setTimeout(r, 150));
+    /** Waits until the provider has made `n` requests; they are made one at a time. */
+    const requests = async (n: number) => {
+      for (let i = 0; i < 500 && mockFetch.mock.calls.length < n; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(mockFetch.mock.calls.length).toBeGreaterThanOrEqual(n);
+    };
 
     it('opOriginFloors from an op-less OP_BATCH reach the next request body', async () => {
       await provider.connect();
       provider.send(floorsFrame({ [A]: 5 }));
-      await poll();
-      expect(bodies().some((body) => body.opOriginFloors?.[A] === 5)).toBe(true);
+      await requests(2);
       expect(bodies()[0].opOriginFloors).toBeUndefined();
+      expect(bodies()[1].opOriginFloors).toEqual({ [A]: 5 });
     });
 
     it('floors merge by max across frames', async () => {
       await provider.connect();
       provider.send(floorsFrame({ [A]: 5 }));
       provider.send(floorsFrame({ [A]: 3, [B]: 2 }));
-      await poll();
+      await requests(2);
       expect(bodies()[1].opOriginFloors).toEqual({ [A]: 5, [B]: 2 });
     });
 
@@ -711,12 +716,10 @@ describe('HttpSyncProvider', () => {
       await provider.connect();
       mockFetch.mockRejectedValueOnce(new Error('Network error'));
       provider.send(floorsFrame({ [A]: 5 }));
-      await poll();
-      await poll();
-      const carried = bodies().filter((body) => body.opOriginFloors?.[A] === 5);
-      expect(carried).toHaveLength(2);
-      await poll();
-      expect(lastBody().opOriginFloors).toBeUndefined();
+      await requests(4);
+      expect(bodies()[1].opOriginFloors).toEqual({ [A]: 5 }); // failed
+      expect(bodies()[2].opOriginFloors).toEqual({ [A]: 5 }); // succeeded
+      expect(bodies()[3].opOriginFloors).toBeUndefined();
     });
 
     it('a higher floor that arrives while a request is in flight survives its success', async () => {
@@ -729,12 +732,13 @@ describe('HttpSyncProvider', () => {
           }),
       );
       provider.send(floorsFrame({ [A]: 5, [B]: 1 }));
-      await poll();
-      expect(lastBody().opOriginFloors).toEqual({ [A]: 5, [B]: 1 });
+      await requests(2);
+      expect(bodies()[1].opOriginFloors).toEqual({ [A]: 5, [B]: 1 });
       provider.send(floorsFrame({ [A]: 9 }));
       release();
-      await poll();
-      expect(lastBody().opOriginFloors).toEqual({ [A]: 9 });
+      await requests(4);
+      expect(bodies()[2].opOriginFloors).toEqual({ [A]: 9 });
+      expect(bodies()[3].opOriginFloors).toBeUndefined();
     });
 
     it('operations carry each op opOrigin', async () => {
@@ -751,8 +755,8 @@ describe('HttpSyncProvider', () => {
           },
         }),
       );
-      await poll();
-      const body = bodies().find((b) => b.operations)!;
+      await requests(2);
+      const body = bodies()[1];
       expect(body.operations!.map((op) => op.opOrigin)).toEqual([A, B, undefined]);
       expect(body.opOriginFloors).toBeUndefined();
     });
