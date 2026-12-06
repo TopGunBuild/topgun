@@ -182,6 +182,36 @@ pub fn fold(old: &ChangeEventType, new: &ChangeEventType) -> Option<ChangeEventT
     }
 }
 
+/// What an LWW `SERVER_EVENT` does to a client's record of its key, which is
+/// all the stage needs to fold it (TG-LIVE-004). OR-Map events never enter
+/// the stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapEventKind {
+    /// A `PUT` that carries a record: the client merges it.
+    Put,
+    /// A `REMOVE`: the client forgets the key, unless it has a pending put.
+    Remove,
+    /// A `PUT` without a record: the client applies nothing.
+    Empty,
+}
+
+/// One encoded `SERVER_EVENT` of a map-event slot, shared by every
+/// connection it is staged for.
+struct MapFrame {
+    remove: bool,
+    bytes: Bytes,
+}
+
+/// The undelivered map events of one key: the last `PUT` and the last
+/// `REMOVE` folded into it, in the order they arrived, so at most two frames,
+/// of different kinds.
+struct MapSlot {
+    first: MapFrame,
+    second: Option<MapFrame>,
+    /// When the key's slot was staged; a fold keeps it.
+    at: Instant,
+}
+
 /// The node's accounts of every client connection's stage.
 #[derive(Debug)]
 pub struct NodeStageBudget {

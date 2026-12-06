@@ -153,6 +153,11 @@ pub enum OwedLoss {
     EncodeFailed,
     /// The fan-out lane's delivery of the event panicked (TG-FAN-001).
     FanoutFailed,
+    /// The connection's delta stage had to drop its map events: at a bound
+    /// with no query stream left to re-snapshot, at the rate limit of
+    /// map-event-driven sheds, or at the node budget's second step
+    /// (TG-LIVE-004). A map has no resync frame of its own.
+    StageOverflow,
 }
 
 impl OwedLoss {
@@ -163,6 +168,7 @@ impl OwedLoss {
             Self::ChannelFull => "channel_full",
             Self::EncodeFailed => "encode_failed",
             Self::FanoutFailed => "fanout_failed",
+            Self::StageOverflow => "stage_overflow",
         }
     }
 }
@@ -183,6 +189,7 @@ fn register_live_event_loss_metrics() {
         OwedLoss::ChannelFull,
         OwedLoss::EncodeFailed,
         OwedLoss::FanoutFailed,
+        OwedLoss::StageOverflow,
     ] {
         metrics::counter!(LIVE_EVENT_LOSS_COUNTER, "cause" => cause.as_str()).increment(0);
     }
