@@ -708,7 +708,13 @@ fn spawn_reader(
             loop {
                 if slow && slow_stop_ms > 0 {
                     // Stopped once, for the stated span from the window's start.
-                    if let (false, Some(timing)) = (stopped, shared.timing.get()) {
+                    // Entered once the window has begun: the reader reads through
+                    // warm-up, and a late first frame does not stretch the stop.
+                    let begun = shared
+                        .timing
+                        .get()
+                        .filter(|timing| Instant::now() >= timing.window_start);
+                    if let (false, Some(timing)) = (stopped, begun) {
                         let until = timing.window_start + Duration::from_millis(slow_stop_ms);
                         tokio::time::sleep_until(until).await;
                         stopped = true;
