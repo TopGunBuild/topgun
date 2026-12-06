@@ -5675,10 +5675,10 @@ mod tests {
             .expect("subscribe");
         let _ = binary_frames(&mut fx.s_rx);
         let s = fx.conns.get(fx.s).expect("s registered");
-        // Each write stages S an update and a SERVER_EVENT: the second write
-        // overflows two entries.
+        // Each write stages S a SERVER_EVENT, then an update: the second
+        // write's update overflows three entries.
         fx.conns.stage_budget().set_limits(
-            2,
+            3,
             crate::network::delta_stage::STAGE_MAX_BYTES,
             crate::network::delta_stage::NODE_STAGE_BUDGET,
         );
