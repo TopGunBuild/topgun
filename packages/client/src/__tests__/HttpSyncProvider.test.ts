@@ -682,7 +682,12 @@ describe('HttpSyncProvider', () => {
     const floorsFrame = (floors: Record<string, number>) =>
       serialize({ type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } });
     const bodies = () =>
-      mockFetch.mock.calls.map((call) => deserialize<any>(new Uint8Array(call[1].body)));
+      mockFetch.mock.calls.map((call) =>
+        deserialize<{
+          opOriginFloors?: Record<string, number>;
+          operations?: Array<{ opOrigin?: string }>;
+        }>(new Uint8Array(call[1].body)),
+      );
     const lastBody = () => bodies()[bodies().length - 1];
     const poll = () => new Promise((r) => setTimeout(r, 150));
 
@@ -747,12 +752,8 @@ describe('HttpSyncProvider', () => {
         }),
       );
       await poll();
-      const body = bodies().find((b) => b.operations);
-      expect(body.operations.map((op: { opOrigin?: string }) => op.opOrigin)).toEqual([
-        A,
-        B,
-        undefined,
-      ]);
+      const body = bodies().find((b) => b.operations)!;
+      expect(body.operations!.map((op) => op.opOrigin)).toEqual([A, B, undefined]);
       expect(body.opOriginFloors).toBeUndefined();
     });
   });
