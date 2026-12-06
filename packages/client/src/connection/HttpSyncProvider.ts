@@ -114,6 +114,13 @@ export class HttpSyncProvider implements IConnectionProvider {
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type (PUT, REMOVE, OR_ADD, etc.); serialized to msgpack before sending
   private pendingFrames: any[][] = [];
+  /**
+   * Op origin floors to report, the largest value seen per origin. Kept until a
+   * request that carried a value at least as high succeeded: a floor is a promise
+   * that stays true, so carrying it again costs nothing, and dropping it with a
+   * failed request would lose it.
+   */
+  private pendingFloors = new Map<string, number>();
   /** Queued one-shot queries to send on next poll */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query payload shape varies per query type; deserialized and dispatched at the handler layer
   private pendingQueries: any[] = [];
@@ -235,6 +242,7 @@ export class HttpSyncProvider implements IConnectionProvider {
           if (message.payload?.ops?.length > 0) {
             this.queueFrame(message.payload.ops);
           }
+          this.keepFloors(message.payload?.opOriginFloors);
           break;
 
         case 'CLIENT_OP':
@@ -271,6 +279,16 @@ export class HttpSyncProvider implements IConnectionProvider {
       }
     } catch (err) {
       logger.warn({ err }, 'HTTP sync provider: failed to deserialize message');
+    }
+  }
+
+  /** Keep each floor of a floors frame, merged by max with what is kept. */
+  private keepFloors(floors: unknown): void {
+    if (typeof floors !== 'object' || floors === null) return;
+    for (const [origin, floor] of Object.entries(floors)) {
+      if (typeof floor !== 'number') continue;
+      const kept = this.pendingFloors.get(origin);
+      if (kept === undefined || floor > kept) this.pendingFloors.set(origin, floor);
     }
   }
 
@@ -339,11 +357,12 @@ export class HttpSyncProvider implements IConnectionProvider {
     const frames = this.pendingFrames.splice(0);
     const operations = frames.flat();
     const queries = this.pendingQueries.splice(0);
+    const floors = Object.fromEntries(this.pendingFloors);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
     let syncResponse: any;
     try {
-      syncResponse = await this.exchange(session, operations, queries);
+      syncResponse = await this.exchange(session, operations, queries, floors);
     } catch (err) {
       if (this.session === session) {
         // The same ops go first in the next request. The server refuses a request
@@ -359,6 +378,11 @@ export class HttpSyncProvider implements IConnectionProvider {
     }
 
     if (this.session === session) {
+      // A floor that rose while the request was in flight stays for the next one.
+      for (const [origin, floor] of Object.entries(floors)) {
+        if ((this.pendingFloors.get(origin) ?? Infinity) <= floor)
+          this.pendingFloors.delete(origin);
+      }
       // What was answered is the engine's again: an op the answer gives no
       // verdict on is handed over once more when it is due.
       this.heldOpIds = new Set(this.pendingFrames.flatMap(idsOf));
@@ -387,6 +411,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     operations: any[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
     queries: any[],
+    floors: Record<string, number>,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
   ): Promise<any> {
     // Build syncMaps with lastSyncTimestamp per map
@@ -413,6 +438,9 @@ export class HttpSyncProvider implements IConnectionProvider {
     }
     if (queries.length > 0) {
       requestBody.queries = queries;
+    }
+    if (Object.keys(floors).length > 0) {
+      requestBody.opOriginFloors = floors;
     }
 
     const bodyBytes = serialize(requestBody);

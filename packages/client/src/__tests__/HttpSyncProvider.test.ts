@@ -675,4 +675,85 @@ describe('HttpSyncProvider', () => {
       engine.close();
     }
   });
+
+  describe('op origins and floors', () => {
+    const A = 'a'.repeat(32);
+    const B = 'b'.repeat(32);
+    const floorsFrame = (floors: Record<string, number>) =>
+      serialize({ type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } });
+    const bodies = () =>
+      mockFetch.mock.calls.map((call) => deserialize<any>(new Uint8Array(call[1].body)));
+    const lastBody = () => bodies()[bodies().length - 1];
+    const poll = () => new Promise((r) => setTimeout(r, 150));
+
+    it('opOriginFloors from an op-less OP_BATCH reach the next request body', async () => {
+      await provider.connect();
+      provider.send(floorsFrame({ [A]: 5 }));
+      await poll();
+      expect(bodies().some((body) => body.opOriginFloors?.[A] === 5)).toBe(true);
+      expect(bodies()[0].opOriginFloors).toBeUndefined();
+    });
+
+    it('floors merge by max across frames', async () => {
+      await provider.connect();
+      provider.send(floorsFrame({ [A]: 5 }));
+      provider.send(floorsFrame({ [A]: 3, [B]: 2 }));
+      await poll();
+      expect(bodies()[1].opOriginFloors).toEqual({ [A]: 5, [B]: 2 });
+    });
+
+    it('a failed request keeps them, a successful one clears them', async () => {
+      await provider.connect();
+      mockFetch.mockRejectedValueOnce(new Error('Network error'));
+      provider.send(floorsFrame({ [A]: 5 }));
+      await poll();
+      await poll();
+      const carried = bodies().filter((body) => body.opOriginFloors?.[A] === 5);
+      expect(carried).toHaveLength(2);
+      await poll();
+      expect(lastBody().opOriginFloors).toBeUndefined();
+    });
+
+    it('a higher floor that arrives while a request is in flight survives its success', async () => {
+      await provider.connect();
+      let release!: () => void;
+      mockFetch.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(createMockResponse(defaultSyncResponse()));
+          }),
+      );
+      provider.send(floorsFrame({ [A]: 5, [B]: 1 }));
+      await poll();
+      expect(lastBody().opOriginFloors).toEqual({ [A]: 5, [B]: 1 });
+      provider.send(floorsFrame({ [A]: 9 }));
+      release();
+      await poll();
+      expect(lastBody().opOriginFloors).toEqual({ [A]: 9 });
+    });
+
+    it('operations carry each op opOrigin', async () => {
+      await provider.connect();
+      provider.send(
+        serialize({
+          type: 'OP_BATCH',
+          payload: {
+            ops: [
+              { id: '1', mapName: 'users', key: 'a', opType: 'PUT', opOrigin: A },
+              { id: '2', mapName: 'users', key: 'b', opType: 'PUT', opOrigin: B },
+              { id: '3', mapName: 'users', key: 'c', opType: 'PUT' },
+            ],
+          },
+        }),
+      );
+      await poll();
+      const body = bodies().find((b) => b.operations);
+      expect(body.operations.map((op: { opOrigin?: string }) => op.opOrigin)).toEqual([
+        A,
+        B,
+        undefined,
+      ]);
+      expect(body.opOriginFloors).toBeUndefined();
+    });
+  });
 });
