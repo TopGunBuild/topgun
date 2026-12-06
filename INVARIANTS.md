@@ -3014,6 +3014,22 @@ weaker than a test.
   (accepted, permanently refused, dropped by `drop-oldest`) leaves the retiring set only when the
   adapter call that deleted its row has resolved; a delete that fails is retried, with no new ack
   needed, until it succeeds or the engine closes, and `close()` makes one last attempt.
+  (e) *Client.* Every op row carries `opOrigin`, 32 lowercase hex characters naming the engine
+  that wrote the row (16 bytes of `crypto.getRandomValues`; without that source the engine has no
+  origin and its rows carry none), and an op is sent with the origin of its row, never the sending
+  engine's. For each origin it minted the engine reports a floor in a floors frame, an `OP_BATCH`
+  with no ops and an `opOriginFloors` map (over HTTP, `opOriginFloors` on the request body), at
+  the first admission of every socket and within a second of a rise: every op whose row carries
+  that origin and whose id is a decimal id below the floor was accepted by the server on an ack
+  this engine received. An issued id settles only when an ack of this engine flipped its op and the
+  adapter call that deleted its row resolved; a refused, dropped or discarded id never settles, and
+  retiring an op of the current origin that way replaces the origin, as does a load that erased
+  an issued op of it. While a commit of an origin is unreturned its floor is at most `M₀ + 1`, `M₀`
+  the largest id issued to the engine before the oldest such commit started; a commit that rejects
+  freezes its origin's floor for the engine's life, because the adapter may have written the row
+  all the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and
+  a reported floor never decreases. The server reads neither field yet; this meaning is fixed for
+  every client that sends it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always
@@ -3036,7 +3052,7 @@ weaker than a test.
   speaks for it, so a dropped socket cannot deliver a frame under the node's new connection
   (`packages/client/src/cluster/ConnectionPool.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
-- **Clauses (b), (c) and (d) are enforced client-side, not by the Rust fns cited below,** and the gate
+- **Clauses (b), (c), (d) and (e) are enforced client-side, not by the Rust fns cited below,** and the gate
   does not check them. Clause (b) is covered by four `packages/client` unit tests
   (`packages/client/src/__tests__/SyncEngine.test.ts`), each of which injects, byte for byte, a
   frame an already-released server really sends:
@@ -3069,7 +3085,21 @@ weaker than a test.
   `close() makes one last attempt for what waits`;
   and the pool rule by
   `a frame from a socket the pool has dropped is not delivered under the node's new connection`
-  (`packages/client/src/__tests__/ConnectionPool.test.ts`). `check-invariants.sh` greps only
+  (`packages/client/src/__tests__/ConnectionPool.test.ts`); clause (e) by
+  `packages/client/src/sync/__tests__/OpOrigins.test.ts` and
+  `packages/client/src/__tests__/opOriginEngine.test.ts`, among them
+  `the floor passes an id only after its ack and its delete`,
+  `a refused id pins its origin floor`,
+  `the floor is bounded while a commit of that origin is unreturned`,
+  `a rejected commit freezes its origin floor for good and rotates it (commitWrite)`,
+  `an ack or delete reported for an id before it is issued settles nothing`,
+  `origins of loaded rows are never reported`,
+  `a refusal of a current-origin op mints a new current origin; the old floor stays at the refused id`,
+  `a floors frame follows the first non-refresh handleAuthAck of every socket (WebSocket)` and
+  `a floors frame follows the first handleAuthAck after resetConnection()`, by
+  `two tabs: each tab's ops carry its own origin, a row of the other tab is sent with the other tab's origin, and each tab reports only its own origins`
+  (`packages/adapters/src/__tests__/twoEngines.test.ts`), and end to end by
+  `tests/integration-rust/op-origin.test.ts`. `check-invariants.sh` greps only
   `packages/server-rust/src` and `packages/server-rust/benches`, so a client citation cannot live
   in the field below.
 - **Enforcing test:** clause (a) — `empty_op_batch_emits_no_frame`,
@@ -3084,7 +3114,7 @@ weaker than a test.
 - **Discovered by:** TODO-738 (a search unsubscribe or an OR-Map push diff, answered with an
   `OP_ACK` carrying a dispatcher counter, retired writes made offline); closed by SPEC-380;
   witnessed end-to-end by `tests/integration-rust/stray-op-ack.test.ts`.
-- **Status:** decided, **enforced** (clauses (b), (c) and (d) client-side, as stated above).
+- **Status:** decided, **enforced** (clauses (b), (c), (d) and (e) client-side, as stated above).
 
 ### TG-NAME-001: Map names are stored as their bytes in the map registry; the table-per-map names exist only in a legacy file, which the one-time migration decodes totally and injectively and copies without renaming
 

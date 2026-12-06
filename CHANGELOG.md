@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (client, protocol): every operation carries the origin of the client that wrote it, and
+  the client reports a floor per origin (`TG-SYNC-004` (e)).** An operation's row holds `opOrigin`,
+  32 lowercase hex characters minted from `crypto.getRandomValues` by the client instance that
+  wrote it, and every send of the operation — a resend after a lost acknowledgement, a reconnect,
+  a reload, or another tab on the same store — carries the row's value. The client also sends
+  floors frames, an `OP_BATCH` with no operations and an `opOriginFloors` map, on each new
+  connection and within a second of a floor's rise; over HTTP the map rides on the request body.
+  No server behaviour changes: the server ignores both fields, applies every operation as before
+  and answers a floors frame with nothing. Rows written before this release are sent without an
+  origin. Nothing is de-duplicated by this change.
 - **Fixed (server): an OR-Map add is stored under the client's tag (`TG-OR-009`).** The server used
   to store every OR-Map add under a tag of its own, which the client never learned except from its
   next sync. An add that was sent again — a lost acknowledgement, a timeout, a reload — was stored
