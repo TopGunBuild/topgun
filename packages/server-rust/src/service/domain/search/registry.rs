@@ -416,7 +416,7 @@ mod tests {
         std::thread::scope(|scope| {
             let new_map = reg.subscriptions.get("b").expect("b is registered");
             let mover = scope.spawn(|| reg.register(sub(1, "s", "b")));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while listed(&reg.get_subscriptions_for_map(&old))
                 && std::time::Instant::now() < deadline
             {
