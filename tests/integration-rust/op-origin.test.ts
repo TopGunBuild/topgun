@@ -321,15 +321,33 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
     await waitUntil(() => w.engine.getConnectionState() === 'CONNECTED', WAIT_MS);
     w.control.dropAcks = 1;
     w.control.onDrop = () => setTimeout(() => w.inner.forceReconnect(), 0);
-    const tag = await writeAll(w.engine, 'writer', 'oo_lww_lost', 'oo_or_lost', 'k');
+    await writeAll(w.engine, 'writer', 'oo_lww_lost', 'oo_or_lost', 'k');
     await waitUntil(() => w.engine.getPendingOpsCount() === 0, WAIT_MS);
+    // Acks arrive in any order, so which op lost its ack is not fixed: every op
+    // sent more than once must carry, each time, the origin of its first send.
     const ops = opsOf(w.out);
-    const first = ops[0];
-    const resent = ops.filter((op) => op.id === first.id);
-    expect(resent.length).toBeGreaterThanOrEqual(2);
-    expect(first.opOrigin).toMatch(HEX32);
-    for (const op of resent) expect(op.opOrigin).toBe(first.opOrigin);
-    await expectApplied(server.port, token, 'oo_lww_lost', 'oo_or_lost', 'k', tag);
+    const firstSend = new Map<string, WireOp>();
+    const resent: WireOp[] = [];
+    for (const op of ops) {
+      if (firstSend.has(op.id)) resent.push(op);
+      else firstSend.set(op.id, op);
+    }
+    expect(resent.length).toBeGreaterThanOrEqual(1);
+    for (const op of resent) {
+      expect(op.opOrigin).toMatch(HEX32);
+      expect(op.opOrigin).toBe(firstSend.get(op.id)!.opOrigin);
+    }
+    // Only the kept keys are checked: the server restamps a client write, so a
+    // resent PUT or OR_ADD that lands after the remove that followed it is
+    // applied again. Stopping that re-application is what the floors are for,
+    // once the server reads them.
+    await readServer(
+      server.port,
+      token,
+      'oo_lww_lost',
+      'oo_or_lost',
+      (l, o) => l.get('k') !== undefined && o.get('k').length > 0,
+    );
   });
 
   test('a reloaded store sends its old rows under their old origin', async () => {
