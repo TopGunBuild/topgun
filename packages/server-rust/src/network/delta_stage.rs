@@ -764,6 +764,7 @@ struct Owner {
 
 /// What a stage dropped under its lock, reported once the lock is released.
 #[must_use]
+#[derive(Clone, Copy)]
 enum Dropped {
     /// The connection took an owed loss of its map events.
     Lost,
@@ -2567,7 +2568,8 @@ mod tests {
         let (c, _c_rx) = registry.register(ConnectionKind::Client, &small_config());
         let s = sub("q");
         c.stage.install(&s);
-        let _id = resnapshot_in_flight(&c.stage, &mut requests, &s, 20 * charge as usize);
+        let encoded = usize::try_from(20 * charge).expect("fits");
+        let _id = resnapshot_in_flight(&c.stage, &mut requests, &s, encoded);
         let (a, _a_rx) = registry.register(ConnectionKind::Client, &small_config());
         let (b, _b_rx) = registry.register(ConnectionKind::Client, &small_config());
         fill(&a.tx, 3);
