@@ -61,7 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiting map-event bytes of a node over its 1 GiB stage budget. It reconnects and resyncs as after
   any lost event. `topgun_live_stage_entries`, `topgun_live_stage_bytes`,
   `topgun_live_stage_oldest_entry_age_seconds` and `topgun_live_stage_folds_total{result="replaced"}`
-  now count map events too.
+  now count map events too. A connection whose only excess is a fresh result still being written
+  is not disconnected for it, and the node's budget disconnects no one for the fresh results in
+  flight. A subscriber can now receive an OR-Map event before an LWW event of the same map that
+  was applied earlier (each key's events keep their order). Events a stage drops with no
+  disconnect counted for them are counted in `topgun_live_stage_dropped_total{reason}`
+  (`after_loss`, `no_owner`, `peer_overflow`), present from the first scrape.
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and
