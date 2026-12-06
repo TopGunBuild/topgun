@@ -2614,7 +2614,10 @@ export class SyncEngine {
     if (Object.keys(floors).length === 0) return;
     this.floorsDirty = false;
     this.floorsSentAt = performance.now();
-    this.sendMessage({ type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } });
+    // A frame the transport refused is owed still: it goes again a second later.
+    if (!this.sendMessage({ type: 'OP_BATCH', payload: { ops: [], opOriginFloors: floors } })) {
+      this.onFloorRise();
+    }
   }
 
   /** A floor rose: report it within a second, at most one frame a second. */

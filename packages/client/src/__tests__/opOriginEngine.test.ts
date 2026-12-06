@@ -900,6 +900,33 @@ describe('op origins over the engine', () => {
         expect(frame.payload).not.toHaveProperty('opOriginFloors');
     });
 
+    it('a floors frame the transport refused is sent again on the same socket', async () => {
+      const store = new RowStore();
+      const { engine, mock } = await boot(store);
+      await put(engine, 'a');
+      const o = store.row(1).opOrigin!;
+      note(o);
+      // Past the throttle window of the frame the commit raised.
+      await jest.advanceTimersByTimeAsync(2_000);
+      const send = mock.provider.send as (data: Uint8Array) => void;
+      let refused = 0;
+      mock.provider.send = (data: Uint8Array) => {
+        const m = deserialize(data) as Frame;
+        if (m?.type === 'OP_BATCH' && m.payload.ops.length === 0 && refused === 0) {
+          refused += 1;
+          throw new Error('the socket refused the frame');
+        }
+        send(data);
+      };
+      const before = mock.sent.length;
+      await mock.deliver(applied('1'));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(refused).toBe(1);
+      expect(floorsFrames(mock.sent.slice(before)).map((f) => f.payload.opOriginFloors)).toEqual([
+        { [o]: 2 },
+      ]);
+    });
+
     it('no floors frame while not authenticated', async () => {
       const store = new RowStore();
       const del = deferred();
