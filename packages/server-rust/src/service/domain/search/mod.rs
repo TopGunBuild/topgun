@@ -2721,8 +2721,8 @@ impl ManagedService for SearchService {
             index.clear();
         }
         indexes.clear();
-        self.registry.subscriptions.clear();
-        self.hybrid_registry.subscriptions.clear();
+        self.registry.clear();
+        self.hybrid_registry.clear();
         self.needs_population.clear();
         self.populations.states.lock().clear();
         self.shared.replay.lock().clear();

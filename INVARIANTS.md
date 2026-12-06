@@ -4336,10 +4336,13 @@ weaker than a test.
     populates once: each registry keeps its own coverage.
 - **Lock order:** `indexes` (read) → a subscription's `capture` (phase 3, the close); `indexes`
   (write) → `replay` (phase 2, the swap); `states` → `replay` (starting a population); `reset()`:
-  `indexes` (write) → a registry `subscriptions` shard → a coverage mutex (a dropped token), then
-  `states` → `replay`; a registry `subscriptions` shard → a coverage mutex (a token dropped by
-  `retain`, `clear` or a replacing `insert`). A coverage mutex is a leaf: `register` and
-  `covered_since` release it before they touch anything else, and the write path never takes it.
+  `indexes` (write) → a registry `owners` shard → a registry `subscriptions` shard → a coverage
+  mutex (a dropped token), then `states` → `replay`; a registry `owners` shard → a registry
+  `subscriptions` shard (every change of a registry entry, which holds the entry's `owners` entry)
+  → a coverage mutex (a token dropped by `unregister_by_connection` or `clear`); `register` and
+  the two `unregister` calls drop a removed token with no shard held. A coverage mutex is a leaf:
+  `register` and `covered_since` release it before they touch anything else, and the write path
+  never takes it.
   No path takes `indexes` while it holds a `capture` lock, and `replay` is never held while
   another lock is taken. Verified by review: a deadlock cannot be made deterministic in a test.
 - **Maintaining code:** `service/domain/search/mod.rs` — `SearchSubscription::capture`,
