@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tower::Service;
 
 use topgun_core::messages::{
@@ -22,6 +23,7 @@ use topgun_core::{hash_to_partition, LWWRecord, Timestamp};
 use tracing::Instrument;
 
 use crate::network::connection::{ConnectionId, ConnectionMetadata, ConnectionRegistry, OwedLoss};
+use crate::network::delta_stage::MapEventKind;
 use crate::service::domain::journal::JournalStore;
 use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry};
 use crate::service::domain::query::QueryRegistry;
@@ -44,6 +46,11 @@ use crate::traits::SchemaProvider;
 /// Every live data event goes through here, so a connection that holds no
 /// subscription on a map — and so was never authorized to read it — receives
 /// none of its events (TG-AUTHZ-001).
+///
+/// An LWW event (`PUT`, `REMOVE`) is staged in each target's delta stage,
+/// folded per key (TG-LIVE-004), so all events of one LWW key take one path.
+/// An OR-Map event goes straight into the channel and its loss disconnects
+/// the target (TG-LIVE-003): an OR event is not folded.
 ///
 /// Skips serialization entirely when no subscribers exist, avoiding
 /// unnecessary `rmp_serde::to_vec_named` calls.
@@ -98,7 +105,22 @@ pub(crate) fn broadcast_server_event(
             )));
         }
     };
-    connection_registry.send_owed_to_connections(targets(), &bytes);
+    let kind = match payload.event_type {
+        ServerEventType::PUT if payload.record.is_some() => MapEventKind::Put,
+        ServerEventType::PUT => MapEventKind::Empty,
+        ServerEventType::REMOVE => MapEventKind::Remove,
+        ServerEventType::OR_ADD | ServerEventType::OR_REMOVE => {
+            connection_registry.send_owed_to_connections(targets(), &bytes);
+            return Ok(());
+        }
+    };
+    connection_registry.push_map_events(
+        targets(),
+        &payload.map_name,
+        &payload.key,
+        kind,
+        &Bytes::from(bytes),
+    );
     Ok(())
 }
 
@@ -4770,6 +4792,70 @@ mod tests {
         assert!(
             msg2.is_err(),
             "writer conn2 should NOT have received its own event"
+        );
+    }
+
+    /// An OR-Map `SERVER_EVENT` goes straight into the target's channel and is
+    /// owed there (TG-LIVE-003); an LWW one goes into the target's stage
+    /// (TG-LIVE-004).
+    #[test]
+    fn an_or_event_goes_to_the_channel_and_an_lww_event_to_the_stage() {
+        let conn_registry = ConnectionRegistry::new();
+        let query_registry = QueryRegistry::new();
+        let config = crate::network::config::ConnectionConfig {
+            outbound_channel_capacity: 4,
+            ..crate::network::config::ConnectionConfig::default()
+        };
+        let (handle, _rx) = conn_registry.register(ConnectionKind::Client, &config);
+        query_registry.register(QuerySubscription {
+            query_id: "q-1".to_string(),
+            connection_id: handle.id,
+            map_name: "users".to_string(),
+            query: Query::default(),
+            live_window: Arc::new(crate::query::window::LiveWindow::new(vec![], None)),
+            fields: None,
+            delta_buffer: Arc::new(DeltaBuffer::new(64)),
+        });
+        // Three quarters full: the stage pumps nothing more.
+        for _ in 0..3 {
+            assert!(handle.try_send(crate::network::connection::OutboundMessage::Close(None)));
+        }
+        let event = |event_type: ServerEventType| ServerEventPayload {
+            map_name: "users".to_string(),
+            event_type,
+            key: "k".to_string(),
+            record: None,
+            or_record: None,
+            or_tag: Some("tag".to_string()),
+        };
+        broadcast_server_event(
+            &query_registry,
+            &conn_registry,
+            &event(ServerEventType::OR_ADD),
+            None,
+        )
+        .expect("encodes");
+        assert_eq!(handle.tx.capacity(), 0, "the OR event took the last slot");
+        assert_eq!(handle.stage.entries(), 0, "no OR event enters the stage");
+        broadcast_server_event(
+            &query_registry,
+            &conn_registry,
+            &event(ServerEventType::REMOVE),
+            None,
+        )
+        .expect("encodes");
+        assert_eq!(handle.stage.entries(), 1, "the LWW event is staged");
+        assert!(!handle.is_cancelled());
+        broadcast_server_event(
+            &query_registry,
+            &conn_registry,
+            &event(ServerEventType::OR_REMOVE),
+            None,
+        )
+        .expect("encodes");
+        assert!(
+            handle.is_cancelled(),
+            "an OR event lost on a full queue disconnects"
         );
     }
 
