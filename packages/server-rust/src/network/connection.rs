@@ -867,26 +867,23 @@ impl ConnectionRegistry {
     /// Brings the node's stages within the node budget, one victim stage at
     /// a time. A shed already running brings the sum down: this one returns.
     ///
-    /// Step 1 re-snapshots the query streams of the connection with the most
-    /// staged query bytes; it counts toward that connection's rate limit only
-    /// while the staged entries alone pass the budget, since a shed cannot
-    /// lower the in-flight re-snapshots. Once no connection holds a query-stream entry,
-    /// step 2 disconnects the client connection with the most staged
-    /// map-event bytes (`stage_overflow`), whose stage then drops them; it
-    /// runs only while the staged entries alone, without the in-flight
-    /// re-snapshots (never shed), pass the budget, so it never disconnects a
-    /// connection to make room no disconnect can make.
+    /// Both steps run only while the staged entries alone, without the
+    /// in-flight re-snapshots, pass the budget: no shed lowers the in-flight
+    /// bytes, and re-snapshotting for them would only add scans and new
+    /// in-flight bytes. Step 1 re-snapshots the query streams of the
+    /// connection with the most staged query bytes. Once no connection holds
+    /// a query-stream entry, step 2 disconnects the client connection with
+    /// the most staged map-event bytes (`stage_overflow`), whose stage then
+    /// drops them.
     fn shed(&self) {
         let Some(_shed) = self.stage_budget.try_shed() else {
             return;
         };
-        while self.stage_budget.over_budget() {
+        while self.stage_budget.staged_over_budget() {
             // The map's shard guards are gone once a victim is chosen: its
             // stage lock is taken under none of them.
             if let Some(victim) = self.most_staged(false, DeltaStage::query_bytes) {
-                victim.stage.shed(self.stage_budget.staged_over_budget());
-            } else if !self.stage_budget.staged_over_budget() {
-                break;
+                victim.stage.shed();
             } else if let Some(victim) = self.most_staged(true, DeltaStage::map_bytes) {
                 victim.stage.shed_map_events();
             } else {

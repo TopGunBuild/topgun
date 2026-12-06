@@ -1091,12 +1091,10 @@ impl DeltaStage {
     }
 
     /// A node shed's first step on this stage: every query stream that holds
-    /// entries is marked for re-snapshot and its entries are discarded. When
-    /// `count`, it is one shed event however many streams it marks, and past
-    /// the rate limit of map-event-driven sheds the connection is
-    /// disconnected instead; the node does not count a shed it runs only
-    /// because of its in-flight re-snapshots.
-    pub fn shed(&self, count: bool) {
+    /// entries is marked for re-snapshot and its entries are discarded. One
+    /// shed event however many streams it marks; past the rate limit of
+    /// map-event-driven sheds the connection is disconnected instead.
+    pub fn shed(&self) {
         let mut inner = self.inner.lock();
         let ids: Vec<RegistrationId> = inner
             .streams
@@ -1107,7 +1105,7 @@ impl DeltaStage {
         if ids.is_empty() || inner.lost {
             return;
         }
-        if count && !self.admit_shed(&mut inner) {
+        if !self.admit_shed(&mut inner) {
             let dropped = self.drop_map_events(&mut inner);
             drop(inner);
             self.report(Some(dropped));
@@ -2749,12 +2747,11 @@ mod tests {
         });
     }
 
-    /// The node budget's first step still re-snapshots while only in-flight
-    /// re-snapshots keep the node over it, but does not count toward the
-    /// rate limit: five such sheds of a connection whose map events are at
-    /// half a bound leave it connected.
+    /// While only in-flight re-snapshots keep the node over its budget, the
+    /// node sheds nothing: no shed lowers them, so its first step marks no
+    /// stream, counts nothing and disconnects no one.
     #[test]
-    fn node_sheds_of_the_in_flight_bytes_alone_do_not_count_toward_the_rate_limit() {
+    fn the_node_budget_sheds_nothing_for_in_flight_bytes_alone() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let render = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
@@ -2771,10 +2768,18 @@ mod tests {
             handle.stage.install(&s);
             fill(&handle.tx, 3);
             push_maps(&registry, &handle, "k", 12);
+            for i in 0..5 {
+                registry.push_query_updates(
+                    &handle,
+                    &s,
+                    [(format!("r{i}").as_str(), ChangeEventType::ENTER, value(0))],
+                );
+            }
             assert!(node.over_budget() && !node.staged_over_budget());
-            let sent = overflow_rounds(&registry, &handle, &mut requests, &s, 5);
-            assert_eq!(sent, 5, "each round is re-snapshotted");
-            assert!(!handle.is_cancelled());
+            assert!(!handle.stage.is_marked(&s), "no stream is re-snapshotted");
+            assert_eq!(handle.stage.entries(), 17, "every entry stays staged");
+            assert!(requests.try_recv().is_err(), "no re-snapshot is requested");
+            assert!(!handle.is_cancelled() && !c.is_cancelled());
             assert_eq!(stage_overflow_losses(&render), 0);
         });
     }
