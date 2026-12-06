@@ -244,12 +244,14 @@ export class OpOrigins {
    */
   private recompute(state: OriginState): void {
     if (state.frozen || state.undecimal || state.maxIssued < 0) return;
-    let candidate = state.unsettled.size > 0 ? Math.min(...state.unsettled) : state.maxIssued + 1;
+    let candidate = state.maxIssued + 1;
     if (state.inFlight.size > 0) {
       const m0 = state.inFlight.values().next().value;
       if (m0 === undefined) return;
       candidate = Math.min(candidate, m0 + 1);
     }
+    // A loop, not a spread: an origin may hold more unsettled ids than a call takes arguments.
+    for (const n of state.unsettled) if (n < candidate) candidate = n;
     // A reported floor never decreases; under increasing row ids nothing above
     // computes a lower one, so this only guards against an adapter that breaks it.
     if (state.floor !== undefined && candidate <= state.floor) return;

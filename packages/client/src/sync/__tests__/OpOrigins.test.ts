@@ -192,6 +192,21 @@ describe('OpOrigins', () => {
       expect(origins.floors()).toEqual({ [o]: 2 });
     });
 
+    test('a floor is computed over more than 150 000 unsettled ids', () => {
+      const origins = new OpOrigins();
+      const o = origins.current!;
+      // The first commit stays unreturned with no id issued before it, so no floor
+      // is computed until it returns, over every id issued meanwhile.
+      const first = origins.commitStarted(o);
+      for (let id = 2; id <= 150_002; id++) {
+        origins.commitReturned(origins.commitStarted(o), String(id));
+      }
+      origins.commitReturned(first, '1');
+      expect(origins.floors()).toEqual({ [o]: 1 });
+      settle(origins, 1);
+      expect(origins.floors()).toEqual({ [o]: 2 });
+    });
+
     test('rise callback fires only when a floor rises', () => {
       const onRise = jest.fn();
       const origins = new OpOrigins(onRise);
