@@ -883,8 +883,10 @@ impl SearchMutationObserver {
     /// this map, avoiding tantivy indexing cost for pure write workloads. Sets the
     /// `needs_population` flag so the index is rebuilt lazily on first search query.
     /// Hybrid subscriptions also require the tantivy index to be current so they
-    /// are included in the "should we index?" check.
-    fn enqueue_index(&self, key: &str, value: rmpv::Value, change_type: ChangeEventType) {
+    /// are included in the "should we index?" check. The value is converted
+    /// only after that check, so a write to a map nobody searches pays nothing
+    /// for it.
+    fn enqueue_index(&self, key: &str, value: &RecordValue, change_type: ChangeEventType) {
         // Skip indexing when neither text-search nor hybrid subscriptions exist for this map.
         let has_text = self.registry.has_subscriptions_for_map(&self.map_name);
         let has_hybrid = self
@@ -899,7 +901,7 @@ impl SearchMutationObserver {
             map_name: self.map_name.clone(),
             op: IndexOp::Index {
                 key: key.to_owned(),
-                value,
+                value: record_to_rmpv(value),
                 change_type,
             },
         }) {
@@ -955,8 +957,7 @@ impl MutationObserver for SearchMutationObserver {
             return;
         }
         self.note_write();
-        let rmpv_val = record_to_rmpv(&record.value);
-        self.enqueue_index(key, rmpv_val, ChangeEventType::ENTER);
+        self.enqueue_index(key, &record.value, ChangeEventType::ENTER);
     }
 
     fn on_update(
@@ -971,8 +972,7 @@ impl MutationObserver for SearchMutationObserver {
             return;
         }
         self.note_write();
-        let rmpv_val = record_to_rmpv(&record.value);
-        self.enqueue_index(key, rmpv_val, ChangeEventType::UPDATE);
+        self.enqueue_index(key, &record.value, ChangeEventType::UPDATE);
     }
 
     fn on_remove(&self, key: &str, _record: &Record, is_backup: bool) {
@@ -1017,8 +1017,16 @@ impl MutationObserver for SearchMutationObserver {
     fn on_destroy(&self, _is_shutdown: bool) {}
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Conversions by `record_to_rmpv` on this thread.
+    static CONVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Converts a `RecordValue` to `rmpv::Value` for tantivy indexing.
 fn record_to_rmpv(record_value: &RecordValue) -> rmpv::Value {
+    #[cfg(test)]
+    CONVERSIONS.set(CONVERSIONS.get() + 1);
     match record_value {
         RecordValue::Lww { value, .. } => value_to_rmpv(value),
         RecordValue::OrMap { records, .. } => {
@@ -4054,6 +4062,59 @@ mod tests {
                 .read()
                 .get(M)
                 .is_some_and(|index| index.score_single_document(key, TERM).is_some())
+        }
+
+        /// A write converts its value for the index only when its map has a
+        /// text or hybrid subscription.
+        #[tokio::test]
+        async fn a_write_to_a_map_with_no_search_subscription_converts_nothing() {
+            let h = harness();
+            let observer = h
+                .observers
+                .create_observer(M, 0)
+                .expect("the factory makes an observer");
+            let record = Record {
+                value: doc(TERM),
+                metadata: crate::storage::record::RecordMetadata::new(1_000, 64),
+            };
+            let conversions = |write: &dyn Fn()| {
+                let before = CONVERSIONS.get();
+                write();
+                CONVERSIONS.get() - before
+            };
+            let put = || observer.on_put("k", &record, None, false);
+            let update = || observer.on_update("k", &record, &record.value, &record.value, false);
+
+            assert_eq!(conversions(&put), 0);
+            assert_eq!(conversions(&update), 0);
+
+            let text = h.svc.registry.register(SearchSubscription::new(
+                "t".to_string(),
+                h.conn,
+                M.to_string(),
+                TERM.to_string(),
+                SearchOptions::default(),
+            ));
+            assert_eq!(conversions(&put), 1);
+            assert_eq!(conversions(&update), 1);
+            assert!(h.svc.registry.unregister_if_same(h.conn, "t", &text));
+            assert_eq!(conversions(&put), 0);
+
+            h.svc
+                .hybrid_registry
+                .register(HybridSearchSubscription::new(
+                    "h".to_string(),
+                    h.conn,
+                    M.to_string(),
+                    TERM.to_string(),
+                    vec![SearchMethod::FullText],
+                    10,
+                    None,
+                    None,
+                    true,
+                    None,
+                ));
+            assert_eq!(conversions(&put), 1);
         }
 
         /// AC18(a): a population survives the search that started it being
