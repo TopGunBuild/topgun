@@ -4620,14 +4620,13 @@ weaker than a test.
   a connection counts as one of its shed events. A bound passed only with an in-flight
   re-snapshot's charge, which is never shed, is waited out: map events are dropped only when the
   staged entries alone pass it, and only such an overflow counts toward the rate limit (one passed
-  with the in-flight charge still re-snapshots its victim, uncounted). Likewise the node shed's
-  first step counts only while the node's staged bytes alone pass the budget; while only in-flight
-  re-snapshots keep it over, the step still re-snapshots, so the node's total stays near its
-  budget, but counts nothing. Once no connection holds a query-stream entry, the node shed's
-  second step disconnects the client connection with the most staged map-event bytes (ties: the
-  lowest connection id), while the node's staged bytes alone, without the in-flight re-snapshots
-  (tracked as their own sum), pass the budget; the node can stay over its budget by at most the
-  in-flight charges. Lock
+  with the in-flight charge still re-snapshots its victim, uncounted). Both steps of the node
+  shed run only while the node's staged bytes alone, without the in-flight re-snapshots (tracked
+  as their own sum), pass the budget: while the node is over its budget only by in-flight
+  re-snapshot bytes, nothing is shed, counted or disconnected, so the node can stay over its budget
+  by at most its in-flight sum (at most one re-snapshot per connection). Once no connection holds
+  a query-stream entry, the second step disconnects the client connection with the most staged
+  map-event bytes (ties: the lowest connection id). Lock
   order: as `TG-FAN-001` states it; the owed loss is signalled after the stage lock is released.
 - **Not claimed:**
   - Convergence under a sustained `QUERY_UPDATE` overload: each overflow costs one re-snapshot of
@@ -4694,7 +4693,7 @@ weaker than a test.
   `a_loss_with_no_connection_and_the_pushes_after_it_are_counted`,
   `an_empty_put_folded_into_an_entry_changes_and_counts_nothing`,
   `overflows_of_the_in_flight_charge_alone_do_not_count_toward_the_rate_limit`,
-  `node_sheds_of_the_in_flight_bytes_alone_do_not_count_toward_the_rate_limit` (`network/delta_stage.rs`);
+  `the_node_budget_sheds_nothing_for_in_flight_bytes_alone` (`network/delta_stage.rs`);
   `an_or_event_goes_to_the_channel_and_an_lww_event_to_the_stage`,
   `client_writes_of_one_key_are_broadcast_with_rising_stamps` (`service/domain/crdt.rs`);
   `a_live_update_on_a_full_queue_resnapshots_the_subscriber`,
@@ -4747,7 +4746,8 @@ weaker than a test.
 | `an_in_flight_resnapshot_alone_over_the_bound_is_waited_out` | a bound passed only with an in-flight re-snapshot's charge keeps the staged map events and the connection; staged events passing it on their own still disconnect. Shown red on the tree that drops the map events whenever no query stream is left | CI (`cargo test`) |
 | `in_flight_resnapshots_over_the_node_budget_disconnect_no_one` | the node budget's second step runs only while the staged bytes alone pass the budget, and stops once they are within it. Shown red on the tree whose second step counts the in-flight charges | CI (`cargo test`) |
 | `the_fifth_map_driven_node_shed_within_the_window_disconnects` | the rate limit on the node shed's first step. Shown red on the tree whose node shed does not count | CI (`cargo test`) |
-| `overflows_of_the_in_flight_charge_alone_do_not_count_toward_the_rate_limit`, `node_sheds_of_the_in_flight_bytes_alone_do_not_count_toward_the_rate_limit` | an overflow at the stage bound, or a node shed, caused only by in-flight re-snapshots re-snapshots its victim but is not counted toward the rate limit: six (stage) and five (node) such sheds with map events at half a bound leave the connection connected. Shown red on the tree that counts at the stage bound without the staged-only guard, and on the tree whose node shed always counts | CI (`cargo test`) |
+| `overflows_of_the_in_flight_charge_alone_do_not_count_toward_the_rate_limit` | an overflow at the stage bound caused only by an in-flight re-snapshot re-snapshots its victim but is not counted toward the rate limit: six such overflows with map events at half a bound leave the connection connected. Shown red on the tree that counts without the staged-only guard | CI (`cargo test`) |
+| `the_node_budget_sheds_nothing_for_in_flight_bytes_alone` | with the node over its budget only by in-flight re-snapshot bytes, its shed marks no stream, requests no re-snapshot and disconnects no one. Shown red on the tree whose shed loops on the budget with the in-flight bytes | CI (`cargo test`) |
 | `a_cluster_peers_map_events_are_dropped_and_counted_never_lost` | a cluster peer at a bound drops its map events, counted (`peer_overflow`), never enters the lost state, and is not chosen by the second step. Shown red on the tree whose peers lose as clients do, and on the tree whose second step chooses peers | CI (`cargo test`) |
 | `a_loss_with_no_connection_and_the_pushes_after_it_are_counted` | `no_owner` and `after_loss` are counted. Shown red on the trees that do not count them | CI (`cargo test`) |
 | `an_empty_put_folded_into_an_entry_changes_and_counts_nothing` | a `PUT` without a record leaves the entry and the fold counter as they are. Shown red on the tree that counts it | CI (`cargo test`) |
