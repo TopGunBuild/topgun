@@ -1,27 +1,35 @@
-//! The keyed per-connection delta stage of live query updates (TG-LIVE-004).
+//! The keyed per-connection delta stage of live query updates and LWW map
+//! events (TG-LIVE-004).
 //!
 //! Every `QUERY_UPDATE` a client connection is owed goes through its stage
 //! instead of straight into the outbound channel. The stage keeps one stream
 //! per installed live query registration, keyed by the query id and the
 //! registration's allocation. A stream holds at most one entry per row key: a
 //! delta for a key that still has an undelivered entry is folded into it in
-//! place ([`fold`]). Entries stay structured until they are pumped into the
-//! channel, one entry per stream per turn, while the channel has more than a
+//! place ([`fold`]). Every LWW `SERVER_EVENT` (`PUT`, `REMOVE`) it is owed goes
+//! into a map-event stream of its map, keyed by the record key, whose entry
+//! holds at most two encoded frames ([`MapEventKind`]); OR-Map events do not
+//! enter the stage. Entries stay structured until they are pumped into the
+//! channel, one frame per stream per turn, while the channel has more than a
 //! quarter of its slots free; the reserved quarter is left to the frames that
-//! do not go through the stage (acknowledgements, snapshots, map and search
+//! do not go through the stage (acknowledgements, snapshots, OR-Map and search
 //! events). The pump runs on every push, in the writer task before every await
 //! of the queue, and when a re-snapshot's hold is released, never on a timer.
 //!
-//! The stage is bounded in entries and bytes. A push that takes it past
-//! either bound discards the stream with the most entries, which is marked
-//! for re-snapshot: a fresh `QUERY_RESP` of the same query id, built by the
-//! query service from a [`ResnapshotRequest`]. From the mark until the
-//! re-snapshot's close the stream drops every push, and from the mark until
-//! the writer has written the re-snapshot's last byte the pump takes none of
-//! its entries, so on the wire the re-snapshot precedes every later update.
+//! The stage is bounded in entries and bytes, map events included. A push
+//! that takes it past either bound discards the query stream with the most
+//! entries, which is marked for re-snapshot: a fresh `QUERY_RESP` of the same
+//! query id, built by the query service from a [`ResnapshotRequest`]. From the
+//! mark until the re-snapshot's close the stream drops every push, and from
+//! the mark until the writer has written the re-snapshot's last byte the pump
+//! takes none of its entries, so on the wire the re-snapshot precedes every
+//! later update. A map has no re-snapshot of its own: when only map-event
+//! streams are left at a bound, and at the fifth shed within 10 s driven by
+//! map events, the connection takes an owed loss (`stage_overflow`) instead.
 //! The stages of all client connections also share a node budget; a push that
 //! takes the node over it re-snapshots the connection with the most staged
-//! bytes first, after it released its own stage.
+//! query bytes first, after it released its own stage, and once no query
+//! stream is left, disconnects the one with the most staged map-event bytes.
 //!
 //! Lock order (TG-FAN-001): the stage lock is a leaf. Nothing is taken under
 //! it but the channel's own `try_reserve` and the unbounded send of a
@@ -30,7 +38,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -39,7 +47,9 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use topgun_core::messages::base::ChangeEventType;
 
-use super::connection::{encode_query_update, ConnectionId, OutboundMessage};
+use super::connection::{
+    encode_query_update, ConnectionHandle, ConnectionId, OutboundMessage, OwedLoss,
+};
 use crate::service::domain::query::QuerySubscription;
 
 /// The most entries one connection's stage holds: twice the default
@@ -60,7 +70,15 @@ pub const NODE_STAGE_BUDGET: u64 = 1024 * 1024 * 1024;
 /// Tombstones a stream keeps beyond its entries before it compacts its maps.
 const TOMBSTONE_SLACK: u64 = 64;
 
-/// Staged entries of every client connection of the node.
+/// Map-event-driven sheds a connection may have within [`MAP_SHED_WINDOW`];
+/// the next one disconnects it instead.
+const MAP_SHED_LIMIT: usize = 4;
+
+/// The window of [`MAP_SHED_LIMIT`].
+const MAP_SHED_WINDOW: Duration = Duration::from_secs(10);
+
+/// Staged entries of every client connection of the node: query deltas and
+/// map-event slots.
 pub const STAGE_ENTRIES_GAUGE: &str = "topgun_live_stage_entries";
 /// Staged bytes of every client connection of the node, in-flight
 /// re-snapshots included.
@@ -78,7 +96,10 @@ pub const RESNAPSHOTS_COUNTER: &str = "topgun_live_resnapshots_total";
 /// Describes the stage's series and registers each at zero, so a scrape shows
 /// them before the first live query.
 pub fn register_stage_metrics() {
-    metrics::describe_gauge!(STAGE_ENTRIES_GAUGE, "Live query deltas staged on the node");
+    metrics::describe_gauge!(
+        STAGE_ENTRIES_GAUGE,
+        "Live query deltas and LWW map events staged on the node"
+    );
     metrics::describe_gauge!(
         STAGE_BYTES_GAUGE,
         "Bytes charged to the node's delta stages, in-flight re-snapshots included"
@@ -93,7 +114,7 @@ pub fn register_stage_metrics() {
     );
     metrics::describe_counter!(
         STAGE_FOLDS_COUNTER,
-        "Live query deltas folded into a staged entry of the same key"
+        "Live query deltas and LWW map events folded into a staged entry of the same key"
     );
     metrics::describe_counter!(
         RESNAPSHOTS_COUNTER,
@@ -210,6 +231,147 @@ struct MapSlot {
     second: Option<MapFrame>,
     /// When the key's slot was staged; a fold keeps it.
     at: Instant,
+}
+
+impl MapSlot {
+    fn charge(&self) -> u64 {
+        self.first.bytes.len() as u64
+            + self.second.as_ref().map_or(0, |f| f.bytes.len() as u64)
+            + ENTRY_OVERHEAD
+    }
+
+    /// Folds `new` in: the slot keeps its frame of the other kind, if it has
+    /// one, followed by `new`.
+    ///
+    /// A client merges a `PUT` and forgets the key on a `REMOVE` unless it
+    /// has a pending put of the key. Delivering the last `PUT` and the last
+    /// `REMOVE` in their order leaves it at the record the whole sequence
+    /// does when the server stamps rise along it: a `REMOVE` before a `PUT`
+    /// clears a record whose stamp the `PUT` alone could not beat, and a
+    /// `PUT` before a `REMOVE` is what a client with a pending put keeps.
+    fn fold(&mut self, new: MapFrame) {
+        let first = std::mem::replace(
+            &mut self.first,
+            MapFrame {
+                remove: false,
+                bytes: Bytes::new(),
+            },
+        );
+        let other = if first.remove == new.remove {
+            self.second.take().filter(|f| f.remove != new.remove)
+        } else {
+            Some(first)
+        };
+        if let Some(other) = other {
+            self.first = other;
+            self.second = Some(new);
+        } else {
+            self.first = new;
+            self.second = None;
+        }
+    }
+}
+
+/// The staged map events of one map, keyed by the record key.
+struct MapStream {
+    map_name: String,
+    /// Takes the inserts, oldest first.
+    back: IndexMap<String, MapSlot>,
+    /// Oldest last, so the pump takes from its end; refilled from `back`,
+    /// reversed, when it is empty.
+    front: IndexMap<String, MapSlot>,
+    entries: u64,
+    charge: u64,
+    /// In the round-robin queue.
+    ready: bool,
+}
+
+impl MapStream {
+    fn new(map_name: &str) -> Self {
+        Self {
+            map_name: map_name.to_string(),
+            back: IndexMap::new(),
+            front: IndexMap::new(),
+            entries: 0,
+            charge: 0,
+            ready: false,
+        }
+    }
+
+    /// Folds one event of `key` in, in place when the key has a slot.
+    fn fold_in(&mut self, key: &str, kind: MapEventKind, bytes: Bytes, change: &mut Change) {
+        let slot = match self.front.get_mut(key) {
+            Some(slot) => Some(slot),
+            None => self.back.get_mut(key),
+        };
+        let frame = MapFrame {
+            remove: kind == MapEventKind::Remove,
+            bytes,
+        };
+        if let Some(slot) = slot {
+            // A `PUT` without a record changes nothing on the client, so the
+            // slot stays as it is.
+            if kind != MapEventKind::Empty {
+                let before = slot.charge();
+                slot.fold(frame);
+                let after = slot.charge();
+                self.charge = self.charge - before + after;
+                change.map_bytes += signed(after) - signed(before);
+            }
+            metrics::counter!(STAGE_FOLDS_COUNTER, "result" => "replaced").increment(1);
+        } else {
+            let slot = MapSlot {
+                first: frame,
+                second: None,
+                at: Instant::now(),
+            };
+            let added = slot.charge();
+            self.back.insert(key.to_string(), slot);
+            self.entries += 1;
+            self.charge += added;
+            change.map_entries += 1;
+            change.map_bytes += signed(added);
+        }
+    }
+
+    /// Takes the oldest slot's first frame; the slot leaves once it has no
+    /// frame left, so its second frame is the stream's next.
+    fn pop_frame(&mut self, change: &mut Change) -> Option<Bytes> {
+        if self.front.is_empty() {
+            self.back.reverse();
+            std::mem::swap(&mut self.front, &mut self.back);
+        }
+        let (_, slot) = self.front.last_mut()?;
+        if let Some(second) = slot.second.take() {
+            let first = std::mem::replace(&mut slot.first, second);
+            let len = first.bytes.len() as u64;
+            self.charge -= len;
+            change.map_bytes -= signed(len);
+            return Some(first.bytes);
+        }
+        let (_, slot) = self.front.pop()?;
+        let cost = slot.charge();
+        self.entries -= 1;
+        self.charge -= cost;
+        change.map_entries -= 1;
+        change.map_bytes -= signed(cost);
+        Some(slot.first.bytes)
+    }
+
+    /// When its oldest slot was staged.
+    fn oldest(&self) -> Option<Instant> {
+        let front = self.front.values().next_back();
+        front
+            .or_else(|| self.back.values().next())
+            .map(|slot| slot.at)
+    }
+}
+
+/// A stream's turn in the round-robin queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Query(RegistrationId),
+    Map(u64),
 }
 
 /// The node's accounts of every client connection's stage.
@@ -351,6 +513,8 @@ struct Change {
     entries: i64,
     query_bytes: i64,
     in_flight_bytes: i64,
+    map_entries: i64,
+    map_bytes: i64,
 }
 
 impl Stream {
@@ -506,14 +670,26 @@ struct Inner {
     /// A registration's allocation → its stream.
     by_allocation: HashMap<usize, RegistrationId>,
     /// Streams with entries to pump, round-robin.
-    ready: VecDeque<RegistrationId>,
+    ready: VecDeque<Turn>,
     /// Marked streams whose request waits for the in-flight re-snapshot to end.
     waiting: VecDeque<RegistrationId>,
     next_id: u64,
+    /// The query streams' entries.
     entries: u64,
     /// The query streams' charge, in-flight re-snapshots not included.
     charge: u64,
     in_flight: Option<InFlight>,
+    /// A map's name → its map-event stream, which leaves once it is empty.
+    maps: HashMap<String, u64>,
+    map_streams: HashMap<u64, MapStream>,
+    next_map: u64,
+    map_entries: u64,
+    map_charge: u64,
+    /// The last map-event-driven sheds, at most [`MAP_SHED_LIMIT`].
+    map_sheds: VecDeque<Instant>,
+    /// The connection took an owed loss of its map events: every push is
+    /// dropped from then on.
+    lost: bool,
 }
 
 fn allocation(sub: &Arc<QuerySubscription>) -> usize {
@@ -529,6 +705,11 @@ impl Inner {
     fn in_flight_charge(&self) -> u64 {
         self.in_flight.as_ref().map_or(0, |f| f.charge)
     }
+
+    fn over(&self, max_entries: u64, max_bytes: u64) -> bool {
+        self.entries + self.map_entries > max_entries
+            || self.charge + self.map_charge + self.in_flight_charge() > max_bytes
+    }
 }
 
 /// One client connection's delta stage.
@@ -541,6 +722,11 @@ pub struct DeltaStage {
     requests: mpsc::UnboundedSender<ResnapshotRequest>,
     /// The query streams' charge, read by a node shed without the lock.
     query_bytes: AtomicU64,
+    /// The map-event streams' charge, read by a node shed without the lock.
+    map_bytes: AtomicU64,
+    /// The connection the stage belongs to, which an owed loss of its map
+    /// events disconnects.
+    owner: OnceLock<Weak<ConnectionHandle>>,
     inner: Mutex<Inner>,
 }
 
@@ -568,6 +754,8 @@ impl DeltaStage {
             node,
             requests,
             query_bytes: AtomicU64::new(0),
+            map_bytes: AtomicU64::new(0),
+            owner: OnceLock::new(),
             inner: Mutex::new(Inner {
                 streams: HashMap::new(),
                 by_allocation: HashMap::new(),
@@ -577,8 +765,20 @@ impl DeltaStage {
                 entries: 0,
                 charge: 0,
                 in_flight: None,
+                maps: HashMap::new(),
+                map_streams: HashMap::new(),
+                next_map: 1,
+                map_entries: 0,
+                map_charge: 0,
+                map_sheds: VecDeque::new(),
+                lost: false,
             }),
         }
+    }
+
+    /// Binds the stage to its connection, once.
+    pub(crate) fn bind_owner(&self, owner: Weak<ConnectionHandle>) {
+        let _ = self.owner.set(owner);
     }
 
     /// Installs a stream for `sub`, live at once, and returns its id; a
@@ -619,7 +819,7 @@ impl DeltaStage {
             return;
         }
         let mut inner = self.inner.lock();
-        let Some(id) = inner.find(sub) else {
+        let Some(id) = inner.find(sub).filter(|_| !inner.lost) else {
             return;
         };
         let mut change = Change::default();
@@ -633,12 +833,68 @@ impl DeltaStage {
             }
             if stream.entries > 0 && !stream.ready && !stream.held {
                 stream.ready = true;
-                ready.push_back(id);
+                ready.push_back(Turn::Query(id));
             }
         }
         self.settle(&mut inner, &change);
-        self.enforce_bounds(&mut inner);
+        let lost = self.enforce_bounds(&mut inner);
         self.pump_locked(&mut inner, tx);
+        drop(inner);
+        if lost {
+            self.report_loss();
+        }
+    }
+
+    /// Stages one LWW `SERVER_EVENT` of `key` on `map_name` — its encoded
+    /// frame, shared with the event's other targets — and pumps. Dropped when
+    /// the channel is closed or the connection lost its map events. A push
+    /// that takes the stage past a bound re-snapshots the query stream with
+    /// the most entries, and disconnects the connection (`stage_overflow`)
+    /// when no query stream holds an entry.
+    pub fn push_map_event(
+        &self,
+        tx: &mpsc::Sender<OutboundMessage>,
+        map_name: &str,
+        key: &str,
+        kind: MapEventKind,
+        frame: Bytes,
+    ) {
+        if tx.is_closed() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if inner.lost {
+            return;
+        }
+        let id = if let Some(id) = inner.maps.get(map_name) {
+            *id
+        } else {
+            let id = inner.next_map;
+            inner.next_map += 1;
+            inner.maps.insert(map_name.to_string(), id);
+            inner.map_streams.insert(id, MapStream::new(map_name));
+            id
+        };
+        let mut change = Change::default();
+        {
+            let Inner {
+                map_streams, ready, ..
+            } = &mut *inner;
+            if let Some(stream) = map_streams.get_mut(&id) {
+                stream.fold_in(key, kind, frame, &mut change);
+                if stream.entries > 0 && !stream.ready {
+                    stream.ready = true;
+                    ready.push_back(Turn::Map(id));
+                }
+            }
+        }
+        self.settle(&mut inner, &change);
+        let lost = self.enforce_bounds(&mut inner);
+        self.pump_locked(&mut inner, tx);
+        drop(inner);
+        if lost {
+            self.report_loss();
+        }
     }
 
     /// Marks `sub`'s stream for re-snapshot and discards its entries: a
@@ -729,7 +985,11 @@ impl DeltaStage {
             ..Change::default()
         };
         self.settle(&mut inner, &change);
-        self.enforce_bounds(&mut inner);
+        let lost = self.enforce_bounds(&mut inner);
+        drop(inner);
+        if lost {
+            self.report_loss();
+        }
     }
 
     /// The writer wrote the last byte of `id`'s re-snapshot: it ends, the
@@ -761,8 +1021,10 @@ impl DeltaStage {
         }
     }
 
-    /// A node shed's step on this stage: every stream that holds entries is
-    /// marked for re-snapshot and its entries are discarded.
+    /// A node shed's first step on this stage: every query stream that holds
+    /// entries is marked for re-snapshot and its entries are discarded. One
+    /// shed event however many streams it marks; past the rate limit of
+    /// map-event-driven sheds the connection is disconnected instead.
     pub fn shed(&self) {
         let mut inner = self.inner.lock();
         let ids: Vec<RegistrationId> = inner
@@ -771,9 +1033,31 @@ impl DeltaStage {
             .filter(|s| s.entries > 0)
             .map(|s| s.id)
             .collect();
+        if ids.is_empty() || inner.lost {
+            return;
+        }
+        if !self.admit_shed(&mut inner) {
+            self.lose_locked(&mut inner);
+            drop(inner);
+            self.report_loss();
+            return;
+        }
         for id in ids {
             self.mark_locked(&mut inner, id);
         }
+    }
+
+    /// A node shed's second step on this stage, once no connection holds a
+    /// query-stream entry: the connection takes an owed loss of its map
+    /// events.
+    pub fn shed_map_events(&self) {
+        let mut inner = self.inner.lock();
+        if inner.lost || inner.map_entries == 0 {
+            return;
+        }
+        self.lose_locked(&mut inner);
+        drop(inner);
+        self.report_loss();
     }
 
     /// The query streams' charge, without the lock.
@@ -782,17 +1066,37 @@ impl DeltaStage {
         self.query_bytes.load(Ordering::Relaxed)
     }
 
-    /// Staged entries.
+    /// The map-event streams' charge, without the lock.
     #[must_use]
-    pub fn entries(&self) -> u64 {
-        self.inner.lock().entries
+    pub fn map_bytes(&self) -> u64 {
+        self.map_bytes.load(Ordering::Relaxed)
     }
 
-    /// The charge: the query streams' and the in-flight re-snapshot's.
+    /// Staged entries, map-event slots included.
+    #[must_use]
+    pub fn entries(&self) -> u64 {
+        let inner = self.inner.lock();
+        inner.entries + inner.map_entries
+    }
+
+    /// Staged map-event slots.
+    #[must_use]
+    pub fn map_entries(&self) -> u64 {
+        self.inner.lock().map_entries
+    }
+
+    /// The charge: the query streams', the map-event streams' and the
+    /// in-flight re-snapshot's.
     #[must_use]
     pub fn charge(&self) -> u64 {
         let inner = self.inner.lock();
-        inner.charge + inner.in_flight_charge()
+        inner.charge + inner.map_charge + inner.in_flight_charge()
+    }
+
+    /// Whether the connection took an owed loss of its map events.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.inner.lock().lost
     }
 
     /// Whether `sub`'s stream is marked for re-snapshot.
@@ -809,22 +1113,39 @@ impl DeltaStage {
     #[must_use]
     pub fn oldest_entry_age(&self) -> Option<Duration> {
         let inner = self.inner.lock();
-        let oldest = inner.streams.values().filter_map(Stream::oldest).min()?;
+        let queries = inner.streams.values().filter_map(Stream::oldest);
+        let maps = inner.map_streams.values().filter_map(MapStream::oldest);
+        let oldest = queries.chain(maps).min()?;
         Some(oldest.elapsed())
     }
 
     fn settle(&self, inner: &mut Inner, change: &Change) {
         apply_signed(&mut inner.entries, change.entries);
         apply_signed(&mut inner.charge, change.query_bytes);
+        apply_signed(&mut inner.map_entries, change.map_entries);
+        apply_signed(&mut inner.map_charge, change.map_bytes);
         self.query_bytes.store(inner.charge, Ordering::Relaxed);
-        self.node
-            .add(change.entries, change.query_bytes + change.in_flight_bytes);
+        self.map_bytes.store(inner.map_charge, Ordering::Relaxed);
+        self.node.add(
+            change.entries + change.map_entries,
+            change.query_bytes + change.map_bytes + change.in_flight_bytes,
+        );
     }
 
-    fn enforce_bounds(&self, inner: &mut Inner) {
+    /// Brings the stage within its bounds by re-snapshotting query streams,
+    /// the one with the most entries first. Returns `true` when the
+    /// connection took an owed loss of its map events instead: no query
+    /// stream is left to re-snapshot while map events hold entries, or the
+    /// overflow is a map-event-driven shed past the rate limit. The caller
+    /// reports the loss once it has released the lock.
+    fn enforce_bounds(&self, inner: &mut Inner) -> bool {
         let max_entries = self.node.max_entries.load(Ordering::Relaxed);
         let max_bytes = self.node.max_bytes.load(Ordering::Relaxed);
-        while inner.entries > max_entries || inner.charge + inner.in_flight_charge() > max_bytes {
+        if inner.lost {
+            return false;
+        }
+        let mut counted = false;
+        while inner.over(max_entries, max_bytes) {
             let victim = inner
                 .streams
                 .values()
@@ -832,9 +1153,81 @@ impl DeltaStage {
                 .max_by(|a, b| a.entries.cmp(&b.entries).then(b.id.cmp(&a.id)))
                 .map(|s| s.id);
             let Some(victim) = victim else {
-                break;
+                // A map has no resync frame of its own; an in-flight
+                // re-snapshot's charge alone is waited out.
+                return inner.map_entries > 0 && self.lose_locked(inner);
             };
+            // One overflow is one shed event, however many streams it marks.
+            if !counted {
+                counted = true;
+                if !self.admit_shed(inner) {
+                    return self.lose_locked(inner);
+                }
+            }
             self.mark_locked(inner, victim);
+        }
+        false
+    }
+
+    /// Counts one shed event of the connection. Returns `false` when it is
+    /// driven by map events — they hold at least half of a bound — and is the
+    /// fifth such within the window: its re-snapshots would be refilled by
+    /// the same map events over and over.
+    fn admit_shed(&self, inner: &mut Inner) -> bool {
+        let max_entries = self.node.max_entries.load(Ordering::Relaxed);
+        let max_bytes = self.node.max_bytes.load(Ordering::Relaxed);
+        if inner.map_entries * 2 < max_entries && inner.map_charge * 2 < max_bytes {
+            return true;
+        }
+        let now = Instant::now();
+        while inner
+            .map_sheds
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= MAP_SHED_WINDOW)
+        {
+            inner.map_sheds.pop_front();
+        }
+        if inner.map_sheds.len() >= MAP_SHED_LIMIT {
+            return false;
+        }
+        inner.map_sheds.push_back(now);
+        true
+    }
+
+    /// The connection loses its map events: every staged entry is discarded,
+    /// and every later push is dropped. Returns `true`, for the caller to
+    /// report the loss once it has released the lock.
+    fn lose_locked(&self, inner: &mut Inner) -> bool {
+        inner.lost = true;
+        let mut change = Change::default();
+        for stream in inner.streams.values_mut() {
+            stream.clear(&mut change);
+            stream.ready = false;
+        }
+        for (_, stream) in inner.map_streams.drain() {
+            change.map_entries -= signed(stream.entries);
+            change.map_bytes -= signed(stream.charge);
+        }
+        inner.maps.clear();
+        inner.ready.clear();
+        self.settle(inner, &change);
+        true
+    }
+
+    /// Disconnects the connection for its lost map events (TG-LIVE-003's
+    /// signal, cause `stage_overflow`). Called with no stage lock held.
+    fn report_loss(&self) {
+        if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
+            owner.owed_event_lost(OwedLoss::StageOverflow);
+        }
+    }
+
+    /// Ages the recorded map-event-driven sheds by `by`.
+    #[cfg(test)]
+    fn age_map_sheds(&self, by: Duration) {
+        let mut inner = self.inner.lock();
+        for at in &mut inner.map_sheds {
+            *at = at.checked_sub(by).expect("an earlier instant");
         }
     }
 
@@ -898,7 +1291,7 @@ impl DeltaStage {
                     stream.held = false;
                     if stream.entries > 0 && !stream.ready {
                         stream.ready = true;
-                        ready.push_back(stream.id);
+                        ready.push_back(Turn::Query(stream.id));
                     }
                 }
             }
@@ -922,38 +1315,69 @@ impl DeltaStage {
         let reserve = tx.max_capacity() / 4;
         let mut change = Change::default();
         {
-            let Inner { streams, ready, .. } = &mut *inner;
+            let Inner {
+                streams,
+                ready,
+                maps,
+                map_streams,
+                ..
+            } = &mut *inner;
             while tx.capacity() > reserve {
-                let Some(id) = ready.pop_front() else {
+                let Some(turn) = ready.pop_front() else {
                     break;
                 };
-                let Some(stream) = streams.get_mut(&id) else {
-                    continue;
-                };
-                stream.ready = false;
-                if stream.held {
-                    continue;
+                match turn {
+                    Turn::Query(id) => {
+                        let Some(stream) = streams.get_mut(&id) else {
+                            continue;
+                        };
+                        stream.ready = false;
+                        if stream.held {
+                            continue;
+                        }
+                        let Ok(permit) = tx.try_reserve() else {
+                            stream.ready = true;
+                            ready.push_front(turn);
+                            break;
+                        };
+                        let Some((key, entry)) = stream.pop_oldest() else {
+                            continue;
+                        };
+                        change.entries -= 1;
+                        change.query_bytes -= signed(charge_of(&entry.value));
+                        if stream.entries > 0 {
+                            stream.ready = true;
+                            ready.push_back(turn);
+                        }
+                        permit.send(OutboundMessage::Binary(encode_query_update(
+                            &stream.query_id,
+                            &key,
+                            &entry.value,
+                            &entry.change_type,
+                        )));
+                    }
+                    Turn::Map(id) => {
+                        let Some(stream) = map_streams.get_mut(&id) else {
+                            continue;
+                        };
+                        stream.ready = false;
+                        let Ok(permit) = tx.try_reserve() else {
+                            stream.ready = true;
+                            ready.push_front(turn);
+                            break;
+                        };
+                        let Some(frame) = stream.pop_frame(&mut change) else {
+                            continue;
+                        };
+                        if stream.entries > 0 {
+                            stream.ready = true;
+                            ready.push_back(turn);
+                        } else if let Some(stream) = map_streams.remove(&id) {
+                            maps.remove(&stream.map_name);
+                        }
+                        permit.send(OutboundMessage::Shared(frame));
+                    }
                 }
-                let Ok(permit) = tx.try_reserve() else {
-                    stream.ready = true;
-                    ready.push_front(id);
-                    break;
-                };
-                let Some((key, entry)) = stream.pop_oldest() else {
-                    continue;
-                };
-                change.entries -= 1;
-                change.query_bytes -= signed(charge_of(&entry.value));
-                if stream.entries > 0 {
-                    stream.ready = true;
-                    ready.push_back(id);
-                }
-                permit.send(OutboundMessage::Binary(encode_query_update(
-                    &stream.query_id,
-                    &key,
-                    &entry.value,
-                    &entry.change_type,
-                )));
             }
         }
         self.settle(inner, &change);
@@ -972,8 +1396,8 @@ impl Drop for DeltaStage {
     fn drop(&mut self) {
         let inner = self.inner.get_mut();
         self.node.add(
-            -signed(inner.entries),
-            -signed(inner.charge + inner.in_flight_charge()),
+            -signed(inner.entries + inner.map_entries),
+            -signed(inner.charge + inner.map_charge + inner.in_flight_charge()),
         );
     }
 }
@@ -984,7 +1408,8 @@ mod tests {
 
     use proptest::prelude::*;
     use topgun_core::messages::base::Query;
-    use topgun_core::messages::Message;
+    use topgun_core::messages::{Message, ServerEventPayload, ServerEventType};
+    use topgun_core::{LWWRecord, Timestamp};
 
     use super::*;
     use crate::network::config::ConnectionConfig;
@@ -1545,5 +1970,415 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("a push that sheds returns");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // LWW map events
+    // ---------------------------------------------------------------------
+
+    /// The encoded `SERVER_EVENT` of `kind` for `key` of map `m`: a `PUT`
+    /// carries `value` stamped `stamp` by the server.
+    fn event(kind: MapEventKind, key: &str, stamp: u64, value: i64) -> Bytes {
+        let payload = ServerEventPayload {
+            map_name: "m".to_string(),
+            event_type: if kind == MapEventKind::Remove {
+                ServerEventType::REMOVE
+            } else {
+                ServerEventType::PUT
+            },
+            key: key.to_string(),
+            record: (kind == MapEventKind::Put).then(|| LWWRecord {
+                value: Some(rmpv::Value::from(value)),
+                timestamp: Timestamp {
+                    millis: stamp,
+                    counter: 0,
+                    node_id: "server".to_string(),
+                },
+                ttl_ms: None,
+            }),
+            or_record: None,
+            or_tag: None,
+        };
+        Bytes::from(rmp_serde::to_vec_named(&Message::ServerEvent { payload }).expect("encodes"))
+    }
+
+    /// The client's state of one LWW key, as `SyncEngine.applyServerEvent`
+    /// keeps it: its record `(stamp, value)` and whether it has a pending put
+    /// of the key.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ClientKey {
+        record: Option<(u64, i64)>,
+        pending: bool,
+    }
+
+    /// Applies one `SERVER_EVENT` frame as the client does: a `PUT` is merged
+    /// (a higher stamp wins; a stamp at or below the record's is adopted when
+    /// its value is the record's, `adoptServerEcho`), a `PUT` without a record
+    /// is nothing, and a `REMOVE` forgets the key unless a put of it is
+    /// pending.
+    fn apply_event(client: &mut HashMap<String, ClientKey>, bytes: &[u8]) {
+        let Message::ServerEvent { payload } = rmp_serde::from_slice(bytes).expect("decodes")
+        else {
+            panic!("not a SERVER_EVENT");
+        };
+        let state = client.entry(payload.key).or_insert(ClientKey {
+            record: None,
+            pending: false,
+        });
+        match payload.event_type {
+            ServerEventType::PUT => {
+                let Some(record) = payload.record else { return };
+                let stamp = record.timestamp.millis;
+                let value = record
+                    .value
+                    .as_ref()
+                    .and_then(rmpv::Value::as_i64)
+                    .expect("an integer value");
+                let take = match state.record {
+                    None => true,
+                    Some((held, held_value)) => stamp > held || held_value == value,
+                };
+                if take {
+                    state.record = Some((stamp, value));
+                }
+            }
+            ServerEventType::REMOVE => {
+                if !state.pending {
+                    state.record = None;
+                }
+            }
+            other => panic!("an OR event {other:?} in the stage"),
+        }
+    }
+
+    /// The frames on `rx`, applied to `client`, fillers skipped.
+    fn take_events(rx: &mut Rx, client: &mut HashMap<String, ClientKey>) -> usize {
+        let mut n = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let OutboundMessage::Shared(bytes) = &msg {
+                apply_event(client, bytes);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// A frame tagged `tag`: a `REMOVE` when it starts with `r`.
+    fn frame(tag: &'static str) -> MapFrame {
+        MapFrame {
+            remove: tag.starts_with('r'),
+            bytes: Bytes::from_static(tag.as_bytes()),
+        }
+    }
+
+    /// The tags of a slot's frames, in order.
+    fn slot_tags(slot: &MapSlot) -> Vec<String> {
+        std::iter::once(&slot.first)
+            .chain(slot.second.as_ref())
+            .map(|f| {
+                assert_eq!(
+                    f.remove,
+                    f.bytes.starts_with(b"r"),
+                    "a frame keeps its kind"
+                );
+                String::from_utf8(f.bytes.to_vec()).expect("a tag")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_map_event_fold_keeps_the_last_put_and_the_last_remove_in_order() {
+        // (the slot's frames, the new frame, the folded frames); `p` a PUT, `r` a REMOVE.
+        let table: [(&[&'static str], &'static str, &[&str]); 8] = [
+            (&["p1"], "p2", &["p2"]),
+            (&["p1"], "r2", &["p1", "r2"]),
+            (&["r1"], "p2", &["r1", "p2"]),
+            (&["r1"], "r2", &["r2"]),
+            (&["r1", "p1"], "p2", &["r1", "p2"]),
+            (&["r1", "p1"], "r2", &["p1", "r2"]),
+            (&["p1", "r1"], "p2", &["r1", "p2"]),
+            (&["p1", "r1"], "r2", &["p1", "r2"]),
+        ];
+        for (old, new, folded) in table {
+            let mut slot = MapSlot {
+                first: frame(old[0]),
+                second: old.get(1).copied().map(frame),
+                at: Instant::now(),
+            };
+            slot.fold(frame(new));
+            assert_eq!(slot_tags(&slot), folded, "{old:?} + {new}");
+        }
+    }
+
+    /// The initial client state of a key: no record, or a record whose stamp
+    /// is below every server stamp of the run (`0..100`, any value), or at
+    /// any stamp of the run or above it (`100..`, a client's own write
+    /// stamped by a clock ahead of the server's) with a value no event
+    /// carries.
+    fn client_key() -> impl Strategy<Value = ClientKey> {
+        (any::<bool>(), 0u64..400, 0i64..3, any::<bool>()).prop_map(
+            |(held, stamp, value, pending)| ClientKey {
+                record: held.then_some((stamp, if stamp < 100 { value } else { 99 })),
+                pending,
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// For any sequence of LWW events with rising server stamps, any
+        /// interleaving of reads and any client state (a pending put
+        /// included), the folded delivery leaves the client at the record
+        /// the unfolded delivery does.
+        #[test]
+        fn folded_map_events_leave_the_client_at_the_unfolded_record(
+            initial in proptest::collection::vec(client_key(), 3),
+            ops in proptest::collection::vec((0usize..3, 0u8..5, 0i64..3, 0usize..3), 1..200)
+        ) {
+            let (stage, tx, mut rx, _requests) = stage(4);
+            let start: HashMap<String, ClientKey> = initial
+                .into_iter()
+                .enumerate()
+                .map(|(k, state)| (format!("k{k}"), state))
+                .collect();
+            let mut unfolded = start.clone();
+            let mut folded = start;
+            for (n, (k, kind, value, reads)) in ops.into_iter().enumerate() {
+                let key = format!("k{k}");
+                let kind = match kind {
+                    0 | 1 => MapEventKind::Put,
+                    2 | 3 => MapEventKind::Remove,
+                    _ => MapEventKind::Empty,
+                };
+                let bytes = event(kind, &key, 100 + n as u64, value);
+                apply_event(&mut unfolded, &bytes);
+                stage.push_map_event(&tx, "m", &key, kind, bytes);
+                for _ in 0..reads {
+                    if let Ok(msg) = rx.try_recv() {
+                        if let Some(bytes) = msg.payload() {
+                            apply_event(&mut folded, bytes);
+                        }
+                        stage.pump();
+                    }
+                }
+            }
+            loop {
+                stage.pump();
+                let Ok(msg) = rx.try_recv() else { break };
+                if let Some(bytes) = msg.payload() {
+                    apply_event(&mut folded, bytes);
+                }
+            }
+            prop_assert_eq!(stage.entries(), 0);
+            prop_assert_eq!(stage.charge(), 0);
+            prop_assert_eq!(folded, unfolded);
+        }
+    }
+
+    /// A key's `REMOVE` and later `PUT` are pumped `REMOVE` first, in two
+    /// frames: the `REMOVE` clears a record whose stamp the `PUT` alone does
+    /// not beat, so the client ends at the `PUT`'s record.
+    #[test]
+    fn a_remove_then_put_is_pumped_remove_first() {
+        let (stage, tx, mut rx, _requests) = stage(4);
+        fill(&tx, 3);
+        let remove = event(MapEventKind::Remove, "k", 5, 0);
+        let put = event(MapEventKind::Put, "k", 6, 1);
+        stage.push_map_event(&tx, "m", "k", MapEventKind::Remove, remove);
+        stage.push_map_event(&tx, "m", "k", MapEventKind::Put, put);
+        assert_eq!(stage.entries(), 1, "one slot of two frames");
+        while rx.try_recv().is_ok() {}
+        let mut client = HashMap::from([(
+            "k".to_string(),
+            ClientKey {
+                record: Some((100, 99)),
+                pending: false,
+            },
+        )]);
+        let mut frames = 0;
+        loop {
+            stage.pump();
+            let n = take_events(&mut rx, &mut client);
+            if n == 0 {
+                break;
+            }
+            frames += n;
+        }
+        assert_eq!(frames, 2);
+        assert_eq!(
+            client["k"].record,
+            Some((6, 1)),
+            "the client ends at the PUT"
+        );
+    }
+
+    fn registry_with(
+        max_entries: u64,
+        max_bytes: u64,
+        budget: u64,
+    ) -> (Arc<ConnectionRegistry>, Arc<NodeStageBudget>) {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let node = Arc::clone(registry.stage_budget());
+        node.set_limits(max_entries, max_bytes, budget);
+        (registry, node)
+    }
+
+    /// Stages `n` map events of distinct keys `{prefix}{i}` for `handle`.
+    fn push_maps(registry: &ConnectionRegistry, handle: &ConnectionHandle, prefix: &str, n: usize) {
+        for i in 0..n {
+            let key = format!("{prefix}{i}");
+            registry.push_map_events(
+                [handle.id],
+                "m",
+                &key,
+                MapEventKind::Put,
+                &event(MapEventKind::Put, &key, 1, 1),
+            );
+        }
+    }
+
+    fn stage_overflow_losses(render: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
+        let series = "topgun_live_event_loss_disconnects_total{cause=\"stage_overflow\"} ";
+        render
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(series))
+            .map_or(0, |n| n.parse().expect("a count"))
+    }
+
+    /// Map events alone at a bound: the connection takes an owed loss
+    /// (`stage_overflow`) and its stage drops them.
+    #[test]
+    fn map_events_alone_at_a_bound_disconnect_the_connection() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let (registry, node) = registry_with(5, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+            let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+            fill(&handle.tx, 3);
+            push_maps(&registry, &handle, "k", 5);
+            assert!(!handle.is_cancelled(), "at the bound, not past it");
+            assert_eq!(stage_overflow_losses(&render), 0);
+            push_maps(&registry, &handle, "x", 1);
+            assert!(handle.is_cancelled(), "past the bound with no query stream");
+            assert!(handle.owed_closed());
+            assert_eq!(stage_overflow_losses(&render), 1);
+            assert_eq!(handle.stage.entries(), 0, "the stage dropped them");
+            assert_eq!(node.entries(), 0);
+            assert_eq!(node.bytes(), 0);
+        });
+    }
+
+    /// Map-event entries count in the bound, but the victim is a query
+    /// stream, also a smaller one than the map's.
+    #[test]
+    fn the_victim_of_an_overflow_is_always_a_query_stream() {
+        let (registry, _node) = registry_with(5, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+        let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+        let s = sub("q");
+        handle.stage.install(&s);
+        fill(&handle.tx, 3);
+        push_maps(&registry, &handle, "k", 4);
+        registry.push_query_updates(&handle, &s, [("a", ChangeEventType::ENTER, value(0))]);
+        push_maps(&registry, &handle, "x", 1);
+        assert!(handle.stage.is_marked(&s), "the query stream is the victim");
+        assert_eq!(handle.stage.map_entries(), 5, "the map events are kept");
+        assert!(!handle.is_cancelled());
+    }
+
+    /// Overflows a connection's stage `rounds` times, each by refilling its
+    /// query stream `s` once its previous re-snapshot was written, with
+    /// `map_keys` map events staged; returns the re-snapshot requests sent.
+    fn overflow_rounds(
+        registry: &ConnectionRegistry,
+        handle: &ConnectionHandle,
+        requests: &mut Requests,
+        s: &Arc<QuerySubscription>,
+        rounds: usize,
+    ) -> usize {
+        let mut sent = 0;
+        for round in 0..rounds {
+            let mut i = 0;
+            while !handle.stage.is_marked(s) && !handle.is_cancelled() {
+                let key = format!("r{round}-{i}");
+                registry.push_query_updates(
+                    handle,
+                    s,
+                    [(key.as_str(), ChangeEventType::ENTER, value(0))],
+                );
+                i += 1;
+            }
+            if handle.is_cancelled() {
+                break;
+            }
+            let request = requests.try_recv().expect("the victim's request");
+            assert_eq!(request.query_id, s.query_id);
+            sent += 1;
+            let id = handle.stage.end_drop(s).expect("a stream");
+            handle.stage.hold_until_written(id, 0);
+            handle.stage.release(id);
+        }
+        sent
+    }
+
+    /// The fifth shed driven by map events within 10 s disconnects the
+    /// connection (`stage_overflow`) instead of re-snapshotting again; a
+    /// shed older than the window no longer counts, and sheds driven by
+    /// query updates never count.
+    #[test]
+    fn the_fifth_map_driven_shed_within_the_window_disconnects() {
+        for (map_keys, aged, disconnected) in
+            [(12, false, true), (12, true, false), (9, false, false)]
+        {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let render = recorder.handle();
+            metrics::with_local_recorder(&recorder, || {
+                let (registry, _node) = registry_with(20, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+                let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+                let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+                let s = sub("q");
+                handle.stage.install(&s);
+                fill(&handle.tx, 3);
+                push_maps(&registry, &handle, "k", map_keys);
+                let mut sent = overflow_rounds(&registry, &handle, &mut requests, &s, 4);
+                assert_eq!(sent, 4, "map_keys={map_keys}: four re-snapshots");
+                if aged {
+                    handle.stage.age_map_sheds(MAP_SHED_WINDOW);
+                }
+                sent += overflow_rounds(&registry, &handle, &mut requests, &s, 1);
+                let case = format!("map_keys={map_keys} aged={aged}");
+                assert_eq!(handle.is_cancelled(), disconnected, "{case}");
+                assert_eq!(
+                    stage_overflow_losses(&render),
+                    u64::from(disconnected),
+                    "{case}"
+                );
+                assert_eq!(sent, if disconnected { 4 } else { 5 }, "{case}");
+            });
+        }
+    }
+
+    /// Over the node budget with map events only: step 2 disconnects the
+    /// connection with the most staged map-event bytes until the node is
+    /// within the budget, and the other keeps its entries.
+    #[test]
+    fn the_node_budget_disconnects_the_connection_with_the_most_map_bytes() {
+        let charge = event(MapEventKind::Put, "k0", 1, 1).len() as u64 + ENTRY_OVERHEAD;
+        let (registry, node) =
+            registry_with(STAGE_MAX_ENTRIES, STAGE_MAX_BYTES, 3 * charge + charge / 2);
+        let (a, _a_rx) = registry.register(ConnectionKind::Client, &small_config());
+        let (b, _b_rx) = registry.register(ConnectionKind::Client, &small_config());
+        fill(&a.tx, 3);
+        fill(&b.tx, 3);
+        push_maps(&registry, &a, "k", 3);
+        assert!(!a.is_cancelled());
+        push_maps(&registry, &b, "k", 1);
+        assert!(a.is_cancelled(), "the connection with the most map bytes");
+        assert_eq!(a.stage.entries(), 0);
+        assert!(!b.is_cancelled(), "the other keeps its entries");
+        assert_eq!(b.stage.entries(), 1);
+        assert!(!node.over_budget());
+        assert_eq!(node.bytes(), charge);
     }
 }
