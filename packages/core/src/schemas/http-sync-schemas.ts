@@ -1,7 +1,12 @@
 // packages/core/src/schemas/http-sync-schemas.ts
 // HTTP sync request/response schemas for stateless serverless environments
 import { z } from 'zod';
-import { TimestampSchema, LWWRecordSchema, ClientOpSchema } from './base-schemas';
+import {
+  TimestampSchema,
+  LWWRecordSchema,
+  ClientOpSchema,
+  OpOriginFloorsSchema,
+} from './base-schemas';
 import { OpResultSchema } from './sync-schemas';
 
 // --- HTTP Sync Request ---
@@ -58,6 +63,8 @@ export const HttpSyncRequestSchema = z.object({
   queries: z.array(HttpQueryRequestSchema).optional(),
   // One-shot search requests (optional)
   searches: z.array(HttpSearchRequestSchema).optional(),
+  // Floors per own op origin (optional)
+  opOriginFloors: OpOriginFloorsSchema.optional(),
 });
 
 export type HttpSyncRequest = z.infer<typeof HttpSyncRequestSchema>;
