@@ -587,7 +587,9 @@ impl ConnectionRegistry {
             owed_lost: AtomicBool::new(false),
             stage,
         });
-        handle.stage.bind_owner(Arc::downgrade(&handle));
+        handle
+            .stage
+            .bind_owner(Arc::downgrade(&handle), kind == ConnectionKind::Client);
 
         self.connections.insert(id, Arc::clone(&handle));
         (handle, rx)
@@ -867,8 +869,11 @@ impl ConnectionRegistry {
     ///
     /// Step 1 re-snapshots the query streams of the connection with the most
     /// staged query bytes. Once no connection holds a query-stream entry,
-    /// step 2 disconnects the connection with the most staged map-event
-    /// bytes (`stage_overflow`), whose stage then drops them.
+    /// step 2 disconnects the client connection with the most staged
+    /// map-event bytes (`stage_overflow`), whose stage then drops them; it
+    /// runs only while the staged entries alone, without the in-flight
+    /// re-snapshots (never shed), pass the budget, so it never disconnects a
+    /// connection to make room no disconnect can make.
     fn shed(&self) {
         let Some(_shed) = self.stage_budget.try_shed() else {
             return;
@@ -876,9 +881,11 @@ impl ConnectionRegistry {
         while self.stage_budget.over_budget() {
             // The map's shard guards are gone once a victim is chosen: its
             // stage lock is taken under none of them.
-            if let Some(victim) = self.most_staged(DeltaStage::query_bytes) {
+            if let Some(victim) = self.most_staged(false, DeltaStage::query_bytes) {
                 victim.stage.shed();
-            } else if let Some(victim) = self.most_staged(DeltaStage::map_bytes) {
+            } else if !self.stage_budget.staged_over_budget() {
+                break;
+            } else if let Some(victim) = self.most_staged(true, DeltaStage::map_bytes) {
                 victim.stage.shed_map_events();
             } else {
                 break;
@@ -886,11 +893,17 @@ impl ConnectionRegistry {
         }
     }
 
-    /// The connection whose stage has the most of `bytes`, if any has some;
-    /// ties go to the lowest connection id.
-    fn most_staged(&self, bytes: impl Fn(&DeltaStage) -> u64) -> Option<Arc<ConnectionHandle>> {
+    /// The connection whose stage has the most of `bytes`, if any has some,
+    /// among the client connections when `clients_only`; ties go to the
+    /// lowest connection id.
+    fn most_staged(
+        &self,
+        clients_only: bool,
+        bytes: impl Fn(&DeltaStage) -> u64,
+    ) -> Option<Arc<ConnectionHandle>> {
         self.connections
             .iter()
+            .filter(|entry| !clients_only || entry.value().kind == ConnectionKind::Client)
             .map(|entry| (bytes(&entry.value().stage), Arc::clone(entry.value())))
             .filter(|(bytes, _)| *bytes > 0)
             .max_by(|a, b| a.0.cmp(&b.0).then(b.1.id.0.cmp(&a.1.id.0)))

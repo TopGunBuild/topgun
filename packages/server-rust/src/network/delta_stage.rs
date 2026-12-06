@@ -92,6 +92,12 @@ pub const QUEUE_DEPTH_GAUGE: &str = "topgun_outbound_queue_depth_max";
 pub const STAGE_FOLDS_COUNTER: &str = "topgun_live_stage_folds_total";
 /// Re-snapshots of live queries, by outcome.
 pub const RESNAPSHOTS_COUNTER: &str = "topgun_live_resnapshots_total";
+/// Staged deltas and map events a stage dropped with no disconnect counted
+/// for them, by reason.
+pub const STAGE_DROPPED_COUNTER: &str = "topgun_live_stage_dropped_total";
+
+/// The reasons of [`STAGE_DROPPED_COUNTER`].
+const DROP_REASONS: [&str; 3] = ["after_loss", "no_owner", "peer_overflow"];
 
 /// Describes the stage's series and registers each at zero, so a scrape shows
 /// them before the first live query.
@@ -106,7 +112,7 @@ pub fn register_stage_metrics() {
     );
     metrics::describe_gauge!(
         STAGE_AGE_GAUGE,
-        "Age of the node's oldest staged live query delta, sampled once a second"
+        "Age of the node's oldest staged live query delta or LWW map event, sampled once a second"
     );
     metrics::describe_gauge!(
         QUEUE_DEPTH_GAUGE,
@@ -120,6 +126,15 @@ pub fn register_stage_metrics() {
         RESNAPSHOTS_COUNTER,
         "Re-snapshots of live queries whose stage overflowed, by outcome"
     );
+    metrics::describe_counter!(
+        STAGE_DROPPED_COUNTER,
+        "Pushes a delta stage dropped with no disconnect counted for them: after its \
+         connection's owed loss, at a loss with no connection to signal, or a cluster \
+         peer's map events at a bound"
+    );
+    for reason in DROP_REASONS {
+        metrics::counter!(STAGE_DROPPED_COUNTER, "reason" => reason).increment(0);
+    }
     metrics::gauge!(STAGE_ENTRIES_GAUGE).increment(0.0);
     metrics::gauge!(STAGE_BYTES_GAUGE).increment(0.0);
     metrics::gauge!(STAGE_AGE_GAUGE).set(0.0);
@@ -317,8 +332,8 @@ impl MapStream {
                 let after = slot.charge();
                 self.charge = self.charge - before + after;
                 change.map_bytes += signed(after) - signed(before);
+                metrics::counter!(STAGE_FOLDS_COUNTER, "result" => "replaced").increment(1);
             }
-            metrics::counter!(STAGE_FOLDS_COUNTER, "result" => "replaced").increment(1);
         } else {
             let slot = MapSlot {
                 first: frame,
@@ -379,6 +394,8 @@ enum Turn {
 pub struct NodeStageBudget {
     entries: AtomicU64,
     bytes: AtomicU64,
+    /// The in-flight re-snapshots' share of `bytes`, which no shed lowers.
+    in_flight: AtomicU64,
     /// One shed at a time; a push that finds it taken does not wait.
     shed: Mutex<()>,
     max_entries: AtomicU64,
@@ -391,6 +408,7 @@ impl Default for NodeStageBudget {
         Self {
             entries: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
             shed: Mutex::new(()),
             max_entries: AtomicU64::new(STAGE_MAX_ENTRIES),
             max_bytes: AtomicU64::new(STAGE_MAX_BYTES),
@@ -418,6 +436,16 @@ impl NodeStageBudget {
         self.bytes() > self.budget.load(Ordering::Relaxed)
     }
 
+    /// Whether the node's staged entries alone, without the in-flight
+    /// re-snapshots, are charged more than the node budget: only then can
+    /// dropping a connection's map events bring the node within it.
+    #[must_use]
+    pub fn staged_over_budget(&self) -> bool {
+        self.bytes()
+            .saturating_sub(self.in_flight.load(Ordering::Relaxed))
+            > self.budget.load(Ordering::Relaxed)
+    }
+
     /// Takes the shed mutex if no shed runs.
     pub(crate) fn try_shed(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
         self.shed.try_lock()
@@ -431,8 +459,12 @@ impl NodeStageBudget {
         self.budget.store(budget, Ordering::Relaxed);
     }
 
-    /// Adds signed changes to the node sums and their gauges, exactly.
-    fn add(&self, entries: i64, bytes: i64) {
+    /// Adds signed changes to the node sums and their gauges, exactly;
+    /// `in_flight` is the in-flight re-snapshots' share of `bytes`.
+    fn add(&self, entries: i64, bytes: i64, in_flight: i64) {
+        if in_flight != 0 {
+            apply(&self.in_flight, in_flight);
+        }
         if entries != 0 {
             apply(&self.entries, entries);
             gauge_add(STAGE_ENTRIES_GAUGE, entries);
@@ -459,6 +491,10 @@ fn gauge_add(name: &'static str, delta: i64) {
     } else {
         metrics::gauge!(name).decrement(delta.unsigned_abs() as f64);
     }
+}
+
+fn count_dropped(reason: &'static str, n: u64) {
+    metrics::counter!(STAGE_DROPPED_COUNTER, "reason" => reason).increment(n);
 }
 
 /// What an entry is charged.
@@ -710,6 +746,29 @@ impl Inner {
         self.entries + self.map_entries > max_entries
             || self.charge + self.map_charge + self.in_flight_charge() > max_bytes
     }
+
+    /// Whether the staged entries alone, without the in-flight re-snapshot's
+    /// charge, pass a bound.
+    fn over_staged(&self, max_entries: u64, max_bytes: u64) -> bool {
+        self.entries + self.map_entries > max_entries || self.charge + self.map_charge > max_bytes
+    }
+}
+
+/// The connection a stage belongs to.
+struct Owner {
+    handle: Weak<ConnectionHandle>,
+    /// A client connection; a cluster peer is never disconnected by an owed
+    /// loss (`TG-LIVE-003`(d)), so its stage never takes one.
+    client: bool,
+}
+
+/// What a stage dropped under its lock, reported once the lock is released.
+#[must_use]
+enum Dropped {
+    /// The connection took an owed loss of its map events.
+    Lost,
+    /// A cluster peer's map events at a bound, this many slots.
+    PeerMapEvents(u64),
 }
 
 /// One client connection's delta stage.
@@ -726,7 +785,7 @@ pub struct DeltaStage {
     map_bytes: AtomicU64,
     /// The connection the stage belongs to, which an owed loss of its map
     /// events disconnects.
-    owner: OnceLock<Weak<ConnectionHandle>>,
+    owner: OnceLock<Owner>,
     inner: Mutex<Inner>,
 }
 
@@ -776,9 +835,19 @@ impl DeltaStage {
         }
     }
 
-    /// Binds the stage to its connection, once.
-    pub(crate) fn bind_owner(&self, owner: Weak<ConnectionHandle>) {
-        let _ = self.owner.set(owner);
+    /// Binds the stage to its connection, once. `client` is whether it is a
+    /// client connection.
+    pub(crate) fn bind_owner(&self, owner: Weak<ConnectionHandle>, client: bool) {
+        let _ = self.owner.set(Owner {
+            handle: owner,
+            client,
+        });
+    }
+
+    /// Whether the stage belongs to a cluster peer. An unbound stage counts as
+    /// a client's, so a loss on it is reported (as `no_owner`).
+    fn is_peer(&self) -> bool {
+        self.owner.get().is_some_and(|owner| !owner.client)
     }
 
     /// Installs a stream for `sub`, live at once, and returns its id; a
@@ -819,9 +888,13 @@ impl DeltaStage {
             return;
         }
         let mut inner = self.inner.lock();
-        let Some(id) = inner.find(sub).filter(|_| !inner.lost) else {
+        let Some(id) = inner.find(sub) else {
             return;
         };
+        if inner.lost {
+            count_dropped("after_loss", 1);
+            return;
+        }
         let mut change = Change::default();
         {
             let Inner { streams, ready, .. } = &mut *inner;
@@ -837,12 +910,10 @@ impl DeltaStage {
             }
         }
         self.settle(&mut inner, &change);
-        let lost = self.enforce_bounds(&mut inner);
+        let dropped = self.enforce_bounds(&mut inner);
         self.pump_locked(&mut inner, tx);
         drop(inner);
-        if lost {
-            self.report_loss();
-        }
+        self.report(dropped);
     }
 
     /// Stages one LWW `SERVER_EVENT` of `key` on `map_name` — its encoded
@@ -864,6 +935,7 @@ impl DeltaStage {
         }
         let mut inner = self.inner.lock();
         if inner.lost {
+            count_dropped("after_loss", 1);
             return;
         }
         let id = if let Some(id) = inner.maps.get(map_name) {
@@ -889,12 +961,10 @@ impl DeltaStage {
             }
         }
         self.settle(&mut inner, &change);
-        let lost = self.enforce_bounds(&mut inner);
+        let dropped = self.enforce_bounds(&mut inner);
         self.pump_locked(&mut inner, tx);
         drop(inner);
-        if lost {
-            self.report_loss();
-        }
+        self.report(dropped);
     }
 
     /// Marks `sub`'s stream for re-snapshot and discards its entries: a
@@ -985,11 +1055,9 @@ impl DeltaStage {
             ..Change::default()
         };
         self.settle(&mut inner, &change);
-        let lost = self.enforce_bounds(&mut inner);
+        let dropped = self.enforce_bounds(&mut inner);
         drop(inner);
-        if lost {
-            self.report_loss();
-        }
+        self.report(dropped);
     }
 
     /// The writer wrote the last byte of `id`'s re-snapshot: it ends, the
@@ -1037,9 +1105,9 @@ impl DeltaStage {
             return;
         }
         if !self.admit_shed(&mut inner) {
-            self.lose_locked(&mut inner);
+            let dropped = self.drop_map_events(&mut inner);
             drop(inner);
-            self.report_loss();
+            self.report(Some(dropped));
             return;
         }
         for id in ids {
@@ -1055,9 +1123,9 @@ impl DeltaStage {
         if inner.lost || inner.map_entries == 0 {
             return;
         }
-        self.lose_locked(&mut inner);
+        let dropped = self.drop_map_events(&mut inner);
         drop(inner);
-        self.report_loss();
+        self.report(Some(dropped));
     }
 
     /// The query streams' charge, without the lock.
@@ -1129,20 +1197,21 @@ impl DeltaStage {
         self.node.add(
             change.entries + change.map_entries,
             change.query_bytes + change.map_bytes + change.in_flight_bytes,
+            change.in_flight_bytes,
         );
     }
 
     /// Brings the stage within its bounds by re-snapshotting query streams,
-    /// the one with the most entries first. Returns `true` when the
-    /// connection took an owed loss of its map events instead: no query
-    /// stream is left to re-snapshot while map events hold entries, or the
-    /// overflow is a map-event-driven shed past the rate limit. The caller
-    /// reports the loss once it has released the lock.
-    fn enforce_bounds(&self, inner: &mut Inner) -> bool {
+    /// the one with the most entries first. Returns what it dropped instead,
+    /// for the caller to report once it has released the lock: the map
+    /// events, when no query stream is left to re-snapshot while the staged
+    /// entries alone pass a bound, or when the overflow is a map-event-driven
+    /// shed past the rate limit.
+    fn enforce_bounds(&self, inner: &mut Inner) -> Option<Dropped> {
         let max_entries = self.node.max_entries.load(Ordering::Relaxed);
         let max_bytes = self.node.max_bytes.load(Ordering::Relaxed);
         if inner.lost {
-            return false;
+            return None;
         }
         let mut counted = false;
         while inner.over(max_entries, max_bytes) {
@@ -1153,20 +1222,44 @@ impl DeltaStage {
                 .max_by(|a, b| a.entries.cmp(&b.entries).then(b.id.cmp(&a.id)))
                 .map(|s| s.id);
             let Some(victim) = victim else {
-                // A map has no resync frame of its own; an in-flight
-                // re-snapshot's charge alone is waited out.
-                return inner.map_entries > 0 && self.lose_locked(inner);
+                // A map has no resync frame of its own. An in-flight
+                // re-snapshot's charge is never shed and ends with its write,
+                // so a bound passed only with it is waited out.
+                if inner.map_entries == 0 || !inner.over_staged(max_entries, max_bytes) {
+                    return None;
+                }
+                return Some(self.drop_map_events(inner));
             };
             // One overflow is one shed event, however many streams it marks.
             if !counted {
                 counted = true;
                 if !self.admit_shed(inner) {
-                    return self.lose_locked(inner);
+                    return Some(self.drop_map_events(inner));
                 }
             }
             self.mark_locked(inner, victim);
         }
-        false
+        None
+    }
+
+    /// Drops the connection's map events: a client's connection takes the
+    /// owed loss; a cluster peer's, which no owed loss disconnects, only
+    /// loses the staged map events, counted.
+    fn drop_map_events(&self, inner: &mut Inner) -> Dropped {
+        if !self.is_peer() {
+            self.lose_locked(inner);
+            return Dropped::Lost;
+        }
+        let slots = inner.map_entries;
+        let mut change = Change::default();
+        for (_, stream) in inner.map_streams.drain() {
+            change.map_entries -= signed(stream.entries);
+            change.map_bytes -= signed(stream.charge);
+        }
+        inner.maps.clear();
+        inner.ready.retain(|turn| matches!(turn, Turn::Query(_)));
+        self.settle(inner, &change);
+        Dropped::PeerMapEvents(slots)
     }
 
     /// Counts one shed event of the connection. Returns `false` when it is
@@ -1176,7 +1269,10 @@ impl DeltaStage {
     fn admit_shed(&self, inner: &mut Inner) -> bool {
         let max_entries = self.node.max_entries.load(Ordering::Relaxed);
         let max_bytes = self.node.max_bytes.load(Ordering::Relaxed);
-        if inner.map_entries * 2 < max_entries && inner.map_charge * 2 < max_bytes {
+        // A cluster peer takes no owed loss, so its sheds are not limited.
+        if self.is_peer()
+            || (inner.map_entries * 2 < max_entries && inner.map_charge * 2 < max_bytes)
+        {
             return true;
         }
         let now = Instant::now();
@@ -1195,9 +1291,8 @@ impl DeltaStage {
     }
 
     /// The connection loses its map events: every staged entry is discarded,
-    /// and every later push is dropped. Returns `true`, for the caller to
-    /// report the loss once it has released the lock.
-    fn lose_locked(&self, inner: &mut Inner) -> bool {
+    /// and every later push is dropped (counted as `after_loss`).
+    fn lose_locked(&self, inner: &mut Inner) {
         inner.lost = true;
         let mut change = Change::default();
         for stream in inner.streams.values_mut() {
@@ -1211,14 +1306,39 @@ impl DeltaStage {
         inner.maps.clear();
         inner.ready.clear();
         self.settle(inner, &change);
-        true
+    }
+
+    /// Reports what the stage dropped under its lock. Called with no stage
+    /// lock held.
+    fn report(&self, dropped: Option<Dropped>) {
+        match dropped {
+            None => {}
+            Some(Dropped::Lost) => self.report_loss(),
+            Some(Dropped::PeerMapEvents(slots)) => {
+                tracing::warn!(
+                    conn_id = ?self.connection_id,
+                    slots,
+                    "a cluster peer's delta stage passed a bound with map events only; \
+                     they were dropped"
+                );
+                count_dropped("peer_overflow", slots);
+            }
+        }
     }
 
     /// Disconnects the connection for its lost map events (TG-LIVE-003's
-    /// signal, cause `stage_overflow`). Called with no stage lock held.
+    /// signal, cause `stage_overflow`). A stage whose connection is gone, or
+    /// that was never bound to one, has nothing to signal: that is logged and
+    /// counted (`no_owner`), so the loss is not silent.
     fn report_loss(&self) {
-        if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
+        if let Some(owner) = self.owner.get().and_then(|o| o.handle.upgrade()) {
             owner.owed_event_lost(OwedLoss::StageOverflow);
+        } else {
+            tracing::error!(
+                conn_id = ?self.connection_id,
+                "a delta stage dropped its map events with no connection to disconnect"
+            );
+            count_dropped("no_owner", 1);
         }
     }
 
@@ -1398,6 +1518,7 @@ impl Drop for DeltaStage {
         self.node.add(
             -signed(inner.entries + inner.map_entries),
             -signed(inner.charge + inner.map_charge + inner.in_flight_charge()),
+            -signed(inner.in_flight_charge()),
         );
     }
 }
@@ -1859,6 +1980,9 @@ mod tests {
             "topgun_live_resnapshots_total{outcome=\"sent\"} 0",
             "topgun_live_resnapshots_total{outcome=\"overflow\"} 0",
             "topgun_live_resnapshots_total{outcome=\"abandoned\"} 0",
+            "topgun_live_stage_dropped_total{reason=\"after_loss\"} 0",
+            "topgun_live_stage_dropped_total{reason=\"no_owner\"} 0",
+            "topgun_live_stage_dropped_total{reason=\"peer_overflow\"} 0",
         ] {
             assert!(
                 rendered.lines().any(|line| line == series),
@@ -2241,13 +2365,28 @@ mod tests {
         }
     }
 
-    fn stage_overflow_losses(render: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
-        let series = "topgun_live_event_loss_disconnects_total{cause=\"stage_overflow\"} ";
+    /// The value of the counter `series` (name and labels), 0 when absent.
+    fn counter(render: &metrics_exporter_prometheus::PrometheusHandle, series: &str) -> u64 {
+        let prefix = format!("{series} ");
         render
             .render()
             .lines()
-            .find_map(|line| line.strip_prefix(series))
+            .find_map(|line| line.strip_prefix(prefix.as_str()).map(str::to_string))
             .map_or(0, |n| n.parse().expect("a count"))
+    }
+
+    fn stage_overflow_losses(render: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
+        counter(
+            render,
+            "topgun_live_event_loss_disconnects_total{cause=\"stage_overflow\"}",
+        )
+    }
+
+    fn stage_dropped(render: &metrics_exporter_prometheus::PrometheusHandle, reason: &str) -> u64 {
+        counter(
+            render,
+            &format!("topgun_live_stage_dropped_total{{reason=\"{reason}\"}}"),
+        )
     }
 
     /// Map events alone at a bound: the connection takes an owed loss
@@ -2383,5 +2522,190 @@ mod tests {
         assert_eq!(b.stage.entries(), 1);
         assert!(!node.over_budget());
         assert_eq!(node.bytes(), charge);
+    }
+
+    /// A bound passed only with an in-flight re-snapshot's charge is waited
+    /// out, also when map events are staged: the charge ends with its write.
+    #[test]
+    fn an_in_flight_resnapshot_alone_over_the_bound_is_waited_out() {
+        let (registry, _node) = registry_with(STAGE_MAX_ENTRIES, 10_000, NODE_STAGE_BUDGET);
+        let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+        let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+        let s = sub("q");
+        handle.stage.install(&s);
+        fill(&handle.tx, 3);
+        let id = resnapshot_in_flight(&handle.stage, &mut requests, &s, 9_000);
+        push_maps(&registry, &handle, "k", 1);
+        assert!(!handle.is_cancelled());
+        // Re-charged past the bound: the in-flight charge alone passes it.
+        handle.stage.hold_until_written(id, 20_000);
+        assert!(!handle.is_cancelled(), "the in-flight charge is waited out");
+        assert!(!handle.stage.is_lost());
+        assert_eq!(handle.stage.map_entries(), 1, "the map event waits");
+        // Staged entries that pass the bound on their own still disconnect.
+        let (other, _other_rx) = registry.register(ConnectionKind::Client, &small_config());
+        fill(&other.tx, 3);
+        let slots = 10_000 / (event(MapEventKind::Put, "k0", 1, 1).len() as u64 + ENTRY_OVERHEAD);
+        push_maps(
+            &registry,
+            &other,
+            "k",
+            usize::try_from(slots).expect("fits") + 1,
+        );
+        assert!(other.is_cancelled());
+    }
+
+    /// In-flight re-snapshots are never shed, so the node budget's second
+    /// step runs only while the staged entries alone pass the budget: it
+    /// disconnects no one for the in-flight share, and stops once the staged
+    /// share is within the budget.
+    #[test]
+    fn in_flight_resnapshots_over_the_node_budget_disconnect_no_one() {
+        let charge = event(MapEventKind::Put, "k0", 1, 1).len() as u64 + ENTRY_OVERHEAD;
+        let (registry, node) = registry_with(STAGE_MAX_ENTRIES, STAGE_MAX_BYTES, 4 * charge);
+        let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+        let (c, _c_rx) = registry.register(ConnectionKind::Client, &small_config());
+        let s = sub("q");
+        c.stage.install(&s);
+        let _id = resnapshot_in_flight(&c.stage, &mut requests, &s, 20 * charge as usize);
+        let (a, _a_rx) = registry.register(ConnectionKind::Client, &small_config());
+        let (b, _b_rx) = registry.register(ConnectionKind::Client, &small_config());
+        fill(&a.tx, 3);
+        fill(&b.tx, 3);
+        push_maps(&registry, &a, "k", 2);
+        push_maps(&registry, &b, "k", 1);
+        assert!(
+            node.over_budget(),
+            "over the budget with the in-flight charge"
+        );
+        assert!(!node.staged_over_budget());
+        assert!(
+            !a.is_cancelled() && !b.is_cancelled(),
+            "no one is disconnected"
+        );
+        assert_eq!(a.stage.map_entries(), 2);
+        push_maps(&registry, &a, "x", 3);
+        assert!(a.is_cancelled(), "the staged share passed the budget");
+        assert!(
+            !b.is_cancelled(),
+            "and is within it once a's events are dropped"
+        );
+        assert_eq!(b.stage.map_entries(), 1);
+        assert!(!node.staged_over_budget());
+    }
+
+    /// The node shed's first step counts toward the rate limit too: with map
+    /// events at half a bound, its fifth shed of a connection within 10 s
+    /// disconnects it.
+    #[test]
+    fn the_fifth_map_driven_node_shed_within_the_window_disconnects() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let (registry, node) = registry_with(20, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+            let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+            let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+            let s = sub("q");
+            handle.stage.install(&s);
+            fill(&handle.tx, 3);
+            push_maps(&registry, &handle, "k", 12);
+            // The second query entry of a round takes the node over its budget,
+            // far below the stage's own bound.
+            let entry = charge_of(&value(0));
+            node.set_limits(20, STAGE_MAX_BYTES, node.bytes() + entry + entry / 2);
+            let mut sent = overflow_rounds(&registry, &handle, &mut requests, &s, 4);
+            assert_eq!(sent, 4, "four node sheds re-snapshot");
+            assert!(!handle.is_cancelled());
+            sent += overflow_rounds(&registry, &handle, &mut requests, &s, 1);
+            assert_eq!(sent, 4);
+            assert!(handle.is_cancelled(), "the fifth disconnects");
+            assert_eq!(stage_overflow_losses(&render), 1);
+        });
+    }
+
+    /// A cluster peer takes no owed loss: at a bound with map events only, they
+    /// are dropped, logged and counted, its later pushes are staged, and the
+    /// node budget's second step never chooses it.
+    #[test]
+    fn a_cluster_peers_map_events_are_dropped_and_counted_never_lost() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let (registry, node) = registry_with(5, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+            let (peer, _rx) = registry.register(ConnectionKind::ClusterPeer, &small_config());
+            fill(&peer.tx, 3);
+            push_maps(&registry, &peer, "k", 6);
+            assert!(!peer.stage.is_lost(), "a peer never enters the lost state");
+            assert_eq!(peer.stage.entries(), 0);
+            assert_eq!(stage_dropped(&render, "peer_overflow"), 6);
+            assert_eq!(stage_overflow_losses(&render), 0);
+            push_maps(&registry, &peer, "x", 1);
+            assert_eq!(peer.stage.entries(), 1, "a later push is staged");
+            node.set_limits(STAGE_MAX_ENTRIES, STAGE_MAX_BYTES, 1);
+            push_maps(&registry, &peer, "y", 1);
+            assert_eq!(peer.stage.map_entries(), 2, "step 2 does not choose a peer");
+            assert_eq!(stage_dropped(&render, "peer_overflow"), 6);
+        });
+    }
+
+    /// A loss on a stage with no connection to signal is logged and counted,
+    /// and so is every push dropped after a loss.
+    #[test]
+    fn a_loss_with_no_connection_and_the_pushes_after_it_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let (tx, _rx) = mpsc::channel(4);
+            let (requests_tx, _requests) = mpsc::unbounded_channel();
+            let node = Arc::new(NodeStageBudget::default());
+            node.set_limits(1, STAGE_MAX_BYTES, NODE_STAGE_BUDGET);
+            let stage = DeltaStage::new(ConnectionId(1), tx.downgrade(), node, requests_tx);
+            fill(&tx, 3);
+            for key in ["a", "b"] {
+                let frame = event(MapEventKind::Put, key, 1, 1);
+                stage.push_map_event(&tx, "m", key, MapEventKind::Put, frame);
+            }
+            assert!(stage.is_lost());
+            assert_eq!(stage_dropped(&render, "no_owner"), 1);
+            let frame = event(MapEventKind::Put, "c", 1, 1);
+            stage.push_map_event(&tx, "m", "c", MapEventKind::Put, frame);
+            let s = sub("q");
+            stage.install(&s);
+            stage.push(&tx, &s, [("d", ChangeEventType::ENTER, value(1))]);
+            assert_eq!(stage_dropped(&render, "after_loss"), 2);
+        });
+    }
+
+    /// A `PUT` without a record folded into a staged entry changes nothing,
+    /// and is not counted as a fold.
+    #[test]
+    fn an_empty_put_folded_into_an_entry_changes_and_counts_nothing() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let (stage, tx, mut rx, _requests) = stage(4);
+            fill(&tx, 3);
+            let put = event(MapEventKind::Put, "k", 5, 1);
+            stage.push_map_event(&tx, "m", "k", MapEventKind::Put, put);
+            let empty = event(MapEventKind::Empty, "k", 6, 0);
+            stage.push_map_event(&tx, "m", "k", MapEventKind::Empty, empty);
+            assert_eq!(stage.entries(), 1);
+            assert_eq!(
+                counter(
+                    &render,
+                    "topgun_live_stage_folds_total{result=\"replaced\"}"
+                ),
+                0
+            );
+            while rx.try_recv().is_ok() {}
+            let mut client = HashMap::new();
+            loop {
+                stage.pump();
+                if take_events(&mut rx, &mut client) == 0 {
+                    break;
+                }
+            }
+            assert_eq!(client["k"].record, Some((5, 1)));
+        });
     }
 }
