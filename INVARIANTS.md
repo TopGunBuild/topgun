@@ -6340,7 +6340,8 @@ weaker than a test.
     `timeoutMs`: by arithmetic below about 35 kbit/s, not measured; the measured floor is
     0.3 Mbit/s;
   - reconnects not caused by the heartbeat: the `TG-LIVE-003` owed-loss disconnect still fires
-    when live traffic exceeds the link's rate, and while an ordered large message (a large live
+    when the `SERVER_EVENT`s exceed the link's rate (a live query's updates wait in its stage,
+    `TG-LIVE-004`), and while an ordered large message (a large live
     event, a sync response) is sent, since nothing passes it (`TG-WS-004`); a query or search
     answer no longer holds live events behind it;
   - an asymmetric failure (client→server dead, server→client delivering): the client stays
@@ -6477,8 +6478,9 @@ weaker than a test.
 - **Integration tests:** `tests/integration-rust/slow-link-overtake.test.ts` E (live writes at 7
   and 20 writes/s during a ~4.1 MB snapshot at 1 Mbit/s: no disconnect, rows equal a fresh
   query), F (a `queryOnce` during the transfer settles before it completes), G (a live event of
-  another query arrives during it) and H (a client that stops reading is still disconnected by
-  `TG-LIVE-003`); F's and G's end-to-end order, their latency bound and H are asserted on Linux
+  another query arrives during it) and H (a client that stops reading holds its query updates in
+  its stage, `TG-LIVE-004`, and is still disconnected by its owed `SERVER_EVENT`s, `TG-LIVE-003`,
+  within 60 s); F's and G's end-to-end order, their latency bound and H are asserted on Linux
   only, and recorded elsewhere. The file is opt-in (`pnpm test:integration-rust:slow-link`): on
   Linux it fails unless `net.ipv4.tcp_moderate_rcvbuf` is `0`, so that the proxy's and the child's
   receive buffers stay at `tcp_rmem[1]` instead of growing to megabytes, and F and H fail when the
