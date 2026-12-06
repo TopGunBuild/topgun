@@ -4434,14 +4434,17 @@ weaker than a test.
 
 ### TG-LIVE-003: A client connection that loses a live event it is owed is disconnected at that loss
 
-- **Scope:** the live events a client connection is owed on one node: a `SERVER_EVENT` sent by
-  `broadcast_server_event` (to the connections holding a query on the map), and a `SEARCH_UPDATE` /
-  `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`. A **loss** is an owed event that was
-  not enqueued because the connection's outbound queue was full, because it could not be encoded,
-  or because the fan-out lane's delivery of its write panicked (`TG-FAN-001`; every connection
-  holding a query on the write's map loses it). A `QUERY_UPDATE` is out of scope (`TG-LIVE-004`)
-  but for two causes: a lane panic (`fanout_failed`) and a re-snapshot whose scan fails or whose
-  frame cannot be encoded (`encode_failed`), which disconnect as a loss does.
+- **Scope:** the live events a client connection is owed on one node: an OR-Map `SERVER_EVENT`
+  (`OR_ADD`, `OR_REMOVE`) sent by `broadcast_server_event` (to the connections holding a query on
+  the map), and a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`. A
+  **loss** is an owed event that was not enqueued because the connection's outbound queue was full,
+  because it could not be encoded, or because the fan-out lane's delivery of its write panicked
+  (`TG-FAN-001`; every connection holding a query on the write's map loses it). A `QUERY_UPDATE` and
+  an LWW `SERVER_EVENT` (`PUT`, `REMOVE`) are out of scope (`TG-LIVE-004`) but for these causes: a
+  lane panic (`fanout_failed`), a `SERVER_EVENT` that cannot be encoded and a re-snapshot whose scan
+  fails or whose frame cannot be encoded (`encode_failed`), which disconnect as a loss does; and an
+  LWW `SERVER_EVENT` that the delta stage cannot keep (`stage_overflow`, `TG-LIVE-004`), signalled
+  through the same path.
 - **Statement:**
   - (a) A loss cancels the client connection at the first loss, whatever the consecutive-drop count
     and `slow_consumer_drop_threshold` (also when it is `0`). The client reconnects, resubscribes
@@ -4453,8 +4456,8 @@ weaker than a test.
     reconnects and resyncs`, with `conn_id`, `cause`, `dropped_total`) and one
     `topgun_live_event_loss_disconnects_total{cause}` increment per connection (a `swap` on the
     connection's owed-loss flag); none for a connection cancelled before by another path. The
-    counter's three series (`channel_full`, `encode_failed`, `fanout_failed`) are registered at zero
-    when the connection registry is built. An encoding error is also logged at `ERROR` with map and key.
+    counter's four series (`channel_full`, `encode_failed`, `fanout_failed`, `stage_overflow`) are
+    registered at zero when the connection registry is built. An encoding error is also logged at `ERROR` with map and key.
   - (d) A cluster-peer connection is never cancelled by it.
   - (e) After the loss the owed sites encode and enqueue nothing more for that connection, except a
     send that read the flag before it was set. The flag is set only by `owed_event_lost`: a
@@ -4483,7 +4486,8 @@ weaker than a test.
 - **Maintaining code:** `network/connection.rs` — `ConnectionHandle::try_send_owed`,
   `ConnectionHandle::owed_event_lost`, `ConnectionHandle::owed_closed`,
   `ConnectionRegistry::send_owed_to_connections`, the loss metric's registration in
-  `ConnectionRegistry::new`; `service/domain/crdt.rs` — `broadcast_server_event`;
+  `ConnectionRegistry::new`; `service/domain/crdt.rs` — `broadcast_server_event` (its OR-Map
+  route);
   `service/domain/query.rs` — `QueryService::resnapshot_failed`; `service/domain/search/mod.rs` —
   `send_to_connection`, `notify_key`, `SearchService::close_subscribe`. Citations are
   line-number-free.
@@ -4496,7 +4500,7 @@ weaker than a test.
   `the_loss_metric_is_registered_at_zero_for_both_causes`,
   `characterization_a_parked_sender_is_released_by_the_receiver_drop_not_by_cancel`
   (`network/connection.rs`);
-  `a_server_event_lost_on_a_full_queue_disconnects_the_subscriber`,
+  `an_or_server_event_lost_on_a_full_queue_disconnects_the_subscriber`,
   `the_writer_is_not_disconnected_by_its_own_full_queue`,
   `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` (`service/domain/query.rs`);
   `a_search_update_lost_on_a_full_queue_disconnects_the_subscriber`,
@@ -4516,20 +4520,22 @@ weaker than a test.
 |----------|----------------|---------------|
 | `an_owed_event_lost_on_a_full_queue_disconnects_at_the_first_loss`, `a_loss_between_successful_sends_disconnects` | (a): the first loss disconnects, also between successful sends. Shown red on the tree whose owed send keeps the threshold semantics | CI (`cargo test`) |
 | `a_threshold_of_zero_does_not_spare_an_owed_loss` | (a): a threshold of `0` does not disable it. Shown red on the tree whose loss path returns without cancelling at threshold `0` | CI (`cargo test`) |
-| `a_server_event_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the `SERVER_EVENT` site alone. Shown red on the tree whose `broadcast_server_event` sends best effort again | CI (`cargo test`) |
+| `an_or_server_event_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the `SERVER_EVENT` site alone, now for an OR-Map event (an LWW one on the same full queue is staged, `TG-LIVE-004`). Shown red, before LWW events were staged, on the tree whose `broadcast_server_event` sends best effort again | CI (`cargo test`) |
+| `an_or_event_goes_to_the_channel_and_an_lww_event_to_the_stage` (`service/domain/crdt.rs`) | the route: an OR-Map event goes into the channel, is not staged, and on a full queue disconnects; an LWW one is staged. Shown red on the tree that stages OR events too | CI (`cargo test`) |
 | `a_search_update_lost_on_a_full_queue_disconnects_the_subscriber`, `a_hybrid_search_update_lost_on_a_full_queue_disconnects_the_subscriber` | (a), the search sites (batch task, hybrid notifier). Shown red on the tree whose `send_to_connection` ignores a full queue again | CI (`cargo test`) |
 | `an_owed_loss_signals_once_per_connection`, `an_encode_failure_disconnects_a_client` | (c): one count per connection, none after another cancel; an encoding error counts as `encode_failed`. Shown red on the tree that logs and counts every loss | CI (`cargo test`) |
-| `the_loss_metric_is_registered_at_zero_for_both_causes` | (c): both series present at zero. Shown red on the tree without the registration | CI (`cargo test`) |
+| `the_loss_metric_is_registered_at_zero_for_both_causes` | (c): every cause's series present at zero, `stage_overflow` included. Shown red on the tree without the registration, and on the tree that does not register `stage_overflow` | CI (`cargo test`) |
 | `a_cluster_peer_is_not_disconnected_by_an_owed_loss` | (d). Shown red on the tree whose loss path cancels a peer | CI (`cargo test`) |
-| `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e), the loss now of a `SERVER_EVENT`. Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
+| `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e), the loss now of an OR-Map `SERVER_EVENT`. Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
 | `an_owed_success_resets_the_broadcast_drop_streak`, `a_draining_subscriber_is_never_disconnected_by_owed_events`, `the_writer_is_not_disconnected_by_its_own_full_queue`, `send_owed_to_connections_disconnects_only_the_full_target` | the best-effort pushes keep their streak; a draining subscriber and the writer are never disconnected; only the full target is. The streak test was shown red on the tree whose owed success does not reset the streak | CI (`cargo test`) |
-| `live-event-loss` (`tests/integration-rust`) | end to end: a blocked `TopGunClient` subscriber misses events, is disconnected, reconnects and ends with a fresh query's rows and a fresh search's key set; on the build before this invariant the same test, with an intermittently draining subscriber, ended with a query view unlike a fresh query in 5 of 10 runs, with no disconnect | CI (`pnpm test:integration-rust`) |
+| `live-event-loss` (`tests/integration-rust`) | end to end: a blocked `TopGunClient` subscriber misses events (its live search's updates: its query's updates and its LWW map's events are staged, `TG-LIVE-004`), is disconnected, reconnects and ends with a fresh query's rows and a fresh search's key set; on the build before this invariant the same test, with an intermittently draining subscriber, ended with a query view unlike a fresh query in 5 of 10 runs, with no disconnect | CI (`pnpm test:integration-rust`) |
 
-### TG-LIVE-004: A live query's update owed to a slow client is folded or re-snapshotted, never lost silently and never a disconnect
+### TG-LIVE-004: A live query's update owed to a slow client is folded or re-snapshotted, never lost silently and never a disconnect; an LWW map event is folded, or lost only with a disconnect
 
 - **Scope:** the `QUERY_UPDATE`s `QueryRegistry::deliver_mutation` owes a client connection on one
-  node, the connection's delta stage (`network/delta_stage.rs`), and the re-snapshots of its live
-  queries. `SERVER_EVENT`s and live-search updates stay under `TG-LIVE-003`.
+  node, the LWW `SERVER_EVENT`s (`PUT`, `REMOVE`) `broadcast_server_event` owes it, the
+  connection's delta stage (`network/delta_stage.rs`), and the re-snapshots of its live queries.
+  OR-Map `SERVER_EVENT`s and live-search updates stay under `TG-LIVE-003`.
 - **Statement:**
   - A row delta owed to a client connection is either sent, or folded into a newer delta of the
     same (registration, key), or discarded together with its whole stream when that stream is
@@ -4547,6 +4553,20 @@ weaker than a test.
   - The stages of all client connections have a node budget of 1 GiB. It is soft: the in-flight
     re-snapshots count and are never shed, and pushes racing one shed may pass it. A push over it
     re-snapshots the connection with the most staged query-stream bytes first.
+  - An LWW `SERVER_EVENT` owed to a client connection is either sent, or folded into the
+    undelivered events of the same (map, key), or lost with an owed-loss disconnect
+    (`stage_overflow`, through `TG-LIVE-003`'s signal): when the stage is past a bound and no query
+    stream holds an entry, at the fifth map-event-driven shed of the connection within 10 s, or at
+    the node budget's second step; or dropped with its connection. The fold keeps, per key, the
+    last `PUT` and the last `REMOVE` folded into it, in the order they arrived (at most two frames:
+    `PUT`+`PUT` → `PUT`(new); `REMOVE`+`REMOVE` → `REMOVE`(new); `PUT`+`REMOVE` → [`PUT`,
+    `REMOVE`]; `REMOVE`+`PUT` → [`REMOVE`, `PUT`(new)]; a two-frame entry followed by an event keeps
+    its frame of the other kind, then the event); the entry's frames are pumped in that order, a
+    `PUT` without a record changes no entry it is folded into. A client that merges a `PUT` (the
+    higher stamp wins, an equal value with a lower stamp is adopted), forgets the key on a `REMOVE`
+    unless it has a pending put of it, and holds a record whose stamp is below the events' or whose
+    value no folded event carries, ends at the record the unfolded events give, for server-minted
+    (rising) stamps.
 - **How it is enforced:** each client connection owns a stage with one stream per installed
   registration, keyed by the query id and the registration's allocation (held by `Weak`, so the
   address is not reused while the stream lives). A subscribe's close installs it under the buffer
@@ -4570,16 +4590,37 @@ weaker than a test.
   scan or encode failure removes it and disconnects the client (`TG-LIVE-003`). After a push that
   takes the node over its budget, with the pusher's stage lock released, one shed at a time marks
   every stream that holds entries of the connection with the most staged query bytes, then of the
-  next, until the node is within the budget. Lock order: as `TG-FAN-001` states it.
+  next, until the node is within the budget. An LWW `SERVER_EVENT` is encoded once by
+  `broadcast_server_event` and staged, as a shared frame, in a map-event stream of each target's
+  stage (one per map, keyed by the record key, the same insertion-ordered maps), pumped round-robin
+  with the query streams, one frame per turn; OR-Map events go to the channel. Map-event slots
+  count in the stage's 20 000 entries and 64 MiB (a slot is charged its frames' bytes plus 128),
+  but the victim of a bound is always a query stream; with none left the connection takes the owed
+  loss and its stage drops every entry and every later push. A shed event of a connection (one
+  overflow, or one node-shed step on it) is map-event driven when its map-event slots hold at least
+  half of a bound (10 000 slots or 32 MiB); the connection keeps the times of its last four, and the
+  fifth within 10 s takes the owed loss instead of its re-snapshots. Once no connection holds a
+  query-stream entry, the node shed's second step disconnects the connection with the most staged
+  map-event bytes (ties: the lowest connection id), until the node is within the budget. Lock
+  order: as `TG-FAN-001` states it; the owed loss is signalled after the stage lock is released.
 - **Not claimed:**
   - Convergence under a sustained `QUERY_UPDATE` overload: each overflow costs one re-snapshot of
     one subscription, with no limit.
   - A client showing limit ± 1 rows of a sort+limit window while a displacement's ENTER and LEAVE
     are delivered apart.
   - The outbound channel's head age.
-  - A reader too slow for its `SERVER_EVENT`s is still disconnected by them (`TG-LIVE-003`): each
-    write of the map puts one into the queue's reserved quarter, so the re-snapshot is reached only
-    when the stage overflows first.
+  - OR-Map `SERVER_EVENT`s are not staged: a reader too slow for them, or for its live-search
+    updates, is still disconnected by them (`TG-LIVE-003`).
+  - A client whose record of a key carries a stamp at or above a folded event's (its own write,
+    stamped by a client clock ahead of the server's) and the value of a `PUT` that the fold
+    replaced: the unfolded delivery adopts that `PUT` and then takes the next one, the folded one
+    keeps the client's record. For `Verbatim` (caller-supplied) stamps that arrive out of stamp
+    order, the folded events can leave the client at a different record than the unfolded ones.
+    Neither delivery is shown to give the server's record then.
+  - The order between a `SERVER_EVENT` and the `QUERY_RESP`/`QUERY_UPDATE`s of the same write
+    (TODO-995), and between a push-diff `SERVER_EVENT` and a staged one of the same key.
+  - Convergence while map events keep a connection's stage at half a bound: its fifth shed within
+    10 s disconnects it, and it reconnects and resyncs as after any owed loss.
   - A lane panic still disconnects (`TG-LIVE-003`, `fanout_failed`).
   - Staging while an in-flight re-snapshot is charged above the stage's 64 MiB: until its
     frame is written, every push that gives a stream an entry marks that stream again, so the
@@ -4591,8 +4632,9 @@ weaker than a test.
     `_paginated` handle loses its `loadMore` pages, and a live handle its pending local rows, as on a
     reconnect (TODO-1058, TODO-1059).
 - **Maintaining code:** `network/delta_stage.rs`; `network/connection.rs` —
-  `OutboundMessage::Resnapshot`, `ConnectionHandle::stage`, `ConnectionRegistry::push_query_updates`
-  and its shed, `sample_stage_gauges`; `network/handlers/websocket.rs` — `outbound_task`,
+  `OutboundMessage::Resnapshot`, `ConnectionHandle::stage`, `ConnectionRegistry::push_query_updates`,
+  `ConnectionRegistry::push_map_events` and their shed, `sample_stage_gauges`;
+  `service/domain/crdt.rs` — `broadcast_server_event` (its LWW route); `network/handlers/websocket.rs` — `outbound_task`,
   `interleaving_writer`, `Interleave::take`, `send_releasing`; `service/domain/query.rs` —
   `deliver_mutation`, `deliver_live_snapshot`, `resnapshot`, `start_resnapshot`, `resnapshot_drain`,
   `handle_query_unsubscribe`, `handle_query_subscribe`. Citations are line-number-free.
@@ -4607,7 +4649,15 @@ weaker than a test.
   `the_stage_series_are_registered_at_zero`,
   `a_dropped_connection_returns_its_share_of_the_node_sums`,
   `the_node_budget_sheds_the_connection_with_the_most_bytes`,
-  `pushes_that_shed_at_once_both_return` (`network/delta_stage.rs`);
+  `pushes_that_shed_at_once_both_return`,
+  `the_map_event_fold_keeps_the_last_put_and_the_last_remove_in_order`,
+  `folded_map_events_leave_the_client_at_the_unfolded_record`,
+  `a_remove_then_put_is_pumped_remove_first`,
+  `map_events_alone_at_a_bound_disconnect_the_connection`,
+  `the_victim_of_an_overflow_is_always_a_query_stream`,
+  `the_fifth_map_driven_shed_within_the_window_disconnects`,
+  `the_node_budget_disconnects_the_connection_with_the_most_map_bytes` (`network/delta_stage.rs`);
+  `an_or_event_goes_to_the_channel_and_an_lww_event_to_the_stage` (`service/domain/crdt.rs`);
   `a_live_update_on_a_full_queue_resnapshots_the_subscriber`,
   `a_failed_encode_resnapshots_every_subscription_that_shares_the_value`,
   `a_write_during_the_resnapshot_scan_is_in_it`,
@@ -4644,10 +4694,18 @@ weaker than a test.
 | `a_dropped_connection_returns_its_share_of_the_node_sums` | a connection's entries leave the node sums when its stage drops. Shown red on the tree whose stage drop returns nothing | CI (`cargo test`) |
 | `the_node_budget_sheds_the_connection_with_the_most_bytes`, `pushes_that_shed_at_once_both_return` | the node budget and its lock order. Shown red on the tree without the budget, and on the tree that sheds under the pushing stage's lock | CI (`cargo test`) |
 | `the_stage_series_are_registered_at_zero` | the stage's series at zero from the first scrape. Shown red on the tree that registers the age gauge lazily | CI (`cargo test`) |
-| `live-event-loss`, stage arms (`tests/integration-rust`) | end to end, sized so the stage overflows before the `SERVER_EVENT`s fill the queue's reserved quarter: a stopped reader of 400 live queries is re-snapshotted, not disconnected (no `topgun_live_event_loss_disconnects_total` increment, `topgun_live_resnapshots_total{outcome="sent"}` rises) and every view equals a fresh query, also on a chunk-capable connection with an update written after a re-snapshot was queued; a disconnect fails the arm at once with its cause | CI (`pnpm test:integration-rust`) |
+| `live-event-loss`, stage arms (`tests/integration-rust`) | end to end, each write staging 400 updates and one `SERVER_EVENT`, so the stage overflows on updates long before its map events reach half a bound: a stopped reader of 400 live queries is re-snapshotted, not disconnected (no `topgun_live_event_loss_disconnects_total` increment, `topgun_live_resnapshots_total{outcome="sent"}` rises) and every view equals a fresh query, also on a chunk-capable connection with an update written after a re-snapshot was queued; a disconnect fails the arm at once with its cause | CI (`pnpm test:integration-rust`) |
 | `a_held_update_is_written_after_the_last_chunk_of_its_resnapshot` (`network/handlers/websocket.rs`) | the hold until the last `CHUNK`: a re-snapshot of three `CHUNK`s with an update of its registration staged behind it and small messages that pass it; the update is written after the last `CHUNK`. Shown red on the writer that releases when it dequeues the re-snapshot and on the one that releases after its first `CHUNK` | CI (`cargo test`) |
 | `a_resnapshot_close_whose_registration_is_removed_meanwhile_sends_nothing` | an unsubscribe that runs inside a re-snapshot's close leaves no stream and gets no `QUERY_RESP`. Shown red on the close that installs a missing stream | CI (`cargo test`) |
 | `Q12` (`packages/client/src/__tests__/QueryManager.test.ts`) | the client: a second `QUERY_RESP` of the same wire id replaces the rows and a later update applies | CI (`pnpm test`) |
+| `the_map_event_fold_keeps_the_last_put_and_the_last_remove_in_order` | the map-event fold: its eight pairs of one- and two-frame entries. Shown red on the tree that folds `REMOVE`+`PUT` into `PUT` | CI (`cargo test`) |
+| `folded_map_events_leave_the_client_at_the_unfolded_record` | a proptest over LWW events with rising stamps, any interleaving of reads and any client state of the statement's scope (no record, a record below the events' stamps, or one at or above them with a value no event carries; a pending put or not): the client model of `SyncEngine.applyServerEvent` ends at the unfolded delivery's record. Shown red on the tree that folds `REMOVE`+`PUT` into `PUT`, on the tree that pumps a two-frame entry's second frame first, and on the tree that folds `PUT`+`REMOVE` into `REMOVE` (a client with a pending put keeps the `PUT`) | CI (`cargo test`) |
+| `a_remove_then_put_is_pumped_remove_first` | a key's `REMOVE` and later `PUT` leave in two frames, `REMOVE` first, and a client holding a record stamped above the `PUT` ends at the `PUT`. Shown red on the tree that pumps the `PUT` first | CI (`cargo test`) |
+| `map_events_alone_at_a_bound_disconnect_the_connection`, `the_victim_of_an_overflow_is_always_a_query_stream` | the bound with map events: past it with no query stream holding an entry the connection is disconnected (`stage_overflow`, counted once) and its stage drops everything; with one, the query stream is the victim and the map events stay. The first shown red on the tree that discards the map events without the owed loss | CI (`cargo test`) |
+| `the_fifth_map_driven_shed_within_the_window_disconnects` | the rate limit: with map events at half a bound, four overflows re-snapshot and the fifth within 10 s disconnects (`stage_overflow`); with the four aged past the window, or with map events below half a bound, the fifth re-snapshots. Shown red on the tree without the limit | CI (`cargo test`) |
+| `the_node_budget_disconnects_the_connection_with_the_most_map_bytes` | the node budget's second step: with map events only, the connection with the most staged map-event bytes is disconnected until the node is within the budget, and the other keeps its entries. Shown red on the tree without the step | CI (`cargo test`) |
+| `an_or_event_goes_to_the_channel_and_an_lww_event_to_the_stage` (`service/domain/crdt.rs`) | the route: an LWW event is staged, an OR-Map event goes into the channel. Shown red on the tree that stages OR events and on the tree that sends every event to the channel | CI (`cargo test`) |
+| `slow-link-overtake` H (`tests/integration-rust`) | end to end on a throttled link: a `TopGunClient` that stops reading for 40 s mid-transfer while its LWW map is written at 20/s holds its updates and map events in its stage, is not disconnected (no `topgun_live_event_loss_disconnects_total` increment of any cause, no client disconnect), and converges to a fresh query once it reads again. Asserted on Linux only | CI (`pnpm test:integration-rust:slow-link`) |
 
 ### TG-LIVE-005: The candidates of a write contain every live query it can concern
 
@@ -6374,8 +6432,9 @@ weaker than a test.
     `timeoutMs`: by arithmetic below about 35 kbit/s, not measured; the measured floor is
     0.3 Mbit/s;
   - reconnects not caused by the heartbeat: the `TG-LIVE-003` owed-loss disconnect still fires
-    when the `SERVER_EVENT`s exceed the link's rate (a live query's updates wait in its stage,
-    `TG-LIVE-004`), and while an ordered large message (a large live
+    when OR-Map `SERVER_EVENT`s or live-search updates exceed the link's rate (a live query's
+    updates and an LWW map's `SERVER_EVENT`s wait in its stage, `TG-LIVE-004`, which disconnects
+    with `stage_overflow` only at its bounds), and while an ordered large message (a large live
     event, a sync response) is sent, since nothing passes it (`TG-WS-004`); a query or search
     answer no longer holds live events behind it;
   - an asymmetric failure (client→server dead, server→client delivering): the client stays
@@ -6485,7 +6544,9 @@ weaker than a test.
   - clients that do not send `tg_chunks=1`, cluster-mode clients (TODO-1035), and HTTP `/sync`;
   - a client built from main between `677fe8b7` and this change: it treats the first passing
     message as a protocol violation and reconnects;
-  - live traffic above the link's rate: still disconnected by `TG-LIVE-003`, by design;
+  - live traffic above the link's rate: OR-Map events and live-search updates still disconnect
+    (`TG-LIVE-003`), by design; a live query's updates and an LWW map's events are staged, and
+    re-snapshot or disconnect (`stage_overflow`) only at the stage's bounds (`TG-LIVE-004`);
   - an answer's transfer time while small messages take a large share of the link: it grows by
     `1 / (1 − f)` for a sustained share `f`, and to one `CHUNK` per 256 small messages when the
     queue is kept full;
@@ -6512,10 +6573,10 @@ weaker than a test.
 - **Integration tests:** `tests/integration-rust/slow-link-overtake.test.ts` E (live writes at 7
   and 20 writes/s during a ~4.1 MB snapshot at 1 Mbit/s: no disconnect, rows equal a fresh
   query), F (a `queryOnce` during the transfer settles before it completes), G (a live event of
-  another query arrives during it) and H (a client that stops reading holds its query updates in
-  its stage, `TG-LIVE-004`, and is still disconnected by its owed `SERVER_EVENT`s, `TG-LIVE-003`,
-  within 60 s); F's and G's end-to-end order, their latency bound and H are asserted on Linux
-  only, and recorded elsewhere. The file is opt-in (`pnpm test:integration-rust:slow-link`): on
+  another query arrives during it) and H (a client that stops reading for 40 s holds its query
+  updates and its LWW map's `SERVER_EVENT`s in its stage, `TG-LIVE-004`, is not disconnected, and
+  converges once it reads again); F's and G's end-to-end order, their latency bound and H are
+  asserted on Linux only, and recorded elsewhere. The file is opt-in (`pnpm test:integration-rust:slow-link`): on
   Linux it fails unless `net.ipv4.tcp_moderate_rcvbuf` is `0`, so that the proxy's and the child's
   receive buffers stay at `tcp_rmem[1]` instead of growing to megabytes, and F and H fail when the
   proxy's upstream socket holds a receive buffer (`rb` in `ss -tmi`) above 262 144 bytes; CI runs it
