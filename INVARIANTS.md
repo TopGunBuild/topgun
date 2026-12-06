@@ -4540,9 +4540,10 @@ weaker than a test.
   - A row delta owed to a client connection is either sent, or folded into a newer delta of the
     same (registration, key), or discarded together with its whole stream when that stream is
     re-snapshotted, or dropped from its registration's mark until that re-snapshot's close, or
-    dropped because its registration was removed or replaced, or dropped with its connection. A
-    delta whose value cannot be encoded marks its stream for re-snapshot. A full outbound queue
-    never disconnects the connection for a `QUERY_UPDATE`.
+    dropped because its registration was removed or replaced, or dropped with its connection
+    (also when the connection is disconnected for its map events, below). A delta whose value
+    cannot be encoded marks its stream for re-snapshot. A full outbound queue never disconnects the
+    connection for a `QUERY_UPDATE`.
   - The fold of an undelivered entry `old` with a new delta `new` of the same key, in place:
     ENTER+ENTER, ENTER+UPDATE → ENTER(new); ENTER+LEAVE → no entry; UPDATE+ENTER, UPDATE+UPDATE,
     LEAVE+ENTER, LEAVE+UPDATE → UPDATE(new); UPDATE+LEAVE, LEAVE+LEAVE → LEAVE. A client that
