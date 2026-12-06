@@ -13,7 +13,9 @@
  *
  * Main arm (every run on a fresh server): S blocks its event loop (`block`), so
  * it reads nothing from its socket; W writes the keys round after round until
- * the server logs the loss line (`a live event owed to a subscriber was lost`);
+ * the server logs the loss line (`a live event owed to a subscriber was lost`):
+ * the query's updates and the LWW map's SERVER_EVENTs wait in S's stage
+ * (TG-LIVE-004), so the event lost is one of the live search's updates;
  * then S is released, and W rewrites every key once and removes every eighth
  * (500 keys, 50 of them `needle` keys), so ENTER, UPDATE and LEAVE are all owed
  * also after the reconnect. Once S has settled — connected again after its last
@@ -30,14 +32,15 @@
  * Stage arms (TG-LIVE-004, every run on a fresh server): S is a raw
  * connection of the test holding 400 live queries of map `M2`, each over every
  * value; W writes distinct keys of `M2`, one op per OP_BATCH, each acked. Every
- * write then owes S 400 QUERY_UPDATEs, which the server stages once S's queue
- * is three quarters full, and one SERVER_EVENT, which takes a slot of the
- * queue's reserved quarter (64). S stops reading; W writes one key at a time
- * until `topgun_live_stage_entries` first reads above 0, then 55 more: the
- * stage passes its 20 000 entries within 50 of them, while at most 55 of the
- * 64 reserved slots are taken. S then resumes. Over that span the server
- * re-snapshots the queries whose streams overflowed instead of disconnecting
- * S, and once S has settled each of its 400 views equals a fresh query.
+ * write then owes S 400 QUERY_UPDATEs and one SERVER_EVENT of the LWW map,
+ * which the server stages once S's queue is three quarters full. S stops
+ * reading; W writes one key at a time until `topgun_live_stage_entries` first
+ * reads above 0, then 55 more: the stage passes its 20 000 entries within 50
+ * of them, while the SERVER_EVENTs hold at most 56 of them, far below the half
+ * of a bound at which map events drive the stage's overflows. S then resumes.
+ * Over that span the server re-snapshots the queries whose streams overflowed
+ * instead of disconnecting S, and once S has settled each of its 400 views
+ * equals a fresh query.
  * The second arm runs the same on a chunk-capable connection with ~2 KiB
  * values, so a re-snapshot's QUERY_RESP is longer than a CHUNK, and W updates
  * one row after a re-snapshot is queued and before S resumes: every view must
@@ -785,7 +788,7 @@ describe('Integration: a subscriber whose stage overflows is re-snapshotted, not
       const deadline = Date.now() + SETTLE_CEILING_MS;
       for (;;) {
         if (s.closed) {
-          const causes = ['channel_full', 'encode_failed', 'fanout_failed'];
+          const causes = ['channel_full', 'encode_failed', 'fanout_failed', 'stage_overflow'];
           const counts = await Promise.all(
             causes.map((cause) =>
               metricSum(port, 'topgun_live_event_loss_disconnects_total', `cause="${cause}"`),
