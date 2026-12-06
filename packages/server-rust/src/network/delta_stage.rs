@@ -2137,6 +2137,9 @@ mod tests {
             ops in proptest::collection::vec((0usize..3, 0u8..5, 0i64..3, 0usize..3), 1..200)
         ) {
             let (stage, tx, mut rx, _requests) = stage(4);
+            // Three quarters full from the start, so the first events of a key
+            // already fold: they are the ones a stale client record meets.
+            fill(&tx, 3);
             let start: HashMap<String, ClientKey> = initial
                 .into_iter()
                 .enumerate()
