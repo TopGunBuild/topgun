@@ -474,6 +474,26 @@ describe('op origins over the engine', () => {
       expect(Math.max(...reported(mock.sent, o))).toBe(1);
     });
 
+    it('a delete resolved for an id this engine did not see accepted settles nothing', async () => {
+      const store = new RowStore();
+      const { engine: a, mock: ma } = await boot(store);
+      await put(a, 'a'); // 1, written by tab A, not acknowledged to it
+      const oA = store.row(1).opOrigin!;
+      note(oA);
+      // Tab B loads row 1, sends it under A's origin, and its ack deletes the row.
+      const { mock: mb } = await boot(store);
+      expect(sentOps(mb.sent).find((op) => op.id === '1')?.opOrigin).toBe(oA);
+      await mb.deliver(applied('1'));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(store.rows.has(1)).toBe(false);
+      expect(reported(ma.sent, oA).every((v) => v <= 1)).toBe(true);
+      expect(reported(mb.sent, oA)).toEqual([]);
+      // Only A's own ack and delete settle it for A.
+      await ma.deliver(applied('1'));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(lastFloors(ma.sent)).toEqual({ [oA]: 2 });
+    });
+
     it('the floor is bounded while a commit of that origin is unreturned', async () => {
       const store = new RowStore();
       store.nextId = 5;
