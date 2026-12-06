@@ -37,6 +37,8 @@ function providerMock(transport: Transport, online: boolean) {
   const emit = (event: string, ...args: unknown[]) =>
     handlers.get(event)?.forEach((handler) => handler(...args));
   const sent: string[] = [];
+  /** Every OP_BATCH frame as decoded, floors frames included. */
+  const frames: Array<{ payload: OpBatchPayload }> = [];
   const deliver = (message: unknown) =>
     emit('message', 'mock-node', new Uint8Array(serialize(message)).buffer);
   const provider = {
@@ -61,7 +63,10 @@ function providerMock(transport: Transport, online: boolean) {
         type?: string;
         payload: { ops: Array<{ id: string }> };
       };
-      if (message?.type === 'OP_BATCH') sent.push(...message.payload.ops.map((op) => op.id));
+      if (message?.type === 'OP_BATCH') {
+        sent.push(...message.payload.ops.map((op) => op.id));
+        frames.push(message as { payload: OpBatchPayload });
+      }
     },
     forceReconnect: () => undefined,
     close: async () => undefined,
@@ -75,8 +80,33 @@ function providerMock(transport: Transport, online: boolean) {
         ...(transport === 'websocket' ? { achievedLevel: 'APPLIED' } : {}),
       },
     });
-  return { provider, sent, ack };
+  const refuse = (opId: number) =>
+    deliver({
+      type: 'OP_REJECTED',
+      payload: { opId: String(opId), reason: 'refused', code: 4003, permanent: true },
+    });
+  return { provider, sent, frames, ack, refuse };
 }
+
+interface OpBatchPayload {
+  ops: Array<{ id: string; opOrigin?: string }>;
+  opOriginFloors?: Record<string, number>;
+}
+type Frames = Array<{ payload: OpBatchPayload }>;
+/** The origin each sent op carried, by op id. */
+const originsSent = (frames: Frames) =>
+  new Map(frames.flatMap((f) => f.payload.ops.map((op) => [op.id, op.opOrigin] as const)));
+/** Every origin any floors frame named, with the floors reported for it. */
+const floorsReported = (frames: Frames) => {
+  const out = new Map<string, number[]>();
+  for (const f of frames) {
+    if (f.payload.ops.length > 0) continue;
+    for (const [origin, floor] of Object.entries(f.payload.opOriginFloors ?? {})) {
+      out.set(origin, [...(out.get(origin) ?? []), floor]);
+    }
+  }
+  return out;
+};
 
 /** A custom adapter written before `deleteOps`: a plain class without the method. */
 class WithoutDeleteOps {
@@ -209,6 +239,56 @@ describe.each([
       expect(await storedIds()).toEqual([]);
     },
   );
+
+  it("two tabs: each tab's ops carry its own origin, a row of the other tab is sent with the other tab's origin, and each tab reports only its own origins", async () => {
+    const a = await openTab({ wrap });
+    expect(await a.write('a1')).toBe(1);
+    const b = await openTab({ wrap });
+    await until(() => b.mock.sent.includes('1'));
+    expect(await b.write('b2')).toBe(2);
+    const oA = originsSent(a.mock.frames).get('1');
+    const oB = originsSent(b.mock.frames).get('2');
+    expect(oA).toMatch(/^[0-9a-f]{32}$/);
+    expect(oB).toMatch(/^[0-9a-f]{32}$/);
+    expect(oB).not.toBe(oA);
+    // Tab B sends tab A's row under A's origin.
+    expect(originsSent(b.mock.frames).get('1')).toBe(oA);
+
+    b.mock.ack(1);
+    b.mock.ack(2);
+    a.mock.ack(1);
+    await rowsBecome([]);
+    await until(
+      () => floorsReported(a.mock.frames).size > 0 && floorsReported(b.mock.frames).has(oB!),
+    );
+    await pause(1_100);
+    expect([...floorsReported(a.mock.frames).keys()]).toEqual([oA]);
+    expect([...floorsReported(b.mock.frames).keys()]).toEqual([oB]);
+    expect(Math.max(...floorsReported(b.mock.frames).get(oB!)!)).toBe(3);
+  });
+
+  it('a refused op both tabs hold is below neither tab floor', async () => {
+    const a = await openTab({ wrap });
+    await a.write('a1'); // 1, refused
+    const b = await openTab({ wrap });
+    await until(() => b.mock.sent.includes('1'));
+    await b.write('b2'); // 2
+    await a.write('a3'); // 3
+    const oA = originsSent(a.mock.frames).get('1')!;
+    a.mock.refuse(1);
+    b.mock.refuse(1);
+    b.mock.ack(2);
+    a.mock.ack(3);
+    await rowsBecome([]);
+    await pause(1_100);
+    for (const tab of [a, b]) {
+      for (const floor of floorsReported(tab.mock.frames).get(oA) ?? []) {
+        expect(floor).toBeLessThanOrEqual(1);
+      }
+    }
+    expect(floorsReported(a.mock.frames).get(oA)?.length).toBeGreaterThan(0);
+    expect(floorsReported(b.mock.frames).has(oA)).toBe(false);
+  });
 });
 
 describe('two tabs over one database', () => {
