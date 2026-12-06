@@ -97,8 +97,10 @@ type SubKey = (ConnectionId, String);
 ///
 /// Lock order: an `owners` shard, then a `subscriptions` shard, then a coverage
 /// mutex (a dropped token). Every change of an entry holds its `owners` entry,
-/// so a register or unregister of one `(connection, id)` is never seen half
-/// done by another.
+/// so the registers and unregisters of one `(connection, id)` are serialized. A
+/// re-registration on another map takes the entry off the old map before it
+/// puts it on the new one, so a reader lists it under one map at most, and
+/// between the two steps under none.
 pub struct SubscriptionRegistry<S: RegistryEntry> {
     /// One entry per map ever registered, never removed (bounded by map names).
     subscriptions: DashMap<String, HashMap<SubKey, Registered<S>>>,
@@ -175,21 +177,22 @@ impl<S: RegistryEntry> SubscriptionRegistry<S> {
             Entry::Vacant(_) => None,
         };
         let owner = owner.insert(map.clone());
+        // Off the old map before onto the new one, so no reader lists it under
+        // both. A write to the new map meanwhile is covered as before any
+        // insert: its count was raised above.
+        let moved = previous
+            .filter(|previous| *previous != map)
+            .and_then(|previous| self.subscriptions.get_mut(&previous))
+            .and_then(|mut subs| subs.remove(&key));
         // On the same map the insert replaces the previous entry in one step.
-        let mut replaced = self
+        let replaced = self
             .subscriptions
-            .entry(map.clone())
+            .entry(map)
             .or_default()
-            .insert(key.clone(), entry);
-        if let Some(previous) = previous.filter(|previous| *previous != map) {
-            replaced = self
-                .subscriptions
-                .get_mut(&previous)
-                .and_then(|mut subs| subs.remove(&key));
-        }
+            .insert(key, entry);
         drop(owner);
         // The replaced token is dropped with no shard held.
-        drop(replaced);
+        drop((moved, replaced));
         sub
     }
 
@@ -390,6 +393,47 @@ mod tests {
         assert_eq!(reg.visits.load(Ordering::Relaxed), 2);
         assert!(reg.get_subscriptions_for_map("c").is_empty());
         assert_eq!(reg.visits.load(Ordering::Relaxed), 2);
+    }
+
+    /// A re-registration on another map takes the entry off the old map
+    /// before it puts it on the new one: held at the insert by a reader of
+    /// the new map's shard, it is already listed under neither map.
+    #[test]
+    fn re_registration_on_another_map_leaves_the_old_map_first() {
+        let reg = SubscriptionRegistry::new();
+        reg.register(sub(2, "x", "b"));
+        // A map in another shard than "b", so holding "b" blocks no step on it.
+        let old = (0..64)
+            .map(|i| format!("a{i}"))
+            .find(|name| {
+                let _b = reg.subscriptions.get("b");
+                !reg.subscriptions.try_get_mut(name.as_str()).is_locked()
+            })
+            .expect("some name is in another shard");
+        reg.register(sub(1, "s", &old));
+        let listed = |subs: &[Arc<Sub>]| subs.iter().any(|s| s.conn.0 == 1);
+
+        std::thread::scope(|scope| {
+            let new_map = reg.subscriptions.get("b").expect("b is registered");
+            let mover = scope.spawn(|| reg.register(sub(1, "s", "b")));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while listed(&reg.get_subscriptions_for_map(&old))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            let on_old = listed(&reg.get_subscriptions_for_map(&old));
+            let on_new = new_map.contains_key(&(ConnectionId(1), "s".to_owned()));
+            drop(new_map);
+            mover.join().expect("the re-registration ends");
+            assert!(
+                !on_old,
+                "still listed under the old map while held at the insert"
+            );
+            assert!(!on_new);
+        });
+        assert!(listed(&reg.get_subscriptions_for_map("b")));
+        assert!(!reg.has_subscriptions_for_map(&old));
     }
 
     /// A re-registration of one `(connection, id)` on another map moves it:
