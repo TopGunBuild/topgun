@@ -868,7 +868,9 @@ impl ConnectionRegistry {
     /// a time. A shed already running brings the sum down: this one returns.
     ///
     /// Step 1 re-snapshots the query streams of the connection with the most
-    /// staged query bytes. Once no connection holds a query-stream entry,
+    /// staged query bytes; it counts toward that connection's rate limit only
+    /// while the staged entries alone pass the budget, since a shed cannot
+    /// lower the in-flight re-snapshots. Once no connection holds a query-stream entry,
     /// step 2 disconnects the client connection with the most staged
     /// map-event bytes (`stage_overflow`), whose stage then drops them; it
     /// runs only while the staged entries alone, without the in-flight
@@ -882,7 +884,7 @@ impl ConnectionRegistry {
             // The map's shard guards are gone once a victim is chosen: its
             // stage lock is taken under none of them.
             if let Some(victim) = self.most_staged(false, DeltaStage::query_bytes) {
-                victim.stage.shed();
+                victim.stage.shed(self.stage_budget.staged_over_budget());
             } else if !self.stage_budget.staged_over_budget() {
                 break;
             } else if let Some(victim) = self.most_staged(true, DeltaStage::map_bytes) {

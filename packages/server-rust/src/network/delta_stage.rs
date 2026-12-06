@@ -1091,10 +1091,12 @@ impl DeltaStage {
     }
 
     /// A node shed's first step on this stage: every query stream that holds
-    /// entries is marked for re-snapshot and its entries are discarded. One
-    /// shed event however many streams it marks; past the rate limit of
-    /// map-event-driven sheds the connection is disconnected instead.
-    pub fn shed(&self) {
+    /// entries is marked for re-snapshot and its entries are discarded. When
+    /// `count`, it is one shed event however many streams it marks, and past
+    /// the rate limit of map-event-driven sheds the connection is
+    /// disconnected instead; the node does not count a shed it runs only
+    /// because of its in-flight re-snapshots.
+    pub fn shed(&self, count: bool) {
         let mut inner = self.inner.lock();
         let ids: Vec<RegistrationId> = inner
             .streams
@@ -1105,7 +1107,7 @@ impl DeltaStage {
         if ids.is_empty() || inner.lost {
             return;
         }
-        if !self.admit_shed(&mut inner) {
+        if count && !self.admit_shed(&mut inner) {
             let dropped = self.drop_map_events(&mut inner);
             drop(inner);
             self.report(Some(dropped));
@@ -1231,8 +1233,10 @@ impl DeltaStage {
                 }
                 return Some(self.drop_map_events(inner));
             };
-            // One overflow is one shed event, however many streams it marks.
-            if !counted {
+            // One overflow is one shed event, however many streams it marks;
+            // one passed only with the in-flight charge, which no shed
+            // lowers, is not counted toward the rate limit.
+            if !counted && inner.over_staged(max_entries, max_bytes) {
                 counted = true;
                 if !self.admit_shed(inner) {
                     return Some(self.drop_map_events(inner));
@@ -2708,6 +2712,70 @@ mod tests {
                 }
             }
             assert_eq!(client["k"].record, Some((5, 1)));
+        });
+    }
+
+    /// An overflow passed only with an in-flight re-snapshot's charge marks
+    /// its victim but is not a shed event: with map events at half the byte
+    /// bound, six streams overflowing that way leave the connection
+    /// connected.
+    #[test]
+    fn overflows_of_the_in_flight_charge_alone_do_not_count_toward_the_rate_limit() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let slot = event(MapEventKind::Put, "k0", 1, 1).len() as u64 + ENTRY_OVERHEAD;
+            let (registry, _node) = registry_with(STAGE_MAX_ENTRIES, 20 * slot, NODE_STAGE_BUDGET);
+            let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+            let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+            fill(&handle.tx, 3);
+            push_maps(&registry, &handle, "k", 10);
+            let held = sub("q0");
+            handle.stage.install(&held);
+            let encoded = usize::try_from(10 * slot - ENTRY_OVERHEAD).expect("fits");
+            let _id = resnapshot_in_flight(&handle.stage, &mut requests, &held, encoded);
+            for i in 1..=6 {
+                let s = sub(&format!("q{i}"));
+                handle.stage.install(&s);
+                registry.push_query_updates(&handle, &s, [("a", ChangeEventType::ENTER, value(0))]);
+                assert!(handle.stage.is_marked(&s), "stream {i} is re-snapshotted");
+            }
+            assert!(
+                !handle.is_cancelled(),
+                "the in-flight charge feeds no rate limit"
+            );
+            assert_eq!(stage_overflow_losses(&render), 0);
+            assert_eq!(handle.stage.map_entries(), 10);
+        });
+    }
+
+    /// The node budget's first step still re-snapshots while only in-flight
+    /// re-snapshots keep the node over it, but does not count toward the
+    /// rate limit: five such sheds of a connection whose map events are at
+    /// half a bound leave it connected.
+    #[test]
+    fn node_sheds_of_the_in_flight_bytes_alone_do_not_count_toward_the_rate_limit() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let slot = event(MapEventKind::Put, "k0", 1, 1).len() as u64 + ENTRY_OVERHEAD;
+            let (registry, node) = registry_with(20, STAGE_MAX_BYTES, 20 * slot);
+            let mut requests = registry.take_resnapshot_requests().expect("the receiver");
+            let (c, _c_rx) = registry.register(ConnectionKind::Client, &small_config());
+            let held = sub("held");
+            c.stage.install(&held);
+            let encoded = usize::try_from(30 * slot).expect("fits");
+            let _id = resnapshot_in_flight(&c.stage, &mut requests, &held, encoded);
+            let (handle, _rx) = registry.register(ConnectionKind::Client, &small_config());
+            let s = sub("q");
+            handle.stage.install(&s);
+            fill(&handle.tx, 3);
+            push_maps(&registry, &handle, "k", 12);
+            assert!(node.over_budget() && !node.staged_over_budget());
+            let sent = overflow_rounds(&registry, &handle, &mut requests, &s, 5);
+            assert_eq!(sent, 5, "each round is re-snapshotted");
+            assert!(!handle.is_cancelled());
+            assert_eq!(stage_overflow_losses(&render), 0);
         });
     }
 }
