@@ -13,6 +13,8 @@ import { IStorageAdapter } from '../IStorageAdapter';
 import { logger } from '../utils/logger';
 
 const HEX32 = /^[0-9a-f]{32}$/;
+const NO_ORIGIN_WARNING =
+  'crypto.getRandomValues is not available: operations are sent without an origin';
 type Row = Record<string, unknown> & { id: number | string; opOrigin?: string };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded frames are inspected field by field
 type Frame = any;
@@ -229,6 +231,11 @@ describe('op origins over the engine', () => {
   }
 
   const settle = () => jest.advanceTimersByTimeAsync(0);
+  /** The warnings that no origin source is available, from `logger.warn`. */
+  const noOriginWarnings = () =>
+    (logger.warn as unknown as jest.Mock).mock.calls.filter((args) =>
+      args.includes(NO_ORIGIN_WARNING),
+    );
   const ts = { millis: 2000, counter: 0, nodeId: 'test-node' };
   const put = (engine: SyncEngine, key = 'k') =>
     engine.recordOperation('users', 'PUT', key, {
@@ -284,8 +291,12 @@ describe('op origins over the engine', () => {
       await put(engine);
       expect(store.row(1)).not.toHaveProperty('opOrigin');
       await mock.deliver(applied('1'));
+      await put(engine, 'k2');
+      await mock.deliver(applied('2'));
       await jest.advanceTimersByTimeAsync(2_000);
-      expect(sentOps(mock.sent)).toHaveLength(1);
+      // Said once per engine, at warn level; the log check after each test sees no origin.
+      expect(noOriginWarnings()).toHaveLength(1);
+      expect(sentOps(mock.sent)).toHaveLength(2);
       expect(sentOps(mock.sent)[0]).not.toHaveProperty('opOrigin');
       expect(floorsFrames(mock.sent)).toEqual([]);
     });
@@ -315,6 +326,9 @@ describe('op origins over the engine', () => {
       await mock.deliver(refusal('2'));
       await put(engine, 'c'); // 3
       expect(store.row(3)).not.toHaveProperty('opOrigin');
+      await put(engine, 'd'); // 4
+      // Once for the engine without a source from its start, once for this one.
+      expect(noOriginWarnings()).toHaveLength(2);
       await jest.advanceTimersByTimeAsync(1_500);
       expect(lastFloors(mock.sent)).toEqual({ [o]: 2 });
     });

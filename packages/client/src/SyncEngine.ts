@@ -369,6 +369,8 @@ export class SyncEngine {
   private floorsDirty = false;
   private floorsTimer: ReturnType<typeof setTimeout> | null = null;
   private floorsSentAt = -Infinity;
+  /** Latch: that ops go out without an origin is said once per engine. */
+  private noOriginWarned = false;
   /**
    * The batches handed to the transport, oldest first (Map iteration is
    * insertion-ordered): the id of a batch's LAST op, as sent, mapped to the ids
@@ -1522,6 +1524,12 @@ export class SyncEngine {
       };
       const opOrigin = this.opOrigins.current;
       if (opOrigin !== undefined) opLogEntry.opOrigin = opOrigin;
+      else if (!this.noOriginWarned) {
+        this.noOriginWarned = true;
+        logger.warn(
+          'crypto.getRandomValues is not available: operations are sent without an origin',
+        );
+      }
 
       // Stamp the eager OR-Map existence marker in the SAME transaction as the first
       // durable OR write for this map (local-write seam). Bundling it into `mutations`
