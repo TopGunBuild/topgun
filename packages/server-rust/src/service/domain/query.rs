@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
+use tokio::sync::mpsc::error::TrySendError;
 use topgun_core::LWWRecord;
 use tower::Service;
 
@@ -730,6 +731,8 @@ fn fold_captured(
 enum OverflowReason {
     /// More distinct keys were written during the scan than the buffer holds.
     Buffer,
+    /// The connection's outbound queue had no free slot for the snapshot.
+    Channel,
 }
 
 impl OverflowReason {
@@ -737,6 +740,7 @@ impl OverflowReason {
     fn label(self) -> &'static str {
         match self {
             Self::Buffer => "buffer",
+            Self::Channel => "channel",
         }
     }
 
@@ -745,6 +749,10 @@ impl OverflowReason {
         match self {
             Self::Buffer => {
                 "Too many concurrent writes during snapshot; \
+                 please resubscribe to get a fresh snapshot."
+            }
+            Self::Channel => {
+                "The connection's outbound queue was full; \
                  please resubscribe to get a fresh snapshot."
             }
         }
@@ -814,11 +822,8 @@ impl PageCursor {
 
 /// Which close [`QueryService::deliver_live_snapshot`] runs.
 enum CloseBy<'a> {
-    /// A live subscribe's, with the slot it waited for and its connection.
-    Subscribe {
-        permit: tokio::sync::mpsc::Permit<'a, OutboundMessage>,
-        handle: &'a Arc<ConnectionHandle>,
-    },
+    /// A live subscribe's.
+    Subscribe,
     /// A re-snapshot's, with the slot it reserved first and its connection.
     Resnapshot {
         permit: tokio::sync::mpsc::Permit<'a, OutboundMessage>,
@@ -1425,32 +1430,12 @@ impl QueryService {
         self.query_registry
             .probe(&map_name, Step::Fenced, &query_id);
 
-        // The frame's slot is waited for as every response waits for one. The
-        // queue it waits on drains, and what fills it meanwhile is the stage's
-        // pushes and the owed sends that skip the stage, neither a reason to
-        // refuse the registration. Writes during the wait are captured, so a
-        // long one ends in a buffer overflow, and one the operation timeout
-        // ends is answered with the overflow by the transport. A gone
-        // connection leaves the registration to the guard.
-        let Some(handle) = self.connection_registry.get(connection_id) else {
-            return Ok(OperationResponse::Empty);
-        };
-        let permit = tokio::select! {
-            permit = handle.tx.reserve() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return Ok(OperationResponse::Empty),
-            },
-            () = handle.cancel.cancelled() => return Ok(OperationResponse::Empty),
-        };
         let closed = self.deliver_live_snapshot(
             snapshot,
             &page_cursor,
             &delta_buffer,
             (&map_name, connection_id, &query_id),
-            CloseBy::Subscribe {
-                permit,
-                handle: &handle,
-            },
+            CloseBy::Subscribe,
         );
         // A close that did not run leaves the registration to the guard, which
         // removes it by identity; after a close that ran, that is a no-op.
@@ -1463,9 +1448,9 @@ impl QueryService {
     /// the snapshot with the captured writes folded in, or refuses the
     /// registration.
     ///
-    /// Both send through the slot they waited for. A subscribe answers a
-    /// buffer overflow on the response path; its delivery installs the
-    /// registration's stream. A re-snapshot sends a buffer overflow
+    /// A subscribe reserves its slot here and answers an overflow on the
+    /// response path; its delivery installs the registration's stream. A
+    /// re-snapshot sends through the slot it reserved first: a buffer overflow
     /// as one coded `QUERY_SNAPSHOT_OVERFLOW`, its snapshot as a
     /// [`OutboundMessage::Resnapshot`], ending its stream's drop and holding
     /// the stream until the frame is written.
@@ -1523,10 +1508,9 @@ impl QueryService {
                 },
             })
         };
-        let (mut reserved, handle) = match by {
-            CloseBy::Subscribe { permit, handle } | CloseBy::Resnapshot { permit, handle } => {
-                (Some(permit), handle)
-            }
+        let (mut reserved, given) = match by {
+            CloseBy::Subscribe => (None, None),
+            CloseBy::Resnapshot { permit, handle } => (Some(permit), Some(handle)),
         };
 
         // Nothing below awaits: every writer of this map waits on the buffer lock.
@@ -1544,7 +1528,7 @@ impl QueryService {
                 Captured::Overflowed => {
                     remove();
                     overflow_reason = Some(OverflowReason::Buffer);
-                    if let (true, Some(permit)) = (resnapshot, reserved.take()) {
+                    if let (Some(permit), Some(handle)) = (reserved.take(), given) {
                         handle.stage.discard_registration(&sub);
                         match rmp_serde::to_vec_named(&overflow_frame(OverflowReason::Buffer)) {
                             Ok(bytes) => permit.send(OutboundMessage::Binary(bytes)),
@@ -1564,9 +1548,33 @@ impl QueryService {
                 }
                 Captured::Entries(entries) => entries,
             };
-            let Some(permit) = reserved.take() else {
+            let Some(handle) = given
+                .map(Arc::clone)
+                .or_else(|| self.connection_registry.get(connection_id))
+            else {
                 remove();
                 return Closing::Sealed;
+            };
+            // Reserved before the fold, so a full or closed channel skips a fold
+            // whose output would be discarded.
+            let permit = match reserved.take() {
+                Some(permit) => permit,
+                None => match handle.tx.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(TrySendError::Full(())) => {
+                        remove();
+                        overflow_reason = Some(OverflowReason::Channel);
+                        closed.response = Ok(OperationResponse::Messages(vec![
+                            Message::QueryResp(QueryRespMessage { payload: snapshot }),
+                            overflow_frame(OverflowReason::Channel),
+                        ]));
+                        return Closing::Sealed;
+                    }
+                    Err(TrySendError::Closed(())) => {
+                        remove();
+                        return Closing::Sealed;
+                    }
+                },
             };
             let bytes = if entries.is_empty() {
                 scan_bytes
@@ -6185,42 +6193,28 @@ mod tests {
             .expect("an integer")
     }
 
-    /// A subscribe that meets a full outbound queue waits for a slot and
-    /// sends its snapshot once the writer drains one: a queue filled by the
-    /// stage's pushes up to its floor and by owed sends that skip the stage is
-    /// no reason to answer `QUERY_SNAPSHOT_OVERFLOW`.
+    /// A full outbound channel answers with the snapshot and the overflow on
+    /// the response path and removes the registration.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_outbound_queue_delays_the_snapshot_instead_of_overflowing() {
-        let mut fx = live_over(make_factory(), 2);
+    async fn a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow() {
+        let fx = live_over(make_factory(), 2);
         let handle = fx.conns.get(fx.s).expect("s");
-        // The first slot stands for what the stage pumped up to its floor, the
-        // last for an owed send that took the slot the floor leaves free.
         assert!(handle.try_send(OutboundMessage::Binary(vec![1])));
-        assert!(matches!(
-            handle.try_send_owed(OutboundMessage::Binary(vec![2])),
-            crate::network::connection::BroadcastOutcome::Sent
-        ));
-        let mut task =
-            tokio::spawn(Arc::clone(&fx.svc).oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)));
+        assert!(handle.try_send(OutboundMessage::Binary(vec![2])));
+        let returned = Arc::clone(&fx.svc)
+            .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+            .await
+            .expect("subscribe");
+        let OperationResponse::Messages(frames) = returned else {
+            panic!("expected [snapshot, overflow], got {returned:?}");
+        };
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut task)
-                .await
-                .is_err(),
-            "the subscribe answered while the queue was full"
+            matches!(&frames[..], [Message::QueryResp(s), Message::QueryResp(o)]
+            if s.payload.code.is_none()
+                && o.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)
+                && o.payload.error.as_ref().is_some_and(|e| e.starts_with("The connection's outbound queue was full")))
         );
-        assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
-        let returned = task.await.expect("joined").expect("subscribe");
-        assert!(
-            matches!(returned, OperationResponse::Empty),
-            "the snapshot goes to the connection: {returned:?}"
-        );
-        assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
-        match query_frames(&mut fx.s_rx, LIVE_ID).into_iter().next() {
-            Some(Message::QueryResp(resp)) => assert!(resp.payload.code.is_none()),
-            other => panic!("the snapshot did not follow: {other:?}"),
-        }
-        assert_eq!(fx.registry.subscription_count(), 1);
-        assert!(!handle.cancel.is_cancelled());
+        assert_eq!(fx.registry.subscription_count(), 0);
     }
 
     /// A disconnect during the scan frees the buffer and leaves no registration.

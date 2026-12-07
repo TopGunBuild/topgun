@@ -68,11 +68,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was applied earlier (each key's events keep their order). Events a stage drops with no
   disconnect counted for them are counted in `topgun_live_stage_dropped_total{reason}`
   (`after_loss`, `no_owner`, `peer_overflow`), present from the first scrape.
-  A live subscribe that finds its connection's outbound queue full now waits for a slot instead of
-  answering `QUERY_SNAPSHOT_OVERFLOW`; the stage keeps that queue near full while a client reads
-  slowly, and a client that re-subscribed into it three times gave the query up. The overflow
-  answer, and `topgun_query_snapshot_overflow_total`, now come only from writes during the scan
-  (`reason="buffer"`); the `reason="channel"` series is gone.
 - **Fixed (server): a live subscribe that the operation timeout ends, or that is shed, is answered
   (`TG-LIVE-001`).** It used to get no answer at all, and the client waited for the query's snapshot
   for ever: a query resubscribed after a reconnect kept its stale rows and was never fed again. It is

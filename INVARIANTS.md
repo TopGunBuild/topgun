@@ -4129,10 +4129,9 @@ weaker than a test.
   (b) for every key, the subscriber ends on the last write of the key whose fan-out ran: the last
   frame of that registration the connection is sent that concerns the key reflects it, except a
   write of the subscriber's own connection after the snapshot, which is not sent;
-  (c) an overflow (more than 4096 distinct keys of any event kind captured) answers with the
-  snapshot and then `QUERY_SNAPSHOT_OVERFLOW` on the response path, and that registration is
-  removed; a full outbound queue is not an overflow: the subscribe waits for a slot, and what is
-  written meanwhile is captured; a subscribe that the operation timeout ends, or that is shed,
+  (c) an overflow (more than 4096 distinct keys of any event kind captured, or no free slot for
+  the snapshot) answers with the snapshot and then `QUERY_SNAPSHOT_OVERFLOW` on the response path,
+  and that registration is removed; a subscribe that the operation timeout ends, or that is shed,
   before its snapshot is enqueued is answered with an empty snapshot and then
   `QUERY_SNAPSHOT_OVERFLOW`, so the client resubscribes instead of waiting for a snapshot that
   will not come (an overflow alone would be held by the client until a snapshot came);
@@ -4155,8 +4154,8 @@ weaker than a test.
   registered; while it is active the fan-out records each write in it (the last arrival per key,
   no stamp compared) instead of sending it; when the scan is done the handler closes the buffer
   under its lock, folds what was captured into the snapshot through the same window and
-  projection as the live path, and enqueues the snapshot, through a channel slot it waited for
-  before closing, before the lock is released. After the scan and the window seed, and before the close, the subscribe
+  projection as the live path, and enqueues the snapshot through a reserved channel slot before
+  the lock is released. After the scan and the window seed, and before the close, the subscribe
   awaits the lane fence. It resolves once every lane ticket taken before the fence call has been
   given back (consumed or aborted). A write takes its ticket under its key's writer before its
   apply, so every write whose apply completed before the scan read its key holds a ticket taken
@@ -4215,7 +4214,7 @@ weaker than a test.
   Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
-  `a_full_outbound_queue_delays_the_snapshot_instead_of_overflowing`,
+  `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow`,
   `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow` (`websocket.rs`),
   `a_disconnect_during_the_scan_frees_the_buffer`,
   `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer`,
@@ -4271,7 +4270,7 @@ weaker than a test.
 |----------|----------------|---------------|
 | `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it` | (a), (b): a write made during the scan is in the snapshot, the snapshot is enqueued on the connection and no update of the query precedes it. Shown red on five trees: the write not routed into the buffer; captured but not folded; a wall-clock fence instead of the capture; only a strictly newer stamp folded; the snapshot returned on the response path instead of enqueued | CI (`cargo test`) |
 | `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription` | (c), the buffer bound: 4097 distinct keys written during the scan answer with the snapshot followed by `QUERY_SNAPSHOT_OVERFLOW`, drop that registration and keep the same id on another map; a resubscribe holds every row of the map (4101 rows). Shown red on the tree that keeps the registration on overflow, on the one that sends the overflow before the snapshot, and on the one that unregisters the id on every map | CI (`cargo test`) |
-| `a_full_outbound_queue_delays_the_snapshot_instead_of_overflowing` | (c), the channel: a connection whose queue is full (the stage's pushes up to its floor, an owed send in the rest) gets no overflow; the subscribe waits and its snapshot follows the slot the writer frees. Shown red on the tree that answers a full queue with the overflow | CI (`cargo test`) |
+| `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow` | (c), the channel: a connection with no free slot gets the snapshot and the overflow on the response path. Shown red on the tree that sends the snapshot without reserving a slot | CI (`cargo test`) |
 | `a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration` | (d), an error before the close: the registration is removed by the guard. Shown red on the tree that disarms the guard after every close | CI (`cargo test`) |
 | `a_cancelled_subscribe_leaves_no_registration` | (d), cancellation: a subscribe aborted during its scan leaves no registration and its buffer is freed. Shown red on the tree without the subscribe guard | CI (`cargo test`) |
 | `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer` | (d), unsubscribe: an unsubscribe during the scan, then a resubscribe of the same id, leave the held subscribe sending nothing and the newer registration in place. Shown red on the tree whose close does not check that the registration holds its own buffer | CI (`cargo test`) |
