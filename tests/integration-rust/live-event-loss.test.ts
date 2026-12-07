@@ -474,7 +474,10 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
           throw new Error(
             `S did not settle within ${SETTLE_CEILING_MS} ms: ${why ?? 'its view kept changing'}; ` +
               `${lossLines().length} loss lines, last state changes ` +
-              JSON.stringify((s.status?.changes ?? []).slice(-6)),
+              JSON.stringify((s.status?.changes ?? []).slice(-6)) +
+              // An overflow-coded answer, retried and then terminal, also leaves
+              // the resubscribe response missing: the counters tell the two apart.
+              `; S's results ${JSON.stringify({ ...s.status, changes: undefined })}`,
           );
         }
         await sleep(250);
