@@ -4131,8 +4131,11 @@ weaker than a test.
   write of the subscriber's own connection after the snapshot, which is not sent;
   (c) an overflow (more than 4096 distinct keys of any event kind captured) answers with the
   snapshot and then `QUERY_SNAPSHOT_OVERFLOW` on the response path, and that registration is
-  removed; a full outbound queue is not an overflow: the subscribe waits for a slot, for as long
-  as its connection lives, and what is written meanwhile is captured;
+  removed; a full outbound queue is not an overflow: the subscribe waits for a slot, and what is
+  written meanwhile is captured; a subscribe that the operation timeout ends, or that is shed,
+  before its snapshot is enqueued is answered with an empty snapshot and then
+  `QUERY_SNAPSHOT_OVERFLOW`, so the client resubscribes instead of waiting for a snapshot that
+  will not come (an overflow alone would be held by the client until a snapshot came);
   (d) a subscribe that ends before delivery leaves no registration;
   (e) a value obeys `TG-TTL-001` when it is delivered: a captured value expired on the store clock
   when the fold runs is folded as "no row", as the scan would have left it out, and a live write
@@ -4213,6 +4216,7 @@ weaker than a test.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
   `a_full_outbound_queue_delays_the_snapshot_instead_of_overflowing`,
+  `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow` (`websocket.rs`),
   `a_disconnect_during_the_scan_frees_the_buffer`,
   `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer`,
   `a_cancelled_subscribe_leaves_no_registration`,

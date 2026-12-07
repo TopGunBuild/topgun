@@ -1425,13 +1425,13 @@ impl QueryService {
         self.query_registry
             .probe(&map_name, Step::Fenced, &query_id);
 
-        // The frame's slot is waited for as every response waits for one, for
-        // as long as the connection lives. The queue it waits on drains, and
-        // what fills it meanwhile is the stage's pushes and the owed sends that
-        // skip the stage, neither a reason to refuse the registration. Writes
-        // during the wait are captured, so a long one ends in a buffer
-        // overflow, not a lost answer. A gone connection leaves the
-        // registration to the guard.
+        // The frame's slot is waited for as every response waits for one. The
+        // queue it waits on drains, and what fills it meanwhile is the stage's
+        // pushes and the owed sends that skip the stage, neither a reason to
+        // refuse the registration. Writes during the wait are captured, so a
+        // long one ends in a buffer overflow, and one the operation timeout
+        // ends is answered with the overflow by the transport. A gone
+        // connection leaves the registration to the guard.
         let Some(handle) = self.connection_registry.get(connection_id) else {
             return Ok(OperationResponse::Empty);
         };

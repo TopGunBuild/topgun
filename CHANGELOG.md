@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slowly, and a client that re-subscribed into it three times gave the query up. The overflow
   answer, and `topgun_query_snapshot_overflow_total`, now come only from writes during the scan
   (`reason="buffer"`); the `reason="channel"` series is gone.
+- **Fixed (server): a live subscribe that the operation timeout ends, or that is shed, is answered
+  (`TG-LIVE-001`).** It used to get no answer at all, and the client waited for the query's snapshot
+  for ever: a query resubscribed after a reconnect kept its stale rows and was never fed again. It is
+  now answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW` (not counted in
+  `topgun_query_snapshot_overflow_total`), on which the client resubscribes; its view is empty until
+  the resubscribe's snapshot arrives.
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and
