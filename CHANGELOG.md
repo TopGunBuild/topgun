@@ -69,11 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disconnect counted for them are counted in `topgun_live_stage_dropped_total{reason}`
   (`after_loss`, `no_owner`, `peer_overflow`), present from the first scrape.
 - **Fixed (server): a live subscribe that the operation timeout ends, or that is shed, is answered
-  (`TG-LIVE-001`).** It used to get no answer at all, and the client waited for the query's snapshot
-  for ever: a query resubscribed after a reconnect kept its stale rows and was never fed again. It is
-  now answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW` (not counted in
-  `topgun_query_snapshot_overflow_total`), on which the client resubscribes; its view is empty until
-  the resubscribe's snapshot arrives.
+  (`TG-LIVE-001`).** It used to get no answer the client could route to the query: a timed-out one
+  got nothing, a shed one a generic `ERROR` 429, and the client waited for the query's snapshot for
+  ever: a query resubscribed after a reconnect kept its stale rows and was never fed again. It is now
+  answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW` (not counted in
+  `topgun_query_snapshot_overflow_total`), on which the client resubscribes after a backoff. The
+  TypeScript client applies the empty snapshot as an answer: until the resubscribe's snapshot
+  arrives the query is settled with no rows and no error — `whenSettled()` resolves, the rows it
+  held leave with change events, and an MCP `subscribe` takes `[]` as its baseline. An overflow
+  that comes after three resubscribes in one chain raises the overflow error, and the query stays
+  empty until the next reconnect. Still unanswered: a one-shot query that times out, and a live
+  subscribe that ends in an internal error (a handler panic, a snapshot that cannot be encoded).
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and

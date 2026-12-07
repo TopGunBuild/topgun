@@ -4134,7 +4134,13 @@ weaker than a test.
   and that registration is removed; a subscribe that the operation timeout ends, or that is shed,
   before its snapshot is enqueued is answered with an empty snapshot and then
   `QUERY_SNAPSHOT_OVERFLOW`, so the client resubscribes instead of waiting for a snapshot that
-  will not come (an overflow alone would be held by the client until a snapshot came);
+  will not come (an overflow alone would be held by the client until a snapshot came); the
+  TypeScript client applies that empty snapshot as an answer (`QueryManager.handleQueryResp`,
+  `applyQueryResp`; `QueryHandle.onResult`): the handle is settled with no rows and no error —
+  `whenSettled()` resolves, the rows it held leave with change events, an MCP `subscribe` takes
+  `[]` as its baseline — until the resubscribe after the backoff (`handleQueryError`) answers,
+  and an overflow after three resubscribes of one chain raises the overflow error and leaves the
+  handle empty until the next reconnect;
   (d) a subscribe that ends before delivery leaves no registration;
   (e) a value obeys `TG-TTL-001` when it is delivered: a captured value expired on the store clock
   when the fold runs is folded as "no row", as the scan would have left it out, and a live write
@@ -4203,6 +4209,12 @@ weaker than a test.
     until the client's resend (≥ 10 s) is applied and delivered, and for the subscriber's own
     resend, excluded on the live path, the server window holds it until the key's next write. The
     write was not acknowledged, so it is not lost.
+  - A subscribe that ends without a falsely empty settled view: the timeout and shed answer of (c)
+    empties and settles the client's handle until its resubscribe answers. An answer the client
+    resubscribes on without applying rows is TODO-1102.
+  - An answer to a live subscribe that ends in `Internal` (a handler panic, `TG-DISP-002`, or a
+    snapshot that cannot be encoded), or to a one-shot query that the operation timeout ends: it
+    gets no frame (TODO-1102).
 - **Maintaining code:** `service/domain/query.rs` — `QueryRegistry::deliver_mutation`,
   `QueryRegistry::remove_if_same`, `QuerySubscription::apply_and_project`,
   `handle_query_subscribe` and `deliver_live_snapshot`, the subscribe guard and the fold;
@@ -4210,12 +4222,14 @@ weaker than a test.
   window's first load and each live write share); `query/sub_index.rs` (a capturing subscription
   is a candidate of every write, `TG-LIVE-005`); the two fan-out sites of `service/domain/crdt.rs`
   (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
-  fan-out is delivered from, its tickets and the fence). Lock order: as `TG-FAN-001` states it.
+  fan-out is delivered from, its tickets and the fence); `network/handlers/websocket.rs`
+  (`dispatch_one_message`, the timeout and shed answer of (c)). Lock order: as `TG-FAN-001` states it.
   Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
   `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow`,
-  `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow` (`websocket.rs`),
+  `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow`,
+  `a_shed_live_subscribe_is_answered_with_an_overflow` (`websocket.rs`),
   `a_disconnect_during_the_scan_frees_the_buffer`,
   `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer`,
   `a_cancelled_subscribe_leaves_no_registration`,
@@ -4271,6 +4285,7 @@ weaker than a test.
 | `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it` | (a), (b): a write made during the scan is in the snapshot, the snapshot is enqueued on the connection and no update of the query precedes it. Shown red on five trees: the write not routed into the buffer; captured but not folded; a wall-clock fence instead of the capture; only a strictly newer stamp folded; the snapshot returned on the response path instead of enqueued | CI (`cargo test`) |
 | `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription` | (c), the buffer bound: 4097 distinct keys written during the scan answer with the snapshot followed by `QUERY_SNAPSHOT_OVERFLOW`, drop that registration and keep the same id on another map; a resubscribe holds every row of the map (4101 rows). Shown red on the tree that keeps the registration on overflow, on the one that sends the overflow before the snapshot, and on the one that unregisters the id on every map | CI (`cargo test`) |
 | `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow` | (c), the channel: a connection with no free slot gets the snapshot and the overflow on the response path. Shown red on the tree that sends the snapshot without reserving a slot | CI (`cargo test`) |
+| `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow`, `a_shed_live_subscribe_is_answered_with_an_overflow` (`websocket.rs`) | (c), the timeout and shed answer: a live subscribe that the operation timeout ends, or that the load shedder refuses, gets exactly an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW`; a one-shot query gets nothing on a timeout and `ERROR` 429 when shed. Shown red on the tree that answers nothing, on the one that sends the overflow alone, and (shed) on the one whose answer leaves out `Overloaded` | CI (`cargo test`) |
 | `a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration` | (d), an error before the close: the registration is removed by the guard. Shown red on the tree that disarms the guard after every close | CI (`cargo test`) |
 | `a_cancelled_subscribe_leaves_no_registration` | (d), cancellation: a subscribe aborted during its scan leaves no registration and its buffer is freed. Shown red on the tree without the subscribe guard | CI (`cargo test`) |
 | `an_unsubscribe_during_the_scan_sends_nothing_and_frees_the_buffer` | (d), unsubscribe: an unsubscribe during the scan, then a resubscribe of the same id, leave the held subscribe sending nothing and the newer registration in place. Shown red on the tree whose close does not check that the registration holds its own buffer | CI (`cargo test`) |

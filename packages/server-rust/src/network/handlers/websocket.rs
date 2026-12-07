@@ -4373,19 +4373,11 @@ mod tests {
         }
     }
 
-    /// A live subscribe whose handler the operation timeout ends before it sent
-    /// its snapshot is answered with an empty snapshot and then
-    /// `QUERY_SNAPSHOT_OVERFLOW`, on which the client resubscribes, instead of
-    /// nothing, which leaves the client waiting for the snapshot for ever
-    /// (TG-LIVE-001). The overflow comes second because a client holds one
-    /// that precedes its snapshot. A one-shot query is not resubscribed and
-    /// gets no such answer.
-    #[tokio::test]
-    async fn a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow() {
-        let server_config = Arc::new(ServerConfig {
-            default_operation_timeout_ms: 50,
-            ..ServerConfig::default()
-        });
+    /// Sends a live and then a one-shot `QUERY_SUB` through `dispatch_one_message`
+    /// to a query service that never finishes, under `server_config`, and
+    /// returns the frames they were answered with.
+    async fn live_and_one_shot_subscribe_frames(server_config: ServerConfig) -> Vec<TopGunMessage> {
+        let server_config = Arc::new(server_config);
         let dispatch_config = DispatchConfig {
             worker_count: 1,
             channel_buffer_size: 8,
@@ -4423,18 +4415,61 @@ mod tests {
             )
             .await;
         }
-        let frames = decode_frames(&queued_frames(tx, rx).await);
+        decode_frames(&queued_frames(tx, rx).await)
+    }
+
+    /// Whether `frames` begin with an empty snapshot and then the overflow
+    /// answer, both for the query `live`.
+    fn starts_with_live_empty_snapshot_then_overflow(frames: &[TopGunMessage]) -> bool {
+        matches!(frames, [TopGunMessage::QueryResp(snapshot), TopGunMessage::QueryResp(resp), ..]
+            if snapshot.payload.query_id == "live"
+                && snapshot.payload.code.is_none()
+                && snapshot.payload.error.is_none()
+                && snapshot.payload.results.is_empty()
+                && resp.payload.query_id == "live"
+                && resp.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)
+                && resp.payload.results.is_empty())
+    }
+
+    /// A live subscribe whose handler the operation timeout ends before it sent
+    /// its snapshot is answered with an empty snapshot and then
+    /// `QUERY_SNAPSHOT_OVERFLOW`, on which the client resubscribes, instead of
+    /// nothing, which leaves the client waiting for the snapshot for ever
+    /// (TG-LIVE-001). The overflow comes second because a client holds one
+    /// that precedes its snapshot. A one-shot query is not resubscribed and
+    /// gets no such answer.
+    #[tokio::test]
+    async fn a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow() {
+        let frames = live_and_one_shot_subscribe_frames(ServerConfig {
+            default_operation_timeout_ms: 50,
+            ..ServerConfig::default()
+        })
+        .await;
 
         assert!(
-            matches!(&frames[..], [TopGunMessage::QueryResp(snapshot), TopGunMessage::QueryResp(resp)]
-                if snapshot.payload.query_id == "live"
-                    && snapshot.payload.code.is_none()
-                    && snapshot.payload.error.is_none()
-                    && snapshot.payload.results.is_empty()
-                    && resp.payload.query_id == "live"
-                    && resp.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)
-                    && resp.payload.results.is_empty()),
+            frames.len() == 2 && starts_with_live_empty_snapshot_then_overflow(&frames),
             "an empty snapshot, then the overflow, for the live subscribe: {frames:?}"
+        );
+    }
+
+    /// A shed live subscribe gets the same answer as a timed-out one, where a
+    /// generic back-off `ERROR` would reach no query of the client
+    /// (TG-LIVE-001); a shed one-shot query still gets that `ERROR`.
+    #[tokio::test]
+    async fn a_shed_live_subscribe_is_answered_with_an_overflow() {
+        // No permit at all, so the load shedder refuses every operation.
+        let frames = live_and_one_shot_subscribe_frames(ServerConfig {
+            max_concurrent_operations: 0,
+            ..ServerConfig::default()
+        })
+        .await;
+
+        assert!(
+            frames.len() == 3
+                && starts_with_live_empty_snapshot_then_overflow(&frames)
+                && matches!(&frames[2], TopGunMessage::Error { payload } if payload.code == 429),
+            "an empty snapshot and the overflow for the live subscribe, then 429 for the \
+             one-shot one: {frames:?}"
         );
     }
 
