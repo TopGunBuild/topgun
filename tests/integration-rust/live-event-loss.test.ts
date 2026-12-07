@@ -223,6 +223,8 @@ async function until(what: string, probe: () => boolean, ceilingMs: number): Pro
 class Writer {
   readonly ledger = new Map<string, unknown>();
   ops = 0;
+  /** The longest an OP_ACK took, so a missed loss tells a slow writer from a quiet server. */
+  slowestAckMs = 0;
   private batchNo = 0;
   private lastSend = 0;
 
@@ -258,6 +260,7 @@ class Writer {
     this.lastSend = Date.now();
     this.raw.send({ type: 'OP_BATCH', payload: { ops } });
     const frame = await firstFrame(this.raw, ['OP_ACK', 'OP_REJECTED', 'ERROR'], ACK_WAIT_MS);
+    this.slowestAckMs = Math.max(this.slowestAckMs, Date.now() - this.lastSend);
     const lastId = ops[ops.length - 1].id;
     if (frame?.type !== 'OP_ACK' || frame.payload?.lastId !== lastId) {
       throw new Error(
@@ -421,7 +424,21 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
           w.ops >= LOSS_CEILING_OPS;
         while (!(await w.round(round, lost))) round += 1;
         fs.writeFileSync(sentinel, '');
-        if (lossLines().length === 0) throw new Error('forced loss not reached');
+        if (lossLines().length === 0) {
+          const series = [
+            'topgun_live_stage_entries',
+            'topgun_live_stage_bytes',
+            'topgun_live_stage_folds_total',
+            'topgun_live_stage_dropped_total',
+            'topgun_live_event_loss_disconnects_total',
+          ];
+          const values = await Promise.all(series.map((name) => metricSum(port, name)));
+          throw new Error(
+            `forced loss not reached: ${w.ops} ops in ${Date.now() - started} ms over ` +
+              `${round + 1} rounds, slowest ack ${w.slowestAckMs} ms; ` +
+              series.map((name, n) => `${name}=${values[n]}`).join(' '),
+          );
+        }
         expect((await unblocked).found).toBe(true);
       } else {
         s.send({ type: 'hog', busyMs: HOG_BUSY_MS, periodMs: HOG_PERIOD_MS });
