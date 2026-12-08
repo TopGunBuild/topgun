@@ -33,6 +33,7 @@ use topgun_core::messages::{
     ChangeEventType, Message, PredicateNode, PredicateOp, Query, QueryRespPayload, QuerySubMessage,
     QuerySubPayload, SortDirection,
 };
+use topgun_server::service::domain::predicate::{evaluate_predicate, EvalContext};
 
 use crate::connection_pool::ConnectionPool;
 use crate::open_loop::Heartbeat;
@@ -61,6 +62,10 @@ const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(10);
 /// Connections and in-flight one-shot queries of the fresh-query check.
 const CHECK_CONNECTIONS: usize = 4;
 const CHECK_IN_FLIGHT: usize = 16;
+
+/// Rows per page of the check's read of the whole map: the server's default
+/// `max_query_records`, the most one query returns.
+pub const CHECK_PAGE_ROWS: u32 = 10_000;
 
 const HIST_MAX_US: u64 = 3_600_000_000;
 
@@ -137,6 +142,9 @@ pub struct SubscriberConfig {
     /// speed: a reader that stopped and resumed.
     pub slow_reader_stop_ms: u64,
     pub quiesce_ms: u64,
+    /// Rows per page of the check's read of the whole map: [`CHECK_PAGE_ROWS`],
+    /// smaller only in the self-test, so that a small map takes several pages.
+    pub check_page_rows: u32,
 }
 
 impl Default for SubscriberConfig {
@@ -153,6 +161,7 @@ impl Default for SubscriberConfig {
             slow_reader_frame_us: 2000,
             slow_reader_stop_ms: 0,
             quiesce_ms: 2000,
+            check_page_rows: CHECK_PAGE_ROWS,
         }
     }
 }
@@ -924,6 +933,112 @@ async fn fresh_results(
     Ok(all)
 }
 
+/// The whole map, read once in pages of `page_rows` rows sorted by `bucket`.
+/// The server breaks a tie of sort values by key and continues a cursor after
+/// the page's last row, so the pages hold every row once; a key that comes
+/// twice fails the read. Run after quiesce, when nothing writes.
+async fn whole_map(
+    addr: SocketAddr,
+    jwt_secret: &str,
+    page_rows: u32,
+) -> Result<HashMap<String, rmpv::Value>> {
+    let pool = Arc::new(ConnectionPool::new(addr, 1, jwt_secret).await?);
+    let _heartbeat = Heartbeat::start(Arc::clone(&pool), 0);
+    let mut reassembly = Reassembly::default();
+    let mut rows = HashMap::new();
+    let mut cursor = None;
+    for page in 0u64.. {
+        let id = format!("whole-{page}");
+        let query = Query {
+            sort: Some(vec![SortField {
+                field: "bucket".into(),
+                direction: SortDirection::Asc,
+            }]),
+            limit: Some(page_rows),
+            cursor: cursor.take(),
+            ..Default::default()
+        };
+        pool.send_to(0, &query_sub(id.clone(), query, true)).await?;
+        let resp = loop {
+            let bytes = tokio::time::timeout(SNAPSHOT_TIMEOUT, pool.recv_from(0))
+                .await
+                .map_err(|_| anyhow!("page {page} of the map was not answered in time"))??;
+            let Some(message) = reassembly.push(bytes)? else {
+                continue;
+            };
+            match ReaderFrame::decode(&message) {
+                ReaderFrame::Resp(resp) if resp.query_id == id => break resp,
+                ReaderFrame::Error { code, message } => {
+                    bail!("page {page} of the map was answered with ERROR {code}: {message}")
+                }
+                _ => {}
+            }
+        };
+        if resp.error.is_some() || resp.code.is_some() {
+            bail!(
+                "page {page} of the map refused: {:?} {:?}",
+                resp.code,
+                resp.error
+            );
+        }
+        let empty = resp.results.is_empty();
+        for entry in resp.results {
+            if rows.insert(entry.key.clone(), entry.value).is_some() {
+                bail!("the map read returned {} twice", entry.key);
+            }
+        }
+        if resp.has_more != Some(true) {
+            return Ok(rows);
+        }
+        if empty {
+            bail!("page {page} of the map is empty but says more rows follow");
+        }
+        cursor = Some(
+            resp.next_cursor
+                .ok_or_else(|| anyhow!("page {page} of the map has more rows and no cursor"))?,
+        );
+    }
+    unreachable!("the page counter does not run out")
+}
+
+/// The rows of `rows` each query's predicate matches, by the server's own
+/// evaluator; the queries are spread over the cores, since every one reads
+/// every row.
+fn filter_views(
+    rows: &[(String, rmpv::Value)],
+    queries: &[(u64, Option<PredicateNode>)],
+) -> HashMap<u64, HashMap<String, rmpv::Value>> {
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let per_thread = queries.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = queries
+            .chunks(per_thread)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(i, predicate)| {
+                            let matched = rows
+                                .iter()
+                                .filter(|(_, value)| {
+                                    predicate.as_ref().is_none_or(|p| {
+                                        evaluate_predicate(p, &EvalContext::data_only(value))
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            (*i, matched)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| part.join().expect("a filter thread panicked"))
+            .collect()
+    })
+}
+
 /// The outcome of comparing every view with a fresh query.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CheckOutcome {
@@ -960,8 +1075,36 @@ pub async fn check_views(
             }
         }
     }
-    let fresh = match fresh_results(addr, jwt_secret, config, wanted.clone()).await {
-        Ok(fresh) => fresh,
+    // A query whose result is a set (no sort, no limit) is checked against one
+    // read of the whole map, filtered by the server's own predicate evaluator.
+    // A query of its own per subscription scans the whole map each time, which
+    // at 10^4 subscriptions over the 4·10^5 rows of a 10^4 writes/s run does not
+    // finish. A sorted or limited query keeps its own query: which rows its
+    // page holds is the server's to say.
+    let (set, ordered): (Vec<u64>, Vec<u64>) = wanted.iter().copied().partition(|&i| {
+        let query = config.query(i);
+        query.sort.is_none() && query.limit.is_none()
+    });
+    let read = async {
+        let expected = if set.is_empty() {
+            HashMap::new()
+        } else {
+            let rows: Vec<(String, rmpv::Value)> =
+                whole_map(addr, jwt_secret, config.check_page_rows)
+                    .await?
+                    .into_iter()
+                    .collect();
+            let queries: Vec<(u64, Option<PredicateNode>)> = set
+                .iter()
+                .map(|&i| (i, config.query(i).predicate))
+                .collect();
+            tokio::task::spawn_blocking(move || filter_views(&rows, &queries)).await?
+        };
+        let fresh = fresh_results(addr, jwt_secret, config, ordered.clone()).await?;
+        Ok::<_, anyhow::Error>((expected, fresh))
+    };
+    let (expected, fresh) = match read.await {
+        Ok(read) => read,
         Err(e) => {
             // The run's own figures stand; only its views go unchecked.
             outcome.views_unchecked = wanted.len() as u64;
@@ -975,19 +1118,25 @@ pub async fn check_views(
         }
         for (id, view) in &state.views {
             let i: u64 = id["sub-".len()..].parse()?;
-            let resp = fresh
-                .get(&i)
-                .ok_or_else(|| anyhow!("no fresh result for {id}"))?;
-            if truncated(&config.query(i), resp) {
-                outcome.views_unchecked += 1;
-                continue;
-            }
-            let fresh_view: HashMap<String, rmpv::Value> = resp
-                .results
-                .iter()
-                .map(|e| (e.key.clone(), e.value.clone()))
-                .collect();
-            outcome.view_mismatches += compare_view(view, &fresh_view).mismatches;
+            let own;
+            let fresh_view = if let Some(rows) = expected.get(&i) {
+                rows
+            } else {
+                let resp = fresh
+                    .get(&i)
+                    .ok_or_else(|| anyhow!("no fresh result for {id}"))?;
+                if truncated(&config.query(i), resp) {
+                    outcome.views_unchecked += 1;
+                    continue;
+                }
+                own = resp
+                    .results
+                    .iter()
+                    .map(|e| (e.key.clone(), e.value.clone()))
+                    .collect::<HashMap<String, rmpv::Value>>();
+                &own
+            };
+            outcome.view_mismatches += compare_view(view, fresh_view).mismatches;
             outcome.views_checked += 1;
         }
     }
@@ -1602,7 +1751,56 @@ pub fn truncated_only_short_of_the_query() {
     );
 }
 
-pub const SELF_TESTS: [(&str, fn()); 6] = [
+/// Each query keeps exactly the rows its predicate matches: none keeps every
+/// row, `eq` one bucket, a range its buckets, and a row with no `bucket`
+/// matches no predicate.
+pub fn filter_keeps_the_rows_the_predicate_matches() {
+    let row = |key: &str, bucket: Option<u64>| {
+        let mut fields = vec![(rmpv::Value::from("v"), rmpv::Value::from(1))];
+        if let Some(b) = bucket {
+            fields.push((rmpv::Value::from("bucket"), rmpv::Value::from(b)));
+        }
+        (key.to_string(), rmpv::Value::Map(fields))
+    };
+    let rows: Vec<(String, rmpv::Value)> = (0..10)
+        .map(|n| row(&format!("k{n}"), Some(n % 5)))
+        .chain(std::iter::once(row("bare", None)))
+        .collect();
+    let keys = |m: &HashMap<String, rmpv::Value>| {
+        let mut k: Vec<String> = m.keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let config = |predicate| SubscriberConfig {
+        buckets: 5,
+        predicate,
+        ..SubscriberConfig::default()
+    };
+    let eq = config(SubPredicate::Eq);
+    let range = config(SubPredicate::Range);
+    let got = filter_views(
+        &rows,
+        &[
+            (0, None),
+            (7, eq.query(7).predicate),
+            (2, range.query(2).predicate),
+        ],
+    );
+    assert_eq!(got[&0].len(), 11, "no predicate keeps every row");
+    assert_eq!(keys(&got[&7]), ["k2", "k7"], "eq keeps bucket 7 % 5");
+    assert_eq!(
+        keys(&got[&2]),
+        ["k2", "k7"],
+        "the range [2, 3) keeps bucket 2"
+    );
+    assert_eq!(got[&7]["k2"], rows[2].1, "the row's value is kept whole");
+}
+
+pub const SELF_TESTS: [(&str, fn()); 7] = [
+    (
+        "filter_keeps_the_rows_the_predicate_matches",
+        filter_keeps_the_rows_the_predicate_matches,
+    ),
     (
         "before_outcome_only_on_the_before_server",
         before_outcome_only_on_the_before_server,

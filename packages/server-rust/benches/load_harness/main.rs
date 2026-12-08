@@ -748,6 +748,8 @@ async fn subscribers_e2e_self_test(observability: Arc<ObservabilityHandle>) -> b
         config.subs.buckets = 10;
         config.subs.predicate = subscribers::SubPredicate::Range;
         config.subs.quiesce_ms = 500;
+        // Pages of 7 rows, so the check's read of the map takes several pages.
+        config.subs.check_page_rows = 7;
         let render = || observability.render_metrics();
         let measured = open_loop::run(&config, &started.handle, None, "test-e2e-secret", &render)
             .await
