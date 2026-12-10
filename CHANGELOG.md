@@ -47,6 +47,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `topgun_live_stage_oldest_entry_age_seconds` and `topgun_outbound_queue_depth_max` (the last two
   sampled once a second), `topgun_live_stage_folds_total{result}` and
   `topgun_live_resnapshots_total{outcome}`.
+- **Changed (server): a client that reads its LWW map events slowly waits in its stage instead of
+  being disconnected at the first one lost (`TG-LIVE-004`).** A `PUT` or `REMOVE` `SERVER_EVENT` of
+  an LWW map now waits in the connection's stage, one entry per map and key that holds the key's
+  last `PUT` and last `REMOVE` in the order they came (at most two frames), encoded once and shared
+  by every connection it is staged for; OR-Map events still go straight to the outbound queue and
+  still disconnect a client too slow for them (`TG-LIVE-003`). A map has no fresh result of its
+  own, so the client is disconnected with the new cause `stage_overflow`
+  (`topgun_live_event_loss_disconnects_total{cause="stage_overflow"}`, present from the first
+  scrape) when its stage is past a bound with no live-query update left to re-snapshot, when map
+  events (at least half a bound: 10 000 entries or 32 MiB) drive a fifth overflow of it within 10 s,
+  or, once no connection of the node has a live-query update waiting, when it holds the most
+  waiting map-event bytes of a node over its 1 GiB stage budget. It reconnects and resyncs as after
+  any lost event. `topgun_live_stage_entries`, `topgun_live_stage_bytes`,
+  `topgun_live_stage_oldest_entry_age_seconds` and `topgun_live_stage_folds_total{result="replaced"}`
+  now count map events too. A connection whose only excess is a fresh result still being written
+  is not disconnected for it, and while a node is over its budget only by the fresh results in
+  flight it sheds, counts and disconnects nothing (it can stay over by at most those results, one
+  per connection). A subscriber can now receive an OR-Map event before an LWW event of the same map that
+  was applied earlier (each key's events keep their order). Events a stage drops with no
+  disconnect counted for them are counted in `topgun_live_stage_dropped_total{reason}`
+  (`after_loss`, `no_owner`, `peer_overflow`), present from the first scrape.
+- **Fixed (server): a live subscribe that the operation timeout ends, or that is shed, is answered
+  (`TG-LIVE-001`).** It used to get no answer the client could route to the query: a timed-out one
+  got nothing, a shed one a generic `ERROR` 429, and the client waited for the query's snapshot for
+  ever: a query resubscribed after a reconnect kept its stale rows and was never fed again. It is now
+  answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW` (not counted in
+  `topgun_query_snapshot_overflow_total`), on which the client resubscribes after a backoff. The
+  TypeScript client applies the empty snapshot as an answer: until the resubscribe's snapshot
+  arrives the query is settled with no rows and no error — `whenSettled()` resolves, the rows it
+  held leave with change events, and an MCP `subscribe` takes `[]` as its baseline. An overflow
+  that comes after three resubscribes in one chain raises the overflow error, and the query stays
+  empty until the next reconnect. Still unanswered: a one-shot query that times out, and a live
+  subscribe that ends in an internal error (a handler panic, a snapshot that cannot be encoded).
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and

@@ -5544,7 +5544,8 @@ mod tests {
     }
 
     /// S's live query over every value, its snapshot drained; then S's queue
-    /// is filled and W writes one matching key: the `SERVER_EVENT` is lost.
+    /// is filled and W adds one OR-Map entry: its `SERVER_EVENT`, which is
+    /// not staged, is lost.
     async fn lose_a_server_event(fx: &mut Live) -> Arc<ConnectionHandle> {
         fx.spawn_subscribe(None)
             .await
@@ -5553,7 +5554,7 @@ mod tests {
         let _ = binary_frames(&mut fx.s_rx);
         let s = fx.conns.get(fx.s).expect("s registered");
         fill_queue(&s);
-        fx.client(fx.w, put("k1", v(1))).await;
+        fx.client(fx.w, or_add("k1", v(1))).await;
         s
     }
 
@@ -5674,17 +5675,23 @@ mod tests {
             .expect("subscribe");
         let _ = binary_frames(&mut fx.s_rx);
         let s = fx.conns.get(fx.s).expect("s registered");
+        // Each write stages S a SERVER_EVENT, then an update: the second
+        // write's update overflows three entries.
         fx.conns.stage_budget().set_limits(
-            1,
+            3,
             crate::network::delta_stage::STAGE_MAX_BYTES,
             crate::network::delta_stage::NODE_STAGE_BUDGET,
         );
-        // Three quarters of the queue: updates are staged, SERVER_EVENTs fit.
+        // Three quarters of the queue: updates and LWW events are staged.
         for _ in 0..6 {
             assert!(s.try_send(OutboundMessage::Close(None)));
         }
         fx.client(fx.w, put("k1", v(1))).await;
-        assert_eq!(s.stage.entries(), 1, "the update waits in the stage");
+        assert_eq!(
+            s.stage.entries(),
+            2,
+            "the update and its SERVER_EVENT wait in the stage"
+        );
         fx.client(fx.w, put("k2", v(2))).await;
         assert!(!s.is_cancelled(), "a full queue does not disconnect S");
         assert!(!s.owed_closed());
@@ -5866,7 +5873,11 @@ mod tests {
             assert!(s.try_send(OutboundMessage::Close(None)));
         }
         fx.client(fx.w, put("k", v(1))).await;
-        assert_eq!(s.stage.entries(), 1, "the update waits in the stage");
+        assert_eq!(
+            s.stage.entries(),
+            2,
+            "the update and its SERVER_EVENT wait in the stage"
+        );
         let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
         mark_for_resnapshot(&fx, LIVE_ID);
         hold.wait_reached().await;
@@ -5988,8 +5999,11 @@ mod tests {
         assert_eq!(fx.svc.most_resnapshots_running(), 1);
     }
 
+    /// On a full queue an LWW `SERVER_EVENT` waits in the stage
+    /// (TG-LIVE-004), and an OR-Map one is lost and disconnects
+    /// (TG-LIVE-003).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_server_event_lost_on_a_full_queue_disconnects_the_subscriber() {
+    async fn an_or_server_event_lost_on_a_full_queue_disconnects_the_subscriber() {
         let mut fx = live_over(make_factory(), 8);
         fx.spawn_subscribe_query(matches_nothing())
             .await
@@ -5999,10 +6013,16 @@ mod tests {
         let s = fx.conns.get(fx.s).expect("s registered");
         fill_queue(&s);
         fx.client(fx.w, put("k1", v(1))).await;
-        assert!(s.is_cancelled(), "the lost SERVER_EVENT disconnects S");
+        assert!(!s.is_cancelled(), "the LWW SERVER_EVENT is staged");
+        assert_eq!(s.stage.entries(), 1);
+        fx.client(fx.w, or_add("k2", v(2))).await;
+        assert!(s.is_cancelled(), "the lost OR SERVER_EVENT disconnects S");
+        let frames = binary_frames(&mut fx.s_rx);
         assert!(
-            binary_frames(&mut fx.s_rx).is_empty(),
-            "no QUERY_UPDATE was due"
+            frames
+                .iter()
+                .all(|m| !matches!(m, Message::QueryUpdate { .. })),
+            "no QUERY_UPDATE was due: {frames:?}"
         );
     }
 

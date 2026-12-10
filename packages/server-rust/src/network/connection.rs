@@ -20,8 +20,8 @@ use tracing::warn;
 
 use super::config::ConnectionConfig;
 use super::delta_stage::{
-    register_stage_metrics, DeltaStage, NodeStageBudget, RegistrationId, ResnapshotRequest,
-    QUEUE_DEPTH_GAUGE, STAGE_AGE_GAUGE,
+    register_stage_metrics, DeltaStage, MapEventKind, NodeStageBudget, RegistrationId,
+    ResnapshotRequest, QUEUE_DEPTH_GAUGE, STAGE_AGE_GAUGE,
 };
 use crate::service::domain::query::QuerySubscription;
 
@@ -153,6 +153,11 @@ pub enum OwedLoss {
     EncodeFailed,
     /// The fan-out lane's delivery of the event panicked (TG-FAN-001).
     FanoutFailed,
+    /// The connection's delta stage had to drop its map events: at a bound
+    /// with no query stream left to re-snapshot, at the rate limit of
+    /// map-event-driven sheds, or at the node budget's second step
+    /// (TG-LIVE-004). A map has no resync frame of its own.
+    StageOverflow,
 }
 
 impl OwedLoss {
@@ -163,6 +168,7 @@ impl OwedLoss {
             Self::ChannelFull => "channel_full",
             Self::EncodeFailed => "encode_failed",
             Self::FanoutFailed => "fanout_failed",
+            Self::StageOverflow => "stage_overflow",
         }
     }
 }
@@ -183,6 +189,7 @@ fn register_live_event_loss_metrics() {
         OwedLoss::ChannelFull,
         OwedLoss::EncodeFailed,
         OwedLoss::FanoutFailed,
+        OwedLoss::StageOverflow,
     ] {
         metrics::counter!(LIVE_EVENT_LOSS_COUNTER, "cause" => cause.as_str()).increment(0);
     }
@@ -580,6 +587,9 @@ impl ConnectionRegistry {
             owed_lost: AtomicBool::new(false),
             stage,
         });
+        handle
+            .stage
+            .bind_owner(Arc::downgrade(&handle), kind == ConnectionKind::Client);
 
         self.connections.insert(id, Arc::clone(&handle));
         (handle, rx)
@@ -809,6 +819,34 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Stages one LWW `SERVER_EVENT` of `key` on `map_name` for each of the
+    /// connections of `ids` (TG-LIVE-004): its encoded `frame` is shared by
+    /// every target. Missing ids and connections that already lost an owed
+    /// event are skipped. A push that takes the node's stages over the node
+    /// budget then sheds, as [`push_query_updates`](Self::push_query_updates)
+    /// does.
+    pub fn push_map_events(
+        &self,
+        ids: impl IntoIterator<Item = ConnectionId>,
+        map_name: &str,
+        key: &str,
+        kind: MapEventKind,
+        frame: &Bytes,
+    ) {
+        for id in ids {
+            if let Some(handle) = self.get(id) {
+                if !handle.owed_closed() {
+                    handle
+                        .stage
+                        .push_map_event(&handle.tx, map_name, key, kind, frame.clone());
+                }
+            }
+        }
+        if self.stage_budget.over_budget() {
+            self.shed();
+        }
+    }
+
     /// Stages `deltas` of `sub`, owned by `handle`'s connection, and pumps
     /// (TG-LIVE-004). A push that takes the node's stages over the node budget
     /// then sheds, with no stage lock held: the connection with the most
@@ -828,31 +866,47 @@ impl ConnectionRegistry {
 
     /// Brings the node's stages within the node budget, one victim stage at
     /// a time. A shed already running brings the sum down: this one returns.
+    ///
+    /// Both steps run only while the staged entries alone, without the
+    /// in-flight re-snapshots, pass the budget: no shed lowers the in-flight
+    /// bytes, and re-snapshotting for them would only add scans and new
+    /// in-flight bytes. Step 1 re-snapshots the query streams of the
+    /// connection with the most staged query bytes. Once no connection holds
+    /// a query-stream entry, step 2 disconnects the client connection with
+    /// the most staged map-event bytes (`stage_overflow`), whose stage then
+    /// drops them.
     fn shed(&self) {
         let Some(_shed) = self.stage_budget.try_shed() else {
             return;
         };
-        while self.stage_budget.over_budget() {
-            let victim = self
-                .connections
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.value().stage.query_bytes(),
-                        entry.value().id,
-                        Arc::clone(entry.value()),
-                    )
-                })
-                .filter(|(bytes, _, _)| *bytes > 0)
-                .max_by(|a, b| a.0.cmp(&b.0).then(b.1 .0.cmp(&a.1 .0)))
-                .map(|(_, _, handle)| handle);
-            // The map's shard guards are gone here: the victim's stage lock is
-            // taken under none of them.
-            let Some(victim) = victim else {
+        while self.stage_budget.staged_over_budget() {
+            // The map's shard guards are gone once a victim is chosen: its
+            // stage lock is taken under none of them.
+            if let Some(victim) = self.most_staged(false, DeltaStage::query_bytes) {
+                victim.stage.shed();
+            } else if let Some(victim) = self.most_staged(true, DeltaStage::map_bytes) {
+                victim.stage.shed_map_events();
+            } else {
                 break;
-            };
-            victim.stage.shed();
+            }
         }
+    }
+
+    /// The connection whose stage has the most of `bytes`, if any has some,
+    /// among the client connections when `clients_only`; ties go to the
+    /// lowest connection id.
+    fn most_staged(
+        &self,
+        clients_only: bool,
+        bytes: impl Fn(&DeltaStage) -> u64,
+    ) -> Option<Arc<ConnectionHandle>> {
+        self.connections
+            .iter()
+            .filter(|entry| !clients_only || entry.value().kind == ConnectionKind::Client)
+            .map(|entry| (bytes(&entry.value().stage), Arc::clone(entry.value())))
+            .filter(|(bytes, _)| *bytes > 0)
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.id.0.cmp(&a.1.id.0)))
+            .map(|(_, handle)| handle)
     }
 
     /// The node's accounts of every connection's delta stage.
@@ -1601,6 +1655,8 @@ mod tests {
         });
         assert_eq!(loss_series(&out, "channel_full"), Some(0), "{out}");
         assert_eq!(loss_series(&out, "encode_failed"), Some(0), "{out}");
+        assert_eq!(loss_series(&out, "fanout_failed"), Some(0), "{out}");
+        assert_eq!(loss_series(&out, "stage_overflow"), Some(0), "{out}");
     }
 
     #[test]

@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use topgun_core::hash_to_partition;
+use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
     OpAckMessage, OpAckPayload, WriteConcern,
@@ -53,6 +54,7 @@ use crate::network::rate_limit::{
     client_address, CallerKeys, Charge, METRIC_OP_RATE_REFUSALS_TOTAL,
 };
 use crate::network::{ConnectionKind, OutboundMessage};
+use crate::query::delta_buffer::QUERY_SNAPSHOT_OVERFLOW;
 use crate::service::classify::OperationService;
 use crate::service::dispatch::PartitionDispatcher;
 use crate::service::operation::{
@@ -1273,6 +1275,19 @@ async fn dispatch_one_message(
         return;
     }
 
+    // A live subscribe sends its snapshot from inside its handler. A handler
+    // ended by the operation timeout or shed before that has sent nothing, and
+    // the client would wait for the snapshot for ever: it gets the overflow
+    // answer, on which it resubscribes (TG-LIVE-001). An overflow follows its
+    // snapshot, and a client holds one that comes first until the snapshot
+    // arrives (TG-WS-004), so an empty snapshot goes ahead of it.
+    let live_query_id = match &tg_msg {
+        TopGunMessage::QuerySub(sub) if !sub.payload.snapshot_only => {
+            Some(sub.payload.query_id.clone())
+        }
+        _ => None,
+    };
+
     // Classify the message into a typed Operation
     match classify_svc.classify(tg_msg, None, CallerOrigin::Client) {
         Ok(mut op) => {
@@ -1288,6 +1303,31 @@ async fn dispatch_one_message(
             match dispatcher.dispatch(op).await {
                 Ok(resp) => {
                     send_operation_response(resp, tx).await;
+                }
+                Err(OperationError::Overloaded | OperationError::Timeout { .. })
+                    if live_query_id.is_some() =>
+                {
+                    let query_id = live_query_id.unwrap_or_default();
+                    let snapshot = TopGunMessage::QueryResp(QueryRespMessage {
+                        payload: QueryRespPayload {
+                            query_id: query_id.clone(),
+                            ..Default::default()
+                        },
+                    });
+                    send_frame(&snapshot, tx).await;
+                    let resp = TopGunMessage::QueryResp(QueryRespMessage {
+                        payload: QueryRespPayload {
+                            query_id,
+                            error: Some(
+                                "The subscribe ended before its snapshot was sent; \
+                                 please resubscribe to get a fresh snapshot."
+                                    .to_string(),
+                            ),
+                            code: Some(QUERY_SNAPSHOT_OVERFLOW.to_string()),
+                            ..Default::default()
+                        },
+                    });
+                    send_frame(&resp, tx).await;
                 }
                 Err(OperationError::Overloaded) => {
                     // Worker inbox is full; tell the client to back off and retry.
@@ -4307,6 +4347,130 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    /// A query service whose operations never finish, so the operation timeout
+    /// ends every one of them.
+    #[derive(Clone)]
+    struct NeverFinishes;
+
+    impl tower::Service<Operation> for NeverFinishes {
+        type Response = OperationResponse;
+        type Error = OperationError;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OperationResponse, OperationError>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _op: Operation) -> Self::Future {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Sends a live and then a one-shot `QUERY_SUB` through `dispatch_one_message`
+    /// to a query service that never finishes, under `server_config`, and
+    /// returns the frames they were answered with.
+    async fn live_and_one_shot_subscribe_frames(server_config: ServerConfig) -> Vec<TopGunMessage> {
+        let server_config = Arc::new(server_config);
+        let dispatch_config = DispatchConfig {
+            worker_count: 1,
+            channel_buffer_size: 8,
+        };
+        let dispatcher = Arc::new(PartitionDispatcher::new(&dispatch_config, || {
+            let mut router = OperationRouter::new();
+            router.register(service_names::QUERY, NeverFinishes);
+            build_operation_pipeline(router, &server_config, None)
+        }));
+        let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
+            "timeout-test-node".to_string(),
+            Box::new(SystemClock),
+        )));
+        let classify_svc = OperationService::new(hlc, Arc::clone(&server_config));
+        let subscribe = |query_id: &str, snapshot_only: bool| {
+            TopGunMessage::QuerySub(topgun_core::messages::QuerySubMessage {
+                payload: topgun_core::messages::QuerySubPayload {
+                    query_id: query_id.to_string(),
+                    map_name: "m".to_string(),
+                    snapshot_only,
+                    ..Default::default()
+                },
+            })
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        for msg in [subscribe("live", false), subscribe("once", true)] {
+            dispatch_one_message(
+                msg,
+                ConnectionId(1),
+                Some(fold_principal()),
+                &classify_svc,
+                &dispatcher,
+                &tx,
+            )
+            .await;
+        }
+        decode_frames(&queued_frames(tx, rx).await)
+    }
+
+    /// Whether `frames` begin with an empty snapshot and then the overflow
+    /// answer, both for the query `live`.
+    fn starts_with_live_empty_snapshot_then_overflow(frames: &[TopGunMessage]) -> bool {
+        matches!(frames, [TopGunMessage::QueryResp(snapshot), TopGunMessage::QueryResp(resp), ..]
+            if snapshot.payload.query_id == "live"
+                && snapshot.payload.code.is_none()
+                && snapshot.payload.error.is_none()
+                && snapshot.payload.results.is_empty()
+                && resp.payload.query_id == "live"
+                && resp.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)
+                && resp.payload.results.is_empty())
+    }
+
+    /// A live subscribe whose handler the operation timeout ends before it sent
+    /// its snapshot is answered with an empty snapshot and then
+    /// `QUERY_SNAPSHOT_OVERFLOW`, on which the client resubscribes, instead of
+    /// nothing, which leaves the client waiting for the snapshot for ever
+    /// (TG-LIVE-001). The overflow comes second because a client holds one
+    /// that precedes its snapshot. A one-shot query is not resubscribed and
+    /// gets no such answer.
+    #[tokio::test]
+    async fn a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow() {
+        let frames = live_and_one_shot_subscribe_frames(ServerConfig {
+            default_operation_timeout_ms: 50,
+            ..ServerConfig::default()
+        })
+        .await;
+
+        assert!(
+            frames.len() == 2 && starts_with_live_empty_snapshot_then_overflow(&frames),
+            "an empty snapshot, then the overflow, for the live subscribe: {frames:?}"
+        );
+    }
+
+    /// A shed live subscribe gets the same answer as a timed-out one, where a
+    /// generic back-off `ERROR` would reach no query of the client
+    /// (TG-LIVE-001); a shed one-shot query still gets that `ERROR`.
+    #[tokio::test]
+    async fn a_shed_live_subscribe_is_answered_with_an_overflow() {
+        // No permit at all, so the load shedder refuses every operation.
+        let frames = live_and_one_shot_subscribe_frames(ServerConfig {
+            max_concurrent_operations: 0,
+            ..ServerConfig::default()
+        })
+        .await;
+
+        assert!(
+            frames.len() == 3
+                && starts_with_live_empty_snapshot_then_overflow(&frames)
+                && matches!(&frames[2], TopGunMessage::Error { payload } if payload.code == 429),
+            "an empty snapshot and the overflow for the live subscribe, then 429 for the \
+             one-shot one: {frames:?}"
+        );
     }
 
     /// An `OP_BATCH` inside an envelope reaches the domain service labelled
