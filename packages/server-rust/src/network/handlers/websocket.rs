@@ -3679,6 +3679,7 @@ mod tests {
                 ops,
                 write_concern: Some(WriteConcern::APPLIED),
                 timeout: Some(5_000),
+                op_origin_floors: None,
             },
         };
         dispatch_op_batch(
@@ -4231,6 +4232,7 @@ mod tests {
                 ops,
                 write_concern: Some(WriteConcern::APPLIED),
                 timeout: Some(5_000),
+                op_origin_floors: None,
             },
         })
     }

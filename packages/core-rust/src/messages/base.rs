@@ -34,6 +34,325 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// Op origin (TG-SYNC-004 (e))
+// ---------------------------------------------------------------------------
+
+/// The largest floor kept: every id a client issues is a JS safe integer, so a
+/// larger value names no op and is dropped rather than kept as a bound.
+const MAX_OP_ORIGIN_FLOOR: u64 = (1 << 53) - 1;
+
+/// An engine tracks at most this many of its own origins (TG-SYNC-004 (e)), so a
+/// floors map never needs more.
+const MAX_OP_ORIGIN_FLOORS: usize = 64;
+
+/// The engine that wrote an op's row: 16 bytes, 32 lowercase hex on the wire.
+///
+/// `Debug` prints `OpOrigin(..)`: the value identifies a client engine, so it is
+/// kept out of every debug print of the messages that carry it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpOrigin([u8; 16]);
+
+impl OpOrigin {
+    /// Parses exactly 32 characters of `[0-9a-f]`; anything else is `None`.
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        fn nibble(c: u8) -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            }
+        }
+        let hex = hex.as_bytes();
+        if hex.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for (byte, pair) in bytes.iter_mut().zip(hex.chunks_exact(2)) {
+            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        }
+        Some(Self(bytes))
+    }
+
+    fn hex(self) -> [u8; 32] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0u8; 32];
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(self.0) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 0x0f)];
+        }
+        hex
+    }
+}
+
+impl std::fmt::Debug for OpOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpOrigin(..)")
+    }
+}
+
+impl Serialize for OpOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let hex = self.hex();
+        // Only ASCII hex digits are written into the buffer.
+        serializer.serialize_str(std::str::from_utf8(&hex).expect("ASCII hex"))
+    }
+}
+
+/// Per-origin floors a client reports (TG-SYNC-004 (e)): at most 64 distinct
+/// origins, each with a value of at most 2^53 - 1, in the order first seen.
+///
+/// The storage is private, and the decoder and [`OpOriginFloors::from_pairs`]
+/// build it through one insert routine, so every value that exists re-decodes to
+/// itself. `Debug` prints the entry count only.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct OpOriginFloors(Vec<(OpOrigin, u64)>);
+
+impl OpOriginFloors {
+    /// Builds floors by the decoder's rules: a value above 2^53 - 1 is dropped, a
+    /// repeated origin keeps the larger value wherever it appears, and a new origin
+    /// beyond the 64th distinct one is dropped.
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (OpOrigin, u64)>) -> Self {
+        let mut floors = Self::default();
+        for (origin, floor) in pairs {
+            floors.insert(origin, floor);
+        }
+        floors
+    }
+
+    fn insert(&mut self, origin: OpOrigin, floor: u64) {
+        if floor > MAX_OP_ORIGIN_FLOOR {
+            return;
+        }
+        if let Some(kept) = self.0.iter_mut().find(|(kept, _)| *kept == origin) {
+            kept.1 = kept.1.max(floor);
+        } else if self.0.len() < MAX_OP_ORIGIN_FLOORS {
+            self.0.push((origin, floor));
+        }
+    }
+
+    /// The kept entries, in the order their origins were first seen.
+    pub fn iter(&self) -> impl Iterator<Item = (OpOrigin, u64)> + '_ {
+        self.0.iter().copied()
+    }
+
+    /// The number of kept origins.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no origin is kept.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The floor kept for `origin`, if any.
+    #[must_use]
+    pub fn get(&self, origin: &OpOrigin) -> Option<u64> {
+        self.0
+            .iter()
+            .find(|(kept, _)| kept == origin)
+            .map(|(_, floor)| *floor)
+    }
+}
+
+impl std::fmt::Debug for OpOriginFloors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpOriginFloors")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl Serialize for OpOriginFloors {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (origin, floor) in &self.0 {
+            map.serialize_entry(origin, floor)?;
+        }
+        map.end()
+    }
+}
+
+/// What a lenient visitor accepts; every other value is skipped as `None`.
+///
+/// A value these fields cannot use must never fail the frame that carries it
+/// (an S2 client sends them to servers that ignore them), so the visitor reads
+/// every msgpack family and drains what it does not accept with `IgnoredAny`,
+/// without building a value.
+trait Accept<'de>: Sized {
+    type Value;
+
+    fn str(self, _v: &str) -> Option<Self::Value> {
+        None
+    }
+
+    fn u64(self, _v: u64) -> Option<Self::Value> {
+        None
+    }
+
+    fn i64(self, v: i64) -> Option<Self::Value> {
+        u64::try_from(v).ok().and_then(|v| self.u64(v))
+    }
+
+    fn f64(self, _v: f64) -> Option<Self::Value> {
+        None
+    }
+
+    fn map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Option<Self::Value>, A::Error> {
+        serde::de::Visitor::visit_map(serde::de::IgnoredAny, map)?;
+        Ok(None)
+    }
+}
+
+struct Lenient<K>(K);
+
+impl<'de, K: Accept<'de>> serde::de::DeserializeSeed<'de> for Lenient<K> {
+    type Value = Option<K::Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, K: Accept<'de>> serde::de::Visitor<'de> for Lenient<K> {
+    type Value = Option<K::Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any msgpack value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(self.0.i64(v))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(self.0.u64(v))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(self.0.f64(v))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(self.0.str(v))
+    }
+
+    // A msgpack str whose bytes are not UTF-8 arrives here, as does a bin.
+    fn visit_bytes<E: serde::de::Error>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    // A msgpack ext arrives as a newtype around its (tag, data) pair.
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        serde::de::Visitor::visit_seq(serde::de::IgnoredAny, seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.0.map(map)
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        serde::de::Visitor::visit_enum(serde::de::IgnoredAny, data)?;
+        Ok(None)
+    }
+}
+
+struct AcceptOrigin;
+
+impl Accept<'_> for AcceptOrigin {
+    type Value = OpOrigin;
+
+    fn str(self, v: &str) -> Option<OpOrigin> {
+        OpOrigin::from_hex(v)
+    }
+}
+
+/// A floor in any msgpack number family. The range check is the insert
+/// routine's alone, so this only turns an accepted number into a `u64`.
+struct AcceptFloor;
+
+impl Accept<'_> for AcceptFloor {
+    type Value = u64;
+
+    fn u64(self, v: u64) -> Option<u64> {
+        Some(v)
+    }
+
+    // Excludes NaN and both infinities (their `fract` is NaN); a value past
+    // `u64::MAX` saturates and is then dropped by the insert routine.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn f64(self, v: f64) -> Option<u64> {
+        (v >= 0.0 && v.fract() == 0.0).then_some(v as u64)
+    }
+}
+
+struct AcceptFloors;
+
+impl<'de> Accept<'de> for AcceptFloors {
+    type Value = OpOriginFloors;
+
+    fn map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<Option<OpOriginFloors>, A::Error> {
+        let mut floors = OpOriginFloors::default();
+        // Every entry is read, so the decoder stays positioned for what follows.
+        while let Some(origin) = map.next_key_seed(Lenient(AcceptOrigin))? {
+            let floor = map.next_value_seed(Lenient(AcceptFloor))?;
+            if let (Some(origin), Some(floor)) = (origin, floor) {
+                floors.insert(origin, floor);
+            }
+        }
+        Ok(Some(floors))
+    }
+}
+
+/// Decodes `opOrigin`: a value that is not a valid origin, `nil` included, is
+/// absent rather than an error.
+fn deserialize_op_origin<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OpOrigin>, D::Error> {
+    deserializer.deserialize_any(Lenient(AcceptOrigin))
+}
+
+/// Decodes `opOriginFloors`: a value that is not a map is absent and a bad entry
+/// is dropped, rather than an error.
+pub(crate) fn deserialize_op_origin_floors<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OpOriginFloors>, D::Error> {
+    deserializer.deserialize_any(Lenient(AcceptFloors))
+}
+
+// ---------------------------------------------------------------------------
 // Enums
 // ---------------------------------------------------------------------------
 
@@ -248,6 +567,14 @@ pub struct ClientOp {
         deserialize_with = "serde_number::deserialize_option_u64"
     )]
     pub timeout: Option<u64>,
+    /// The engine that wrote this op's row (TG-SYNC-004 (e)); absent when the
+    /// client sent none or a value that is not an origin.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_op_origin"
+    )]
+    pub op_origin: Option<OpOrigin>,
 }
 
 /// Authentication message sent by client to server.
@@ -652,6 +979,7 @@ mod tests {
             or_tag: Some(Some("1700000000000:1:node-1".to_string())),
             write_concern: Some(WriteConcern::APPLIED),
             timeout: Some(5000),
+            op_origin: OpOrigin::from_hex("0123456789abcdef0123456789abcdef"),
         };
         assert_eq!(roundtrip_named(&op), op);
     }
@@ -668,6 +996,7 @@ mod tests {
             or_tag: None,
             write_concern: None,
             timeout: None,
+            op_origin: None,
         };
         assert_eq!(roundtrip_named(&op), op);
     }
@@ -685,6 +1014,7 @@ mod tests {
             or_tag: Some(None),
             write_concern: None,
             timeout: None,
+            op_origin: None,
         };
         assert_eq!(roundtrip_named(&op), op);
     }
@@ -770,6 +1100,7 @@ mod tests {
             or_tag: None,
             write_concern: Some(WriteConcern::MEMORY),
             timeout: None,
+            op_origin: None,
         };
         let bytes = rmp_serde::to_vec_named(&op).unwrap();
         let val: rmpv::Value = rmp_serde::from_slice(&bytes).unwrap();
@@ -783,6 +1114,78 @@ mod tests {
             keys.contains(&"writeConcern"),
             "expected camelCase 'writeConcern'"
         );
+    }
+
+    // ---- Op origin (TG-SYNC-004 (e)) ----
+
+    fn origin(n: u32) -> OpOrigin {
+        OpOrigin::from_hex(&format!("{n:032x}")).expect("valid origin")
+    }
+
+    #[test]
+    fn op_origin_parses_and_writes_32_lowercase_hex() {
+        let hex = "0123456789abcdef0123456789abcdef";
+        let parsed = OpOrigin::from_hex(hex).expect("valid origin");
+        let bytes = rmp_serde::to_vec_named(&parsed).unwrap();
+        let written: rmpv::Value = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(written.as_str(), Some(hex));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcd\u{e9}",
+        ] {
+            assert_eq!(OpOrigin::from_hex(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn client_op_debug_does_not_print_the_origin() {
+        let op = ClientOp {
+            map_name: "m".to_string(),
+            key: "k".to_string(),
+            op_origin: OpOrigin::from_hex("0123456789abcdef0123456789abcdef"),
+            ..Default::default()
+        };
+        let printed = format!("{op:?} {op:#?}");
+        assert!(printed.contains("OpOrigin(..)"), "{printed}");
+        for leak in ["0123456789abcdef", "[1, 35, 69", "0x01"] {
+            assert!(!printed.contains(leak), "{printed}");
+        }
+    }
+
+    #[test]
+    fn op_origin_floors_from_pairs_applies_the_decoder_rules() {
+        let max = (1u64 << 53) - 1;
+        let over = OpOrigin::from_hex(&"f".repeat(32)).unwrap();
+        let mut pairs = vec![(over, max + 1)];
+        pairs.extend((0..65).map(|n| (origin(n), u64::from(n))));
+        // A kept origin repeated after the 64th distinct one keeps the larger value.
+        pairs.push((origin(3), max));
+        pairs.push((origin(5), 1));
+        let floors = OpOriginFloors::from_pairs(pairs);
+
+        assert_eq!(floors.len(), 64);
+        assert_eq!(floors.get(&over), None, "a value above 2^53 - 1 is dropped");
+        assert_eq!(
+            floors.get(&origin(64)),
+            None,
+            "the 65th distinct origin is dropped"
+        );
+        assert_eq!(floors.get(&origin(3)), Some(max));
+        assert_eq!(floors.get(&origin(5)), Some(5));
+        let kept: Vec<OpOrigin> = floors.iter().map(|(o, _)| o).collect();
+        assert_eq!(kept, (0..64).map(origin).collect::<Vec<_>>());
+
+        for value in [floors, OpOriginFloors::default()] {
+            let batch = crate::messages::sync::OpBatchPayload {
+                op_origin_floors: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(roundtrip_named(&batch), batch);
+        }
     }
 
     // ---- Timestamp camelCase verification (AC-5) ----

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hlc::{LWWRecord, Timestamp};
 
-use super::base::ClientOp;
+use super::base::{deserialize_op_origin_floors, ClientOp, OpOriginFloors};
 use super::sync::OpResult;
 
 // ---------------------------------------------------------------------------
@@ -124,6 +124,14 @@ pub struct HttpSyncRequest {
     /// Optional one-shot searches to execute.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub searches: Option<Vec<HttpSearchRequest>>,
+    /// Per-origin floors the client reports (TG-SYNC-004 (e)); absent when the
+    /// client sent none or a value that is not a map.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_op_origin_floors"
+    )]
+    pub op_origin_floors: Option<OpOriginFloors>,
 }
 
 impl Default for HttpSyncRequest {
@@ -139,6 +147,7 @@ impl Default for HttpSyncRequest {
             sync_maps: None,
             queries: None,
             searches: None,
+            op_origin_floors: None,
         }
     }
 }
@@ -326,6 +335,7 @@ impl Default for HttpSyncResponse {
 mod tests {
     use super::*;
     use crate::hlc::Timestamp;
+    use crate::messages::base::OpOrigin;
 
     fn test_timestamp() -> Timestamp {
         Timestamp {
@@ -490,6 +500,7 @@ mod tests {
                     timestamp: test_timestamp(),
                     ttl_ms: None,
                 })),
+                op_origin: OpOrigin::from_hex("ffffffffffffffffffffffffffffffff"),
                 ..Default::default()
             }]),
             sync_maps: Some(vec![SyncMapEntry {
@@ -498,6 +509,9 @@ mod tests {
             }]),
             queries: None,
             searches: None,
+            op_origin_floors: Some(OpOriginFloors::from_pairs(
+                OpOrigin::from_hex("0123456789abcdef0123456789abcdef").map(|o| (o, 7)),
+            )),
         };
         let bytes = rmp_serde::to_vec_named(&req).expect("serialize");
         let decoded: HttpSyncRequest = rmp_serde::from_slice(&bytes).expect("deserialize");

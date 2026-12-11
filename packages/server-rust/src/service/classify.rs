@@ -104,6 +104,8 @@ impl OperationService {
                 ops,
                 write_concern,
                 timeout,
+                // A sub-batch carries ops only: floors travel in op-less batches.
+                op_origin_floors: None,
             },
         };
         Operation::OpBatch { ctx, payload }
