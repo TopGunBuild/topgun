@@ -247,6 +247,7 @@ impl SoakClient {
                 ops: vec![op],
                 write_concern: Some(WriteConcern::APPLIED),
                 timeout: Some(5000),
+                op_origin_floors: None,
             },
         });
         send_encoded(&mut self.ws, &msg).await?;

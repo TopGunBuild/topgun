@@ -883,8 +883,8 @@ describe('Cross-language fixture generation', () => {
 
 /**
  * The bytes the client sends for ops and floors that carry an op origin, as the
- * Rust test `op_origin_fields_ignored.rs` embeds them in hex: that test proves a
- * server decodes them to the same message as without the fields. Compared in
+ * Rust test `op_origin_fields_decode.rs` embeds them in hex: that test proves a
+ * server decodes them into its `opOrigin` / `opOriginFloors` fields. Compared in
  * memory; nothing is written to the fixtures directory.
  */
 describe('Op origin fields, bytes embedded in the Rust decode test', () => {
@@ -927,7 +927,7 @@ describe('Op origin fields, bytes embedded in the Rust decode test', () => {
   };
 
   const rustSource = fs.readFileSync(
-    path.resolve(__dirname, '../../../../packages/core-rust/tests/op_origin_fields_ignored.rs'),
+    path.resolve(__dirname, '../../../../packages/core-rust/tests/op_origin_fields_decode.rs'),
     'utf8',
   );
   const embedded = (name: string): string | undefined => {

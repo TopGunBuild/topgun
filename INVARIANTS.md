@@ -3029,8 +3029,8 @@ weaker than a test.
   largest id issued to the engine before the oldest such commit started; a commit that rejects
   freezes its origin's floor for the engine's life, because the adapter may have written the row all
   the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
-  reported floor never decreases. The server reads neither field yet; this meaning is fixed for
-  every client that sends it.
+  reported floor never decreases. The server decodes both fields and acts on neither yet; this
+  meaning is fixed for every client that sends it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always

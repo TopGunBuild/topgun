@@ -33,6 +33,9 @@ pub struct ThroughputConfig {
     pub fire_and_forget: bool,
     /// The TTL every sent record asks for, as a client sets it (`--ttl-ms`).
     pub ttl_ms: Option<u64>,
+    /// Every op carries an `opOrigin`, one per connection, as an S2 client's ops
+    /// do (`--op-origin`).
+    pub op_origin: bool,
 }
 
 impl Default for ThroughputConfig {
@@ -44,6 +47,7 @@ impl Default for ThroughputConfig {
             send_interval_ms: 50,
             fire_and_forget: false,
             ttl_ms: None,
+            op_origin: false,
         }
     }
 }
@@ -120,6 +124,7 @@ impl LoadScenario for ThroughputScenario {
         let send_interval_ms = self.config.send_interval_ms;
         let fire_and_forget = self.config.fire_and_forget;
         let ttl_ms = self.config.ttl_ms;
+        let op_origin = self.config.op_origin;
         let metrics = Arc::clone(&ctx.metrics);
 
         let mut join_set = tokio::task::JoinSet::new();
@@ -137,6 +142,7 @@ impl LoadScenario for ThroughputScenario {
                         duration_secs,
                         batch_size,
                         ttl_ms,
+                        op_origin,
                         send_interval_ms,
                         &metrics,
                     )
@@ -148,6 +154,7 @@ impl LoadScenario for ThroughputScenario {
                         duration_secs,
                         batch_size,
                         ttl_ms,
+                        op_origin,
                         send_interval_ms,
                         &metrics,
                     )
@@ -194,7 +201,13 @@ impl LoadScenario for ThroughputScenario {
 // Per-connection task implementations
 // ---------------------------------------------------------------------------
 
-fn build_batch(conn_idx: usize, seq: u64, batch_size: usize, ttl_ms: Option<u64>) -> Vec<u8> {
+fn build_batch(
+    conn_idx: usize,
+    seq: u64,
+    batch_size: usize,
+    ttl_ms: Option<u64>,
+    op_origin: bool,
+) -> Vec<u8> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -232,13 +245,48 @@ fn build_batch(conn_idx: usize, seq: u64, batch_size: usize, ttl_ms: Option<u64>
             ..Default::default()
         },
     });
-    rmp_serde::to_vec_named(&msg).expect("serialize OpBatch")
+    let bytes = rmp_serde::to_vec_named(&msg).expect("serialize OpBatch");
+    if op_origin {
+        with_op_origin(&bytes, conn_idx)
+    } else {
+        bytes
+    }
+}
+
+/// Appends `opOrigin` to every op of an encoded `OP_BATCH` at the msgpack level,
+/// naming no field of a Rust type, so the same harness sends the same bytes to a
+/// server whether or not its types know the field.
+fn with_op_origin(bytes: &[u8], conn_idx: usize) -> Vec<u8> {
+    let origin = rmpv::Value::from(format!("{:032x}", conn_idx + 1));
+    let mut msg = rmpv::decode::read_value(&mut &bytes[..]).expect("decode OpBatch");
+    let rmpv::Value::Map(fields) = &mut msg else {
+        panic!("OP_BATCH is a map");
+    };
+    for (key, payload) in fields {
+        let (Some("payload"), rmpv::Value::Map(payload)) = (key.as_str(), payload) else {
+            continue;
+        };
+        for (key, ops) in payload {
+            let (Some("ops"), rmpv::Value::Array(ops)) = (key.as_str(), ops) else {
+                continue;
+            };
+            for op in ops {
+                if let rmpv::Value::Map(entries) = op {
+                    entries.push((rmpv::Value::from("opOrigin"), origin.clone()));
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    rmpv::encode::write_value(&mut out, &msg).expect("encode OpBatch");
+    out
 }
 
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
 )]
 async fn run_fire_and_wait(
     pool: &ConnectionPool,
@@ -246,6 +294,7 @@ async fn run_fire_and_wait(
     duration_secs: u64,
     batch_size: usize,
     ttl_ms: Option<u64>,
+    op_origin: bool,
     send_interval_ms: u64,
     metrics: &Arc<dyn crate::traits::MetricsCollector>,
 ) -> (u64, u64, u64) {
@@ -256,7 +305,7 @@ async fn run_fire_and_wait(
     let mut seq: u64 = 0;
 
     while tokio::time::Instant::now() < deadline {
-        let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms);
+        let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms, op_origin);
         let send_time = std::time::Instant::now();
 
         if let Err(e) = pool.send_to(conn_idx, &bytes).await {
@@ -307,7 +356,8 @@ async fn run_fire_and_wait(
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
 )]
 async fn run_fire_and_forget(
     pool: &ConnectionPool,
@@ -315,6 +365,7 @@ async fn run_fire_and_forget(
     duration_secs: u64,
     batch_size: usize,
     ttl_ms: Option<u64>,
+    op_origin: bool,
     send_interval_ms: u64,
     _metrics: &Arc<dyn crate::traits::MetricsCollector>,
 ) -> (u64, u64, u64) {
@@ -335,7 +386,7 @@ async fn run_fire_and_forget(
     };
     let send = async {
         while tokio::time::Instant::now() < deadline {
-            let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms);
+            let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms, op_origin);
 
             let Ok(sent) = tokio::time::timeout_at(deadline, pool.send_to(conn_idx, &bytes)).await
             else {

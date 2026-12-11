@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hlc::{serde_number, LWWRecord, ORMapRecord, Timestamp};
 
-use super::base::{ClientOp, WriteConcern};
+use super::base::{deserialize_op_origin_floors, ClientOp, OpOriginFloors, WriteConcern};
 
 // ---------------------------------------------------------------------------
 // Client operation messages
@@ -46,6 +46,14 @@ pub struct OpBatchPayload {
         deserialize_with = "serde_number::deserialize_option_u64"
     )]
     pub timeout: Option<u64>,
+    /// Per-origin floors the client reports (TG-SYNC-004 (e)), sent in a batch
+    /// with no ops; absent when the client sent none or a value that is not a map.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_op_origin_floors"
+    )]
+    pub op_origin_floors: Option<OpOriginFloors>,
 }
 
 /// A batch of client operations wrapped in a typed message envelope.
@@ -614,7 +622,7 @@ pub struct BatchMessage {
 mod tests {
     use super::*;
     use crate::hlc::Timestamp;
-    use crate::messages::base::WriteConcern;
+    use crate::messages::base::{OpOrigin, WriteConcern};
 
     /// Helper: round-trip a value through named `MsgPack` serialization.
     fn roundtrip_named<T>(val: &T) -> T
@@ -690,6 +698,7 @@ mod tests {
                 or_tag: None,
                 write_concern: Some(WriteConcern::APPLIED),
                 timeout: None,
+                op_origin: None,
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
@@ -709,12 +718,28 @@ mod tests {
                     or_tag: None,
                     write_concern: None,
                     timeout: None,
+                    op_origin: OpOrigin::from_hex("0123456789abcdef0123456789abcdef"),
                 }],
                 write_concern: Some(WriteConcern::PERSISTED),
                 timeout: Some(5000),
+                op_origin_floors: Some(OpOriginFloors::from_pairs(
+                    OpOrigin::from_hex("0123456789abcdef0123456789abcdef").map(|o| (o, 7)),
+                )),
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
+    }
+
+    #[test]
+    fn op_batch_payload_debug_does_not_print_floors() {
+        let origin = OpOrigin::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+        let batch = OpBatchPayload {
+            op_origin_floors: Some(OpOriginFloors::from_pairs([(origin, 7)])),
+            ..Default::default()
+        };
+        let printed = format!("{batch:?} {batch:#?}");
+        assert!(printed.contains("OpOriginFloors"), "{printed}");
+        assert!(!printed.contains("0123456789abcdef"), "{printed}");
     }
 
     // ---- LWW sync messages ----
