@@ -353,16 +353,12 @@ mod integration_tests {
                             id: Some(key.to_string()),
                             map_name: "lww".to_string(),
                             key: key.to_string(),
-                            op_type: None,
                             record: Some(Some(topgun_core::LWWRecord {
                                 value: Some(rmpv::Value::from(1)),
                                 timestamp: client_ts.clone(),
                                 ttl_ms: None,
                             })),
-                            or_record: None,
-                            or_tag: None,
-                            write_concern: None,
-                            timeout: None,
+                            ..Default::default()
                         },
                     },
                 }
@@ -467,12 +463,7 @@ mod integration_tests {
                 id: Some("op-1".to_string()),
                 map_name: "users".to_string(),
                 key: "alice".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         });
         let op = classify_svc

@@ -186,8 +186,7 @@ fn op_batch(id: &str, key: &str) -> Message {
                 key: key.to_string(),
                 ..ClientOp::default()
             }],
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         },
     })
 }

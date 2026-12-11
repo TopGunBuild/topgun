@@ -1486,15 +1486,11 @@ fn expiry_client_op(
     or_tag: Option<String>,
 ) -> ClientOp {
     ClientOp {
-        id: None,
         map_name: map_name.to_string(),
         key: key.to_string(),
         op_type: op_type.map(str::to_string),
-        record: None,
-        or_record: None,
         or_tag: or_tag.map(Some),
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 
@@ -3787,12 +3783,8 @@ mod tests {
                     id: Some("op-1".to_string()),
                     map_name: "users".to_string(),
                     key: "user-1".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -3821,12 +3813,8 @@ mod tests {
                     id: Some("op-1".to_string()),
                     map_name: "users".to_string(),
                     key: "user-1".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -3839,12 +3827,8 @@ mod tests {
                     id: Some("op-2".to_string()),
                     map_name: "users".to_string(),
                     key: "user-1".to_string(),
-                    op_type: None,
                     record: Some(None), // tombstone
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -3878,12 +3862,8 @@ mod tests {
                     id: Some("op-1".to_string()),
                     map_name: "users".to_string(),
                     key: "user-2".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -3905,12 +3885,8 @@ mod tests {
                     id: Some("op-remove".to_string()),
                     map_name: "users".to_string(),
                     key: "user-1".to_string(),
-                    op_type: None,
                     record: Some(None), // tombstone
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -3998,10 +3974,7 @@ mod tests {
                     key: key.to_string(),
                     op_type: op_type.map(str::to_string),
                     record: record.map(Some),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -4204,11 +4177,7 @@ mod tests {
                     map_name: "users".to_string(),
                     key: "user-2".to_string(),
                     op_type: Some("REMOVE".to_string()),
-                    record: None,
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4238,12 +4207,8 @@ mod tests {
                     id: Some("op-or-add".to_string()),
                     map_name: "tags".to_string(),
                     key: "item-1".to_string(),
-                    op_type: None,
-                    record: None,
                     or_record: Some(Some(or_rec)),
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4267,12 +4232,8 @@ mod tests {
                     id: Some("op-or-remove".to_string()),
                     map_name: "tags".to_string(),
                     key: "item-1".to_string(),
-                    op_type: None,
-                    record: None,
-                    or_record: None,
                     or_tag: Some(Some("1700000000000:1:test-node".to_string())),
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4294,34 +4255,19 @@ mod tests {
                 id: Some("op-1".to_string()),
                 map_name: "users".to_string(),
                 key: "user-1".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
             topgun_core::messages::base::ClientOp {
                 id: Some("op-2".to_string()),
                 map_name: "users".to_string(),
                 key: "user-2".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
             topgun_core::messages::base::ClientOp {
                 id: Some("op-3".to_string()),
                 map_name: "users".to_string(),
                 key: "user-3".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         ];
 
@@ -4330,8 +4276,7 @@ mod tests {
             payload: topgun_core::messages::sync::OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
                     ops,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4374,8 +4319,7 @@ mod tests {
             payload: topgun_core::messages::sync::OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
                     ops: vec![],
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4439,12 +4383,8 @@ mod tests {
                     id: Some("op-1".to_string()),
                     map_name: map_name.to_string(),
                     key: "key-1".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -4560,24 +4500,16 @@ mod tests {
                 id: Some("op-1".to_string()),
                 map_name: "open-map".to_string(),
                 key: "key-1".to_string(),
-                op_type: None,
                 record: Some(None),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
             // op-2 targets "open-map" with an oversized value — fails admission.
             topgun_core::messages::base::ClientOp {
                 id: Some("op-2".to_string()),
                 map_name: "open-map".to_string(),
                 key: "key-2".to_string(),
-                op_type: None,
                 record: Some(Some(oversized_record)),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         ];
 
@@ -4586,8 +4518,7 @@ mod tests {
             payload: topgun_core::messages::sync::OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
                     ops,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -4646,12 +4577,8 @@ mod tests {
                     id: Some("op-remove".to_string()),
                     map_name: "my-map".to_string(),
                     key: "key-1".to_string(),
-                    op_type: None,
                     record: Some(None), // tombstone = REMOVE
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5040,12 +4967,8 @@ mod tests {
                     id: Some("schema-op".to_string()),
                     map_name: map_name.to_string(),
                     key: "key-1".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -5107,12 +5030,8 @@ mod tests {
                     id: Some("remove-op".to_string()),
                     map_name: "typed-map".to_string(),
                     key: "key-1".to_string(),
-                    op_type: None,
                     record: Some(None), // tombstone REMOVE
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5135,11 +5054,7 @@ mod tests {
                     map_name: "typed-map".to_string(),
                     key: "key-1".to_string(),
                     op_type: Some("REMOVE".to_string()),
-                    record: None,
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5211,31 +5126,23 @@ mod tests {
                 id: Some("op-1".to_string()),
                 map_name: "typed-map".to_string(),
                 key: "key-1".to_string(),
-                op_type: None,
                 record: Some(Some(topgun_core::LWWRecord {
                     value: Some(valid_value),
                     timestamp: make_timestamp(),
                     ttl_ms: None,
                 })),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
             topgun_core::messages::base::ClientOp {
                 id: Some("op-2".to_string()),
                 map_name: "typed-map".to_string(),
                 key: "key-2".to_string(),
-                op_type: None,
                 record: Some(Some(topgun_core::LWWRecord {
                     value: Some(invalid_value),
                     timestamp: make_timestamp(),
                     ttl_ms: None,
                 })),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         ];
 
@@ -5244,8 +5151,7 @@ mod tests {
             payload: topgun_core::messages::sync::OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
                     ops,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5291,12 +5197,8 @@ mod tests {
                     id: Some("op-1".to_string()),
                     map_name: map_name.to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -5432,12 +5334,8 @@ mod tests {
                     id: Some("op-ack-level".to_string()),
                     map_name: "users".to_string(),
                     key: "user-1".to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5466,23 +5364,13 @@ mod tests {
                 id: Some("batch-op-1".to_string()),
                 map_name: "items".to_string(),
                 key: "item-1".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
             topgun_core::messages::base::ClientOp {
                 id: Some("batch-op-2".to_string()),
                 map_name: "items".to_string(),
                 key: "item-2".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         ];
 
@@ -5491,8 +5379,7 @@ mod tests {
             payload: topgun_core::messages::sync::OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
                     ops,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -5550,12 +5437,8 @@ mod tests {
                     id: Some(format!("add-{tag}")),
                     map_name: map.to_string(),
                     key: key.to_string(),
-                    op_type: None,
-                    record: None,
                     or_record: Some(Some(or_rec)),
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -5569,12 +5452,8 @@ mod tests {
                     id: Some(format!("rm-{tag}")),
                     map_name: map.to_string(),
                     key: key.to_string(),
-                    op_type: None,
-                    record: None,
-                    or_record: None,
                     or_tag: Some(Some(tag.to_string())),
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -6749,17 +6628,13 @@ mod tests {
                         id: Some("add-k".to_string()),
                         map_name: "m".to_string(),
                         key: "k".to_string(),
-                        op_type: None,
-                        record: None,
                         or_record: Some(Some(topgun_core::ORMapRecord {
                             value: rmpv::Value::String("v".into()),
                             timestamp: make_timestamp(),
                             tag: TAG.to_string(),
                             ttl_ms: None,
                         })),
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -7233,12 +7108,8 @@ mod tests {
                     id: Some("rm-TOP".to_string()),
                     map_name: "m".to_string(),
                     key: K_OP.to_string(),
-                    op_type: None,
-                    record: None,
-                    or_record: None,
                     or_tag: Some(Some("TOP".to_string())),
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -9848,12 +9719,8 @@ mod tests {
                         id: Some("add-R1".to_string()),
                         map_name: "m".to_string(),
                         key: "k1".to_string(),
-                        op_type: None,
-                        record: None,
                         or_record: Some(Some(or_rec1)),
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             })
@@ -9885,15 +9752,10 @@ mod tests {
                         id: Some("batch-R2".to_string()),
                         map_name: "m".to_string(),
                         key: "k2".to_string(),
-                        op_type: None,
-                        record: None,
                         or_record: Some(Some(or_rec2)),
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     }],
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -10816,12 +10678,8 @@ mod tests {
                     id: Some("http-put".to_string()),
                     map_name: "users".to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -10896,12 +10754,8 @@ mod tests {
                     id: Some("http-or-add".to_string()),
                     map_name: "tags".to_string(),
                     key: key.to_string(),
-                    op_type: None,
-                    record: None,
                     or_record: Some(Some(or_rec)),
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -10986,12 +10840,8 @@ mod tests {
                     id: Some("http-or-remove".to_string()),
                     map_name: "tags".to_string(),
                     key: key.to_string(),
-                    op_type: None,
-                    record: None,
-                    or_record: None,
                     or_tag: Some(Some("drop-b".to_string())),
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -11063,12 +10913,8 @@ mod tests {
                     id: Some("anon-put".to_string()),
                     map_name: "users".to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -11134,15 +10980,10 @@ mod tests {
                         id: Some("anon-batch-put".to_string()),
                         map_name: "users".to_string(),
                         key: key.to_string(),
-                        op_type: None,
                         record: Some(Some(record)),
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     }],
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -11195,12 +11036,8 @@ mod tests {
                     id: Some("system-put".to_string()),
                     map_name: "users".to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: Some(Some(record)),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
@@ -11995,11 +11832,7 @@ mod tests {
                         map_name: map.to_string(),
                         key: key.to_string(),
                         op_type: Some("REMOVE".to_string()),
-                        record: None,
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -12723,16 +12556,12 @@ mod tests {
                 id: Some(format!("put-{text}")),
                 map_name: MAP.to_string(),
                 key: KEY.to_string(),
-                op_type: None,
                 record: Some(Some(topgun_core::LWWRecord {
                     value: Some(rmpv::Value::String(text.into())),
                     timestamp: make_timestamp(),
                     ttl_ms: None,
                 })),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 
@@ -12760,8 +12589,7 @@ mod tests {
                 payload: topgun_core::messages::sync::OpBatchMessage {
                     payload: topgun_core::messages::sync::OpBatchPayload {
                         ops: vec![lww_put(text)],
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -14222,12 +14050,7 @@ mod tests {
                 id: Some(format!("op-{key}")),
                 map_name: MAP.to_string(),
                 key: key.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 
@@ -14256,8 +14079,7 @@ mod tests {
                 payload: OpBatchMessage {
                     payload: OpBatchPayload {
                         ops,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -15106,12 +14928,7 @@ mod tests {
             id: Some(format!("op-{key}")),
             map_name: map.to_string(),
             key: key.to_string(),
-            op_type: None,
-            record: None,
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }
     }
 
@@ -15154,8 +14971,7 @@ mod tests {
                 payload: OpBatchMessage {
                     payload: topgun_core::messages::sync::OpBatchPayload {
                         ops,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -15754,12 +15570,9 @@ mod tests {
                     id: Some(format!("ttl-{key}")),
                     map_name: map.to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: record.map(Some),
                     or_record: or_record.map(Some),
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -17465,17 +17278,13 @@ mod tests {
                 id: Some(format!("add-{key}")),
                 map_name: MAP.to_string(),
                 key: key.to_string(),
-                op_type: None,
-                record: None,
                 or_record: Some(Some(topgun_core::ORMapRecord {
                     value,
                     timestamp,
                     tag: tag.to_string(),
                     ttl_ms,
                 })),
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 
@@ -17484,12 +17293,8 @@ mod tests {
                 id: Some(format!("rm-{key}")),
                 map_name: MAP.to_string(),
                 key: key.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
                 or_tag: Some(Some(tag.to_string())),
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 
@@ -17531,8 +17336,7 @@ mod tests {
                         payload: OpBatchMessage {
                             payload: OpBatchPayload {
                                 ops: vec![op],
-                                write_concern: None,
-                                timeout: None,
+                                ..Default::default()
                             },
                         },
                     }

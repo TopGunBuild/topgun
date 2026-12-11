@@ -2696,12 +2696,9 @@ mod tests {
                 id: Some("op".to_string()),
                 map_name: MAP.to_string(),
                 key: KEY.to_string(),
-                op_type: None,
-                record: None,
                 or_record: or_record.map(Some),
                 or_tag: or_tag.map(|tag| Some(tag.to_string())),
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 

@@ -1212,8 +1212,7 @@ mod tests {
         let batch = rmp_serde::to_vec_named(&Message::OpBatch(OpBatchMessage {
             payload: OpBatchPayload {
                 ops: vec![ClientOp::default(); 3],
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         }))
         .expect("serializes");

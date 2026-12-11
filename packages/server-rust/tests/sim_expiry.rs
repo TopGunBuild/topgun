@@ -54,16 +54,12 @@ fn lww_put(key: &str, value: i64, timestamp: Timestamp, ttl_ms: Option<u64>) -> 
         id: Some(format!("{LWW_MAP}/{key}")),
         map_name: LWW_MAP.to_string(),
         key: key.to_string(),
-        op_type: None,
         record: Some(Some(LWWRecord {
             value: Some(rmpv::Value::from(value)),
             timestamp,
             ttl_ms,
         })),
-        or_record: None,
-        or_tag: None,
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 
@@ -72,8 +68,6 @@ fn or_add(key: &str, tag: &str, timestamp: Timestamp, ttl_ms: Option<u64>) -> Cl
         id: Some(format!("{OR_MAP}/{key}/{tag}")),
         map_name: OR_MAP.to_string(),
         key: key.to_string(),
-        op_type: None,
-        record: None,
         or_record: Some(Some(ORMapRecord {
             value: rmpv::Value::from(1),
             timestamp,
@@ -81,8 +75,7 @@ fn or_add(key: &str, tag: &str, timestamp: Timestamp, ttl_ms: Option<u64>) -> Cl
             ttl_ms,
         })),
         or_tag: Some(Some(tag.to_string())),
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 

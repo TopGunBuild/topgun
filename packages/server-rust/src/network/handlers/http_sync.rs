@@ -1970,7 +1970,6 @@ mod tests {
             id: Some(op_id.to_string()),
             map_name: HTTP_MAP.to_string(),
             key: key.to_string(),
-            op_type: None,
             record: Some(Some(LWWRecord {
                 value: Some(rmpv::Value::Map(
                     fields
@@ -1985,10 +1984,7 @@ mod tests {
                 },
                 ttl_ms: None,
             })),
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }
     }
 

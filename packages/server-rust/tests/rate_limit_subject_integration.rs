@@ -221,8 +221,7 @@ fn op_batch(n: usize) -> Message {
     Message::OpBatch(OpBatchMessage {
         payload: OpBatchPayload {
             ops: vec![ClientOp::default(); n],
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         },
     })
 }

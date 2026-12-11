@@ -932,16 +932,12 @@ mod tests {
                     id: Some("put".to_string()),
                     map_name: MAP.to_string(),
                     key: KEY.to_string(),
-                    op_type: None,
                     record: Some(Some(topgun_core::LWWRecord {
                         value: Some(rmpv::Value::from("v")),
                         timestamp: stamp.clone(),
                         ttl_ms,
                     })),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         }
@@ -1412,19 +1408,14 @@ mod sweep_tests {
             ctx,
             payload: topgun_core::messages::ClientOpMessage {
                 payload: topgun_core::messages::base::ClientOp {
-                    id: None,
                     map_name: map.to_string(),
                     key: key.to_string(),
-                    op_type: None,
                     record: Some(Some(topgun_core::LWWRecord {
                         value: Some(rmpv::Value::from(stamp)),
                         timestamp: ts(stamp),
                         ttl_ms,
                     })),
-                    or_record: None,
-                    or_tag: None,
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             },
         };
