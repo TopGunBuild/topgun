@@ -4140,7 +4140,9 @@ weaker than a test.
   `whenSettled()` resolves, the rows it held leave with change events, an MCP `subscribe` takes
   `[]` as its baseline — until the resubscribe after the backoff (`handleQueryError`) answers,
   and an overflow after three resubscribes of one chain raises the overflow error and leaves the
-  handle empty until the next reconnect;
+  handle empty until the next subscription chain starts — a reconnect
+  (`QueryManager.resubscribeAll`) or the handle's first subscribe after its last listener left
+  (`QueryManager.subscribeToQuery`);
   (d) a subscribe that ends before delivery leaves no registration;
   (e) a value obeys `TG-TTL-001` when it is delivered: a captured value expired on the store clock
   when the fold runs is folded as "no row", as the scan would have left it out, and a live write
