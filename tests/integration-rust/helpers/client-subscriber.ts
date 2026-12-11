@@ -16,6 +16,7 @@
  * - `searchResults` / `lastSearchResultAt` — `SEARCH_RESP`s of the live search
  *   (`search` command) for its current subscription id;
  * - `keys2` — the number of distinct keys of the second live query (`watch2`);
+ * - `serverResults2` — server results applied to the second live query;
  * - `prefixKeys` — after `countPrefix`, the number of distinct keys of the live
  *   view that start with the prefix.
  *
@@ -32,7 +33,8 @@
  * - `{ type: 'queryOnce', map, timeoutMs? }` — runs `client.queryOnce(map, {})`
  *   (with `timeoutMs` when given) and answers `{ type: 'queryOnceResult', ok,
  *   ms, rows | error }`, `ms` from the command's receipt to settlement;
- * - `{ type: 'watch2', map }` — opens a second live query, of `map`;
+ * - `{ type: 'watch2', map, query2? }` — opens a second live query, of `map`
+ *   with the filter `query2` (default `{}`);
  * - `{ type: 'countPrefix', prefix }` — from then on the status carries
  *   `prefixKeys`;
  * - `{ type: 'dump' }` — answers `{ type: 'rows', rows, searchRows, rows2 }`:
@@ -71,6 +73,7 @@ let handle: QueryHandle<any> | null = null;
 let search: SearchHandle<unknown> | null = null;
 let hog: ReturnType<typeof setInterval> | null = null;
 let keys2 = 0;
+let serverResults2 = 0;
 let rows2: Array<[string, unknown]> = [];
 let prefix: string | null = null;
 let prefixKeys = 0;
@@ -98,6 +101,7 @@ const report = () =>
     searchResults,
     lastSearchResultAt,
     keys2,
+    serverResults2,
     prefixKeys,
   });
 
@@ -140,8 +144,15 @@ function countPrefix(): void {
   prefixKeys = new Set(rows.map(([key]) => key).filter((key) => key.startsWith(p))).size;
 }
 
-function watch2(map: string): void {
-  client.query(map, {}).subscribe((results) => {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- the query filter is whatever the test sends
+function watch2(map: string, query: any): void {
+  const live = client.query(map, query);
+  const onResult = live.onResult.bind(live);
+  live.onResult = (items, source = 'server', merkleRootHash) => {
+    if (source === 'server') serverResults2 += 1;
+    return onResult(items, source, merkleRootHash);
+  };
+  live.subscribe((results) => {
     keys2 = new Set(results.map((row) => row._key)).size;
     rows2 = results.map((row) => {
       const { _key, ...value } = row;
@@ -205,6 +216,8 @@ process.on(
     map?: string;
     timeoutMs?: number;
     prefix?: string;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a query filter
+    query2?: any;
   }) => {
     switch (message?.type) {
       case 'search':
@@ -235,7 +248,7 @@ process.on(
         void queryOnce(message.map ?? mapName, message.timeoutMs);
         break;
       case 'watch2':
-        watch2(message.map ?? mapName);
+        watch2(message.map ?? mapName, message.query2 ?? {});
         break;
       case 'countPrefix':
         prefix = message.prefix ?? '';
