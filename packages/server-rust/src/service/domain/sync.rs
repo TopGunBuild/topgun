@@ -6172,12 +6172,7 @@ mod tests {
                 id: Some(format!("op-{key}")),
                 map_name: MAP.to_string(),
                 key: key.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 
@@ -6612,12 +6607,7 @@ mod tests {
                 id: Some(format!("op-{key}")),
                 map_name: MAP.to_string(),
                 key: key.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         }
 

@@ -2788,8 +2788,7 @@ mod tests {
                     ClientOp::default(),
                     ClientOp::default(),
                 ],
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         });
         assert_eq!(message_cost(&three_ops), 3);
@@ -3321,7 +3320,6 @@ mod tests {
             id: Some(op_id.to_string()),
             map_name: map_name.to_string(),
             key: key.to_string(),
-            op_type: None,
             record: Some(Some(LWWRecord {
                 value: Some(rmpv::Value::Map(
                     fields
@@ -3336,10 +3334,7 @@ mod tests {
                 },
                 ttl_ms: None,
             })),
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }
     }
 
@@ -4807,8 +4802,7 @@ mod tests {
         TopGunMessage::OpBatch(OpBatchMessage {
             payload: OpBatchPayload {
                 ops: vec![ClientOp::default(); n],
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         })
     }

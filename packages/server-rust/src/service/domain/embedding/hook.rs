@@ -1927,7 +1927,6 @@ mod tests {
                         id: Some(format!("put-{key}-{text}")),
                         map_name: MAP.to_string(),
                         key: key.to_string(),
-                        op_type: None,
                         record: Some(Some(LWWRecord {
                             value: Some(rmpv::Value::Map(vec![(
                                 rmpv::Value::String(FIELD.into()),
@@ -1936,10 +1935,7 @@ mod tests {
                             timestamp: stamp,
                             ttl_ms: None,
                         })),
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }

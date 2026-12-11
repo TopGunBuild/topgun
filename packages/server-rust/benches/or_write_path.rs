@@ -184,8 +184,6 @@ fn or_add_op(key: &str, tag: &str) -> ClientOp {
         id: Some(format!("{MAP}/{key}/{tag}")),
         map_name: MAP.to_string(),
         key: key.to_string(),
-        op_type: None,
-        record: None,
         or_record: Some(Some(ORMapRecord {
             value: rmpv::Value::Nil,
             timestamp: ts(),
@@ -193,8 +191,7 @@ fn or_add_op(key: &str, tag: &str) -> ClientOp {
             ttl_ms: None,
         })),
         or_tag: Some(Some(tag.to_string())),
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 

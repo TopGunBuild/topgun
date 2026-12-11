@@ -78,8 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arrives the query is settled with no rows and no error — `whenSettled()` resolves, the rows it
   held leave with change events, and an MCP `subscribe` takes `[]` as its baseline. An overflow
   that comes after three resubscribes in one chain raises the overflow error, and the query stays
-  empty until the next reconnect. Still unanswered: a one-shot query that times out, and a live
-  subscribe that ends in an internal error (a handler panic, a snapshot that cannot be encoded).
+  empty until the next reconnect, or until the query gets a listener again after its last one
+  left. Still unanswered: a one-shot query that times out, and a live subscribe that ends in an
+  internal error (a handler panic, a snapshot that cannot be encoded).
 - **Changed (server): a write is checked against the live queries it can concern, not against every
   live query of its map (`TG-LIVE-005`).** Live queries are indexed by an equality, `in` or range
   condition of their filter, so a write among 10 000 selective live queries no longer evaluates and

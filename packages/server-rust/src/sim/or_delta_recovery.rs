@@ -185,8 +185,6 @@ mod tests {
             id: Some(format!("{MAP}/{KEY}/{tag}")),
             map_name: MAP.to_string(),
             key: KEY.to_string(),
-            op_type: None,
-            record: None,
             or_record: Some(Some(ORMapRecord {
                 value: rmpv::Value::String(value.into()),
                 timestamp: Timestamp {
@@ -198,8 +196,7 @@ mod tests {
                 ttl_ms: None,
             })),
             or_tag: Some(Some(tag.to_string())),
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }
     }
 
@@ -209,12 +206,8 @@ mod tests {
             id: Some(format!("{MAP}/{KEY}/{tag}#remove")),
             map_name: MAP.to_string(),
             key: KEY.to_string(),
-            op_type: None,
-            record: None,
-            or_record: None,
             or_tag: Some(Some(tag.to_string())),
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }
     }
 

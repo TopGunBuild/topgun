@@ -450,8 +450,6 @@ fn or_add_client_op(map: &str, key: &str, entry: &OrMapEntry) -> ClientOp {
         id: Some(format!("{map}/{key}/{}", entry.tag)),
         map_name: map.to_string(),
         key: key.to_string(),
-        op_type: None,
-        record: None,
         or_record: Some(Some(ORMapRecord {
             value: value_to_rmpv(&entry.value),
             timestamp: entry.timestamp.clone(),
@@ -459,8 +457,7 @@ fn or_add_client_op(map: &str, key: &str, entry: &OrMapEntry) -> ClientOp {
             ttl_ms: entry.ttl_ms,
         })),
         or_tag: Some(Some(entry.tag.clone())),
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 
@@ -475,12 +472,8 @@ fn or_remove_client_op(map: &str, key: &str, tag: &str) -> ClientOp {
         id: Some(format!("{map}/{key}/{tag}#remove")),
         map_name: map.to_string(),
         key: key.to_string(),
-        op_type: None,
-        record: None,
-        or_record: None,
         or_tag: Some(Some(tag.to_string())),
-        write_concern: None,
-        timeout: None,
+        ..Default::default()
     }
 }
 
@@ -637,12 +630,8 @@ impl SimCluster {
             id: Some(format!("{map}/{key}")),
             map_name: map.to_string(),
             key: key.to_string(),
-            op_type: None,
             record: Some(Some(lww_record)),
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         };
 
         let op = Operation::ClientOp {
@@ -750,12 +739,8 @@ impl SimCluster {
                                 id: Some(format!("{map}/{key}")),
                                 map_name: map.to_string(),
                                 key: key.to_string(),
-                                op_type: None,
                                 record: Some(Some(lww)),
-                                or_record: None,
-                                or_tag: None,
-                                write_concern: None,
-                                timeout: None,
+                                ..Default::default()
                             },
                         ));
                     }
@@ -794,8 +779,7 @@ impl SimCluster {
             let batch = OpBatchMessage {
                 payload: OpBatchPayload {
                     ops: vec![client_op],
-                    write_concern: None,
-                    timeout: None,
+                    ..Default::default()
                 },
             };
             self.transport.deliver(&from_node_id, batch).await?;
@@ -903,16 +887,12 @@ impl SimCluster {
                         id: Some(format!("{map}/{key}")),
                         map_name: map.to_string(),
                         key: key.clone(),
-                        op_type: None,
                         record: Some(Some(LWWRecord {
                             value: Some(value_to_rmpv(v)),
                             timestamp: timestamp.clone(),
                             ttl_ms: *ttl_ms,
                         })),
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     }
                 }
                 RecordValue::OrMap {
@@ -951,8 +931,7 @@ impl SimCluster {
         let batch = OpBatchMessage {
             payload: OpBatchPayload {
                 ops,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         };
 
@@ -1045,12 +1024,9 @@ impl SimCluster {
             id: Some(format!("{map}/{key}/{tag}")),
             map_name: map.to_string(),
             key: key.to_string(),
-            op_type: None,
-            record: None,
             or_record: Some(Some(or_record)),
             or_tag: Some(Some(tag)),
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         };
 
         let op = Operation::ClientOp {
@@ -2918,13 +2894,9 @@ mod tests {
             id: Some(format!("{map}/{key}/rm")),
             map_name: map.to_string(),
             key: key.to_string(),
-            op_type: None,
             // `Some(None)` is the tombstone form the CRDT service treats as REMOVE.
             record: Some(None),
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         };
         let op = Operation::ClientOp {
             ctx,
@@ -4117,16 +4089,12 @@ mod tests {
                         id: Some(format!("{MAP}/{KEY}/{payload}")),
                         map_name: MAP.to_string(),
                         key: KEY.to_string(),
-                        op_type: None,
                         record: Some(Some(LWWRecord {
                             value: Some(rmpv::Value::String(payload.into())),
                             timestamp: forged,
                             ttl_ms: None,
                         })),
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -4310,16 +4278,12 @@ mod tests {
                         id: Some(format!("{MAP}/{KEY}/{payload}")),
                         map_name: MAP.to_string(),
                         key: KEY.to_string(),
-                        op_type: None,
                         record: Some(Some(LWWRecord {
                             value: Some(rmpv::Value::String(payload.into())),
                             timestamp: forged,
                             ttl_ms: None,
                         })),
-                        or_record: None,
-                        or_tag: None,
-                        write_concern: None,
-                        timeout: None,
+                        ..Default::default()
                     },
                 },
             }
@@ -4636,16 +4600,12 @@ mod tests {
                 id: Some(format!("{map}/{key}")),
                 map_name: map.to_string(),
                 key: key.to_string(),
-                op_type: None,
                 record: Some(Some(LWWRecord {
                     value: Some(rmpv::Value::Integer(1.into())),
                     timestamp: ts,
                     ttl_ms: Some(TTL),
                 })),
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }
         };
         let op = Operation::ClientOp {

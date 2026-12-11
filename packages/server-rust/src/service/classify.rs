@@ -592,15 +592,9 @@ mod tests {
         let svc = make_service();
         let msg = Message::ClientOp(topgun_core::messages::sync::ClientOpMessage {
             payload: topgun_core::ClientOp {
-                id: None,
                 map_name: "users".to_string(),
                 key: "alice".to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         });
         let op = svc
@@ -619,8 +613,7 @@ mod tests {
         let msg = Message::OpBatch(OpBatchMessage {
             payload: OpBatchPayload {
                 ops: Vec::new(),
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             },
         });
         let err = svc
@@ -879,12 +872,7 @@ mod tests {
             id: Some("op-1".to_string()),
             map_name: "users".to_string(),
             key: "alice".to_string(),
-            op_type: None,
-            record: None,
-            or_record: None,
-            or_tag: None,
-            write_concern: None,
-            timeout: None,
+            ..Default::default()
         }];
         let op =
             svc.classify_op_batch_for_partition(ops, 42, None, CallerOrigin::Client, None, None);
@@ -930,15 +918,9 @@ mod tests {
 
         let op_a = svc.classify_op_batch_for_partition(
             vec![topgun_core::ClientOp {
-                id: None,
                 map_name: "m".to_string(),
                 key: key_a.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }],
             part_a,
             None,
@@ -948,15 +930,9 @@ mod tests {
         );
         let op_b = svc.classify_op_batch_for_partition(
             vec![topgun_core::ClientOp {
-                id: None,
                 map_name: "m".to_string(),
                 key: key_b.to_string(),
-                op_type: None,
-                record: None,
-                or_record: None,
-                or_tag: None,
-                write_concern: None,
-                timeout: None,
+                ..Default::default()
             }],
             part_b,
             None,
