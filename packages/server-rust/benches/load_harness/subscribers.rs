@@ -8,7 +8,9 @@
 //! arrival stamp, so the harness's own decoding is not charged to the server;
 //! a processing task that falls behind shows up as unread frames
 //! (`reader_behind`), not as a slower server. A slow reader is throttled in its
-//! receive task instead, so the server meets a socket that drains slowly.
+//! receive task instead, so the server meets a socket that drains slowly; the
+//! throttle ends with the window, so what the socket holds is read before the
+//! check.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -136,6 +138,8 @@ pub struct SubscriberConfig {
     pub slow_readers: usize,
     /// Subscriptions per slow reader; `subs_per_reader` when not given.
     pub slow_reader_subs: Option<usize>,
+    /// A slow reader's least gap between two frames, up to the window's end;
+    /// from then on it reads at full speed, so it catches up before the check.
     pub slow_reader_frame_us: u64,
     /// When above 0, a slow reader instead reads nothing from the start of
     /// the measurement window for this many milliseconds, then reads at full
@@ -729,7 +733,10 @@ fn spawn_reader(
                         stopped = true;
                     }
                 } else if slow {
-                    tokio::time::sleep_until(next_read).await;
+                    // Slow through the window only: at its pace, what the kernel
+                    // holds for it arrives long after quiesce and the check.
+                    let end = shared.timing.get().map(|t| t.window_end);
+                    tokio::time::sleep_until(end.map_or(next_read, |end| next_read.min(end))).await;
                 }
                 let Ok(bytes) = pool.recv_from(conn).await else {
                     let _ = tx.send(Inbound::Disconnected);

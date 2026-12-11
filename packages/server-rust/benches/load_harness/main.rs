@@ -748,6 +748,11 @@ async fn subscribers_e2e_self_test(observability: Arc<ObservabilityHandle>) -> b
         config.subs.buckets = 10;
         config.subs.predicate = subscribers::SubPredicate::Range;
         config.subs.quiesce_ms = 500;
+        // A slow reader whose gap passes the quiesce span: unless it catches
+        // up once the window ends, quiesce passes between two of its frames
+        // and the check meets a view it has not finished reading.
+        config.subs.slow_readers = 1;
+        config.subs.slow_reader_frame_us = 1_000_000;
         // Pages of 7 rows, so the check's read of the map takes several pages.
         config.subs.check_page_rows = 7;
         let render = || observability.render_metrics();
@@ -776,13 +781,14 @@ async fn subscribers_e2e_self_test(observability: Arc<ObservabilityHandle>) -> b
         let report = open_loop::report(&measured, &config, ctx).expect("report");
         server.drain().await;
         let s = report.subscribers.expect("the arm is on");
-        assert_eq!(s.subscriptions, 6);
-        assert_eq!(s.snapshots_at_warmup_start, 6);
+        assert_eq!(s.subscriptions, 9);
+        assert_eq!(s.snapshots_at_warmup_start, 9);
         assert!(s.deliveries > 0, "the readers received deliveries");
         assert!(s.map_events > 0, "the readers received map events");
         assert_eq!(s.disconnects, 0);
+        assert_eq!(s.slow_readers.disconnects, 0);
         assert!(s.quiesced);
-        assert_eq!(s.views_checked, 6);
+        assert_eq!(s.views_checked, 9);
         assert_eq!(s.view_mismatches, 0);
         assert!(
             s.harness_wake_lag_warmup_window_samples > 0,
