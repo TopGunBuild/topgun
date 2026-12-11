@@ -40,6 +40,10 @@ use crate::tombstone_frontier::{Epoch, PruneEpochRecord, PruneExit, PrunePassRec
 use crate::tombstone_frontier_impl::{TombstoneFrontier, TombstoneRef};
 use crate::traits::SchemaProvider;
 
+pub mod applied_ops;
+
+use applied_ops::AppliedOps;
+
 /// Serializes a `ServerEventPayload` as `MsgPack` and sends it only to connections
 /// with active query subscriptions for the affected map, never to the writer.
 ///
@@ -172,6 +176,10 @@ pub struct CrdtService {
     /// the low-water-mark it reads are one authority (a second frontier would
     /// stamp epochs no client ever ACKs).
     frontier: Option<Arc<TombstoneFrontier>>,
+    /// The applied-op replay index, created here so every construction of the
+    /// service owns one. Not shared: it describes the ops this service applied.
+    #[allow(dead_code)]
+    applied_ops: AppliedOps,
     #[cfg(test)]
     /// The one park a test may arm in front of this service's writer acquire.
     before_acquire_park: BeforeAcquirePark,
@@ -204,6 +212,7 @@ impl CrdtService {
             journal: None,
             key_writer: Arc::new(KeyWriterRegistry::new()),
             frontier: None,
+            applied_ops: AppliedOps::new(),
             #[cfg(test)]
             before_acquire_park: BeforeAcquirePark::default(),
             #[cfg(test)]
