@@ -313,7 +313,7 @@ async fn handle_socket(
                     debug!("connection {:?} reaped during auth phase", conn_id);
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -326,7 +326,7 @@ async fn handle_socket(
                     );
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -412,7 +412,7 @@ async fn handle_socket(
                                     // Drain semaphore and drop before returning
                                     semaphore.close();
                                     drop(handle);
-                                    join_outbound_with_timeout(outbound_handle).await;
+                                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                                     release_session_state(&state, conn_id);
                                     state.registry.remove(conn_id);
                                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -432,7 +432,7 @@ async fn handle_socket(
                     debug!("connection {:?} closed during auth phase", conn_id);
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -455,7 +455,7 @@ async fn handle_socket(
                     );
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -737,7 +737,7 @@ async fn handle_socket(
 
     // Wait for the outbound task to finish flushing, then abort it if it is
     // wedged so a stuck writer cannot linger holding the socket.
-    join_outbound_with_timeout(outbound_handle).await;
+    join_outbound_with_timeout(outbound_handle, conn_id).await;
 
     release_session_state(&state, conn_id);
     state.registry.remove(conn_id);
@@ -2122,13 +2122,22 @@ async fn send_operation_response(resp: OperationResponse, tx: &mpsc::Sender<Outb
 /// slow or dead client). We give it a bounded window to drain and close
 /// gracefully; if it does not, `abort()` reclaims the task so it cannot linger
 /// holding the socket sender and receiver until the OS TCP layer errors.
-async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>) {
+///
+/// A writer that ended by a panic is logged at `ERROR` with the connection:
+/// the panic is otherwise visible only as the panic hook's line on stderr,
+/// which names no connection.
+async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>, conn_id: ConnectionId) {
     let mut handle = handle;
-    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
-        .await
-        .is_err()
-    {
-        handle.abort();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle).await {
+        Err(_) => handle.abort(),
+        Ok(Err(error)) if error.is_panic() => {
+            tracing::error!(
+                conn_id = ?conn_id,
+                %error,
+                "the writer task of a client connection panicked; the connection is closed"
+            );
+        }
+        Ok(_) => {}
     }
 }
 
@@ -2165,7 +2174,7 @@ async fn outbound_task<S>(
     // registered. Cancelling it makes its read loop end and its teardown remove
     // it and its live registrations, so its client resyncs (`TG-LIVE-003`).
     // A body local, so it drops before the receiver parameter.
-    let _cancel_on_exit = cancel.drop_guard();
+    let cancel_on_exit = cancel.drop_guard();
     if let Some(chunk_len) = framing.chunk_len {
         let _ = interleaving_writer(&mut sender, &mut rx, framing, chunk_len, &stage).await;
     } else {
@@ -2191,6 +2200,12 @@ async fn outbound_task<S>(
         }
     }
 
+    // Cancel before closing: the close of a write half that already failed
+    // can park until the kernel gives up on the peer (a client that stopped
+    // reading, a full send buffer), and the connection must not stay a silent
+    // target meanwhile. The guard still covers the early return, a panic and
+    // an abort.
+    drop(cancel_on_exit);
     // Gracefully close the WebSocket write half.
     let _ = sender.close().await;
 }
@@ -2222,6 +2237,9 @@ mod writer_fault {
         /// Returns an error, and every later call errors without touching the
         /// inner sink, so no Close frame goes out.
         Error,
+        /// As `Error`, but the close of the write half never completes, as a
+        /// close parked on a peer that stopped reading.
+        ErrorHangingClose,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -2279,7 +2297,7 @@ mod writer_fault {
     pub(super) struct FaultSink<S> {
         inner: S,
         stage: Weak<DeltaStage>,
-        broken: bool,
+        broken: Option<FaultMode>,
     }
 
     impl<S> FaultSink<S> {
@@ -2287,7 +2305,7 @@ mod writer_fault {
             Self {
                 inner,
                 stage: Arc::downgrade(stage),
-                broken: false,
+                broken: None,
             }
         }
     }
@@ -2299,7 +2317,7 @@ mod writer_fault {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            if self.broken {
+            if self.broken.is_some() {
                 return Poll::Ready(Err(FaultSinkError::Injected));
             }
             Pin::new(&mut self.inner)
@@ -2308,13 +2326,13 @@ mod writer_fault {
         }
 
         fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
-            if self.broken {
+            if self.broken.is_some() {
                 return Err(FaultSinkError::Injected);
             }
             match fires_now(&self.stage) {
                 Some(FaultMode::Panic) => panic!("injected writer fault"),
-                Some(FaultMode::Error) => {
-                    self.broken = true;
+                Some(mode) => {
+                    self.broken = Some(mode);
                     Err(FaultSinkError::Injected)
                 }
                 None => Pin::new(&mut self.inner)
@@ -2327,7 +2345,7 @@ mod writer_fault {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            if self.broken {
+            if self.broken.is_some() {
                 return Poll::Ready(Err(FaultSinkError::Injected));
             }
             Pin::new(&mut self.inner)
@@ -2339,8 +2357,10 @@ mod writer_fault {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            if self.broken {
-                return Poll::Ready(Err(FaultSinkError::Injected));
+            match self.broken {
+                Some(FaultMode::ErrorHangingClose) => return Poll::Pending,
+                Some(_) => return Poll::Ready(Err(FaultSinkError::Injected)),
+                None => {}
             }
             Pin::new(&mut self.inner)
                 .poll_close(cx)
@@ -7412,6 +7432,10 @@ mod writer_tests {
         token: CancellationToken,
         seen: ExitSeen,
         parked: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether the close of the write half never completes.
+        hang_close: bool,
+        /// Set once the writer is parked on a close that never completes.
+        closing: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Sink<Message> for ExitSink {
@@ -7450,6 +7474,10 @@ mod writer_tests {
             self: std::pin::Pin<&mut Self>,
             _: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Result<(), ()>> {
+            if self.hang_close {
+                self.closing.store(true, Ordering::SeqCst);
+                return std::task::Poll::Pending;
+            }
             std::task::Poll::Ready(Ok(()))
         }
     }
@@ -7469,29 +7497,41 @@ mod writer_tests {
         SendersGone,
         /// The writer is aborted while parked on a sink that never takes.
         Abort,
+        /// The sink errors on the first message, and its close never
+        /// completes.
+        ErrorHangingClose,
+        /// A `Close` is queued and written, and the close never completes.
+        CloseHangingClose,
     }
 
-    /// Runs one exit arm on a current-thread runtime. The token is checked to be uncancelled at the named
-    /// points before the exit, and cancelled after it.
+    /// Runs one exit arm on a current-thread runtime. The token is checked to
+    /// be uncancelled at the named points before the exit, and cancelled after
+    /// it (for a close that never completes, while the writer is parked on it).
     #[allow(clippy::too_many_lines)]
     async fn writer_exit_arm(arm: ExitArm, chunked: bool) {
         let ctx = format!("{arm:?}, chunked={chunked}");
         let mode = match arm {
-            ExitArm::ErrorFirst => ExitSinkMode::ErrorOn(1),
+            ExitArm::ErrorFirst | ExitArm::ErrorHangingClose => ExitSinkMode::ErrorOn(1),
             ExitArm::ErrorInDrain => ExitSinkMode::ErrorOn(2),
             ExitArm::Panic => ExitSinkMode::PanicOn(1),
-            ExitArm::Close | ExitArm::SendersGone => ExitSinkMode::Accept,
+            ExitArm::Close | ExitArm::CloseHangingClose | ExitArm::SendersGone => {
+                ExitSinkMode::Accept
+            }
             ExitArm::Abort => ExitSinkMode::NeverReady,
         };
         let token = CancellationToken::new();
         let seen: ExitSeen = Arc::default();
         let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hanging = matches!(arm, ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose);
         let sink = ExitSink {
             mode,
             handed: 0,
             token: token.clone(),
             seen: Arc::clone(&seen),
             parked: Arc::clone(&parked),
+            hang_close: hanging,
+            closing: Arc::clone(&closing),
         };
         let (tx, rx) = mpsc::channel(16);
         let framing = OutboundFraming::new(&ConnectionConfig::default(), chunked);
@@ -7525,6 +7565,29 @@ mod writer_tests {
         match arm {
             ExitArm::ErrorFirst | ExitArm::Panic => {
                 tx.try_send(message()).expect("slot");
+            }
+            ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose => {
+                let msg = if arm == ExitArm::ErrorHangingClose {
+                    message()
+                } else {
+                    OutboundMessage::Close(Some("bye".to_string()))
+                };
+                tx.try_send(msg).expect("slot");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !closing.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{ctx}: the writer never reached the close"));
+                // The writer is still parked on its close: the connection must
+                // already be cancelled.
+                assert!(!writer.is_finished(), "{ctx}: the close completed");
+                assert!(
+                    token.is_cancelled(),
+                    "{ctx}: not cancelled while the writer is parked on its close"
+                );
+                writer.abort();
             }
             ExitArm::ErrorInDrain => {
                 // No await between the two, so the writer finds the second in
@@ -7566,7 +7629,7 @@ mod writer_tests {
                 joined.as_ref().is_err_and(tokio::task::JoinError::is_panic),
                 "{ctx}: {joined:?}"
             ),
-            ExitArm::Abort => assert!(
+            ExitArm::Abort | ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose => assert!(
                 joined
                     .as_ref()
                     .is_err_and(tokio::task::JoinError::is_cancelled),
@@ -7583,7 +7646,9 @@ mod writer_tests {
                     "{ctx}: cancelled before the second message was handed"
                 );
             }
-            ExitArm::Close => assert!(seen.iter().any(|(close, _)| *close), "{ctx}: {seen:?}"),
+            ExitArm::Close | ExitArm::CloseHangingClose => {
+                assert!(seen.iter().any(|(close, _)| *close), "{ctx}: {seen:?}");
+            }
             ExitArm::SendersGone => assert!(seen.iter().all(|(close, _)| !close), "{ctx}"),
             _ => {}
         }
@@ -7597,7 +7662,9 @@ mod writer_tests {
     /// Every way the writer task can end cancels its connection's token
     /// (`TG-LIVE-003`): a write error (also the one met in the `try_recv`
     /// drain, which leaves without closing the sink), a panic, a written
-    /// `Close`, the end of the queue, and an abort.
+    /// `Close`, the end of the queue, and an abort. On the exits that close
+    /// the write half, the token is cancelled before that close, so a close
+    /// that never completes does not hold the connection.
     ///
     /// Each arm runs on its own current-thread runtime, and every arm runs
     /// before the test fails, so a red run names each arm that failed.
@@ -7613,6 +7680,8 @@ mod writer_tests {
                 ExitArm::Panic,
                 ExitArm::Close,
                 ExitArm::Abort,
+                ExitArm::ErrorHangingClose,
+                ExitArm::CloseHangingClose,
             ] {
                 arms.push((arm, chunked));
             }
@@ -7644,8 +7713,8 @@ mod writer_tests {
     /// One cell of
     /// [`a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions`]:
     /// a real socket whose writer breaks while its client keeps pinging. Every
-    /// condition of the teardown is required within 2 s of arming; a cell that
-    /// misses one returns the connection's state.
+    /// condition of the teardown is required within its bound after arming; a
+    /// cell that misses one returns the connection's state.
     #[allow(clippy::too_many_lines)]
     async fn writer_fault_cell(mode: writer_fault::FaultMode, chunked: bool) -> Result<(), String> {
         use crate::network::connection::ConnectionRegistry;
@@ -7834,13 +7903,32 @@ mod writer_tests {
                 && !handle.owed_closed()
                 && ended.lock().is_some()
         };
-        while !torn_down() && armed_at.elapsed() < Duration::from_secs(2) {
+        // A writer parked on a close that never completes is joined only after
+        // the teardown's 2 s join timeout, so that cell is torn down later; its
+        // cancel is still required within 2 s.
+        let bound = if mode == writer_fault::FaultMode::ErrorHangingClose {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        };
+        let mut cancelled_at = None;
+        loop {
+            if cancelled_at.is_none() && handle.is_cancelled() {
+                cancelled_at = Some(armed_at.elapsed());
+            }
+            if torn_down() || armed_at.elapsed() >= bound {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let outcome = if torn_down() {
+        let outcome = if torn_down() && cancelled_at.is_some_and(|at| at <= Duration::from_secs(2))
+        {
             Ok(())
         } else {
-            Err(state_line())
+            Err(format!(
+                "{} (bound {bound:?}, cancelled at {cancelled_at:?})",
+                state_line()
+            ))
         };
         w.abort();
         pinger.abort();
@@ -7852,13 +7940,16 @@ mod writer_tests {
     /// A client connection whose writer panics or meets a write error while
     /// its read side works and its client keeps pinging is torn down with its
     /// LWW, OR-Map and search registrations within 2 s, and its client's
-    /// stream ends (`TG-LIVE-003`).
+    /// stream ends (`TG-LIVE-003`). When the close of the failed write half
+    /// never completes, the connection is still cancelled within 2 s and torn
+    /// down once the teardown's 2 s writer join gives up, within 5 s.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions() {
         let mut failures = Vec::new();
         for mode in [
             writer_fault::FaultMode::Panic,
             writer_fault::FaultMode::Error,
+            writer_fault::FaultMode::ErrorHangingClose,
         ] {
             for chunked in [false, true] {
                 if let Err(state) = writer_fault_cell(mode, chunked).await {
@@ -7868,7 +7959,56 @@ mod writer_tests {
         }
         assert!(
             failures.is_empty(),
-            "not torn down within 2 s of arming the fault: {failures:#?}"
+            "not torn down within the bound after arming the fault: {failures:#?}"
         );
+    }
+
+    /// A writer that ended by a panic is logged at `ERROR` with its connection
+    /// once the teardown joins it; a writer that ended cleanly is not.
+    #[test]
+    fn a_writer_panic_is_logged_at_error_with_its_connection() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Errors(Arc<parking_lot::Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().push(fields.0);
+                }
+            }
+        }
+
+        let errors = Errors::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let clean = tokio::spawn(async {});
+            join_outbound_with_timeout(clean, ConnectionId(41)).await;
+            assert!(errors.0.lock().is_empty(), "{:?}", errors.0.lock());
+            let panicked = tokio::spawn(async { panic!("writer test panic") });
+            join_outbound_with_timeout(panicked, ConnectionId(42)).await;
+        });
+        let logged = errors.0.lock().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("conn_id=ConnectionId(42)"), "{logged:?}");
+        assert!(logged[0].contains("writer test panic"), "{logged:?}");
     }
 }
