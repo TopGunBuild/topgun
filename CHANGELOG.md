@@ -17,8 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   updating with no signal until the client's own heartbeat noticed (15–20 s for the TypeScript
   client; never for a client without one). Now the end of that task, whatever its cause, cancels
   the connection: it is torn down with its live queries and searches, its socket closes, and the
-  client reconnects and resyncs. No such writer failure is known to have occurred; shown in-process
-  with a writer made to fail or panic.
+  client reconnects and resyncs, also when closing the socket's write half never completes (a
+  client that stopped reading). A writer that panicked is logged at `ERROR` with its connection
+  (`the writer task of a client connection panicked; the connection is closed`). No such writer
+  failure is known to have occurred; shown in-process with a writer made to fail or panic.
 - **Changed (client, protocol): every operation carries the origin of the client that wrote it, and
   the client reports a floor per origin (`TG-SYNC-004` (e)).** An operation's row holds `opOrigin`,
   32 lowercase hex characters minted from `crypto.getRandomValues` by the client instance that

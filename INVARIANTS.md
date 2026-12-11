@@ -4491,8 +4491,13 @@ weaker than a test.
     its socket close and reconnects and resyncs as after (a) (that client half is the one (a)'s
     `live-event-loss` enforces; the enforcers of (f) prove the server half, up to the socket
     close). An owed event that the ended writer did not write, or that reaches the connection
-    after its writer ended, is lost with the connection and is not counted as a loss. Only client
-    connections run a writer task, so (f) never cancels a cluster peer.
+    after its writer ended, is lost with the connection and is not counted as a loss. On the exits
+    that close the socket's write half, the cancel comes before that close, so a close that never
+    completes (a client that stopped reading) does not keep the connection registered: it is
+    cancelled at once and torn down once the teardown's 2 s writer join gives up. A writer that
+    ended by a panic is logged at `ERROR` (`the writer task of a client connection panicked; the
+    connection is closed`, with `conn_id`) when the teardown joins it. Only client connections run
+    a writer task, so (f) never cancels a cluster peer.
 - **Not claimed:**
   - Convergence during sustained overload: a subscriber slower than the write rate is disconnected
     again after each reconnect, and its views converge once the burst ends. Each cycle costs the
@@ -4505,11 +4510,8 @@ weaker than a test.
     when the read loop ends waits for the writer's 2 s join timeout because `drop(handle)` does not
     close the channel the registry still holds (TODO-1019).
   - How long the teardown after (f) takes: the read loop first waits for its in-flight dispatches
-    (up to `MAX_IN_FLIGHT`), and owed events dropped meanwhile are not counted; a writer that leaves
-    by a write error is cancelled only once its close of the socket's write half returns, so a
-    close that never completes leaves the connection uncancelled; which of the four causes ended
-    the writer: no metric tells them apart, and a writer panic shows only as the panic hook's line
-    on stderr.
+    (up to `MAX_IN_FLIGHT`), and owed events dropped meanwhile are not counted; which of the causes
+    ended the writer: no metric tells them apart, and only a panic is logged (above).
   - An owed send that read the flag before a concurrent loss set it may still be enqueued after the
     loss; response-path frames (snapshots, acknowledgements) after the loss are not suppressed.
   - Apply-coverage (`CLIENT_APPLY_ACK`) across the gap (TODO-1017); cross-node live delivery (none
@@ -4544,8 +4546,8 @@ weaker than a test.
   `a_search_update_lost_on_a_full_queue_disconnects_the_subscriber`,
   `a_hybrid_search_update_lost_on_a_full_queue_disconnects_the_subscriber`
   (`service/domain/search/mod.rs`); `every_writer_exit_cancels_its_connection`,
-  `a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions`
-  (`network/handlers/websocket.rs`); the integration test `live-event-loss` (real server, a
+  `a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions`,
+  `a_writer_panic_is_logged_at_error_with_its_connection` (`network/handlers/websocket.rs`); the integration test `live-event-loss` (real server, a
   `TopGunClient` subscriber forced to miss events ends with the query view of a fresh query and the
   search key set of a fresh search). Each unit test was shown red on the mutant the table below
   names.
@@ -4567,8 +4569,9 @@ weaker than a test.
 | `an_owed_loss_signals_once_per_connection`, `an_encode_failure_disconnects_a_client` | (c): one count per connection, none after another cancel; an encoding error counts as `encode_failed`. Shown red on the tree that logs and counts every loss | CI (`cargo test`) |
 | `the_loss_metric_is_registered_at_zero_for_both_causes` | (c): every cause's series present at zero, `stage_overflow` included. Shown red on the tree without the registration, and on the tree that does not register `stage_overflow` | CI (`cargo test`) |
 | `a_cluster_peer_is_not_disconnected_by_an_owed_loss` | (d). Shown red on the tree whose loss path cancels a peer | CI (`cargo test`) |
-| `every_writer_exit_cancels_its_connection` (`network/handlers/websocket.rs`) | (f) on every exit path, both framings. Shown red on mutants M1, M2, M3 | CI (`cargo test`) |
-| `a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions` (`network/handlers/websocket.rs`) | (f) end to end on a real socket: panic and error, both framings, with S's LWW, OR-Map and search registrations and its PINGs. Shown red on mutant M1, whose run shows, in all four cells, S still registered, uncancelled, with no owed loss and both query subscriptions | CI (`cargo test`) |
+| `every_writer_exit_cancels_its_connection` (`network/handlers/websocket.rs`) | (f) on every exit path, both framings, including a close that never completes after a write error or a written `Close` (cancelled while the writer is still parked on it). Shown red on the tree without the exit guard (every arm), on the tree that cancels only on the paths that reach the close (the early return of the drain, the panic and the abort arms), on the tree that guards only the whole-message writer (every chunked arm), and on the tree that cancels after the close instead of before it (the never-completing close arms) | CI (`cargo test`) |
+| `a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions` (`network/handlers/websocket.rs`) | (f) end to end on a real socket: panic and error, both framings, with S's LWW, OR-Map and search registrations and its PINGs, within 2 s; with a close of the failed write half that never completes, cancelled within 2 s and torn down within 5 s. Shown red on the tree without the exit guard, whose run shows, in every cell, S still registered, uncancelled, with no owed loss and both query subscriptions; and on the tree that cancels after the close instead of before it, in the never-completing close cells | CI (`cargo test`) |
+| `a_writer_panic_is_logged_at_error_with_its_connection` (`network/handlers/websocket.rs`) | (f): a writer joined after a panic is logged at `ERROR` with its `conn_id`; one that ended cleanly is not | CI (`cargo test`) |
 | `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` | (e), the loss now of an OR-Map `SERVER_EVENT`. Shown red on the tree whose `deliver_mutation` drops the flag check | CI (`cargo test`) |
 | `an_owed_success_resets_the_broadcast_drop_streak`, `a_draining_subscriber_is_never_disconnected_by_owed_events`, `the_writer_is_not_disconnected_by_its_own_full_queue`, `send_owed_to_connections_disconnects_only_the_full_target` | the best-effort pushes keep their streak; a draining subscriber and the writer are never disconnected; only the full target is. The streak test was shown red on the tree whose owed success does not reset the streak | CI (`cargo test`) |
 | `live-event-loss` (`tests/integration-rust`) | end to end: a blocked `TopGunClient` subscriber, with LWW map events and query updates staged (`TG-LIVE-004`), misses an OR-Map `SERVER_EVENT` of a map it holds a query of (not staged; the test writes them until the loss and requires it to be the only loss, of cause `channel_full`), is disconnected with those entries still staged, reconnects and ends with a fresh query's rows and a fresh search's key set; on the build before this invariant the same test, with an intermittently draining subscriber, ended with a query view unlike a fresh query in 5 of 10 runs, with no disconnect | CI (`pnpm test:integration-rust`) |
