@@ -5,20 +5,28 @@
  *
  * S is a TopGunClient in a process of its own (helpers/client-subscriber-process.js)
  * holding a live query of map `M` (no filter, sort or limit) and a live search
- * of `M` for `needle`. W is a protocol-level connection of the test that writes
+ * of `M` for `needle`, and a live query of the OR-Map `live_loss_or` that no
+ * value matches (its snapshot stays empty, yet S is owed every SERVER_EVENT of
+ * that map). W is a protocol-level connection of the test that writes
  * raw OP_BATCHes of 100 ops, ~1 KiB values, keys `k0000`…`k3999`; the values of
  * `k0000`…`k0399` carry the word `needle`, no other value does. W waits for each
  * batch's OP_ACK and sends at most one batch per 10 ms, and keeps a ledger of the
  * last value per key.
  *
  * Main arm (every run on a fresh server): S blocks its event loop (`block`), so
- * it reads nothing from its socket; W writes the keys round after round until
- * the server logs the loss line (`a live event owed to a subscriber was lost`):
- * the query's updates and the LWW map's SERVER_EVENTs wait in S's stage
- * (TG-LIVE-004), so the event lost is one of the live search's updates;
- * then S is released, and W rewrites every key once and removes every eighth
- * (500 keys, 50 of them `needle` keys), so ENTER, UPDATE and LEAVE are all owed
- * also after the reconnect. Once S has settled — connected again after its last
+ * it reads nothing from its socket; until the server logs the loss line (`a
+ * live event owed to a subscriber was lost`), W writes batches of 100 OR-Map
+ * adds of ~4 KiB values, each to a key of its own. An OR-Map's SERVER_EVENT is
+ * not staged (TG-LIVE-004): it is enqueued on S's outbound queue or lost, and S
+ * reads nothing, so once the socket's buffers and the queue are full the next
+ * one is lost, however the threads are scheduled. (The LWW map's events and the
+ * query's updates are staged and do not overflow the queue; the live search's
+ * updates get only the quarter of it the stage leaves free, and only while the
+ * stage holds the rest, so they need not reach a loss.) W then writes every key
+ * of `M` once while S, cut off, still reads nothing. Then S is released, and W
+ * rewrites every key once and removes every eighth (500 keys, 50 of them
+ * `needle` keys), so ENTER, UPDATE and LEAVE are all owed also after the
+ * reconnect. Once S has settled — connected again after its last
  * disconnect and after the server's last loss line, the query's and the search's resubscribe responses received, no
  * overflow pending, and its view unchanged for 1 s — its query rows must equal a
  * fresh `queryOnce` and W's ledger, and its search key set a fresh search's.
@@ -90,6 +98,8 @@ const LOSS_CEILING_MS = 30_000;
 const LOSS_CEILING_OPS = 400_000;
 const SETTLE_CEILING_MS = 60_000;
 const PAD = 'x'.repeat(1_000);
+const OR_MAP = 'live_loss_or';
+const OR_PAD = 'o'.repeat(4_000);
 
 const LOSS_TEXT = 'a live event owed to a subscriber was lost';
 const RUNS = Number(process.env.LIVE_LOSS_RUNS ?? 3);
@@ -116,6 +126,7 @@ interface Status {
   lastOverflowAt: number | null;
   searchResults: number;
   lastSearchResultAt: number | null;
+  serverResults2: number;
 }
 
 interface Dump {
@@ -225,6 +236,8 @@ class Writer {
   ops = 0;
   /** The longest an OP_ACK took, so a missed loss tells a slow writer from a quiet server. */
   slowestAckMs = 0;
+  /** OR-Map adds written, each to a key of its own. */
+  orAdded = 0;
   private batchNo = 0;
   private lastSend = 0;
 
@@ -253,6 +266,15 @@ class Writer {
         record: { value: value(item.i, item.round), timestamp },
       };
     });
+    await this.send(ops);
+    for (const item of items) {
+      if ('remove' in item) this.ledger.delete(key(item.i));
+      else this.ledger.set(key(item.i), value(item.i, item.round));
+    }
+  }
+
+  /** Sends one OP_BATCH and waits for the OP_ACK of its last op. */
+  private async send(ops: Array<{ id: string }>): Promise<void> {
     this.batchNo += 1;
     const gap = this.lastSend + BATCH_GAP_MS - Date.now();
     if (gap > 0) await sleep(gap);
@@ -267,22 +289,38 @@ class Writer {
         `batch ending ${lastId}: ${JSON.stringify(frame)?.slice(0, 400) ?? 'no ack within 10 s'}`,
       );
     }
-    for (const item of items) {
-      if ('remove' in item) this.ledger.delete(key(item.i));
-      else this.ledger.set(key(item.i), value(item.i, item.round));
-    }
     this.ops += ops.length;
   }
 
-  /** Writes every key once with `round`, in batches; `stop` is checked between batches. */
-  async round(round: number, stop: () => boolean = () => false): Promise<boolean> {
+  /** Writes every key once with `round`, in batches. */
+  async round(round: number): Promise<void> {
     for (let at = 0; at < KEYS; at += BATCH) {
-      if (stop()) return true;
       const items = [];
       for (let i = at; i < Math.min(at + BATCH, KEYS); i++) items.push({ i, round });
       await this.batch(items);
     }
-    return stop();
+  }
+
+  /**
+   * One OP_BATCH of `BATCH` OR-Map adds of `OR_MAP`, each to a key of its own.
+   * Their `SERVER_EVENT`s are not staged: each goes into a query holder's
+   * outbound queue or is lost.
+   */
+  async orAdds(): Promise<void> {
+    const ops = [];
+    for (let n = 0; n < BATCH; n++) {
+      const timestamp = { millis: Date.now(), counter: n, nodeId: 'live-loss-writer' };
+      const tag = `${timestamp.millis}:${n}:live-loss-writer`;
+      ops.push({
+        id: `o-${this.batchNo}-${n}`,
+        mapName: OR_MAP,
+        opType: 'OR_ADD',
+        key: `o${this.orAdded + n}`,
+        orRecord: { value: { pad: OR_PAD }, timestamp, tag },
+      });
+    }
+    await this.send(ops);
+    this.orAdded += ops.length;
   }
 
   async removeEveryEighth(): Promise<void> {
@@ -404,6 +442,14 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
         () => (s.status?.searchResults ?? 0) >= 1,
         STEP_WAIT_MS,
       );
+      // A live query of the OR-Map that no value matches: its snapshot stays
+      // empty, but S is owed every SERVER_EVENT of the map.
+      s.send({ type: 'watch2', map: OR_MAP, query2: { where: { never: true } } });
+      await until(
+        "S holds the OR-Map query's empty snapshot",
+        () => (s.status?.serverResults2 ?? 0) >= 1,
+        STEP_WAIT_MS,
+      );
 
       const raw = await connectWithin(port, 'live-loss-writer', STEP_WAIT_MS);
       raws.push(raw);
@@ -422,23 +468,30 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
           lossLines().length > 0 ||
           Date.now() - started > LOSS_CEILING_MS ||
           w.ops >= LOSS_CEILING_OPS;
-        while (!(await w.round(round, lost))) round += 1;
-        fs.writeFileSync(sentinel, '');
+        while (!lost()) await w.orAdds();
         if (lossLines().length === 0) {
+          // Read while S still reads nothing, so the queue and stage are as the
+          // writes left them.
           const series = [
             'topgun_live_stage_entries',
             'topgun_live_stage_bytes',
             'topgun_live_stage_folds_total',
             'topgun_live_stage_dropped_total',
             'topgun_live_event_loss_disconnects_total',
+            'topgun_outbound_queue_depth_max',
+            'topgun_active_connections',
           ];
           const values = await Promise.all(series.map((name) => metricSum(port, name)));
+          fs.writeFileSync(sentinel, '');
           throw new Error(
-            `forced loss not reached: ${w.ops} ops in ${Date.now() - started} ms over ` +
-              `${round + 1} rounds, slowest ack ${w.slowestAckMs} ms; ` +
+            `forced loss not reached: ${w.ops} ops (${w.orAdded} OR-Map adds) in ` +
+              `${Date.now() - started} ms, slowest ack ${w.slowestAckMs} ms; ` +
               series.map((name, n) => `${name}=${values[n]}`).join(' '),
           );
         }
+        // Owed to S, which no longer gets any of it and still reads nothing.
+        await w.round(round);
+        fs.writeFileSync(sentinel, '');
         expect((await unblocked).found).toBe(true);
       } else {
         s.send({ type: 'hog', busyMs: HOG_BUSY_MS, periodMs: HOG_PERIOD_MS });
@@ -541,6 +594,7 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
         sha256: server.sha256,
         hog: ARM === 'base' ? { busyMs: HOG_BUSY_MS, periodMs: HOG_PERIOD_MS } : null,
         opsWritten: w.ops,
+        orAdded: w.orAdded,
         lossesSeen: losses.length,
         cycles,
         reconnects: status.changes.filter((c) => c.to === SyncState.CONNECTED).length,
