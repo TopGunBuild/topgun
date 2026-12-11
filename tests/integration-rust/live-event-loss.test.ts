@@ -14,20 +14,24 @@
  * last value per key.
  *
  * Main arm (every run on a fresh server): S blocks its event loop (`block`), so
- * it reads nothing from its socket; until the server logs the loss line (`a
- * live event owed to a subscriber was lost`), W writes batches of 100 OR-Map
- * adds of ~4 KiB values, each to a key of its own. An OR-Map's SERVER_EVENT is
- * not staged (TG-LIVE-004): it is enqueued on S's outbound queue or lost, and S
- * reads nothing, so once the socket's buffers and the queue are full the next
- * one is lost, however the threads are scheduled. (The LWW map's events and the
- * query's updates are staged and do not overflow the queue; the live search's
- * updates get only the quarter of it the stage leaves free, and only while the
- * stage holds the rest, so they need not reach a loss.) W then writes every key
- * of `M` once while S, cut off, still reads nothing. Then S is released, and W
- * rewrites every key once and removes every eighth (500 keys, 50 of them
- * `needle` keys), so ENTER, UPDATE and LEAVE are all owed also after the
- * reconnect. Once S has settled — connected again after its last
- * disconnect and after the server's last loss line, the query's and the search's resubscribe responses received, no
+ * it reads nothing from its socket. W first writes keys without `needle` (they
+ * owe S no search update) until `topgun_live_stage_entries` reads above 0: S's
+ * query updates and the LWW map's SERVER_EVENTs are then waiting in its stage
+ * (TG-LIVE-004). Then, until the server logs the loss line (`a live event owed
+ * to a subscriber was lost`), at most 8 000 of them, W writes batches of 100
+ * OR-Map adds of ~4 KiB values, each to a key of its own. An OR-Map's
+ * SERVER_EVENT is not staged: it is enqueued on S's outbound queue or lost, and
+ * S reads nothing, so once the socket's buffers and the queue are full the next
+ * one is lost, however the threads are scheduled. (The live search's updates
+ * would get only the quarter of the queue the stage leaves free, and only while
+ * the stage holds the rest, so they need not reach a loss.) Every loss counted
+ * by then must be of cause `channel_full`, at least one. It cancels S's
+ * connection with LWW entries still staged. W then writes every key of `M` once while S, cut off,
+ * still reads nothing. Then S is released, and W rewrites every key once and
+ * removes every eighth (500 keys, 50 of them `needle` keys), so ENTER, UPDATE
+ * and LEAVE are all owed also after the reconnect. Once S has settled —
+ * connected again after its last disconnect and after the server's last loss
+ * line, the query's and the search's resubscribe responses received, no
  * overflow pending, and its view unchanged for 1 s — its query rows must equal a
  * fresh `queryOnce` and W's ledger, and its search key set a fresh search's.
  *
@@ -95,7 +99,10 @@ const BATCH_GAP_MS = 10;
 const ACK_WAIT_MS = 10_000;
 const STEP_WAIT_MS = 20_000;
 const LOSS_CEILING_MS = 30_000;
-const LOSS_CEILING_OPS = 400_000;
+const STAGE_FILL_CEILING_OPS = 40_000;
+// 32 MB of unstaged events, several times what a socket that is not read and
+// the outbound queue hold, and below the write-behind's default key bound.
+const OR_ADD_CEILING = 8_000;
 const SETTLE_CEILING_MS = 60_000;
 const PAD = 'x'.repeat(1_000);
 const OR_MAP = 'live_loss_or';
@@ -459,15 +466,31 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
       const sentinel = path.join(dir, 'release');
       let round = 0;
       let unblocked: Promise<{ found: boolean }> | null = null;
+      let stagedAtFirstOrAdd: number | null = null;
       if (ARM === 'main') {
         unblocked = s.reply<{ found: boolean }>('unblocked', LOSS_CEILING_MS + 30_000);
         s.send({ type: 'block', sentinel, maxMs: LOSS_CEILING_MS + 15_000 });
         await sleep(200);
         const started = Date.now();
+        // LWW writes of the keys without `needle`, which owe S no search update,
+        // until S's stage holds entries: the loss below cancels the connection
+        // with LWW events and query updates staged, and the resync has to bring
+        // them back.
+        let at = NEEDLE_KEYS;
+        while ((stagedAtFirstOrAdd = await metricSum(port, 'topgun_live_stage_entries')) === 0) {
+          if (w.ops >= STAGE_FILL_CEILING_OPS) {
+            fs.writeFileSync(sentinel, '');
+            throw new Error(`S's stage held no entry after ${w.ops} ops`);
+          }
+          const items = [];
+          for (let i = at; i < at + BATCH; i++) items.push({ i, round });
+          await w.batch(items);
+          at = at + BATCH >= KEYS ? NEEDLE_KEYS : at + BATCH;
+        }
         const lost = () =>
           lossLines().length > 0 ||
           Date.now() - started > LOSS_CEILING_MS ||
-          w.ops >= LOSS_CEILING_OPS;
+          w.orAdded >= OR_ADD_CEILING;
         while (!lost()) await w.orAdds();
         if (lossLines().length === 0) {
           // Read while S still reads nothing, so the queue and stage are as the
@@ -489,6 +512,13 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
               series.map((name, n) => `${name}=${values[n]}`).join(' '),
           );
         }
+        // The loss is an event that found S's queue full, not one of another cause.
+        expect(
+          await metricSum(port, 'topgun_live_event_loss_disconnects_total', 'cause="channel_full"'),
+        ).toBeGreaterThanOrEqual(1);
+        expect(await metricSum(port, 'topgun_live_event_loss_disconnects_total')).toBe(
+          await metricSum(port, 'topgun_live_event_loss_disconnects_total', 'cause="channel_full"'),
+        );
         // Owed to S, which no longer gets any of it and still reads nothing.
         await w.round(round);
         fs.writeFileSync(sentinel, '');
@@ -595,6 +625,7 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
         hog: ARM === 'base' ? { busyMs: HOG_BUSY_MS, periodMs: HOG_PERIOD_MS } : null,
         opsWritten: w.ops,
         orAdded: w.orAdded,
+        stagedAtFirstOrAdd,
         lossesSeen: losses.length,
         cycles,
         reconnects: status.changes.filter((c) => c.to === SyncState.CONNECTED).length,
