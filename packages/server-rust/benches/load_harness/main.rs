@@ -96,6 +96,7 @@ async fn main() {
     let mut fire_and_forget = false;
     let mut json_output: Option<String> = None;
     let mut ttl_ms: Option<u64> = None;
+    let mut op_origin = false;
     // Vector search scenario flags
     let mut vector_mode = "build".to_string();
     let mut vector_count: usize = 10_000;
@@ -175,6 +176,10 @@ async fn main() {
             }
             "--fire-and-forget" => {
                 fire_and_forget = true;
+                i += 1;
+            }
+            "--op-origin" => {
+                op_origin = true;
                 i += 1;
             }
             "--chunked" => {
@@ -535,6 +540,7 @@ async fn main() {
                 send_interval_ms,
                 fire_and_forget,
                 ttl_ms,
+                op_origin,
                 ..Default::default()
             };
             Box::new(ThroughputScenario::new(config))
@@ -601,6 +607,7 @@ async fn main() {
         "ttl_ms: {}",
         ttl_ms.map_or_else(|| "off".to_string(), |t| t.to_string())
     );
+    println!("op_origin: {}", if op_origin { "on" } else { "off" });
 
     // --- Run assertions ---
     let assertions = scenario.assertions();
