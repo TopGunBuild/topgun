@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (server): a connection whose socket writer stopped is closed (`TG-LIVE-003`).** When the
+  task that writes a client connection's socket ended — a write error its read side did not see, or
+  a panic inside it — the connection stayed open and subscribed: its client's pings kept it alive,
+  and the live events it was owed were dropped with no disconnect, so its views could stop
+  updating with no signal until the client's own heartbeat noticed (15–20 s for the TypeScript
+  client; never for a client without one). Now the end of that task, whatever its cause, cancels
+  the connection: it is torn down with its live queries and searches, its socket closes, and the
+  client reconnects and resyncs. No such writer failure is known to have occurred; shown in-process
+  with a writer made to fail or panic.
 - **Changed (client, protocol): every operation carries the origin of the client that wrote it, and
   the client reports a floor per origin (`TG-SYNC-004` (e)).** An operation's row holds `opOrigin`,
   32 lowercase hex characters minted from `crypto.getRandomValues` by the client instance that
