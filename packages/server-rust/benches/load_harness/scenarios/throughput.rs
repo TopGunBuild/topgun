@@ -33,8 +33,9 @@ pub struct ThroughputConfig {
     pub fire_and_forget: bool,
     /// The TTL every sent record asks for, as a client sets it (`--ttl-ms`).
     pub ttl_ms: Option<u64>,
-    /// Every op carries an `opOrigin`, one per connection, as an S2 client's ops
-    /// do (`--op-origin`).
+    /// Every op carries an `opOrigin`, one per connection, and a decimal `id`
+    /// unique on that connection, as an S2 client's ops do (`--op-origin`); in
+    /// fire-and-wait the connection also sends floors frames (`FloorTracker`).
     pub op_origin: bool,
 }
 
@@ -166,13 +167,15 @@ impl LoadScenario for ThroughputScenario {
         let mut total_ops: u64 = 0;
         let mut total_acked: u64 = 0;
         let mut total_timeouts: u64 = 0;
+        let mut floors_stopped_connections: u64 = 0;
 
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok((sent, acked, timeouts)) => {
+                Ok((sent, acked, timeouts, floors_stopped)) => {
                     total_ops += sent;
                     total_acked += acked;
                     total_timeouts += timeouts;
+                    floors_stopped_connections += u64::from(floors_stopped);
                 }
                 Err(e) => {
                     tracing::warn!("task panicked: {e}");
@@ -183,6 +186,12 @@ impl LoadScenario for ThroughputScenario {
         let mut custom = HashMap::new();
         custom.insert("acked_ops".to_string(), total_acked as f64);
         custom.insert("timeout_ops".to_string(), total_timeouts as f64);
+        if op_origin && !fire_and_forget {
+            custom.insert(
+                "floors_stopped_connections".to_string(),
+                floors_stopped_connections as f64,
+            );
+        }
 
         ScenarioResult {
             total_ops,
@@ -234,6 +243,9 @@ fn build_batch(
                 timestamp: ts,
                 ttl_ms,
             })),
+            // The connection's op sequence is never reused on it, so the id is
+            // unique per origin, and the batch's `lastId` is its last op's id.
+            id: op_origin.then(|| (seq + i as u64).to_string()),
             ..Default::default()
         };
         ops.push(op);
@@ -253,19 +265,36 @@ fn build_batch(
     }
 }
 
-/// Appends `opOrigin` to every op of an encoded `OP_BATCH` at the msgpack level,
-/// naming no field of a Rust type, so the same harness sends the same bytes to a
-/// server whether or not its types know the field.
-fn with_op_origin(bytes: &[u8], conn_idx: usize) -> Vec<u8> {
-    let origin = rmpv::Value::from(format!("{:032x}", conn_idx + 1));
+/// The `opOrigin` of a connection: one per connection, the same in every run.
+fn origin_of(conn_idx: usize) -> rmpv::Value {
+    rmpv::Value::from(format!("{:032x}", conn_idx + 1))
+}
+
+/// Calls `edit` on the payload map of an encoded `OP_BATCH`.
+fn edit_payload(bytes: &[u8], edit: impl FnOnce(&mut Vec<(rmpv::Value, rmpv::Value)>)) -> Vec<u8> {
     let mut msg = rmpv::decode::read_value(&mut &bytes[..]).expect("decode OpBatch");
     let rmpv::Value::Map(fields) = &mut msg else {
         panic!("OP_BATCH is a map");
     };
-    for (key, payload) in fields {
-        let (Some("payload"), rmpv::Value::Map(payload)) = (key.as_str(), payload) else {
-            continue;
-        };
+    let payload = fields
+        .iter_mut()
+        .find_map(|(key, payload)| match (key.as_str(), payload) {
+            (Some("payload"), rmpv::Value::Map(payload)) => Some(payload),
+            _ => None,
+        })
+        .expect("OP_BATCH has a payload map");
+    edit(payload);
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    rmpv::encode::write_value(&mut out, &msg).expect("encode OpBatch");
+    out
+}
+
+/// Appends `opOrigin` to every op of an encoded `OP_BATCH` at the msgpack level,
+/// naming no field of a Rust type, so the same harness sends the same bytes to a
+/// server whether or not its types know the field.
+fn with_op_origin(bytes: &[u8], conn_idx: usize) -> Vec<u8> {
+    let origin = origin_of(conn_idx);
+    edit_payload(bytes, |payload| {
         for (key, ops) in payload {
             let (Some("ops"), rmpv::Value::Array(ops)) = (key.as_str(), ops) else {
                 continue;
@@ -276,10 +305,183 @@ fn with_op_origin(bytes: &[u8], conn_idx: usize) -> Vec<u8> {
                 }
             }
         }
+    })
+}
+
+/// A floors frame: an `OP_BATCH` with no ops and `opOriginFloors: {origin:
+/// floor}`, injected at the msgpack level like `opOrigin`. Neither the base nor
+/// the head server answers it with a frame, so nothing is read for it.
+fn floors_frame(conn_idx: usize, floor: u64) -> Vec<u8> {
+    let msg = Message::OpBatch(OpBatchMessage {
+        payload: OpBatchPayload {
+            ops: Vec::new(),
+            ..Default::default()
+        },
+    });
+    let bytes = rmp_serde::to_vec_named(&msg).expect("serialize OpBatch");
+    edit_payload(&bytes, |payload| {
+        payload.push((
+            rmpv::Value::from("opOriginFloors"),
+            rmpv::Value::Map(vec![(origin_of(conn_idx), rmpv::Value::from(floor))]),
+        ));
+    })
+}
+
+/// What a batch's answer did to it, as `FloorTracker` reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckVerdict {
+    /// A results-less `OP_ACK` with the batch's own `lastId`: every op applied.
+    Confirmed,
+    /// An `OP_ACK` with `results`: some op was refused.
+    Unconfirmed,
+    /// An `OP_ACK` with another `lastId` (a late ack of an earlier batch): read
+    /// past like a PONG; the batch's outcome is its own ack or the deadline.
+    ReadPast,
+}
+
+/// The ack-matching and floor rule of one connection.
+///
+/// A floor tells the server that every id of the origin below it is settled, so
+/// a floor above an op that is still in flight or was never applied would make
+/// the server skip that op if it ever arrived. The server runs each frame of a
+/// socket as its own task, so a timed-out batch can still be applied after a
+/// later one; hence the floor is only ever one past the last batch confirmed by
+/// its own ack, and once any batch is unconfirmed the connection sends no
+/// further floor. Ids are contiguous per connection, so while no batch is
+/// unconfirmed, one past the last confirmed batch is the lowest id not
+/// confirmed applied.
+#[derive(Debug, Default)]
+pub struct FloorTracker {
+    /// The batch sent and not yet confirmed or failed: `(first id, last id)`.
+    pending: Option<(u64, u64)>,
+    /// One past the last id of the last confirmed batch.
+    floor: Option<u64>,
+    /// Latched at the first unconfirmed batch, for the rest of the run.
+    stopped: bool,
+}
+
+impl FloorTracker {
+    /// A batch of ids `first_id..=last_id` was sent. A previous batch that is
+    /// still neither confirmed nor failed stops floors here, so a failure branch
+    /// of the driver that forgets `on_failure()` still cannot raise a floor.
+    pub fn on_batch_sent(&mut self, first_id: u64, last_id: u64) {
+        if self.pending.is_some() {
+            self.stopped = true;
+        }
+        self.pending = Some((first_id, last_id));
     }
-    let mut out = Vec::with_capacity(bytes.len() + 64);
-    rmpv::encode::write_value(&mut out, &msg).expect("encode OpBatch");
-    out
+
+    /// An `OP_ACK` arrived while the pending batch is awaited.
+    pub fn on_answer(&mut self, last_id: &str, has_results: bool) -> AckVerdict {
+        if has_results {
+            // A partial ack may name the highest accepted id rather than the
+            // batch's last one, so any ack with results stops floors.
+            self.on_failure();
+            return AckVerdict::Unconfirmed;
+        }
+        match self.pending {
+            Some((_, last)) if last_id == last.to_string() => {
+                self.pending = None;
+                self.floor = Some(last + 1);
+                AckVerdict::Confirmed
+            }
+            _ => AckVerdict::ReadPast,
+        }
+    }
+
+    /// The pending batch failed: a send failure, a timeout, a recv error, an
+    /// `ERROR` or any other frame that is neither a PONG nor an `OP_ACK`.
+    pub fn on_failure(&mut self) {
+        self.pending = None;
+        self.stopped = true;
+    }
+
+    /// The floor to send now, if any: never while floors are stopped.
+    pub fn next_floor(&self) -> Option<u64> {
+        if self.stopped {
+            None
+        } else {
+            self.floor
+        }
+    }
+
+    /// Whether this connection stopped sending floors.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+}
+
+/// Scripted checks of `FloorTracker`, run at the start of every `--op-origin`
+/// run: the bench has `harness = false`, so `#[test]` functions in it do not
+/// run. In each script batch k has ids `a..=b` and is not confirmed by its own
+/// ack; no floor above `a` may ever be produced, since batch k may still be
+/// applied later or never.
+pub fn floor_tracker_self_check() -> Result<(), String> {
+    const A: u64 = 10;
+    const B: u64 = 19;
+
+    fn check(script: &str, step: &str, tracker: &FloorTracker) -> Result<(), String> {
+        match tracker.next_floor() {
+            Some(floor) if floor > A => Err(format!(
+                "FloorTracker self-check `{script}`: after {step} the floor is {floor}, \
+                 above {A}, the first id of a batch not confirmed applied"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Batch k-1 (ids `0..a`) sent and confirmed: the floor is `a`.
+    fn confirmed_prefix(script: &str) -> Result<FloorTracker, String> {
+        let mut tracker = FloorTracker::default();
+        tracker.on_batch_sent(0, A - 1);
+        let verdict = tracker.on_answer(&(A - 1).to_string(), false);
+        if verdict != AckVerdict::Confirmed || tracker.next_floor() != Some(A) {
+            return Err(format!(
+                "FloorTracker self-check `{script}`: a batch's own results-less ack \
+                 gave {verdict:?} and floor {:?}, expected Confirmed and {A}",
+                tracker.next_floor()
+            ));
+        }
+        Ok(tracker)
+    }
+
+    // Batch k times out, k+1 is sent, the late ack of k arrives while k+1 is
+    // awaited, then k+1's own ack arrives.
+    let script = "late ack";
+    let mut t = confirmed_prefix(script)?;
+    t.on_batch_sent(A, B);
+    t.on_failure();
+    check(script, "batch k timed out", &t)?;
+    t.on_batch_sent(B + 1, B + 10);
+    check(script, "batch k+1 was sent", &t)?;
+    t.on_answer(&B.to_string(), false);
+    check(script, "the late ack of batch k", &t)?;
+    t.on_answer(&(B + 10).to_string(), false);
+    check(script, "the ack of batch k+1", &t)?;
+
+    // Batch k gets no answer and no `on_failure()`, then k+1 is sent and acked.
+    let script = "no on_failure";
+    let mut t = confirmed_prefix(script)?;
+    t.on_batch_sent(A, B);
+    check(script, "batch k was sent", &t)?;
+    t.on_batch_sent(B + 1, B + 10);
+    check(script, "batch k+1 was sent", &t)?;
+    t.on_answer(&(B + 10).to_string(), false);
+    check(script, "the ack of batch k+1", &t)?;
+
+    // Batch k is answered by an ack with its own `lastId` and `results`, then
+    // k+1 is sent and acked.
+    let script = "partial ack";
+    let mut t = confirmed_prefix(script)?;
+    t.on_batch_sent(A, B);
+    t.on_answer(&B.to_string(), true);
+    check(script, "the partial ack of batch k", &t)?;
+    t.on_batch_sent(B + 1, B + 10);
+    check(script, "batch k+1 was sent", &t)?;
+    t.on_answer(&(B + 10).to_string(), false);
+    check(script, "the ack of batch k+1", &t)?;
+
+    Ok(())
 }
 
 #[allow(
@@ -297,19 +499,24 @@ async fn run_fire_and_wait(
     op_origin: bool,
     send_interval_ms: u64,
     metrics: &Arc<dyn crate::traits::MetricsCollector>,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(duration_secs);
     let mut total_sent: u64 = 0;
     let mut acked_count: u64 = 0;
     let mut timeout_count: u64 = 0;
     let mut seq: u64 = 0;
+    let mut tracker = FloorTracker::default();
+    let mut last_floors: Option<tokio::time::Instant> = None;
 
     while tokio::time::Instant::now() < deadline {
         let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms, op_origin);
+        let last_id = seq + batch_size as u64 - 1;
         let send_time = std::time::Instant::now();
+        tracker.on_batch_sent(seq, last_id);
 
         if let Err(e) = pool.send_to(conn_idx, &bytes).await {
             tracing::warn!("conn-{conn_idx}: send failed: {e}");
+            tracker.on_failure();
             seq += batch_size as u64;
             total_sent += batch_size as u64;
             timeout_count += 1;
@@ -319,28 +526,54 @@ async fn run_fire_and_wait(
 
         // A heartbeat PONG answers no batch: read past it until the batch's
         // own answer, or the next answer would be taken for the next batch's.
+        // With `--op-origin` an ack is the batch's only by its `lastId`; an
+        // ack of an earlier batch is read past the same way.
         let answer_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
+        let confirmed = loop {
             match tokio::time::timeout_at(answer_deadline, pool.recv_from(conn_idx)).await {
                 Ok(Ok(bytes)) => match rmp_serde::from_slice::<Message>(&bytes) {
-                    Ok(Message::Pong(_)) => continue,
-                    Ok(Message::OpAck(_)) => {
-                        let elapsed_us = send_time.elapsed().as_micros() as u64;
-                        metrics.record_latency("write_latency", elapsed_us);
-                        acked_count += batch_size as u64;
+                    Ok(Message::Pong(_)) => {}
+                    Ok(Message::OpAck(ack)) if op_origin => {
+                        let has_results = ack.payload.results.is_some();
+                        match tracker.on_answer(&ack.payload.last_id, has_results) {
+                            AckVerdict::ReadPast => {}
+                            AckVerdict::Confirmed => break true,
+                            AckVerdict::Unconfirmed => break false,
+                        }
                     }
-                    _ => timeout_count += 1,
+                    Ok(Message::OpAck(_)) => break true,
+                    _ => break false,
                 },
                 Ok(Err(e)) => {
                     tracing::warn!("conn-{conn_idx}: recv error: {e}");
-                    timeout_count += 1;
+                    break false;
                 }
                 Err(_) => {
                     tracing::warn!("conn-{conn_idx}: OP_ACK timed out after 5s");
-                    timeout_count += 1;
+                    break false;
                 }
             }
-            break;
+        };
+        if confirmed {
+            let elapsed_us = send_time.elapsed().as_micros() as u64;
+            metrics.record_latency("write_latency", elapsed_us);
+            acked_count += batch_size as u64;
+        } else {
+            tracker.on_failure();
+            timeout_count += 1;
+        }
+
+        // Sent after the ack and before the next batch, at most once a second.
+        if op_origin {
+            if let Some(floor) = tracker.next_floor() {
+                let now = tokio::time::Instant::now();
+                if last_floors.is_none_or(|at| now - at >= Duration::from_secs(1)) {
+                    last_floors = Some(now);
+                    if let Err(e) = pool.send_to(conn_idx, &floors_frame(conn_idx, floor)).await {
+                        tracing::warn!("conn-{conn_idx}: floors send failed: {e}");
+                    }
+                }
+            }
         }
 
         seq += batch_size as u64;
@@ -350,7 +583,7 @@ async fn run_fire_and_wait(
         }
     }
 
-    (total_sent, acked_count, timeout_count)
+    (total_sent, acked_count, timeout_count, tracker.stopped())
 }
 
 #[allow(
@@ -368,7 +601,7 @@ async fn run_fire_and_forget(
     op_origin: bool,
     send_interval_ms: u64,
     _metrics: &Arc<dyn crate::traits::MetricsCollector>,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, bool) {
     // A genuinely dead connection bails after at most ~38.2 ms of cumulative backoff.
     const MAX_CONSECUTIVE_ERRORS: u64 = 10;
 
@@ -426,7 +659,8 @@ async fn run_fire_and_forget(
     // processing, so this mode reports what was sent.
     let acked_count = total_sent; // Report all sent as "acked" to pass assertion
 
-    (total_sent, acked_count, send_errors)
+    // Acks are not tracked here, so no safe floor is known and none is sent.
+    (total_sent, acked_count, send_errors, false)
 }
 
 /// Validates that acked ops exceed 80% of sent ops and p99 write latency is under 500ms.

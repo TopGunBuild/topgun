@@ -21,6 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client that stopped reading). A writer that panicked is logged at `ERROR` with its connection
   (`the writer task of a client connection panicked; the connection is closed`). No such writer
   failure is known to have occurred; shown in-process with a writer made to fail or panic.
+- **Changed (server): a client operation the server has already applied is acknowledged and not
+  applied again (`TG-SYNC-005`).** An operation that is sent again — after a lost acknowledgement,
+  a timeout, a reconnect or a reload, by another tab on the same store, or once over WebSocket and
+  once over HTTP — used to be applied a second time under a fresh server timestamp, so an LWW write
+  or a remove could undo a newer write another device had made meanwhile. Now, while the server
+  runs, such a re-send from an authenticated client is acknowledged as accepted and changes
+  nothing: the server remembers, per principal and per `opOrigin`, the operations it applied, and
+  takes the floors the client reports as proof that every operation of that origin below the floor
+  was accepted. After a restart only operations below a floor the client reports again are skipped;
+  an operation applied before the restart and never acknowledged is applied again when re-sent, as
+  before. Not de-duplicated: operations without `opOrigin` or with an id that is not the decimal
+  text of a safe integer, `TOPGUN_NO_AUTH` servers and anonymous HTTP requests, and a re-send that
+  reaches another node of a cluster. The memory is bounded and never refuses or delays a write (see
+  "Replay de-duplication" in `CLAUDE.md`); new metrics, present from the first scrape:
+  `topgun_op_replay_skipped_total{evidence}`, `topgun_op_replay_evictions_total{evidence}`,
+  `topgun_op_replay_marks` and `topgun_op_replay_floors`.
 - **Changed (client, protocol): every operation carries the origin of the client that wrote it, and
   the client reports a floor per origin (`TG-SYNC-004` (e)).** An operation's row holds `opOrigin`,
   32 lowercase hex characters minted from `crypto.getRandomValues` by the client instance that
@@ -28,9 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a reload, or another tab on the same store — carries the row's value. The client also sends
   floors frames, an `OP_BATCH` with no operations and an `opOriginFloors` map, on each new
   connection and within a second of a floor's rise; over HTTP the map rides on the request body.
-  No server behaviour changes: the server ignores both fields, applies every operation as before
-  and answers a floors frame with nothing. Rows written before this release are sent without an
-  origin. Nothing is de-duplicated by this change.
+  This change alone changes no server behaviour; the server uses both fields to apply each operation
+  once (`TG-SYNC-005`, above). Rows written before this release are sent without an origin.
 - **Fixed (server): an OR-Map add is stored under the client's tag (`TG-OR-009`).** The server used
   to store every OR-Map add under a tag of its own, which the client never learned except from its
   next sync. An add that was sent again — a lost acknowledgement, a timeout, a reload — was stored
