@@ -870,29 +870,29 @@ mod tests {
             counter: 0,
             node_id: "node1".to_string(),
         };
-        WalEntry {
-            map: "test_map".to_string(),
-            key: format!("key_{seq}"),
-            op: WalOp::Store {
+        WalEntry::new(
+            "test_map".to_string(),
+            format!("key_{seq}"),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: Value::String("hello".to_string()),
                     timestamp: timestamp.clone(),
                     ttl_ms: None,
                 }),
             },
-            timestamp: Some(timestamp),
-            sequence: seq,
-        }
+            Some(timestamp),
+            seq,
+        )
     }
 
     fn make_remove_entry(seq: u64) -> WalEntry {
-        WalEntry {
-            map: "test_map".to_string(),
-            key: format!("key_{seq}"),
-            op: WalOp::Remove,
-            timestamp: None,
-            sequence: seq,
-        }
+        WalEntry::new(
+            "test_map".to_string(),
+            format!("key_{seq}"),
+            WalOp::Remove,
+            None,
+            seq,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -921,10 +921,10 @@ mod tests {
         use crate::storage::record::OrMapEntry;
         use crate::storage::wal::OrDelta;
 
-        WalEntry {
-            map: "rooms".to_string(),
-            key: "lobby".to_string(),
-            op: WalOp::OrDelta {
+        WalEntry::new(
+            "rooms".to_string(),
+            "lobby".to_string(),
+            WalOp::OrDelta {
                 delta: OrDelta::Add {
                     entry: OrMapEntry {
                         value: Value::String("carol".to_string()),
@@ -938,9 +938,9 @@ mod tests {
                     },
                 },
             },
-            timestamp: None,
-            sequence: 11,
-        }
+            None,
+            11,
+        )
     }
 
     #[test]

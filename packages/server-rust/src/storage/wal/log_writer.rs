@@ -1590,19 +1590,19 @@ mod tests {
             counter: 0,
             node_id: "n".to_string(),
         };
-        WalEntry {
-            map: "m".to_string(),
-            key: format!("k{sequence}"),
-            op: WalOp::Store {
+        WalEntry::new(
+            "m".to_string(),
+            format!("k{sequence}"),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: Value::String("v".to_string()),
                     timestamp: timestamp.clone(),
                     ttl_ms: None,
                 }),
             },
-            timestamp: Some(timestamp),
+            Some(timestamp),
             sequence,
-        }
+        )
     }
 
     fn spawn_append(

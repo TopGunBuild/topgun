@@ -5532,13 +5532,13 @@ impl MapDataStore for WriteBehindDataStore {
                 value: WalStorePayload::Record(src.to_value()),
             },
         };
-        let wal_entry = WalEntry {
-            map: map.to_string(),
-            key: key.to_string(),
-            op: wal_op,
-            timestamp: wal_timestamp,
-            sequence: wal_seq,
-        };
+        let wal_entry = WalEntry::new(
+            map.to_string(),
+            key.to_string(),
+            wal_op,
+            wal_timestamp,
+            wal_seq,
+        );
         // Whether THIS write, as the survivor of a coalesce, makes a predecessor's
         // frame redundant. Read off the SURVIVOR, never the retired entry: a
         // survivor carrying complete state subsumes any predecessor, while a
@@ -5643,13 +5643,13 @@ impl MapDataStore for WriteBehindDataStore {
         // deletes unconditionally, exactly as this live path does, and at or below
         // it the version gate discards the frame, so no stamp is needed (see
         // `WalRecovery::prepare_entry`, TG-WAL-015).
-        let wal_entry = WalEntry {
-            map: map.to_string(),
-            key: key.to_string(),
-            op: WalOp::Remove,
-            timestamp: None,
-            sequence: wal_seq,
-        };
+        let wal_entry = WalEntry::new(
+            map.to_string(),
+            key.to_string(),
+            WalOp::Remove,
+            None,
+            wal_seq,
+        );
         // Evaluated on the SURVIVOR — this write — never on what it displaces.
         let survivor_subsumes = self.survivor_subsumes(&wal_entry.op);
         // A failed append leaves a tracked sequence no frame bears — drop it.
@@ -5819,13 +5819,8 @@ impl MapDataStore for WriteBehindDataStore {
             // replay deletes unconditionally, as this live path does, and at or
             // below it the version gate discards the frame (see
             // `WalRecovery::prepare_entry`, TG-WAL-015).
-            let wal_entry = WalEntry {
-                map: map.to_string(),
-                key: key.clone(),
-                op: WalOp::Remove,
-                timestamp: None,
-                sequence: wal_seq,
-            };
+            let wal_entry =
+                WalEntry::new(map.to_string(), key.clone(), WalOp::Remove, None, wal_seq);
             // Evaluated on the SURVIVOR — this key's write — never on what it
             // displaces in the queue.
             let survivor_subsumes = self.survivor_subsumes(&wal_entry.op);
@@ -8799,13 +8794,13 @@ mod tests {
         // else would ever tell this store the frame exists.
         wal.appended.lock().await.push((
             partition,
-            WalEntry {
-                map: "m".to_string(),
-                key: "stranded".to_string(),
-                op: WalOp::Remove,
-                timestamp: None,
-                sequence: 7,
-            },
+            WalEntry::new(
+                "m".to_string(),
+                "stranded".to_string(),
+                WalOp::Remove,
+                None,
+                7,
+            ),
         ));
 
         let inner: Arc<dyn MapDataStore> = Arc::new(SpyDataStore::new());
@@ -8978,10 +8973,10 @@ mod tests {
     fn a_per_op_or_frame_costs_no_more_than_three_full_record_lww_frames() {
         use crate::storage::wal::format::encode;
 
-        let lww = WalEntry {
-            map: "rooms".to_string(),
-            key: "lobby".to_string(),
-            op: WalOp::Store {
+        let lww = WalEntry::new(
+            "rooms".to_string(),
+            "lobby".to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: Value::String(PINNED_64_BYTE_VALUE.to_string()),
                     timestamp: Timestamp {
@@ -8992,20 +8987,20 @@ mod tests {
                     ttl_ms: None,
                 }),
             },
-            timestamp: None,
-            sequence: 11,
-        };
-        let or = WalEntry {
-            map: "rooms".to_string(),
-            key: "lobby".to_string(),
-            op: WalOp::OrDelta {
+            None,
+            11,
+        );
+        let or = WalEntry::new(
+            "rooms".to_string(),
+            "lobby".to_string(),
+            WalOp::OrDelta {
                 delta: OrDelta::Add {
                     entry: pinned_or_entry(),
                 },
             },
-            timestamp: None,
-            sequence: 11,
-        };
+            None,
+            11,
+        );
 
         assert_eq!(
             PINNED_64_BYTE_VALUE.len(),
@@ -15334,15 +15329,15 @@ mod durability_tests {
                 Arc::clone(&inner),
             )
             .unwrap();
-            let entry = WalEntry {
-                map: "m".to_string(),
-                key: "k1".to_string(),
-                op: WalOp::Store {
+            let entry = WalEntry::new(
+                "m".to_string(),
+                "k1".to_string(),
+                WalOp::Store {
                     value: WalStorePayload::Record(ormap_tombstone("T1")),
                 },
-                timestamp: None,
-                sequence: 1,
-            };
+                None,
+                1,
+            );
             wal.append(partition, &entry).await.unwrap();
             super::release_wal(wal).await;
         }
@@ -20159,15 +20154,15 @@ mod tenant_drop_tests {
         // name it never takes), then a frame of b.m above it.
         let next = writer.max_observed_sequence().await.unwrap() + 1;
         for (sequence, map, key) in [(next, "", "bad"), (next + 1, OWNED, "k1")] {
-            let entry = WalEntry {
-                map: map.to_string(),
-                key: key.to_string(),
-                op: WalOp::Store {
+            let entry = WalEntry::new(
+                map.to_string(),
+                key.to_string(),
+                WalOp::Store {
                     value: WalStorePayload::Record(lww("v1")),
                 },
-                timestamp: Some(ts(1)),
+                Some(ts(1)),
                 sequence,
-            };
+            );
             writer.append(partition, &entry).await.unwrap();
         }
         super::release_wal(writer).await;
@@ -20603,17 +20598,17 @@ mod write_path_measure {
                                 }),
                             }
                         };
-                        let entry = WalEntry {
-                            map: "m".to_string(),
-                            key: key.clone(),
+                        let entry = WalEntry::new(
+                            "m".to_string(),
+                            key.clone(),
                             op,
-                            timestamp: Some(Timestamp {
+                            Some(Timestamp {
                                 millis: seq,
                                 counter: 0,
                                 node_id: "n".to_string(),
                             }),
-                            sequence: seq,
-                        };
+                            seq,
+                        );
                         let partition = partition_for("m", &key);
                         wal.append(partition, &entry).await.unwrap();
                     }

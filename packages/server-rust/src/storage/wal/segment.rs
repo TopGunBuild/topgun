@@ -663,13 +663,13 @@ mod tests {
     }
 
     fn entry(map: &str, sequence: u64) -> crate::storage::wal::WalEntry {
-        crate::storage::wal::WalEntry {
-            map: map.to_string(),
-            key: format!("k{sequence}"),
-            op: crate::storage::wal::WalOp::Remove,
-            timestamp: None,
+        crate::storage::wal::WalEntry::new(
+            map.to_string(),
+            format!("k{sequence}"),
+            crate::storage::wal::WalOp::Remove,
+            None,
             sequence,
-        }
+        )
     }
 
     /// A plaintext stream segment holding `frames` as `(partition, sequence)`.

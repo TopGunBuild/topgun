@@ -940,19 +940,19 @@ async fn max_observed_sequence_reads_watermark_of_compacted_empty_partition() {
         },
         ttl_ms: None,
     };
-    let entry = WalEntry {
-        map: "m".to_string(),
-        key: "k".to_string(),
-        op: WalOp::Store {
+    let entry = WalEntry::new(
+        "m".to_string(),
+        "k".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(value.clone()),
         },
-        timestamp: Some(Timestamp {
+        Some(Timestamp {
             millis: 1,
             counter: 0,
             node_id: "n".to_string(),
         }),
-        sequence: watermark,
-    };
+        watermark,
+    );
     wal.append(3, &entry).await.unwrap();
     // The row W is committed with the record it covers, as a flush commits it,
     // and only then does the WAL learn it; a tick then seals partition 3's
@@ -1430,15 +1430,15 @@ async fn ac4_legacy_bare_value_wal_frame_replays_as_lww() {
     let recovered = kept_store();
     let wal = open_wal(&wal_dir, WalFsyncPolicy::PerOp, &recovered);
 
-    let legacy_entry = WalEntry {
-        map: TEST_MAP.to_string(),
-        key: "legacy-k".to_string(),
-        op: WalOp::Store {
+    let legacy_entry = WalEntry::new(
+        TEST_MAP.to_string(),
+        "legacy-k".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Legacy(Value::String("legacy-val".to_string())),
         },
-        timestamp: Some(or_ts(5)),
-        sequence: 1,
-    };
+        Some(or_ts(5)),
+        1,
+    );
     wal.append(0, &legacy_entry)
         .await
         .expect("append legacy frame");
@@ -1479,15 +1479,15 @@ async fn ac4_legacy_null_value_wal_frame_replays_as_zero_epoch_lww() {
     let wal = open_wal(&wal_dir, WalFsyncPolicy::PerOp, &recovered);
 
     // The exact shape an older server wrote for OR-Map data: bare Value::Null, no ts.
-    let legacy_entry = WalEntry {
-        map: TEST_MAP.to_string(),
-        key: "legacy-null-k".to_string(),
-        op: WalOp::Store {
+    let legacy_entry = WalEntry::new(
+        TEST_MAP.to_string(),
+        "legacy-null-k".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Legacy(Value::Null),
         },
-        timestamp: None,
-        sequence: 1,
-    };
+        None,
+        1,
+    );
     wal.append(0, &legacy_entry)
         .await
         .expect("append legacy Value::Null frame");
@@ -1534,15 +1534,15 @@ async fn ac2_wal_only_recovery_preserves_ortombstones() {
     let tomb = RecordValue::OrTombstones {
         tags: vec!["t-1".to_string(), "t-2".to_string()],
     };
-    let entry = WalEntry {
-        map: TEST_MAP.to_string(),
-        key: "ortomb-1".to_string(),
-        op: WalOp::Store {
+    let entry = WalEntry::new(
+        TEST_MAP.to_string(),
+        "ortomb-1".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(tomb.clone()),
         },
-        timestamp: None,
-        sequence: 1,
-    };
+        None,
+        1,
+    );
     wal.append(0, &entry)
         .await
         .expect("append OrTombstones frame");
@@ -1578,24 +1578,24 @@ async fn ac4_mixed_legacy_and_record_frames_both_replay() {
     let wal = open_wal(&wal_dir, WalFsyncPolicy::PerOp, &recovered);
 
     let or_value = or_record();
-    let legacy = WalEntry {
-        map: TEST_MAP.to_string(),
-        key: "mixed-legacy".to_string(),
-        op: WalOp::Store {
+    let legacy = WalEntry::new(
+        TEST_MAP.to_string(),
+        "mixed-legacy".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Legacy(Value::Null),
         },
-        timestamp: None,
-        sequence: 1,
-    };
-    let modern = WalEntry {
-        map: TEST_MAP.to_string(),
-        key: "mixed-modern".to_string(),
-        op: WalOp::Store {
+        None,
+        1,
+    );
+    let modern = WalEntry::new(
+        TEST_MAP.to_string(),
+        "mixed-modern".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(or_value.clone()),
         },
-        timestamp: None,
-        sequence: 2,
-    };
+        None,
+        2,
+    );
     wal.append(0, &legacy).await.expect("append legacy frame");
     wal.append(0, &modern)
         .await

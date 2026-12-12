@@ -403,6 +403,28 @@ pub struct WalEntry {
     pub sequence: u64,
 }
 
+impl WalEntry {
+    /// Builds a frame entry. Callers use this rather than a struct literal, so an
+    /// optional field the frame gains later is set in one place and no caller can
+    /// leave it out.
+    #[must_use]
+    pub fn new(
+        map: String,
+        key: String,
+        op: WalOp,
+        timestamp: Option<Timestamp>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            map,
+            key,
+            op,
+            timestamp,
+            sequence,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wal trait
 // ---------------------------------------------------------------------------
@@ -4893,19 +4915,19 @@ mod tests {
             counter: 0,
             node_id: "n1".to_string(),
         };
-        WalEntry {
-            map: "m".to_string(),
-            key: format!("k{seq}"),
-            op: WalOp::Store {
+        WalEntry::new(
+            "m".to_string(),
+            format!("k{seq}"),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: TgValue::String("v".to_string()),
                     timestamp: timestamp.clone(),
                     ttl_ms: None,
                 }),
             },
-            timestamp: Some(timestamp),
-            sequence: seq,
-        }
+            Some(timestamp),
+            seq,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -5075,31 +5097,31 @@ mod tests {
     }
 
     fn lww_frame(key: &str, millis: u64) -> WalEntry {
-        WalEntry {
-            map: "m".to_string(),
-            key: key.to_string(),
-            op: WalOp::Store {
+        WalEntry::new(
+            "m".to_string(),
+            key.to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: TgValue::Int(i64::try_from(millis).unwrap()),
                     timestamp: ts(millis),
                     ttl_ms: None,
                 }),
             },
-            timestamp: None,
-            sequence: 1,
-        }
+            None,
+            1,
+        )
     }
 
     fn record_frame(key: &str, value: RecordValue) -> WalEntry {
-        WalEntry {
-            map: "m".to_string(),
-            key: key.to_string(),
-            op: WalOp::Store {
+        WalEntry::new(
+            "m".to_string(),
+            key.to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Record(value),
             },
-            timestamp: None,
-            sequence: 1,
-        }
+            None,
+            1,
+        )
     }
 
     async fn load_millis(store: &Arc<dyn MapDataStore>, key: &str) -> Option<u64> {
@@ -5248,15 +5270,15 @@ mod tests {
         };
         store.add("m", "k", &newer, 0).await.unwrap();
         probe.set_version("m", "k", 8, false);
-        let legacy = WalEntry {
-            map: "m".to_string(),
-            key: "k".to_string(),
-            op: WalOp::Store {
+        let legacy = WalEntry::new(
+            "m".to_string(),
+            "k".to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Legacy(TgValue::Int(1)),
             },
-            timestamp: None,
-            sequence: 8,
-        };
+            None,
+            8,
+        );
         WalRecovery::replay_entry(&store, &legacy, 0, true)
             .await
             .unwrap();
@@ -5302,13 +5324,13 @@ mod tests {
     /// module and of its sibling test modules: delta frames are built only in
     /// the WAL's own files.
     pub(super) fn delta_frame(key: &str, delta: OrDelta, sequence: u64) -> WalEntry {
-        WalEntry {
-            map: "m".to_string(),
-            key: key.to_string(),
-            op: WalOp::OrDelta { delta },
-            timestamp: None,
+        WalEntry::new(
+            "m".to_string(),
+            key.to_string(),
+            WalOp::OrDelta { delta },
+            None,
             sequence,
-        }
+        )
     }
 
     async fn load_or(store: &Arc<dyn MapDataStore>, key: &str) -> Option<RecordValue> {
@@ -5483,13 +5505,13 @@ mod tests {
     }
 
     fn remove_frame(key: &str, millis: u64) -> WalEntry {
-        WalEntry {
-            map: "m".to_string(),
-            key: key.to_string(),
-            op: WalOp::Remove,
-            timestamp: Some(ts(millis)),
-            sequence: 1,
-        }
+        WalEntry::new(
+            "m".to_string(),
+            key.to_string(),
+            WalOp::Remove,
+            Some(ts(millis)),
+            1,
+        )
     }
 
     /// TG-WAL-015: above the key's version `replay_entry` replays a
@@ -5587,13 +5609,7 @@ mod tests {
         // `unapplied` filters). Each key carries its sequence so the probe records
         // the replay order back.
         for seq in [3u64, 1, 2] {
-            let entry = WalEntry {
-                map: "m".to_string(),
-                key: seq.to_string(),
-                op: WalOp::Remove,
-                timestamp: None,
-                sequence: seq,
-            };
+            let entry = WalEntry::new("m".to_string(), seq.to_string(), WalOp::Remove, None, seq);
             wal.append(0, &entry).await.unwrap();
         }
         // `unapplied` sorts the shuffled appends into strictly ascending sequence
@@ -5627,13 +5643,13 @@ mod tests {
     /// A Remove frame of `partition` at `sequence`, keyed `{partition}-{sequence}`
     /// so a probe store records the replay order back.
     fn addressed_frame(partition: u32, sequence: u64) -> WalEntry {
-        WalEntry {
-            map: "m".to_string(),
-            key: format!("{partition}-{sequence}"),
-            op: WalOp::Remove,
-            timestamp: None,
+        WalEntry::new(
+            "m".to_string(),
+            format!("{partition}-{sequence}"),
+            WalOp::Remove,
+            None,
             sequence,
-        }
+        )
     }
 
     /// Writes stream segment `stream_seq` of `dir`, plaintext, holding
@@ -6725,13 +6741,13 @@ mod tests {
         // Constructing an Arc<dyn Wal> verifies the trait is object-safe.
         let wal: Arc<dyn Wal> = Arc::new(InMemoryWal::new());
 
-        let entry = WalEntry {
-            map: "map1".to_string(),
-            key: "key1".to_string(),
-            op: WalOp::Remove,
-            timestamp: None,
-            sequence: 1,
-        };
+        let entry = WalEntry::new(
+            "map1".to_string(),
+            "key1".to_string(),
+            WalOp::Remove,
+            None,
+            1,
+        );
 
         wal.append(0, &entry).await.unwrap();
 
@@ -7073,19 +7089,19 @@ mod tests {
             counter: 7,
             node_id: "node-a".to_string(),
         };
-        WalEntry {
-            map: "m".to_string(),
-            key: "k".to_string(),
-            op: WalOp::Store {
+        WalEntry::new(
+            "m".to_string(),
+            "k".to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Record(RecordValue::Lww {
                     value: TgValue::String("v".to_string()),
                     timestamp: timestamp.clone(),
                     ttl_ms: None,
                 }),
             },
-            timestamp: Some(timestamp),
-            sequence: 9,
-        }
+            Some(timestamp),
+            9,
+        )
     }
 
     /// A `Store` frame carries only its `value`: the expiry key that earlier
@@ -7512,13 +7528,13 @@ mod sealed_frame_tests {
             let mut data = header.encode().to_vec();
             let mut offsets = Vec::new();
             for (index, sequence) in [1u64, 2].into_iter().enumerate() {
-                let entry = WalEntry {
-                    map: "m".to_string(),
-                    key: format!("k{sequence}"),
-                    op: WalOp::Remove,
-                    timestamp: None,
+                let entry = WalEntry::new(
+                    "m".to_string(),
+                    format!("k{sequence}"),
+                    WalOp::Remove,
+                    None,
                     sequence,
-                };
+                );
                 let payload = encode_v2_payload(&entry, true).expect("payload");
                 offsets.push(data.len());
                 data.extend(
