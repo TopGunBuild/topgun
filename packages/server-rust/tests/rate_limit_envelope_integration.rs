@@ -9,6 +9,8 @@
 //! Coverage:
 //! - an `OP_BATCH` packed into a `BATCH` envelope drains the bucket like the
 //!   same `OP_BATCH` sent on its own, with the top-level frame as the control;
+//! - a floors frame drains the bucket by its decoded entry count, with a frame
+//!   below the burst as the control;
 //! - an envelope the bucket cannot cover is answered with one 429 and hands
 //!   nothing to dispatch, with an admitted envelope as the positive control.
 //!
@@ -34,6 +36,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
 use topgun_core::messages::{
     BatchMessage, ClientOp, ClientOpMessage, Message, OpBatchMessage, OpBatchPayload,
 };
@@ -210,6 +213,20 @@ fn op_batch(n: usize) -> Message {
     })
 }
 
+/// A floors-only `OP_BATCH` of `n` entries, one per distinct origin, as the
+/// client sends it: no operations.
+fn floors_frame(n: usize) -> Message {
+    Message::OpBatch(OpBatchMessage {
+        payload: OpBatchPayload {
+            op_origin_floors: Some(OpOriginFloors::from_pairs((0..n).map(|i| {
+                let origin = OpOrigin::from_hex(&format!("{i:032x}")).expect("a valid origin");
+                (origin, 7)
+            }))),
+            ..Default::default()
+        },
+    })
+}
+
 /// One single write on map `notes`.
 fn client_op(key: &str) -> Message {
     Message::ClientOp(ClientOpMessage {
@@ -372,6 +389,51 @@ async fn a_top_level_op_batch_drains_the_bucket() {
         (2, RATE_LIMIT_MESSAGE.to_string()),
         "(429 count, message of every 429): a top-level OP_BATCH of 100 operations drains a \
          100-token bucket, so both following batches of 60 are refused"
+    );
+
+    let _ = booted.shutdown_tx.send(());
+}
+
+/// A bucket of 64 tokens refilled at one per second. A floors frame of 64
+/// entries inserts up to 64 floors, so it takes the whole bucket and the batch
+/// of 30 that follows is refused. Charged as one token, it would leave 63 and
+/// nothing would be refused. The 30-token margin keeps the continuous refill
+/// from mattering on a slow machine.
+#[tokio::test]
+async fn a_floors_frame_drains_the_bucket_by_its_entry_count() {
+    let booted = boot(1, 64, false).await;
+    let mut ws = connect(booted.port).await;
+
+    send(&mut ws, &floors_frame(64)).await;
+    send(&mut ws, &op_batch(30)).await;
+
+    let refused = quiet_then_close_and_collect_429(ws).await;
+    assert_eq!(
+        summarize(&refused),
+        (1, RATE_LIMIT_MESSAGE.to_string()),
+        "(429 count, message of every 429): a floors frame of 64 entries must drain a 64-token \
+         bucket, so the following batch of 30 is refused"
+    );
+
+    let _ = booted.shutdown_tx.send(());
+}
+
+/// The control: 34 entries and a batch of 30 fit a 64-token bucket together,
+/// and the refill only adds, so nothing is refused.
+#[tokio::test]
+async fn a_floors_frame_below_the_burst_leaves_room() {
+    let booted = boot(1, 64, false).await;
+    let mut ws = connect(booted.port).await;
+
+    send(&mut ws, &floors_frame(34)).await;
+    send(&mut ws, &op_batch(30)).await;
+
+    let refused = quiet_then_close_and_collect_429(ws).await;
+    assert_eq!(
+        summarize(&refused),
+        (0, String::new()),
+        "(429 count, message of every 429): 34 floors entries and 30 operations fit a 64-token \
+         bucket"
     );
 
     let _ = booted.shutdown_tx.send(());

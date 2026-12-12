@@ -20,7 +20,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use topgun_core::hash_to_partition;
-use topgun_core::messages::base::Query;
+use topgun_core::messages::base::{OpOriginFloors, Query};
 use topgun_core::messages::{
     HttpQueryRequest, HttpQueryResult, HttpSyncAck, HttpSyncError, HttpSyncRequest,
     HttpSyncResponse,
@@ -639,12 +639,19 @@ async fn dispatch_queries(
 }
 
 /// What a `/sync` request costs the caller's op budget (`TG-RATE-002`): one for
-/// each operation and each query it carries, at least one, so a poll that
-/// carries neither is bounded too. `sync_maps` and `searches` are not
-/// dispatched, so they are not charged.
+/// each operation, each query and each decoded `opOriginFloors` entry it
+/// carries, at least one, so a poll that carries none of them is bounded too.
+/// A floors entry inserts replay evidence like an applied op, so it is charged
+/// like one (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched,
+/// so they are not charged.
 fn sync_cost(request: &HttpSyncRequest) -> u32 {
+    let operations = request.operations.as_ref().map_or(0, Vec::len);
+    let floors = request
+        .op_origin_floors
+        .as_ref()
+        .map_or(0, OpOriginFloors::len);
     saturating_cost(
-        request.operations.as_ref().map_or(0, Vec::len),
+        operations.saturating_add(floors),
         request.queries.as_ref().map_or(0, Vec::len),
     )
 }
@@ -2745,6 +2752,36 @@ mod tests {
         assert_eq!(sync_cost(&poll), 1);
     }
 
+    /// `n` decoded floors entries, one per distinct origin.
+    fn n_floors(n: usize) -> OpOriginFloors {
+        use topgun_core::messages::base::OpOrigin;
+        OpOriginFloors::from_pairs((0..n).map(|i| {
+            let origin = OpOrigin::from_hex(&format!("{i:032x}")).expect("a valid origin");
+            (origin, 7)
+        }))
+    }
+
+    /// Every floors entry inserts replay evidence like an operation does, so it
+    /// is charged like one (TG-RATE-002 (f), TG-SYNC-005 (i)).
+    #[test]
+    fn a_sync_requests_floors_entries_are_charged() {
+        let floors_only = HttpSyncRequest {
+            op_origin_floors: Some(n_floors(64)),
+            ..sync_request(0, 0)
+        };
+        assert_eq!(sync_cost(&floors_only), 64);
+        let mixed = HttpSyncRequest {
+            op_origin_floors: Some(n_floors(3)),
+            ..sync_request(2, 1)
+        };
+        assert_eq!(sync_cost(&mixed), 6);
+        let empty = HttpSyncRequest {
+            op_origin_floors: Some(n_floors(0)),
+            ..HttpSyncRequest::default()
+        };
+        assert_eq!(sync_cost(&empty), 1);
+    }
+
     #[test]
     fn a_huge_request_cost_saturates() {
         assert_eq!(saturating_cost(usize::MAX, 1), u32::MAX);
@@ -2808,6 +2845,31 @@ mod tests {
 
         // The refusal took nothing: the one token that was left is still there.
         assert_eq!(spend(&state, 1), Charge::Allowed);
+    }
+
+    /// Paused time: no token refills between the two requests. A request of 64
+    /// floors entries takes a 64-token budget whole, so the next operation is
+    /// refused and nothing of it is dispatched.
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_requests_floors_entries_drain_the_budget() {
+        let (state, recorder) = tenant_state(false, None, None);
+        let state = limited(state, 64);
+
+        let floors_only = HttpSyncRequest {
+            op_origin_floors: Some(n_floors(64)),
+            ..sync_request(0, 0)
+        };
+        let response = post_anonymous(&state, TokenPresence::Absent, encoded(&floors_only)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        recorder.0.lock().expect("recorder lock").clear();
+        let response =
+            post_anonymous(&state, TokenPresence::Absent, encoded(&sync_request(1, 0))).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            recorder.0.lock().expect("recorder lock").is_empty(),
+            "no operation of the refused request is dispatched"
+        );
     }
 
     #[tokio::test]
