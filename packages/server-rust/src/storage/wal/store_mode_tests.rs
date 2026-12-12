@@ -420,15 +420,15 @@ pub(super) fn store_frame(key: &str, value: &RecordValue, sequence: u64) -> WalE
         RecordValue::Lww { timestamp, .. } => Some(timestamp.clone()),
         _ => None,
     };
-    WalEntry {
-        map: MAP.to_string(),
-        key: key.to_string(),
-        op: WalOp::Store {
+    WalEntry::new(
+        MAP.to_string(),
+        key.to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(value.clone()),
         },
         timestamp,
         sequence,
-    }
+    )
 }
 
 /// The primary record key of `(MAP, key)` in `engine`, by the map's id.

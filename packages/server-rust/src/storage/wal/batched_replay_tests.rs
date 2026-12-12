@@ -470,13 +470,13 @@ pub(super) fn or_value(live: &[(&str, &str)], tombstones: &[&str]) -> RecordValu
 }
 
 pub(super) fn remove_frame(key: &str, sequence: u64) -> WalEntry {
-    WalEntry {
-        map: MAP.to_string(),
-        key: key.to_string(),
-        op: WalOp::Remove,
-        timestamp: None,
+    WalEntry::new(
+        MAP.to_string(),
+        key.to_string(),
+        WalOp::Remove,
+        None,
         sequence,
-    }
+    )
 }
 
 /// The record keys of a write the counting engine logged.

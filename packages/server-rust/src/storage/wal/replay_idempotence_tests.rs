@@ -56,15 +56,15 @@ fn pin_frame(pin: &str, sequence: u64) -> WalEntry {
 }
 
 fn legacy_frame(key: &str, text: &str, millis: u64, sequence: u64) -> WalEntry {
-    WalEntry {
-        map: MAP.to_string(),
-        key: key.to_string(),
-        op: WalOp::Store {
+    WalEntry::new(
+        MAP.to_string(),
+        key.to_string(),
+        WalOp::Store {
             value: WalStorePayload::Legacy(Value::String(text.to_string())),
         },
-        timestamp: Some(ts(millis)),
+        Some(ts(millis)),
         sequence,
-    }
+    )
 }
 
 fn add(key: &str, tag: &str, sequence: u64) -> WalEntry {
@@ -776,13 +776,7 @@ fn live_run(history: &History) -> Lived {
         };
         frames.push((
             k,
-            WalEntry {
-                map: map.to_string(),
-                key,
-                op: op_frame,
-                timestamp,
-                sequence: seq,
-            },
+            WalEntry::new(map.to_string(), key, op_frame, timestamp, seq),
         ));
         live[k] = value;
         last_seq[k] = seq;
