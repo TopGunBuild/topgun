@@ -127,19 +127,19 @@ fn entry(sequence: u64, value: &str) -> WalEntry {
         counter: 0,
         node_id: "bench".to_string(),
     };
-    WalEntry {
-        map: "bench".to_string(),
-        key: format!("k{sequence}"),
-        op: WalOp::Store {
+    WalEntry::new(
+        "bench".to_string(),
+        format!("k{sequence}"),
+        WalOp::Store {
             value: WalStorePayload::Record(RecordValue::Lww {
                 value: Value::String(value.to_string()),
                 timestamp: timestamp.clone(),
                 ttl_ms: None,
             }),
         },
-        timestamp: Some(timestamp),
+        Some(timestamp),
         sequence,
-    }
+    )
 }
 
 async fn run_once(

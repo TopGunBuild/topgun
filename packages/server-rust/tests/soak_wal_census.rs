@@ -75,17 +75,17 @@ fn stamp(millis: u64) -> Timestamp {
 
 /// A per-op OR mutation frame: carries one tag and nothing else.
 fn or_delta_entry(sequence: u64) -> WalEntry {
-    WalEntry {
-        map: "soak_or".to_string(),
-        key: "k".to_string(),
-        op: WalOp::OrDelta {
+    WalEntry::new(
+        "soak_or".to_string(),
+        "k".to_string(),
+        WalOp::OrDelta {
             delta: OrDelta::Remove {
                 tag: format!("t{sequence}"),
             },
         },
-        timestamp: None,
+        None,
         sequence,
-    }
+    )
 }
 
 /// A full OR-slot snapshot frame, deliberately fat: `slot_entries` live records
@@ -101,44 +101,44 @@ fn or_snapshot_entry(sequence: u64, slot_entries: usize) -> WalEntry {
         })
         .collect();
     let tombstones: Vec<String> = (0..slot_entries).map(|i| format!("dead-{i:016}")).collect();
-    WalEntry {
-        map: "soak_or".to_string(),
-        key: "k".to_string(),
-        op: WalOp::Store {
+    WalEntry::new(
+        "soak_or".to_string(),
+        "k".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(RecordValue::OrMap {
                 records,
                 tombstones,
             }),
         },
-        timestamp: None,
+        None,
         sequence,
-    }
+    )
 }
 
 fn lww_entry(sequence: u64) -> WalEntry {
-    WalEntry {
-        map: "soak_lww".to_string(),
-        key: "k".to_string(),
-        op: WalOp::Store {
+    WalEntry::new(
+        "soak_lww".to_string(),
+        "k".to_string(),
+        WalOp::Store {
             value: WalStorePayload::Record(RecordValue::Lww {
                 value: Value::String("v".to_string()),
                 timestamp: stamp(sequence),
                 ttl_ms: None,
             }),
         },
-        timestamp: Some(stamp(sequence)),
+        Some(stamp(sequence)),
         sequence,
-    }
+    )
 }
 
 fn remove_entry(sequence: u64) -> WalEntry {
-    WalEntry {
-        map: "soak_or".to_string(),
-        key: "k".to_string(),
-        op: WalOp::Remove,
-        timestamp: None,
+    WalEntry::new(
+        "soak_or".to_string(),
+        "k".to_string(),
+        WalOp::Remove,
+        None,
         sequence,
-    }
+    )
 }
 
 /// Write the entries as one real WAL segment and return each frame's on-disk
