@@ -18541,14 +18541,22 @@ mod tests {
 
         #[tokio::test]
         async fn an_id_reused_for_another_key_in_the_same_origin_is_applied() {
+            // A mark is kept per partition, so only a second key of k1's own
+            // partition makes the check meet k1's mark and compare fingerprints;
+            // a key of another partition would be applied with or without them.
+            let other = (2..100_000)
+                .map(|n| format!("k{n}"))
+                .find(|k| hash_to_partition(k) == hash_to_partition("k1"))
+                .expect("a second key of k1's partition");
+            assert_eq!(hash_to_partition(&other), hash_to_partition("k1"));
             for kind in KINDS {
                 let rig = rig();
                 let alice = user("alice");
-                for key in ["k1", "k2"] {
+                for key in ["k1", other.as_str()] {
                     rig.seed(&alice, kind, key).await;
                 }
                 let before = rig.journaled();
-                for key in ["k1", "k2"] {
+                for key in ["k1", other.as_str()] {
                     let reused = op(kind, key, Some("5"), ORIGIN_A, "v");
                     rig.send(single(http_ctx(&alice, key), reused))
                         .await
@@ -18977,13 +18985,27 @@ mod tests {
 
         #[tokio::test]
         async fn no_log_of_the_floors_and_replay_scenarios_names_the_origin() {
+            // The scenarios log nothing today, so the capture's emptiness proves
+            // nothing; a probe whose callsite another thread registers first is the
+            // event a broken capture misses, and it has to show up here.
+            fn probe() {
+                tracing::trace!("capture probe");
+            }
+
             let capture = Capture::default();
             let writer = capture.clone();
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)
                 .with_writer(move || writer.clone())
                 .finish();
+            // While one dispatcher is registered, a callsite first hit on another
+            // test thread takes its interest from that thread's default alone and
+            // caches "never", so this capture would miss its events. A second live
+            // dispatcher makes every registration ask each of them, this one too.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
             let _guard = tracing::subscriber::set_default(subscriber);
+
+            std::thread::spawn(probe).join().unwrap();
 
             let rig = rig();
             let alice = user("alice");
@@ -18993,8 +19015,13 @@ mod tests {
             assert!(!applies(&rig, &alice, "9").await);
             assert!(applies(&rig, &alice, "10").await);
             assert!(!applies(&rig, &alice, "10").await);
+            probe();
 
             let logged = String::from_utf8_lossy(&capture.0.lock()).to_lowercase();
+            assert!(
+                logged.contains("capture probe"),
+                "the capture saw an event first registered on another thread"
+            );
             let bytes: Vec<u8> = (0..ORIGIN_A.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&ORIGIN_A[i..i + 2], 16).unwrap())

@@ -3247,6 +3247,11 @@ mod tests {
                 .with_max_level(tracing::Level::TRACE)
                 .with_writer(move || writer_sink.clone())
                 .finish();
+            // While one dispatcher is registered, a callsite first hit on another
+            // test thread takes its interest from that thread's default alone and
+            // caches "never", so this capture would miss its events. A second live
+            // dispatcher makes every registration ask each of them, this one too.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let rig = rig();
@@ -3270,6 +3275,7 @@ mod tests {
                 .await;
 
             let logged = String::from_utf8_lossy(&capture.0.lock()).to_lowercase();
+            assert!(!logged.is_empty(), "the capture saw the scenarios' log");
             for hex in [ORIGIN_A, ORIGIN_B] {
                 let bytes: Vec<u8> = (0..hex.len())
                     .step_by(2)
