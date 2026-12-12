@@ -410,12 +410,7 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
   const clients: TopGunClient[] = [];
 
   afterEach(async () => {
-    if (server && process.env.LIVE_LOSS_LOG_DIR) {
-      fs.mkdirSync(process.env.LIVE_LOSS_LOG_DIR, { recursive: true });
-      const name = expect.getState().currentTestName?.replace(/[^a-z0-9]+/gi, '-') ?? 'run';
-      fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.log`), server.stdout());
-      fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.err`), server.stderr());
-    }
+    const stopped = server;
     // A dead S has no IPC channel, and sending to it would throw a second
     // error over the failure that explains why it died.
     if (subscriber?.proc.connected) subscriber.send({ type: 'exit' });
@@ -426,6 +421,18 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
     for (const client of clients.splice(0)) await client.close().catch(() => undefined);
     await server?.stop('SIGTERM', 10_000).catch(() => undefined);
     server = null;
+    // Written after the stop, so a panic or abort at shutdown is in the log;
+    // best effort, because a diagnostics write must not fail a passing run.
+    if (stopped && process.env.LIVE_LOSS_LOG_DIR) {
+      try {
+        fs.mkdirSync(process.env.LIVE_LOSS_LOG_DIR, { recursive: true });
+        const name = expect.getState().currentTestName?.replace(/[^a-z0-9]+/gi, '-') ?? 'run';
+        fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.log`), stopped.stdout());
+        fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.err`), stopped.stderr());
+      } catch {
+        // diagnostics only
+      }
+    }
   });
 
   for (let run = 1; run <= RUNS; run++) {
@@ -497,11 +504,17 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
             'topgun_outbound_queue_depth_max',
             'topgun_active_connections',
           ];
-          // A dead server must not replace the miss message with a fetch error.
-          const values = await Promise.all(
-            series.map((name) => metricSum(port, name).catch((e) => `unavailable (${e})`)),
-          );
           const unblockedBeforeRelease = unblockedAt === null ? null : unblockedAt - blockedAt;
+          // A dead or stalled server must not replace the miss message with a
+          // fetch error or a test timeout.
+          const values = await Promise.all(
+            series.map((name) =>
+              Promise.race([
+                metricSum(port, name),
+                sleep(3_000).then(() => 'unavailable (no answer in 3 s)'),
+              ]).catch((e) => `unavailable (${e})`),
+            ),
+          );
           const releasedAt = Date.now();
           fs.writeFileSync(sentinel, '');
           await Promise.race([unblocked, sleep(2_000)]).catch(() => undefined);
