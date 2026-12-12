@@ -42,7 +42,7 @@ use crate::traits::SchemaProvider;
 
 pub mod applied_ops;
 
-use applied_ops::AppliedOps;
+use applied_ops::{AppliedOps, ReplayCheck, ReplayKey, ReplayScope};
 
 /// Serializes a `ServerEventPayload` as `MsgPack` and sends it only to connections
 /// with active query subscriptions for the affected map, never to the writer.
@@ -178,7 +178,6 @@ pub struct CrdtService {
     frontier: Option<Arc<TombstoneFrontier>>,
     /// The applied-op replay index, created here so every construction of the
     /// service owns one. Not shared: it describes the ops this service applied.
-    #[allow(dead_code)]
     applied_ops: AppliedOps,
     #[cfg(test)]
     /// The one park a test may arm in front of this service's writer acquire.
@@ -359,7 +358,11 @@ impl CrdtService {
 
         // Acquire metadata snapshot if a connection_id is present.
         // None means internal/system call — skip validation.
-        let stamp = if let Some(conn_id) = ctx.connection_id {
+        //
+        // Only the minting branches with a principal get a replay scope
+        // (TG-SYNC-005): an anonymous or a trusted op has no caller whose
+        // evidence could be kept, and is applied as it always was.
+        let (stamp, scope) = if let Some(conn_id) = ctx.connection_id {
             let metadata_snapshot = self.snapshot_metadata(conn_id).await?;
             let value_size = estimate_value_size(op);
             self.write_validator
@@ -368,7 +371,10 @@ impl CrdtService {
             self.validate_schema_for_op(op)?;
             // Last, so an unauthorised op is refused before its slot is read.
             self.admit_or_op(op, Some(partition_id), true).await?;
-            StampPolicy::Mint
+            (
+                StampPolicy::Mint,
+                ctx.principal.as_ref().map(ReplayScope::of),
+            )
         } else if ctx.caller_origin == CallerOrigin::HttpClient {
             // HTTP /sync carries no per-connection handle, but the JWT-validated
             // identity is on ctx.principal (set eagerly by the HTTP handler before
@@ -386,7 +392,10 @@ impl CrdtService {
                 .admit_write(ctx, &metadata_snapshot, &op.map_name, value_size)?;
             self.validate_schema_for_op(op)?;
             self.admit_or_op(op, Some(partition_id), true).await?;
-            StampPolicy::Mint
+            (
+                StampPolicy::Mint,
+                ctx.principal.as_ref().map(ReplayScope::of),
+            )
         } else if ctx.caller_origin == CallerOrigin::Anonymous {
             // Anonymous HTTP /sync write (no connection_id, no JWT identity).
             // Auth admission for this path is enforced at the HTTP handler
@@ -399,7 +408,7 @@ impl CrdtService {
             // not on auth state.
             self.validate_schema_for_op(op)?;
             self.admit_or_op(op, Some(partition_id), true).await?;
-            StampPolicy::Mint
+            (StampPolicy::Mint, None)
         } else {
             // Genuine internal/system/forwarded call (trusted origin) — preserve
             // the caller's HLC so cross-node convergence is not perturbed.
@@ -414,7 +423,7 @@ impl CrdtService {
             // not re-validate tags already stored on its source — it either does
             // not route through this admission or carries an explicit exemption.
             self.admit_or_op(op, Some(partition_id), false).await?;
-            StampPolicy::Verbatim
+            (StampPolicy::Verbatim, None)
         };
 
         // Deliberately NO forgotten-client gate on the op path. A client OR add
@@ -432,7 +441,8 @@ impl CrdtService {
         // clears the op from its local oplog and the write is permanently lost on
         // both sides. The push path (ORMapPushDiff) keeps its load-bearing gate.
 
-        self.apply_op_under_writer(op, partition_id, stamp, ctx.connection_id)
+        let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
+        self.apply_op_under_writer(op, partition_id, stamp, ctx.connection_id, replay)
             .await?;
 
         let last_id = op.id.clone().unwrap_or_else(|| "unknown".to_string());
@@ -473,6 +483,7 @@ impl CrdtService {
         // Validate all ops before applying any (atomic batch rejection).
         // Snapshot metadata once at batch start to avoid per-op lock acquisition.
         if let Some(conn_id) = ctx.connection_id {
+            let scope = ctx.principal.as_ref().map(ReplayScope::of);
             let metadata_snapshot = self.snapshot_metadata(conn_id).await?;
             for op in ops {
                 let value_size = estimate_value_size(op);
@@ -492,13 +503,14 @@ impl CrdtService {
             // dispatches is already split and carries its partition; a batch built
             // by hand may still carry none, so the batch's own label is not relied on.
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id)
+                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
             }
         } else if ctx.caller_origin == CallerOrigin::HttpClient {
+            let scope = ctx.principal.as_ref().map(ReplayScope::of);
             // HTTP /sync batch: no per-connection handle, but the JWT-validated
             // identity is on ctx.principal (set eagerly by the HTTP handler before
             // dispatch). Snapshot an honest authenticated flag from it once at batch
@@ -525,7 +537,7 @@ impl CrdtService {
             }
             // All ops validated — apply them sequentially with sanitized timestamps.
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id)
+                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
                 if let Some(id) = &op.id {
                     last_id = id.clone();
@@ -543,7 +555,7 @@ impl CrdtService {
                 self.admit_or_op(op, None, true).await?;
             }
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id)
+                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, None)
                     .await?;
                 if let Some(id) = &op.id {
                     last_id = id.clone();
@@ -566,7 +578,7 @@ impl CrdtService {
                 self.admit_or_op(op, None, false).await?;
             }
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id)
+                self.apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id, None)
                     .await?;
                 if let Some(id) = &op.id {
                     last_id = id.clone();
@@ -1041,15 +1053,18 @@ impl CrdtService {
     ///
     /// Partition is derived from the key because a batch spans many partitions.
     /// The per-origin validation that precedes the apply loop stays at the call
-    /// site.
+    /// site, and so does the choice of the replay `scope` (`None` for a caller
+    /// with no evidence).
     async fn apply_batch_op(
         &self,
         op: &ClientOp,
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
+        scope: Option<ReplayScope<'_>>,
     ) -> Result<(), OperationError> {
         let partition_id = hash_to_partition(&op.key);
-        self.apply_op_under_writer(op, partition_id, stamp, exclude_connection_id)
+        let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
+        self.apply_op_under_writer(op, partition_id, stamp, exclude_connection_id, replay)
             .await
     }
 
@@ -1073,6 +1088,15 @@ impl CrdtService {
     /// A `Verbatim` op keeps its caller's stamp, so for it the writer orders
     /// the engine and the durable store by arrival only.
     ///
+    /// An op with a `replay` key is applied once (TG-SYNC-005): under the
+    /// writer, before anything else, an op its evidence shows applied returns
+    /// `Ok` — accepted for the ack — and changes nothing; an op applied with
+    /// `Ok` is marked before the writer is dropped. Every copy of one op takes
+    /// the same writer, so the check and the mark are atomic for them. There
+    /// is no await between the apply's return and the mark: a future dropped
+    /// by the operation timeout is dropped inside the apply (unmarked, so a
+    /// re-send applies it again) or not at all before the mark.
+    ///
     /// The caller must hold no key writer: a task takes one at a time.
     async fn apply_op_under_writer(
         &self,
@@ -1080,10 +1104,16 @@ impl CrdtService {
         partition_id: u32,
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
+        replay: Option<ReplayKey<'_>>,
     ) -> Result<(), OperationError> {
         #[cfg(test)]
         self.before_acquire_park.pass(&op.map_name, &op.key).await;
         let key_guard = self.key_writer.acquire(&op.map_name, &op.key).await;
+        if let Some(key) = &replay {
+            if let ReplayCheck::Replay(_) = self.applied_ops.check(key) {
+                return Ok(());
+            }
+        }
         let ticket = self.query_registry.admit_fanout(&op.map_name, &op.key)?;
 
         let sanitized_ts = match stamp {
@@ -1106,6 +1136,11 @@ impl CrdtService {
                 Arc::clone(&self.record_store_factory),
             );
             self.record_journal(&event_payload, sanitized_ts.as_ref(), None);
+        }
+        // Marked whether or not the apply changed an entry: a re-send of an op
+        // that changed nothing would change nothing either.
+        if let Some(key) = &replay {
+            self.applied_ops.mark(key);
         }
 
         drop(key_guard);
@@ -15202,7 +15237,7 @@ mod tests {
                         } else {
                             StampPolicy::Verbatim
                         };
-                        apply_only.svc.apply_batch_op(&op, policy, None).await
+                        apply_only.svc.apply_batch_op(&op, policy, None, None).await
                     } else {
                         let writer = KeyWriteToken::for_test(&op.map_name, &op.key);
                         apply_only
@@ -17893,6 +17928,782 @@ mod tests {
                 }
             }
             assert_no_failures(&failures, checked);
+        }
+    }
+
+    /// A client op delivered more than once — a resend after a lost ack, a
+    /// second tab's copy, a resend over the other transport — is applied once
+    /// (TG-SYNC-005). Every case is counted in the journal: an applied op that
+    /// changed its key writes one entry, a skipped replay writes none.
+    ///
+    /// An OR_ADD replay that finds its tag live with its value writes no entry
+    /// whether it is skipped or applied, so for OR_ADD the generic cases are
+    /// told apart only where the slot moved in between (a prune, another
+    /// store) or by the durable store; the other kinds write an entry on every
+    /// application.
+    mod op_replay {
+        use super::*;
+        use topgun_core::messages::base::OpOrigin;
+        use topgun_core::messages::sync::{OpBatchMessage, OpBatchPayload};
+        use topgun_core::types::{PrincipalKind, Value};
+        use topgun_core::Principal;
+
+        const MAP_LWW: &str = "replay-lww";
+        const MAP_OR: &str = "replay-or";
+        const ORIGIN_A: &str = "0123456789abcdef0123456789abcdef";
+        const ORIGIN_B: &str = "fedcba9876543210fedcba9876543210";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Kind {
+            LwwPut,
+            LwwRemove,
+            OrAdd,
+            OrRemove,
+        }
+
+        const KINDS: [Kind; 4] = [Kind::LwwPut, Kind::LwwRemove, Kind::OrAdd, Kind::OrRemove];
+
+        impl Kind {
+            fn map(self) -> &'static str {
+                match self {
+                    Kind::LwwPut | Kind::LwwRemove => MAP_LWW,
+                    Kind::OrAdd | Kind::OrRemove => MAP_OR,
+                }
+            }
+        }
+
+        fn tag_of(key: &str) -> String {
+            format!("tag-{key}")
+        }
+
+        /// One client op of `kind` on `key`; `id` `None` gives an op with no
+        /// identity, which is never checked or marked.
+        fn op(kind: Kind, key: &str, id: Option<&str>, origin: &str, value: &str) -> ClientOp {
+            let mut op = ClientOp {
+                id: id.map(str::to_string),
+                map_name: kind.map().to_string(),
+                key: key.to_string(),
+                op_origin: Some(OpOrigin::from_hex(origin).expect("a valid origin")),
+                ..Default::default()
+            };
+            match kind {
+                Kind::LwwPut => {
+                    op.record = Some(Some(topgun_core::LWWRecord {
+                        value: Some(rmpv::Value::String(value.into())),
+                        timestamp: make_timestamp(),
+                        ttl_ms: None,
+                    }));
+                }
+                Kind::LwwRemove => op.record = Some(None),
+                Kind::OrAdd => {
+                    op.or_record = Some(Some(topgun_core::ORMapRecord {
+                        value: rmpv::Value::String(value.into()),
+                        timestamp: make_timestamp(),
+                        tag: tag_of(key),
+                        ttl_ms: None,
+                    }));
+                }
+                Kind::OrRemove => op.or_tag = Some(Some(tag_of(key))),
+            }
+            op
+        }
+
+        fn principal(
+            tenant: Option<&str>,
+            id: &str,
+            kind: PrincipalKind,
+            roles: &[&str],
+        ) -> Principal {
+            Principal {
+                id: id.to_string(),
+                roles: roles.iter().map(|r| (*r).to_string()).collect(),
+                tenant: tenant.map(str::to_string),
+                kind,
+            }
+        }
+
+        fn user(id: &str) -> Principal {
+            principal(None, id, PrincipalKind::User, &["user"])
+        }
+
+        /// An authenticated HTTP context of `who`, routed to `key`'s partition.
+        fn http_ctx(who: &Principal, key: &str) -> OperationContext {
+            let mut ctx = make_ctx();
+            ctx.caller_origin = CallerOrigin::HttpClient;
+            ctx.principal = Some(who.clone());
+            ctx.partition_id = Some(hash_to_partition(key));
+            ctx
+        }
+
+        fn single(ctx: OperationContext, op: ClientOp) -> Operation {
+            Operation::ClientOp {
+                ctx,
+                payload: ClientOpMessage { payload: op },
+            }
+        }
+
+        fn batch(ctx: OperationContext, ops: Vec<ClientOp>) -> Operation {
+            Operation::OpBatch {
+                ctx,
+                payload: OpBatchMessage {
+                    payload: OpBatchPayload {
+                        ops,
+                        ..Default::default()
+                    },
+                },
+            }
+        }
+
+        struct Rig {
+            svc: Arc<CrdtService>,
+            factory: Arc<RecordStoreFactory>,
+            frontier: Arc<TombstoneFrontier>,
+            journal: Arc<JournalStore>,
+            registry: Arc<ConnectionRegistry>,
+            store: Arc<ArmableStore>,
+        }
+
+        /// A service over a store whose writes a test can refuse, with a
+        /// journal and the tombstone frontier the prune runs on.
+        fn rig() -> Rig {
+            let store = Arc::new(ArmableStore::default());
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                Arc::clone(&store) as Arc<dyn MapDataStore>,
+                Vec::new(),
+            ));
+            let registry = Arc::new(ConnectionRegistry::new());
+            let frontier = Arc::new(TombstoneFrontier::new(None));
+            frontier.set_epoch_width(1);
+            let journal = Arc::new(JournalStore::new(10_000));
+            let svc = Arc::new(
+                CrdtService::new(
+                    Arc::clone(&factory),
+                    Arc::clone(&registry),
+                    make_validator(),
+                    Arc::new(QueryRegistry::new()),
+                    Arc::new(SchemaService::new()),
+                )
+                .with_frontier(Arc::clone(&frontier))
+                .with_journal(Arc::clone(&journal)),
+            );
+            Rig {
+                svc,
+                factory,
+                frontier,
+                journal,
+                registry,
+                store,
+            }
+        }
+
+        impl Rig {
+            async fn send(&self, op: Operation) -> Result<OperationResponse, OperationError> {
+                Arc::clone(&self.svc).oneshot(op).await
+            }
+
+            fn journaled(&self) -> usize {
+                self.journal.read(0, 10_000, None, None).0.len()
+            }
+
+            /// Puts `key` into the state an op of `kind` acts on, with ops that
+            /// carry no identity: a remove needs something to remove.
+            async fn seed(&self, who: &Principal, kind: Kind, key: &str) {
+                let seed = match kind {
+                    Kind::LwwPut | Kind::OrAdd => return,
+                    Kind::LwwRemove => op(Kind::LwwPut, key, None, ORIGIN_A, "seed"),
+                    Kind::OrRemove => op(Kind::OrAdd, key, None, ORIGIN_A, "seed"),
+                };
+                self.send(single(http_ctx(who, key), seed)).await.unwrap();
+            }
+
+            fn allow_writes_to(&self, key: &str) {
+                self.store.reject_keys.lock().remove(key);
+            }
+
+            async fn lww_value(&self, key: &str) -> Option<Value> {
+                let store = self.factory.get_or_create(MAP_LWW, hash_to_partition(key));
+                match store.get(key, false).await.unwrap().map(|r| r.value) {
+                    Some(RecordValue::Lww { value, .. }) => Some(value),
+                    _ => None,
+                }
+            }
+
+            /// Whether the durable store holds what the op of `kind` on `key`
+            /// leaves there: proof that the op's write-through ran.
+            fn durably_applied(&self, kind: Kind, key: &str) -> bool {
+                let tag = tag_of(key);
+                match (kind, self.store.durable(kind.map(), key)) {
+                    (Kind::LwwPut, Some(RecordValue::Lww { value, .. })) => {
+                        value == Value::String("v".into())
+                    }
+                    // A remove deletes the durable row of the seeded value.
+                    (Kind::LwwRemove, None) => true,
+                    (Kind::LwwRemove, Some(RecordValue::Lww { value, .. })) => value == Value::Null,
+                    (Kind::OrAdd, Some(RecordValue::OrMap { records, .. })) => {
+                        records.iter().any(|e| e.tag == tag)
+                    }
+                    (Kind::OrRemove, Some(RecordValue::OrMap { tombstones, .. })) => {
+                        tombstones.contains(&tag)
+                    }
+                    _ => false,
+                }
+            }
+
+            /// Prunes every tombstone of epoch 1, the ac4 recipe: a second
+            /// stamped remove opens epoch 2, the low-water-mark moves strictly
+            /// past epoch 1 and the durability watermark opens.
+            async fn prune_epoch_one(&self, who: &Principal) {
+                let other = "prune-opener";
+                self.send(single(
+                    http_ctx(who, other),
+                    op(Kind::OrAdd, other, None, ORIGIN_B, "x"),
+                ))
+                .await
+                .unwrap();
+                self.send(single(
+                    http_ctx(who, other),
+                    op(Kind::OrRemove, other, None, ORIGIN_B, "x"),
+                ))
+                .await
+                .unwrap();
+                assert_eq!(self.frontier.current_epoch(), 2, "epochs 1..=2 stamped");
+                let client: String = "a5:alice|dev-1".into();
+                self.frontier.set_delivered(ConnectionId(1), 100);
+                assert!(
+                    self.frontier
+                        .confirm_apply_ack(&client, 2, ConnectionId(1))
+                        .await
+                );
+                self.frontier.set_durable_epoch_watermark(1000);
+                prune_epoch_tombstones(&self.frontier, &self.factory, &self.svc.key_writer).await;
+            }
+        }
+
+        /// The journal entries one more application of an op of `kind` writes
+        /// once the op was applied before: an LWW op takes a fresh stamp and an
+        /// OR_REMOVE is journaled again, while an OR_ADD whose tag is live with
+        /// its value changes nothing.
+        fn reapplied_entries(kind: Kind) -> usize {
+            usize::from(kind != Kind::OrAdd)
+        }
+
+        fn ack_of(resp: &OperationResponse) -> &OpAckPayload {
+            match resp {
+                OperationResponse::Message(msg) => match &**msg {
+                    Message::OpAck(ack) => &ack.payload,
+                    other => panic!("expected OpAck, got {other:?}"),
+                },
+                other => panic!("expected OpAck, got {other:?}"),
+            }
+        }
+
+        // -- R7: a replay does not undo what came after it -------------------
+
+        #[tokio::test]
+        async fn a_replayed_lww_put_does_not_undo_a_newer_write_of_another_principal() {
+            let rig = rig();
+            let (alice, bob) = (user("alice"), user("bob"));
+            let a5 = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v1");
+            rig.send(single(http_ctx(&alice, "k"), a5.clone()))
+                .await
+                .unwrap();
+            let b1 = op(Kind::LwwPut, "k", Some("1"), ORIGIN_B, "v2");
+            rig.send(single(http_ctx(&bob, "k"), b1)).await.unwrap();
+            rig.send(single(http_ctx(&alice, "k"), a5)).await.unwrap();
+
+            assert_eq!(
+                rig.lww_value("k").await,
+                Some(Value::String("v2".into())),
+                "alice's replayed op 5 must not undo bob's newer write"
+            );
+            assert_eq!(rig.journaled(), 2, "two writes applied, the replay skipped");
+        }
+
+        #[tokio::test]
+        async fn a_replayed_remove_does_not_delete_a_newer_value() {
+            let rig = rig();
+            let (alice, bob) = (user("alice"), user("bob"));
+            rig.seed(&alice, Kind::LwwRemove, "k").await;
+            let before = rig.journaled();
+            let a5 = op(Kind::LwwRemove, "k", Some("5"), ORIGIN_A, "");
+            rig.send(single(http_ctx(&alice, "k"), a5.clone()))
+                .await
+                .unwrap();
+            let b1 = op(Kind::LwwPut, "k", Some("1"), ORIGIN_B, "v2");
+            rig.send(single(http_ctx(&bob, "k"), b1)).await.unwrap();
+            rig.send(single(http_ctx(&alice, "k"), a5)).await.unwrap();
+
+            assert_eq!(
+                rig.lww_value("k").await,
+                Some(Value::String("v2".into())),
+                "alice's replayed remove must not delete bob's newer value"
+            );
+            assert_eq!(
+                rig.journaled() - before,
+                2,
+                "remove and put applied, the replay skipped"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replayed_or_add_after_its_or_remove_and_the_tombstones_prune_adds_no_entry() {
+            let rig = rig();
+            let alice = user("alice");
+            let add = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(single(http_ctx(&alice, "k"), add.clone()))
+                .await
+                .unwrap();
+            let remove = op(Kind::OrRemove, "k", Some("6"), ORIGIN_A, "");
+            rig.send(single(http_ctx(&alice, "k"), remove))
+                .await
+                .unwrap();
+            rig.prune_epoch_one(&alice).await;
+            let (live, tombs) = read_or_map(&rig.factory, MAP_OR, "k").await;
+            assert!(
+                live.is_empty() && tombs.is_empty(),
+                "setup: the tombstone of the removed tag is pruned, got live {live:?}, tombstones {tombs:?}"
+            );
+            let before = rig.journaled();
+
+            rig.send(single(http_ctx(&alice, "k"), add)).await.unwrap();
+
+            let (live, _) = read_or_map(&rig.factory, MAP_OR, "k").await;
+            assert!(
+                live.is_empty(),
+                "the replayed add must not bring the removed entry back, got {live:?}"
+            );
+            assert_eq!(
+                rig.journaled(),
+                before,
+                "the replay writes no journal entry"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replayed_or_remove_after_its_tombstones_prune_adds_no_tombstone() {
+            let rig = rig();
+            let alice = user("alice");
+            let add = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(single(http_ctx(&alice, "k"), add)).await.unwrap();
+            let remove = op(Kind::OrRemove, "k", Some("6"), ORIGIN_A, "");
+            rig.send(single(http_ctx(&alice, "k"), remove.clone()))
+                .await
+                .unwrap();
+            rig.prune_epoch_one(&alice).await;
+            let (_, tombs) = read_or_map(&rig.factory, MAP_OR, "k").await;
+            assert!(
+                tombs.is_empty(),
+                "setup: the tombstone is pruned, got {tombs:?}"
+            );
+            let before = rig.journaled();
+
+            rig.send(single(http_ctx(&alice, "k"), remove))
+                .await
+                .unwrap();
+
+            let (_, tombs) = read_or_map(&rig.factory, MAP_OR, "k").await;
+            assert!(
+                tombs.is_empty(),
+                "the replayed remove must not store its tombstone again, got {tombs:?}"
+            );
+            assert_eq!(
+                rig.journaled(),
+                before,
+                "the replay writes no journal entry"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_replayed_or_add_whose_tag_is_live_changes_nothing() {
+            let rig = rig();
+            let alice = user("alice");
+            let add = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(single(http_ctx(&alice, "k"), add.clone()))
+                .await
+                .unwrap();
+            rig.send(single(http_ctx(&alice, "k"), add)).await.unwrap();
+            let (live, tombs) = read_or_map(&rig.factory, MAP_OR, "k").await;
+            assert_eq!(
+                live,
+                vec![tag_of("k")],
+                "one live entry under the client's tag"
+            );
+            assert!(tombs.is_empty(), "no tombstone, got {tombs:?}");
+            assert_eq!(rig.journaled(), 1, "the add is journaled once");
+        }
+
+        // -- R7: check and mark under the key's writer ------------------------
+
+        #[tokio::test]
+        async fn two_copies_of_one_op_parked_before_the_writer_apply_once() {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let key = "k";
+                rig.seed(&alice, kind, key).await;
+                let before = rig.journaled();
+                let the_op = op(kind, key, Some("5"), ORIGIN_A, "v");
+
+                // The test holds the key's writer, so both copies, each released
+                // from its park in turn, wait for it together.
+                let held = rig.svc.key_writer.acquire(kind.map(), key).await;
+                let mut copies = Vec::new();
+                for _ in 0..2 {
+                    let mut park = rig.svc.test_park_before_acquire(kind.map(), key);
+                    let svc = Arc::clone(&rig.svc);
+                    let copy = single(http_ctx(&alice, key), the_op.clone());
+                    copies.push(tokio::spawn(async move { svc.oneshot(copy).await }));
+                    park.wait_parked().await;
+                    park.release();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                drop(held);
+                for copy in copies {
+                    copy.await.unwrap().expect("both copies are acknowledged");
+                }
+
+                assert_eq!(
+                    rig.journaled() - before,
+                    1,
+                    "{kind:?}: two copies of one op apply once"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_batch_that_failed_at_op_n_after_applying_the_ops_before_it_applies_only_op_n_when_re_sent(
+        ) {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let keys = ["k1", "k2", "k3"];
+                for key in keys {
+                    rig.seed(&alice, kind, key).await;
+                }
+                let before = rig.journaled();
+                let ops: Vec<ClientOp> = keys
+                    .iter()
+                    .zip(["1", "2", "3"])
+                    .map(|(key, id)| op(kind, key, Some(id), ORIGIN_A, "v"))
+                    .collect();
+
+                rig.store.reject_writes_to("k3");
+                let failed = rig.send(batch(http_ctx(&alice, "k1"), ops.clone())).await;
+                assert!(
+                    failed.is_err(),
+                    "{kind:?}: setup: op 3's store write fails the batch"
+                );
+                assert_eq!(
+                    rig.journaled() - before,
+                    2,
+                    "{kind:?}: setup: ops 1 and 2 applied"
+                );
+                rig.allow_writes_to("k3");
+
+                rig.send(batch(http_ctx(&alice, "k1"), ops)).await.unwrap();
+
+                assert!(
+                    rig.durably_applied(kind, "k3"),
+                    "{kind:?}: op 3 is applied by the re-send"
+                );
+                assert_eq!(
+                    rig.journaled() - before,
+                    2 + reapplied_entries(kind),
+                    "{kind:?}: the re-send applies op 3 only"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_op_sent_as_client_op_with_no_partition_in_its_context_and_then_in_an_op_batch_is_applied_once(
+        ) {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let key = "k";
+                assert_ne!(
+                    hash_to_partition(key),
+                    0,
+                    "setup: the key's partition is not the fallback 0"
+                );
+                let no_partition = || {
+                    let mut ctx = http_ctx(&alice, key);
+                    ctx.partition_id = None;
+                    ctx
+                };
+                if let Some(seed) = match kind {
+                    Kind::LwwRemove => Some(op(Kind::LwwPut, key, None, ORIGIN_A, "seed")),
+                    Kind::OrRemove => Some(op(Kind::OrAdd, key, None, ORIGIN_A, "seed")),
+                    Kind::LwwPut | Kind::OrAdd => None,
+                } {
+                    rig.send(single(no_partition(), seed)).await.unwrap();
+                }
+                let before = rig.journaled();
+                let the_op = op(kind, key, Some("5"), ORIGIN_A, "v");
+
+                rig.send(single(no_partition(), the_op.clone()))
+                    .await
+                    .unwrap();
+                rig.send(batch(http_ctx(&alice, key), vec![the_op]))
+                    .await
+                    .unwrap();
+
+                assert_eq!(
+                    rig.journaled() - before,
+                    1,
+                    "{kind:?}: the op is applied once"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_apply_that_returns_an_error_leaves_no_mark_so_the_re_send_applies() {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let key = "k";
+                rig.seed(&alice, kind, key).await;
+                let the_op = op(kind, key, Some("5"), ORIGIN_A, "v");
+
+                rig.store.reject_writes_to(key);
+                let failed = rig
+                    .send(single(http_ctx(&alice, key), the_op.clone()))
+                    .await;
+                assert!(
+                    failed.is_err(),
+                    "{kind:?}: setup: the store write fails the apply"
+                );
+                assert!(
+                    !rig.durably_applied(kind, key),
+                    "{kind:?}: setup: nothing stored"
+                );
+                rig.allow_writes_to(key);
+
+                rig.send(single(http_ctx(&alice, key), the_op))
+                    .await
+                    .unwrap();
+
+                assert!(
+                    rig.durably_applied(kind, key),
+                    "{kind:?}: the re-send of a failed op is applied"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_future_dropped_at_after_apply_park_leaves_no_mark_so_the_re_send_applies() {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let key = "k";
+                rig.seed(&alice, kind, key).await;
+                let the_op = op(kind, key, Some("5"), ORIGIN_A, "v");
+
+                let mut park = rig.svc.test_park_after_apply(kind.map(), key);
+                let svc = Arc::clone(&rig.svc);
+                let first = single(http_ctx(&alice, key), the_op.clone());
+                let task = tokio::spawn(async move { svc.oneshot(first).await });
+                park.wait_parked().await;
+                task.abort();
+                assert!(
+                    task.await.unwrap_err().is_cancelled(),
+                    "{kind:?}: setup: dropped at the park"
+                );
+                drop(park);
+                let before = rig.journaled();
+
+                rig.send(single(http_ctx(&alice, key), the_op))
+                    .await
+                    .unwrap();
+
+                assert_eq!(
+                    rig.journaled() - before,
+                    reapplied_entries(kind),
+                    "{kind:?}: the re-send of an op dropped after its apply is applied"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_id_reused_for_another_key_in_the_same_origin_is_applied() {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                for key in ["k1", "k2"] {
+                    rig.seed(&alice, kind, key).await;
+                }
+                let before = rig.journaled();
+                for key in ["k1", "k2"] {
+                    let reused = op(kind, key, Some("5"), ORIGIN_A, "v");
+                    rig.send(single(http_ctx(&alice, key), reused))
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    rig.journaled() - before,
+                    2,
+                    "{kind:?}: both ops are applied"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_replay_is_acknowledged_as_accepted() {
+            for kind in KINDS {
+                let rig = rig();
+                let alice = user("alice");
+                let key = "k";
+                rig.seed(&alice, kind, key).await;
+                let the_op = op(kind, key, Some("5"), ORIGIN_A, "v");
+                rig.send(single(http_ctx(&alice, key), the_op.clone()))
+                    .await
+                    .unwrap();
+                let before = rig.journaled();
+
+                for replay in [
+                    single(http_ctx(&alice, key), the_op.clone()),
+                    batch(http_ctx(&alice, key), vec![the_op.clone()]),
+                ] {
+                    let resp = rig.send(replay).await.expect("a replay is not refused");
+                    let ack = ack_of(&resp);
+                    assert_eq!(ack.last_id, "5", "{kind:?}: the ack names the replayed id");
+                    assert_eq!(ack.achieved_level, Some(WriteConcern::APPLIED), "{kind:?}");
+                    assert!(
+                        ack.results.is_none(),
+                        "{kind:?}: an accepted op carries no result"
+                    );
+                }
+                assert_eq!(
+                    rig.journaled(),
+                    before,
+                    "{kind:?}: neither replay is applied"
+                );
+            }
+        }
+
+        // -- R6: the scope of the evidence --------------------------------------
+
+        /// Sends one LWW put with identity twice under `ctx` and returns the
+        /// journal entries the two wrote.
+        async fn twice(rig: &Rig, ctx: impl Fn() -> OperationContext) -> usize {
+            let before = rig.journaled();
+            let the_op = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            for _ in 0..2 {
+                rig.send(single(ctx(), the_op.clone())).await.unwrap();
+            }
+            rig.journaled() - before
+        }
+
+        #[tokio::test]
+        async fn an_op_with_no_principal_is_applied_twice() {
+            let rig = rig();
+            let (handle, _rx) = rig.registry.register(
+                ConnectionKind::Client,
+                &crate::network::config::ConnectionConfig::default(),
+            );
+            let conn = handle.id;
+            let applied = twice(&rig, || {
+                let mut ctx = make_ctx_with_conn(conn);
+                ctx.partition_id = Some(hash_to_partition("k"));
+                ctx
+            })
+            .await;
+            assert_eq!(
+                applied, 2,
+                "a NO_AUTH WebSocket op has no scope: applied as before"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_anonymous_http_op_is_applied_twice() {
+            let rig = rig();
+            let applied = twice(&rig, || {
+                let mut ctx = make_ctx();
+                ctx.caller_origin = CallerOrigin::Anonymous;
+                ctx.partition_id = Some(hash_to_partition("k"));
+                ctx
+            })
+            .await;
+            assert_eq!(
+                applied, 2,
+                "an anonymous op has no scope: applied as before"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_trusted_origin_op_is_applied_twice() {
+            let rig = rig();
+            let applied = twice(&rig, || {
+                let mut ctx = make_ctx();
+                ctx.caller_origin = CallerOrigin::Forwarded;
+                ctx.principal = Some(user("alice"));
+                ctx.partition_id = Some(hash_to_partition("k"));
+                ctx
+            })
+            .await;
+            assert_eq!(
+                applied, 2,
+                "a trusted op has no scope, even with a principal: applied as before"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_websocket_op_with_a_principal_is_applied_once() {
+            let rig = rig();
+            let (handle, _rx) = rig.registry.register(
+                ConnectionKind::Client,
+                &crate::network::config::ConnectionConfig::default(),
+            );
+            let conn = handle.id;
+            let applied = twice(&rig, || {
+                let mut ctx = make_ctx_with_conn(conn);
+                ctx.principal = Some(user("alice"));
+                ctx.partition_id = Some(hash_to_partition("k"));
+                ctx
+            })
+            .await;
+            assert_eq!(applied, 1, "the WebSocket resend is a replay");
+        }
+
+        #[tokio::test]
+        async fn two_principals_equal_but_for_their_roles_share_one_scope() {
+            let rig = rig();
+            let as_admin = principal(Some("t1"), "u", PrincipalKind::User, &["admin"]);
+            let as_reader = principal(Some("t1"), "u", PrincipalKind::User, &["reader"]);
+            let the_op = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(single(http_ctx(&as_admin, "k"), the_op.clone()))
+                .await
+                .unwrap();
+            rig.send(single(http_ctx(&as_reader, "k"), the_op))
+                .await
+                .unwrap();
+            assert_eq!(rig.journaled(), 1, "roles are not part of the scope");
+        }
+
+        #[tokio::test]
+        async fn evidence_of_one_scope_is_not_consulted_for_another_tenant_id_or_kind() {
+            let rig = rig();
+            let owner = principal(Some("t1"), "u", PrincipalKind::User, &["user"]);
+            let others = [
+                principal(Some("t2"), "u", PrincipalKind::User, &["user"]),
+                principal(Some("t1"), "v", PrincipalKind::User, &["user"]),
+                principal(Some("t1"), "u", PrincipalKind::Guest, &["user"]),
+            ];
+            let the_op = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(single(http_ctx(&owner, "k"), the_op.clone()))
+                .await
+                .unwrap();
+            for other in &others {
+                rig.send(single(http_ctx(other, "k"), the_op.clone()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(rig.journaled(), 4, "each other scope's copy is applied");
+            rig.send(single(http_ctx(&owner, "k"), the_op))
+                .await
+                .unwrap();
+            assert_eq!(rig.journaled(), 4, "the owner's own copy is still a replay");
         }
     }
 }
