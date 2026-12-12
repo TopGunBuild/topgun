@@ -2908,15 +2908,15 @@ pub(crate) mod ttl_bytes {
             base_slot()
         );
 
-        let store_frame = WalEntry {
-            map: "m".to_string(),
-            key: "k".to_string(),
-            op: WalOp::Store {
+        let store_frame = WalEntry::new(
+            "m".to_string(),
+            "k".to_string(),
+            WalOp::Store {
                 value: WalStorePayload::Record(lww(Some(5_000))),
             },
-            timestamp: Some(ts()),
-            sequence: 9,
-        };
+            Some(ts()),
+            9,
+        );
         let decoded: BaseWalEntry =
             rmp_serde::from_slice(&rmp_serde::to_vec_named(&store_frame).unwrap()).unwrap();
         assert_eq!(

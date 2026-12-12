@@ -406,15 +406,15 @@ async fn tg_eph_002_a_covered_frame_is_not_refused() {
     // The users frame stays un-applied: it keeps the one segment on disk when
     // the next open collects what the watermarks cover.
     for (map, key, sequence) in [(EPHEMERAL, &presence_key, 1), (DURABLE, &users_key, 2)] {
-        let entry = WalEntry {
-            map: map.to_string(),
-            key: key.clone(),
-            op: WalOp::Store {
+        let entry = WalEntry::new(
+            map.to_string(),
+            key.clone(),
+            WalOp::Store {
                 value: WalStorePayload::Record(value()),
             },
-            timestamp: None,
+            None,
             sequence,
-        };
+        );
         wal.append(wal_partition(map, key), &entry)
             .await
             .expect("append");

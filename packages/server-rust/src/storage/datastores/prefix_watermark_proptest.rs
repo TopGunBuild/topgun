@@ -2385,15 +2385,15 @@ async fn a_legacy_shaped_wal_still_boots_and_replays() {
     // would strand every existing deployment's WAL.
     wal.append(
         partition,
-        &WalEntry {
-            map: TEST_MAP.to_string(),
-            key: key.clone(),
-            op: WalOp::Store {
+        &WalEntry::new(
+            TEST_MAP.to_string(),
+            key.clone(),
+            WalOp::Store {
                 value: WalStorePayload::Legacy(Value::Int(7)),
             },
-            timestamp: None,
-            sequence: 1,
-        },
+            None,
+            1,
+        ),
     )
     .await
     .unwrap();

@@ -1730,13 +1730,13 @@ fn or_record(slot: &OrSlot) -> RecordValue {
 /// `timestamp` stays `None`: replay never consults it — the version gate and the OR
 /// ordering both come from the WAL sequence, not from an HLC.
 pub(super) fn or_delta_frame(map: &str, key: &str, delta: OrDelta, sequence: u64) -> WalEntry {
-    WalEntry {
-        map: map.to_string(),
-        key: key.to_string(),
-        op: WalOp::OrDelta { delta },
-        timestamp: None,
+    WalEntry::new(
+        map.to_string(),
+        key.to_string(),
+        WalOp::OrDelta { delta },
+        None,
         sequence,
-    }
+    )
 }
 
 /// The real `storage::wal::OrDelta` an [`OrMutation`] denotes — the ONE delta shape that reaches

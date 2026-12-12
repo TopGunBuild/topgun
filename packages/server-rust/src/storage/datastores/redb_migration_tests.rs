@@ -1516,30 +1516,26 @@ async fn m15_wal_frames_left_by_an_older_binary_replay_into_the_migrated_store()
         },
         ttl_ms: None,
     };
-    let store_frame = |key: &str, value: &RecordValue, sequence: u64| WalEntry {
-        map: MAP.to_string(),
-        key: key.to_string(),
-        op: WalOp::Store {
-            value: WalStorePayload::Record(value.clone()),
-        },
-        timestamp: match value {
-            RecordValue::Lww { timestamp, .. } => Some(timestamp.clone()),
-            _ => None,
-        },
-        sequence,
+    let store_frame = |key: &str, value: &RecordValue, sequence: u64| {
+        WalEntry::new(
+            MAP.to_string(),
+            key.to_string(),
+            WalOp::Store {
+                value: WalStorePayload::Record(value.clone()),
+            },
+            match value {
+                RecordValue::Lww { timestamp, .. } => Some(timestamp.clone()),
+                _ => None,
+            },
+            sequence,
+        )
     };
     let k1_value = stamped("first", 100);
     let k2_value = stamped("second", 200);
     let frames = [
         store_frame("k1", &k1_value, 1),
         store_frame("k2", &k2_value, 2),
-        WalEntry {
-            map: MAP.to_string(),
-            key: "k1".to_string(),
-            op: WalOp::Remove,
-            timestamp: None,
-            sequence: 3,
-        },
+        WalEntry::new(MAP.to_string(), "k1".to_string(), WalOp::Remove, None, 3),
     ];
 
     let r = Root::new();

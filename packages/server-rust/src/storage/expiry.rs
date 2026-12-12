@@ -442,24 +442,24 @@ mod durability {
         replay(
             dir.path(),
             vec![
-                WalEntry {
-                    map: MAP.to_string(),
-                    key: "lww".to_string(),
-                    op: WalOp::Store {
+                WalEntry::new(
+                    MAP.to_string(),
+                    "lww".to_string(),
+                    WalOp::Store {
                         value: WalStorePayload::Record(lww.clone()),
                     },
-                    timestamp: Some(ts(1_700_000_000_000)),
-                    sequence: 1,
-                },
-                WalEntry {
-                    map: MAP.to_string(),
-                    key: "or".to_string(),
-                    op: WalOp::Store {
+                    Some(ts(1_700_000_000_000)),
+                    1,
+                ),
+                WalEntry::new(
+                    MAP.to_string(),
+                    "or".to_string(),
+                    WalOp::Store {
                         value: WalStorePayload::Record(slot.clone()),
                     },
-                    timestamp: None,
-                    sequence: 2,
-                },
+                    None,
+                    2,
+                ),
             ],
         )
         .await;

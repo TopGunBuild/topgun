@@ -3189,17 +3189,19 @@ mod tests {
             },
             ttl_ms: None,
         };
-        let store_frame = |key: &str, value: &RecordValue, sequence: u64| WalEntry {
-            map: MAP.to_string(),
-            key: key.to_string(),
-            op: WalOp::Store {
-                value: WalStorePayload::Record(value.clone()),
-            },
-            timestamp: match value {
-                RecordValue::Lww { timestamp, .. } => Some(timestamp.clone()),
-                _ => None,
-            },
-            sequence,
+        let store_frame = |key: &str, value: &RecordValue, sequence: u64| {
+            WalEntry::new(
+                MAP.to_string(),
+                key.to_string(),
+                WalOp::Store {
+                    value: WalStorePayload::Record(value.clone()),
+                },
+                match value {
+                    RecordValue::Lww { timestamp, .. } => Some(timestamp.clone()),
+                    _ => None,
+                },
+                sequence,
+            )
         };
 
         let k1_value = stamped("first", 100);
@@ -3207,13 +3209,7 @@ mod tests {
         let frames = [
             store_frame("k1", &k1_value, 1),
             store_frame("k2", &k2_value, 2),
-            WalEntry {
-                map: MAP.to_string(),
-                key: "k1".to_string(),
-                op: WalOp::Remove,
-                timestamp: None,
-                sequence: 3,
-            },
+            WalEntry::new(MAP.to_string(), "k1".to_string(), WalOp::Remove, None, 3),
         ];
         let highest_sequence = 3;
 
