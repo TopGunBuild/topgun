@@ -403,6 +403,28 @@ pub struct WalEntry {
     pub sequence: u64,
 }
 
+impl WalEntry {
+    /// Builds a frame entry. Callers use this rather than a struct literal, so an
+    /// optional field the frame gains later is set in one place and no caller can
+    /// leave it out.
+    #[must_use]
+    pub fn new(
+        map: String,
+        key: String,
+        op: WalOp,
+        timestamp: Option<Timestamp>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            map,
+            key,
+            op,
+            timestamp,
+            sequence,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wal trait
 // ---------------------------------------------------------------------------
