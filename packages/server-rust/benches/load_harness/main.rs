@@ -389,6 +389,15 @@ async fn main() {
         );
         std::process::exit(1);
     }
+    // The floor rule decides which ops the server may skip as replays, so a run
+    // whose floor rule is wrong would measure false skips: refuse it.
+    if op_origin {
+        if let Err(reason) = scenarios::throughput::floor_tracker_self_check() {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
+        println!("FloorTracker self-check: passed");
+    }
     if let Err(reason) = store_arm::check_encryption_env() {
         eprintln!("{reason}");
         std::process::exit(1);
@@ -608,6 +617,15 @@ async fn main() {
         ttl_ms.map_or_else(|| "off".to_string(), |t| t.to_string())
     );
     println!("op_origin: {}", if op_origin { "on" } else { "off" });
+    // Every op of a run is new, so any skip is a false one.
+    let replay_skipped = counter_sum(&render, "topgun_op_replay_skipped_total");
+    let floors_stopped = result.custom.get("floors_stopped_connections").copied();
+    if op_origin {
+        println!("topgun_op_replay_skipped_total (all labels): {replay_skipped}");
+        if let Some(stopped) = floors_stopped {
+            println!("floors_stopped_connections: {stopped}");
+        }
+    }
 
     // --- Run assertions ---
     let assertions = scenario.assertions();
@@ -687,6 +705,11 @@ async fn main() {
         report["topgun_expiry_sweep_rows_scanned_total"] = sweep_rows_scanned.into();
         report["topgun_expiry_sweep_maps_skipped_total"] = sweep_maps_skipped.into();
         report["ttl_ms"] = ttl_ms.into();
+        report["op_origin"] = op_origin.into();
+        report["topgun_op_replay_skipped_total"] = replay_skipped.into();
+        if let Some(stopped) = floors_stopped {
+            report["floors_stopped_connections"] = stopped.into();
+        }
         if store != StoreArm::Null {
             report["store"] = store.as_str().into();
             report["config"] = serde_json::to_value(&effective_config).expect("config serializes");
@@ -834,14 +857,15 @@ fn sweep_config_from_env() -> SweepConfig {
 }
 
 /// One render of the recorder, taken at the end of a run before the stop:
-/// prints its expiry-sweep and reclamation lines to stdout, unchanged, and
+/// prints its expiry-sweep, reclamation and op-replay lines to stdout, unchanged, and
 /// returns the render for the figures the report reads from it.
 fn print_background_metrics(observability: &ObservabilityHandle) -> String {
     let render = observability.render_metrics();
-    for line in render
-        .lines()
-        .filter(|l| l.starts_with("topgun_expiry_") || l.starts_with("topgun_reclamation_"))
-    {
+    for line in render.lines().filter(|l| {
+        l.starts_with("topgun_expiry_")
+            || l.starts_with("topgun_reclamation_")
+            || l.starts_with("topgun_op_replay_")
+    }) {
         println!("{line}");
     }
     render
@@ -859,6 +883,22 @@ fn counter_value(render: &str, name: &str) -> u64 {
                 .ok()
         })
         .unwrap_or(0)
+}
+
+/// The sum of a counter over all its label values in a render; 0 when it is
+/// not there (a server that does not register it).
+fn counter_sum(render: &str, name: &str) -> u64 {
+    render
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            let value = match rest.strip_prefix('{') {
+                Some(labelled) => labelled.split_once("} ")?.1,
+                None => rest.strip_prefix(' ')?,
+            };
+            value.trim().parse::<u64>().ok()
+        })
+        .sum()
 }
 
 /// What the server thread needs to build and serve one arm.
