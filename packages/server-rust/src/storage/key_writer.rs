@@ -91,6 +91,8 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use topgun_core::messages::base::OpOrigin;
+use topgun_core::types::PrincipalKind;
 
 /// Number of stripes in a registry's table. A power of two, so a stripe index
 /// is a mask of the key's hash.
@@ -193,6 +195,7 @@ impl KeyWriterRegistry {
             _guard: guard,
             map: map_name,
             key,
+            op_mark: None,
         }
     }
 }
@@ -258,10 +261,34 @@ impl Default for KeyWriterRegistry {
 /// borrowed strings would stretch their borrow to the end of the token's
 /// scope, and a caller that moves the value it acquired from while the token
 /// is still in scope — the tombstone prune pass does — would stop compiling.
+///
+/// The token may carry the [`OpMarkRef`] of the client op it was taken for,
+/// so whatever the write reaches through the token can tell which op wrote
+/// it; it rides the token because the token is checked against the written
+/// key (TG-KEY-002), so a mark can never reach a write of another key.
 pub struct KeyWriteToken<'k> {
     _guard: OwnedMutexGuard<()>,
     map: &'k str,
     key: &'k str,
+    op_mark: Option<OpMarkRef<'k>>,
+}
+
+impl<'k> KeyWriteToken<'k> {
+    /// The token, carrying the mark of the client op it was taken for.
+    #[must_use]
+    pub fn with_op_mark(self, mark: OpMarkRef<'k>) -> Self {
+        Self {
+            op_mark: Some(mark),
+            ..self
+        }
+    }
+
+    /// The mark of the client op the token was taken for, `None` for every
+    /// write that is not such an op's apply.
+    #[must_use]
+    pub fn op_mark(&self) -> Option<OpMarkRef<'k>> {
+        self.op_mark
+    }
 }
 
 impl KeyWriteToken<'_> {
@@ -308,7 +335,32 @@ impl<'k> KeyWriteToken<'k> {
             _guard: guard,
             map,
             key,
+            op_mark: None,
         }
+    }
+}
+
+/// The replay mark of one applied client op (TG-SYNC-005), borrowed from the
+/// op and its principal: the scope the op's evidence is kept under, the
+/// engine that wrote it and its decimal id.
+#[derive(Clone, Copy)]
+pub struct OpMarkRef<'a> {
+    /// The principal's tenant, `None` when its token carried no tenant claim.
+    pub tenant: Option<&'a str>,
+    /// The principal's id (`sub`).
+    pub principal_id: &'a str,
+    /// Whether the token named a user or a guest.
+    pub kind: PrincipalKind,
+    /// The engine that wrote the op.
+    pub origin: OpOrigin,
+    /// The op's decimal id.
+    pub id: u64,
+}
+
+/// Prints no field: a principal id and an origin must not reach a log line.
+impl std::fmt::Debug for OpMarkRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpMarkRef(..)")
     }
 }
 
@@ -939,6 +991,47 @@ mod tests {
             "(the token's own pair is Ok, a wrong key, a wrong map, the wrong-key error found \
              again behind anyhow) — each mismatch as (token map, token key, requested map, \
              requested key)"
+        );
+    }
+
+    // -- The token carries the mark of the op it was taken for, and only
+    //    when it is given one. --
+
+    #[tokio::test]
+    async fn a_token_carries_the_op_mark_it_is_given_and_a_fresh_one_none() {
+        const ORIGIN: &str = "0123456789abcdef0123456789abcdef";
+        let origin = OpOrigin::from_hex(ORIGIN).expect("a valid origin");
+        let mark = OpMarkRef {
+            tenant: Some("tenant-1"),
+            principal_id: "principal-alice",
+            kind: PrincipalKind::Guest,
+            origin,
+            id: 42,
+        };
+        let fields = |m: OpMarkRef<'static>| (m.tenant, m.principal_id, m.kind, m.origin, m.id);
+        let registry = KeyWriterRegistry::new();
+
+        let acquired = registry.acquire(MAP, "k").await;
+        let acquired_fresh = acquired.op_mark().map(fields);
+        let acquired_marked = acquired.with_op_mark(mark).op_mark().map(fields);
+        let built = KeyWriteToken::for_test(MAP, "k2");
+        let built_fresh = built.op_mark().map(fields);
+        let built_marked = built.with_op_mark(mark).op_mark().map(fields);
+        let printed = format!("{mark:?}");
+
+        assert_eq!(
+            (acquired_fresh, built_fresh),
+            (None, None),
+            "a fresh token, from acquire and from for_test, carries no mark"
+        );
+        assert_eq!(
+            (acquired_marked, built_marked),
+            (Some(fields(mark)), Some(fields(mark))),
+            "a token given a mark returns it, field for field"
+        );
+        assert!(
+            !printed.contains("principal-alice") && !printed.contains(ORIGIN),
+            "the mark's Debug names neither the principal id nor the origin: {printed}"
         );
     }
 }
