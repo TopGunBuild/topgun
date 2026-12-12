@@ -159,7 +159,20 @@ jobs:
         env:
           RUST_SERVER_BINARY: ${{ github.workspace }}/target/release/topgun-server
           INTEGRATION_RUST_SKIP_CLUSTER_ROUTING: '1'
+          # live-event-loss writes each main-arm run's server stdout and stderr
+          # here, so a missed loss trigger can be explained from the whole log.
+          LIVE_LOSS_LOG_DIR: ${{ runner.temp }}/live-event-loss-logs
         run: pnpm test:integration-rust --runInBand
+
+      - name: Upload live-event-loss server logs
+        # cancelled() too: a job that hits its timeout is cancelled, not failed.
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-event-loss-server-logs
+          path: ${{ runner.temp }}/live-event-loss-logs
+          retention-days: 7
+          if-no-files-found: ignore
 
   # BLOCKING. Small messages passing a long answer on a slow link (TG-WS-004),
   # through the test's bandwidth-capped proxy. Linux receive auto-tuning would

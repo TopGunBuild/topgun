@@ -172,6 +172,8 @@ function lineTime(line: string): number | null {
 class Subscriber {
   readonly proc: child_process.ChildProcess;
   status: Status | null = null;
+  /** When the last status arrived: S reports every 100 ms unless its event loop is blocked. */
+  statusAt: number | null = null;
   /** Every distinct `lastServerResultAt` seen, ascending. */
   readonly serverResultTimes: number[] = [];
   private readonly waiting: Array<{ type: string; resolve: (m: unknown) => void }> = [];
@@ -186,6 +188,7 @@ class Subscriber {
     this.proc.on('message', (message: any) => {
       if (message?.type === 'status') {
         this.status = message as Status;
+        this.statusAt = Date.now();
         const at = this.status.lastServerResultAt;
         if (at !== null && this.serverResultTimes[this.serverResultTimes.length - 1] !== at) {
           this.serverResultTimes.push(at);
@@ -407,12 +410,10 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
   const clients: TopGunClient[] = [];
 
   afterEach(async () => {
-    if (server && process.env.LIVE_LOSS_LOG_DIR) {
-      const name = expect.getState().currentTestName?.replace(/[^a-z0-9]+/gi, '-') ?? 'run';
-      fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.log`), server.stdout());
-      fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.err`), server.stderr());
-    }
-    subscriber?.send({ type: 'exit' });
+    const stopped = server;
+    // A dead S has no IPC channel, and sending to it would throw a second
+    // error over the failure that explains why it died.
+    if (subscriber?.proc.connected) subscriber.send({ type: 'exit' });
     await sleep(100);
     subscriber?.kill();
     subscriber = null;
@@ -420,6 +421,18 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
     for (const client of clients.splice(0)) await client.close().catch(() => undefined);
     await server?.stop('SIGTERM', 10_000).catch(() => undefined);
     server = null;
+    // Written after the stop, so a panic or abort at shutdown is in the log;
+    // best effort, because a diagnostics write must not fail a passing run.
+    if (stopped && process.env.LIVE_LOSS_LOG_DIR) {
+      try {
+        fs.mkdirSync(process.env.LIVE_LOSS_LOG_DIR, { recursive: true });
+        const name = expect.getState().currentTestName?.replace(/[^a-z0-9]+/gi, '-') ?? 'run';
+        fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.log`), stopped.stdout());
+        fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.err`), stopped.stderr());
+      } catch {
+        // diagnostics only
+      }
+    }
   });
 
   for (let run = 1; run <= RUNS; run++) {
@@ -469,7 +482,69 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
       let stagedAtFirstOrAdd: number | null = null;
       if (ARM === 'main') {
         unblocked = s.reply<{ found: boolean }>('unblocked', LOSS_CEILING_MS + 30_000);
+        let unblockedAt: number | null = null;
+        unblocked.then(
+          () => (unblockedAt = Date.now()),
+          () => undefined,
+        );
         s.send({ type: 'block', sentinel, maxMs: LOSS_CEILING_MS + 15_000 });
+        const blockedAt = Date.now();
+        // When the forced loss is not reached, the server put nothing owed to S
+        // into a filling channel: S was gone, registered without subscriptions,
+        // or not blocked. Read the server's view before S is released, so the
+        // queue and stage are as the writes left them, then S's own view (a
+        // blocked S sends no status and answers `unblocked` only once released).
+        const releaseAndExplain = async (): Promise<string> => {
+          const series = [
+            'topgun_live_stage_entries',
+            'topgun_live_stage_bytes',
+            'topgun_live_stage_folds_total',
+            'topgun_live_stage_dropped_total',
+            'topgun_live_event_loss_disconnects_total',
+            'topgun_outbound_queue_depth_max',
+            'topgun_active_connections',
+          ];
+          const unblockedBeforeRelease = unblockedAt === null ? null : unblockedAt - blockedAt;
+          // A dead or stalled server must not replace the miss message with a
+          // fetch error or a test timeout.
+          const values = await Promise.all(
+            series.map((name) =>
+              Promise.race([
+                metricSum(port, name),
+                sleep(3_000).then(() => 'unavailable (no answer in 3 s)'),
+              ]).catch((e) => `unavailable (${e})`),
+            ),
+          );
+          const releasedAt = Date.now();
+          fs.writeFileSync(sentinel, '');
+          await Promise.race([unblocked, sleep(2_000)]).catch(() => undefined);
+          const since = (t: number | null) => (t === null ? null : t - blockedAt);
+          const liveness = {
+            exitCode: s.proc.exitCode,
+            signal: s.proc.signalCode,
+            ipcConnected: s.proc.connected,
+            state: s.status?.state ?? null,
+            lastStatusMsAfterBlock: since(s.statusAt),
+            unblockedMsAfterBlock: unblockedBeforeRelease,
+            unblockedMsAfterRelease: unblockedAt === null ? null : unblockedAt - releasedAt,
+            changesMsAfterBlock: (s.status?.changes ?? []).map((c) => ({ ...c, at: since(c.at) })),
+          };
+          // Every /metrics scrape logs a `conjunct snapshot` line, so the
+          // test's own polling would fill the tail and push out a warning or
+          // a panic.
+          const tail = (text: string, n: number) =>
+            plainLines(text)
+              .filter((l) => l.trim() !== '' && !l.includes('conjunct snapshot'))
+              .slice(-n)
+              .map((l) => `  ${l.slice(0, 400)}`)
+              .join('\n');
+          return (
+            series.map((name, n) => `${name}=${values[n]}`).join(' ') +
+            `\nS: ${JSON.stringify(liveness)}` +
+            `\nserver stdout tail:\n${tail(server!.stdout(), 40)}` +
+            `\nserver stderr tail:\n${tail(server!.stderr(), 10)}`
+          );
+        };
         await sleep(200);
         const started = Date.now();
         // LWW writes of the keys without `needle`, which owe S no search update,
@@ -479,8 +554,9 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
         let at = NEEDLE_KEYS;
         while ((stagedAtFirstOrAdd = await metricSum(port, 'topgun_live_stage_entries')) === 0) {
           if (w.ops >= STAGE_FILL_CEILING_OPS) {
-            fs.writeFileSync(sentinel, '');
-            throw new Error(`S's stage held no entry after ${w.ops} ops`);
+            throw new Error(
+              `S's stage held no entry after ${w.ops} ops; ${await releaseAndExplain()}`,
+            );
           }
           const items = [];
           for (let i = at; i < at + BATCH; i++) items.push({ i, round });
@@ -493,23 +569,10 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
           w.orAdded >= OR_ADD_CEILING;
         while (!lost()) await w.orAdds();
         if (lossLines().length === 0) {
-          // Read while S still reads nothing, so the queue and stage are as the
-          // writes left them.
-          const series = [
-            'topgun_live_stage_entries',
-            'topgun_live_stage_bytes',
-            'topgun_live_stage_folds_total',
-            'topgun_live_stage_dropped_total',
-            'topgun_live_event_loss_disconnects_total',
-            'topgun_outbound_queue_depth_max',
-            'topgun_active_connections',
-          ];
-          const values = await Promise.all(series.map((name) => metricSum(port, name)));
-          fs.writeFileSync(sentinel, '');
           throw new Error(
             `forced loss not reached: ${w.ops} ops (${w.orAdded} OR-Map adds) in ` +
               `${Date.now() - started} ms, slowest ack ${w.slowestAckMs} ms; ` +
-              series.map((name, n) => `${name}=${values[n]}`).join(' '),
+              (await releaseAndExplain()),
           );
         }
         // The loss is an event that found S's queue full, not one of another cause.
