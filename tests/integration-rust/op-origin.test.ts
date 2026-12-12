@@ -280,7 +280,12 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
   test('every op type reaches the server with the writer origin and is applied as before (WebSocket)', async () => {
     const w = wsEngine(server.port, new MemoryStorageAdapter(), token);
     engines.push(w.engine);
-    const tag = await writeAll(w.engine, 'writer', 'oo_lww_ws', 'oo_or_ws', 'k');
+    // Each op is written once the one before it was applied: the server runs the
+    // frames of one socket concurrently, so a remove sent at once could be
+    // applied before its add.
+    const tag = await writeAll(w.engine, 'writer', 'oo_lww_ws', 'oo_or_ws', 'k', (id) =>
+      waitUntil(() => w.control.ackedIds.has(id), WAIT_MS),
+    );
     await waitUntil(() => w.engine.getPendingOpsCount() === 0, WAIT_MS);
     const ops = firstSent(w.out);
     for (const op of opsOf(w.out)) expect(op.opOrigin).toBe(ops[0].opOrigin);
@@ -605,10 +610,15 @@ describe('op-origin: two tenants writing equal op ids', () => {
       return { tenant, ...w };
     });
     const tags = new Map<string, string>();
+    // Each op is written once the one before it was applied: the server runs the
+    // frames of one socket concurrently, so a remove sent at once could be
+    // applied before its add.
     for (const t of tenants) {
       tags.set(
         t.tenant,
-        await writeAll(t.engine, t.tenant, `${t.tenant}.lww`, `${t.tenant}.or`, 'k'),
+        await writeAll(t.engine, t.tenant, `${t.tenant}.lww`, `${t.tenant}.or`, 'k', (id) =>
+          waitUntil(() => t.control.ackedIds.has(id), WAIT_MS),
+        ),
       );
     }
     for (const t of tenants) await waitUntil(() => t.engine.getPendingOpsCount() === 0, WAIT_MS);
