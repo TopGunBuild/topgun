@@ -18212,7 +18212,7 @@ mod tests {
             }
         }
 
-        // -- R7: a replay does not undo what came after it -------------------
+        // -- a replay does not undo what came after it -------------------
 
         #[tokio::test]
         async fn a_replayed_lww_put_does_not_undo_a_newer_write_of_another_principal() {
@@ -18347,7 +18347,7 @@ mod tests {
             assert_eq!(rig.journaled(), 1, "the add is journaled once");
         }
 
-        // -- R7: check and mark under the key's writer ------------------------
+        // -- check and mark under the key's writer ------------------------
 
         #[tokio::test]
         async fn two_copies_of_one_op_parked_before_the_writer_apply_once() {
@@ -18604,7 +18604,7 @@ mod tests {
             }
         }
 
-        // -- R6: the scope of the evidence --------------------------------------
+        // -- the scope of the evidence --------------------------------------
 
         /// Sends one LWW put with identity twice under `ctx` and returns the
         /// journal entries the two wrote.
@@ -18728,7 +18728,7 @@ mod tests {
             assert_eq!(rig.journaled(), 4, "the owner's own copy is still a replay");
         }
 
-        // -- R8: floors (service) ---------------------------------------------
+        // -- floors (service) ---------------------------------------------
 
         fn floors(pairs: &[(&str, u64)]) -> OpOriginFloors {
             OpOriginFloors::from_pairs(
@@ -18967,7 +18967,7 @@ mod tests {
             assert_eq!(rig.lww_value("k10").await, Some(Value::String("v".into())));
         }
 
-        // -- R11: no origin in a log ------------------------------------------
+        // -- no origin in a log ------------------------------------------
 
         #[derive(Clone, Default)]
         struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
@@ -19033,7 +19033,7 @@ mod tests {
             );
         }
 
-        // -- R13: admission runs before the check ------------------------------
+        // -- admission runs before the check ------------------------------
 
         #[tokio::test]
         async fn a_replay_the_maps_schema_now_refuses_is_rejected_and_the_first_value_kept() {
