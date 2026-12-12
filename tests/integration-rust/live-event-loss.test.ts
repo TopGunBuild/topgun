@@ -411,11 +411,14 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
 
   afterEach(async () => {
     if (server && process.env.LIVE_LOSS_LOG_DIR) {
+      fs.mkdirSync(process.env.LIVE_LOSS_LOG_DIR, { recursive: true });
       const name = expect.getState().currentTestName?.replace(/[^a-z0-9]+/gi, '-') ?? 'run';
       fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.log`), server.stdout());
       fs.writeFileSync(path.join(process.env.LIVE_LOSS_LOG_DIR, `${name}.err`), server.stderr());
     }
-    subscriber?.send({ type: 'exit' });
+    // A dead S has no IPC channel, and sending to it would throw a second
+    // error over the failure that explains why it died.
+    if (subscriber?.proc.connected) subscriber.send({ type: 'exit' });
     await sleep(100);
     subscriber?.kill();
     subscriber = null;
