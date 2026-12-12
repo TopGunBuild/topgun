@@ -3176,6 +3176,23 @@ weaker than a test.
   replay apply — never a refusal and never a skip of an op that was not applied. After a restart the
   clients re-report their floors on their new sockets, so replays below a floor are skipped again;
   marks are not rebuilt.
+  (i) *Displacement.* What one subject (`TG-RATE-002` (a)) displaces of other scopes' evidence on a
+  node is bounded by its op budget: *evidence entries it displaces in time t ≤ the tokens it is
+  charged in t ≤ burst + rate · t*. Every eviction of another scope's evidence is caused by exactly
+  one insert in the evicting partition (a mark) or stripe (a floor) — a check, a replay, an id
+  reused on another key, a floor raise and `touch_marks` insert nothing and evict nothing of
+  another scope — and every insert takes one charged unit: a mark one applied client op, a floor
+  one decoded `opOriginFloors` entry, each charged one token (`TG-RATE-001` (a), `TG-RATE-002`
+  (f)). At the defaults (2·10⁴ tokens/s, burst 4·10⁴) one subject needs about 50 s to fill the
+  2²⁰ marks and about 4.6 s to fill the 2¹⁷ floors, and displaces at most 2·10⁴ entries a second
+  after that. The bound is on evidence **entries**, not on ops made at-least-once: one displaced
+  floor uncovers every op of the victim's origin below it whose mark `touch_marks` already dropped,
+  in practice the victim's in-flight resend window. No per-principal or per-tenant share of the
+  evidence is kept: a per-principal quota is circumvented by minting principals and would cap a
+  shared principal's (a service account's, the MCP server's, guests sharing one `sub`) own
+  evidence below its write share; a tenant's share is the tenant op ceiling `TG-RATE-002` leaves
+  open (TODO-1042), which this same charge would bound; and once evidence is durable (TODO-1069)
+  an in-memory eviction is a cache miss, so a quota in the index would protect nothing.
 - **Visible to an operator:** `topgun_op_replay_skipped_total{evidence="floor"|"mark"}`,
   `topgun_op_replay_evictions_total{evidence="mark"|"mark_superseded"|"floor"}` and the gauges
   `topgun_op_replay_marks` and `topgun_op_replay_floors`, all registered at zero before the first
@@ -3198,9 +3215,21 @@ weaker than a test.
   - An op whose apply was cut after it changed something (an operation timeout inside the apply, a
     refused write-through, a panic): it is not marked and is applied again, as before (TODO-992,
     TODO-1090).
-  - Isolation between principals under a hostile authenticated principal: one principal can churn
-    the shared pool and the floor stripes and make other principals' replays at-least-once (never a
-    lost write); per-principal quotas are tracked as TODO-1107.
+  - Isolation of evidence between subjects: any subject can make others' replays at-least-once by
+    displacing their evidence (never a lost write, (h)), at no more than its op-budget rate (i).
+    The bound does not cover: a frame or request whose cost exceeds the burst, which is charged the
+    burst (`TG-RATE-001`, TODO-797); more than one node, since budgets are per node;
+    `TOPGUN_OP_RATE_PER_SEC=0`, which turns the budgets off; many subjects, which displace in
+    proportion to their number, unbounded for guests per tenant (TODO-1042); pool slots, which stay
+    with the partition that took them, from any subject's writes, while every other partition keeps
+    its 2048-mark reserve.
+  - A cheap floors frame for a client with many origins: a client that holds n ≤ 64 floors pays n
+    tokens per floors frame (at most one a second while a floor rises, plus one per admission),
+    because it re-sends every floor it holds — at most 0.32 % of the default rate, significant only
+    under budgets below about 64/s or bursts below 64. Sending only the floors that rose is
+    TODO-1109.
+  - Attribution: no metric says which subject displaced evidence; a principal label would carry
+    what no label may carry here.
   - Floor entries the decoder drops (more than 64 origins, a value above `2⁵³ − 1`): dropped silently
     and counted nowhere — the safe direction.
 - **Maintaining code:** the identity, scope, check, mark, floor raise, eviction and series of
@@ -3237,7 +3266,11 @@ weaker than a test.
   `a_floors_frame_inside_a_batch_envelope_raises_the_floors`,
   `floors_frames_are_routed_by_their_first_origin` and
   `a_replay_of_an_op_a_policy_now_denies_is_refused_and_keeps_the_first_value`; in `http_sync.rs`:
-  `an_http_request_carrying_floors_and_ops_raises_the_floors`. End to end, against the real server
+  `an_http_request_carrying_floors_and_ops_raises_the_floors`. Clause (i), the charge of a floors
+  entry: `a_floors_entry_costs_one_token_like_an_operation` (`websocket.rs`),
+  `a_sync_requests_floors_entries_are_charged` and `a_sync_requests_floors_entries_drain_the_budget`
+  (`http_sync.rs`), and `tests/rate_limit_envelope_integration.rs` ::
+  `a_floors_frame_drains_the_bucket_by_its_entry_count`. End to end, against the real server
   and the TypeScript client: `tests/integration-rust/op-replay.test.ts`.
 - **Violation consequence:** in one direction a lost write: an op skipped as a replay that was never
   applied is acknowledged, retired on the client and missing on the server, with no error on either
@@ -5111,12 +5144,15 @@ weaker than a test.
   and a `BATCH` envelope with whatever it packs.
 - **Statement:** for every inbound frame, the cost presented to the budget it is charged to is not
   less than the number of client operations the frame hands to dispatch. A **client operation**
-  is one `ClientOp` of an `OP_BATCH`, or one message that is not an `OP_BATCH`; it is counted
+  is one `ClientOp` of an `OP_BATCH`, one decoded entry of an `OP_BATCH`'s `opOriginFloors`
+  (each inserts replay evidence like an op, `TG-SYNC-005` (i)), or one message that is not an
+  `OP_BATCH`; it is counted
   once however many times dispatch is called with it. A frame the limiter refuses hands no
   operation to dispatch.
   How it is kept:
-  (a) *Cost of one message.* An `OP_BATCH` costs the number of operations it carries, at least
-  one; every other message costs one — an envelope found inside an envelope included.
+  (a) *Cost of one message.* An `OP_BATCH` costs the number of operations plus the number of
+  decoded floors entries it carries, at least one; every other message costs one — an envelope
+  found inside an envelope included.
   (b) *One decode, one value.* The read loop unpacks an envelope once, before the charge, and
   moves the unpacked value into the dispatch task. The cost is computed from the messages that
   value holds and is stored nowhere, and dispatch consumes those messages and reads no envelope
@@ -5181,6 +5217,8 @@ weaker than a test.
 | `inbound_op_cost_counts_batch_ops` | the costs of single messages, and of envelopes whose items do not decode (50 items cost 50, none costs 1, a header declaring 99 over 3 items costs 3). Shown red on the mutants where an empty `OP_BATCH` costs nothing, where an undecodable item is free, where the walk ends at the first undecodable item, and — alone — on the mutant with no floor of one on an envelope's cost | CI (`cargo test`) |
 | `tests/rate_limit_envelope_integration.rs` :: `an_enveloped_op_batch_drains_the_bucket_like_a_top_level_one` | **the cost the read loop presents**, through a real socket: an envelope holding one `OP_BATCH` of 100 drains a 100-token bucket, so both batches of 60 that follow are answered 429. Shown red, 20 of 20, on the tree before the fix (one 429), on the mutant where an inner `OP_BATCH` costs one, and — alone among all the tests — on the mutant where the read loop presents the framed item count instead of the unpacked value's cost. Control: `a_top_level_op_batch_drains_the_bucket` | CI (`cargo test`) |
 | `tests/rate_limit_envelope_integration.rs` :: `a_refused_envelope_hands_nothing_to_dispatch` | **clause (e)**, through a real socket with a recording service behind a one-worker dispatcher: an envelope of 70 writes the bucket does not cover gets one 429 and not one of its writes is recorded — neither by the time a write sent after it is, nor by the time the recorder has then been silent for one second. Shown red, 20 of 20, on the mutant where the read loop sends the 429 and moves the frame to dispatch anyway, and on the one where it dispatches the refused frame 200 ms later from a task of its own — the only test that is, on either. Control: `an_admitted_envelope_hands_every_operation_to_dispatch` records all 70 with no 429. The zero is read twice. The first read, when the later write arrives, orders a dispatched write ahead of it only on one worker and on the single-threaded test runtime polling tasks in spawn order; the second, after the quiet period, does not depend on task order. A late write can only turn the test red, never green; a write dispatched later than the quiet period is still not seen | CI (`cargo test`) |
+| `a_floors_entry_costs_one_token_like_an_operation` | clause (a) for floors: a floors-only `OP_BATCH` of 1 entry costs 1, of 64 costs 64, 3 ops + 5 entries cost 8, an empty floors map costs nothing extra, no floors field costs nothing; an envelope holding [floors of 5, `OP_BATCH(3)`, `PING`] costs 9. Shown red on the tree before the floors charge (64 → 1, 8 → 3, 9 → 5) and on the mutants that leave the floors out and that take the larger of ops and floors instead of the sum | CI (`cargo test`) |
+| `tests/rate_limit_envelope_integration.rs` :: `a_floors_frame_drains_the_bucket_by_its_entry_count` | **the floors cost the read loop presents**, through a real socket: a floors-only frame of 64 entries drains a 64-token bucket, so the `OP_BATCH(30)` after it is answered 429 (30 tokens of margin against the continuous refill). Shown red on the tree before the floors charge (no 429) and on the mutant that leaves the floors out. Control: `a_floors_frame_below_the_burst_leaves_room` (34 entries and 30 operations, no 429) | CI (`cargo test`) |
 | nine one-change mutants, ten tests each | each mutant turned red exactly the tests named for it above and no other | one shot, at landing; not a guard |
 
 ### TG-RATE-002: Every client op the node dispatches from a WebSocket frame or a `/sync` request is charged to one budget per subject (and, for a guest, also to its tenant's address budget)
@@ -5220,8 +5258,9 @@ weaker than a test.
   yet full within the last `burst / rate + 10 s`; after the
   last lookup it keeps the entries it had, and it grows only by a lookup. Its entry count is the
   gauge `topgun_op_rate_subjects` (approximate between updates; the table's own count is exact).
-  (f) *Cost of a `/sync` request.* One for each operation and each query it carries, at least one,
-  saturating. `sync_maps` and `searches` are not dispatched by the handler and are not charged; a
+  (f) *Cost of a `/sync` request.* One for each operation, each query and each decoded
+  `opOriginFloors` entry it carries, at least one, saturating; a floors entry inserts replay
+  evidence like an op (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched by the handler and are not charged; a
   change that dispatches them must charge them.
 - **Not claimed:**
   - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes
@@ -5298,7 +5337,8 @@ weaker than a test.
 - **Enforcing test:** the unit tests of `network/rate_limit.rs` for (a), (c) and (e) and the table
   arithmetic, and `tests/rate_limit_subject_integration.rs`, through real sockets, for (b), (c)
   and (d) on the read loop and on `/sync`; the unit tests of `network/handlers/http_sync.rs` for
-  (d) and (f) on `/sync`; `serve_tls_passes_the_peer_address` and
+  (d) and (f) on `/sync`, `a_sync_requests_floors_entries_are_charged` and
+  `a_sync_requests_floors_entries_drain_the_budget` among them; `serve_tls_passes_the_peer_address` and
   `the_module_table_uses_the_configured_rate` in `network/module.rs`; the `op_rate_*` tests
   of `bin/topgun_server.rs` for the two variables. All run in CI (`cargo test`).
   `tests/integration-rust/rate-limit-subject.test.ts` proves the shipped binary (CI,
@@ -5336,6 +5376,7 @@ weaker than a test.
 | `tests/rate_limit_subject_integration.rs` :: `a_websocket_refusal_is_counted` | (d): one refused frame renders `topgun_op_rate_refusals_total{transport="ws"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
 | `a_sync_request_costs_its_operations_and_queries`, `an_empty_poll_costs_one`, `a_huge_request_cost_saturates` (`network/handlers/http_sync.rs`) | (f): one per operation and per query, at least one, saturating; `sync_maps` and `searches` cost nothing. Shown red on the mutants that cost the operations only, that drop the floor, and that wrap instead of saturating, in that order | CI (`cargo test`) |
 | `a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing` (`network/handlers/http_sync.rs`) | **(d) on `/sync`**: 429, `Retry-After` of the deficit, the JSON body, no operation recorded and no store scanned, no token taken. Shown red on the mutants that charge after the operations' dispatch, after both dispatches, and that answer 200 with an in-body error | CI (`cargo test`) |
+| `a_sync_requests_floors_entries_are_charged`, `a_sync_requests_floors_entries_drain_the_budget` (`network/handlers/http_sync.rs`) | (f) for floors: 64 entries cost 64, 2 operations + 1 query + 3 entries cost 6, an empty floors map costs 1; with paused time and a 64-token budget, a request of 64 entries is answered 200 and the next request of one operation 429, with nothing dispatched. Shown red on the tree before the floors charge (1, 3; 200) and on the mutant that leaves the floors out of `sync_cost` | CI (`cargo test`) |
 | `require_auth_answers_401_before_any_charge`, `a_malformed_body_is_not_charged`, `a_router_without_connect_info_still_answers` (`network/handlers/http_sync.rs`) | (d): 401 and 400 are answered before the charge; a router served without connect info answers. Shown red on the mutants that charge before `enforce_auth`, that charge before the decode, and that make the peer address a mandatory extractor, in that order | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `websocket_and_sync_of_one_principal_share_one_budget`, `a_sync_flood_is_throttled` | **(b) across the transports**: `/sync` finds what the socket spent and the socket what `/sync` spent; another `sub` does not; a flood gets the burst plus the refill. Shown red on the mutant with a separate table for HTTP (the first) and on the one that answers 200 (both) | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `an_anonymous_sync_request_is_keyed_by_its_address`, `an_untrusted_forwarded_header_does_not_split_the_sync_budget`, `a_trusted_forwarded_header_is_the_sync_client_address` | **(a) at `/sync`**: an anonymous or refused-token request is its client address, the one an anonymous socket is; a forwarding header counts only when trusted. Shown red on the mutants that pass no peer, that always trust the header, and that never trust it, in that order | CI (`cargo test`) |

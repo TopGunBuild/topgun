@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server): each floors entry is charged to the op budget like one operation
+  (`TG-RATE-001`, `TG-RATE-002`, `TG-SYNC-005` (i)).** An `OP_BATCH` now costs its operations plus
+  the decoded entries of its `opOriginFloors`, and a `/sync` request its operations, queries and
+  floors entries, at least one. A floors frame of 64 entries cost one token before, so one subject
+  could replace every stored floor within one burst; now what one subject displaces of others'
+  replay evidence is bounded by its op budget. No per-principal or per-tenant quota is kept. A
+  client with one origin pays what it paid before; a client that holds n floors pays n tokens per
+  floors frame, which matters only with a budget below about 64/s or a burst below 64.
+
 - **Fixed (server): a connection whose socket writer stopped is closed (`TG-LIVE-003`).** When the
   task that writes a client connection's socket ended — a write error its read side did not see, or
   a panic inside it — the connection stayed open and subscribed: its client's pings kept it alive,
