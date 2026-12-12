@@ -497,7 +497,10 @@ describe('Integration: a subscriber that loses an owed live event resyncs (TG-LI
             'topgun_outbound_queue_depth_max',
             'topgun_active_connections',
           ];
-          const values = await Promise.all(series.map((name) => metricSum(port, name)));
+          // A dead server must not replace the miss message with a fetch error.
+          const values = await Promise.all(
+            series.map((name) => metricSum(port, name).catch((e) => `unavailable (${e})`)),
+          );
           const unblockedBeforeRelease = unblockedAt === null ? null : unblockedAt - blockedAt;
           const releasedAt = Date.now();
           fs.writeFileSync(sentinel, '');
