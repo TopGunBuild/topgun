@@ -5145,7 +5145,8 @@ weaker than a test.
 - **Statement:** for every inbound frame, the cost presented to the budget it is charged to is not
   less than the number of client operations the frame hands to dispatch. A **client operation**
   is one `ClientOp` of an `OP_BATCH`, one decoded entry of an `OP_BATCH`'s `opOriginFloors`
-  (each inserts replay evidence like an op, `TG-SYNC-005` (i)), or one message that is not an
+  (charged whether or not the caller has a scope; a scoped caller's entry inserts replay evidence
+  like an op, `TG-SYNC-005` (i)), or one message that is not an
   `OP_BATCH`; it is counted
   once however many times dispatch is called with it. A frame the limiter refuses hands no
   operation to dispatch.
@@ -5259,8 +5260,9 @@ weaker than a test.
   last lookup it keeps the entries it had, and it grows only by a lookup. Its entry count is the
   gauge `topgun_op_rate_subjects` (approximate between updates; the table's own count is exact).
   (f) *Cost of a `/sync` request.* One for each operation, each query and each decoded
-  `opOriginFloors` entry it carries, at least one, saturating; a floors entry inserts replay
-  evidence like an op (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched by the
+  `opOriginFloors` entry it carries, at least one, saturating; an entry is charged whether or
+  not the request is authenticated, and an authenticated one inserts replay evidence like an op
+  (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched by the
   handler and are not charged; a change that dispatches them must charge them.
 - **Not claimed:**
   - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes

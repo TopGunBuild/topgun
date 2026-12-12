@@ -1062,7 +1062,8 @@ fn count_batch_items(data: &[u8]) -> usize {
 /// An `OpBatch` costs the number of operations plus the number of decoded
 /// `opOriginFloors` entries it carries, so a peer cannot lower its cost by
 /// packing many operations into one message. A floors entry is charged like an
-/// operation because each one inserts replay evidence like an applied op does,
+/// operation, whether or not the connection has a principal, because on one
+/// that has a principal each entry inserts replay evidence like an applied op,
 /// so what one subject displaces of others' evidence stays within its budget
 /// (TG-RATE-001, TG-SYNC-005 (i)). Every other
 /// message costs one token — a transport `Batch` included: one found inside an

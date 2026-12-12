@@ -641,8 +641,9 @@ async fn dispatch_queries(
 /// What a `/sync` request costs the caller's op budget (`TG-RATE-002`): one for
 /// each operation, each query and each decoded `opOriginFloors` entry it
 /// carries, at least one, so a poll that carries none of them is bounded too.
-/// A floors entry inserts replay evidence like an applied op, so it is charged
-/// like one (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched,
+/// A floors entry of an authenticated request inserts replay evidence like an
+/// applied op, so every entry is charged like one, whether or not the request
+/// is authenticated (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched,
 /// so they are not charged.
 fn sync_cost(request: &HttpSyncRequest) -> u32 {
     let operations = request.operations.as_ref().map_or(0, Vec::len);
