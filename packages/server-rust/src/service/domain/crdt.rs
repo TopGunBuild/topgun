@@ -471,6 +471,17 @@ impl CrdtService {
     ) -> Result<OperationResponse, OperationError> {
         let ops = &msg.payload.ops;
 
+        // Floors arrive as an op-less batch, so they are raised before the
+        // empty-batch return; ops of the same batch run after the raise and see
+        // it. Only a minting caller with a principal has a scope to raise them
+        // under (TG-SYNC-005); anyone else's floors are ignored.
+        if let (Some(floors), Some(principal)) = (&msg.payload.op_origin_floors, &ctx.principal) {
+            if ctx.connection_id.is_some() || ctx.caller_origin == CallerOrigin::HttpClient {
+                self.applied_ops
+                    .raise_floors(ReplayScope::of(principal), floors);
+            }
+        }
+
         if ops.is_empty() {
             // An empty batch carries no operation id to acknowledge, so it is
             // answered with no frame: any acknowledgement here would name an id
@@ -17943,7 +17954,7 @@ mod tests {
     /// application.
     mod op_replay {
         use super::*;
-        use topgun_core::messages::base::OpOrigin;
+        use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
         use topgun_core::messages::sync::{OpBatchMessage, OpBatchPayload};
         use topgun_core::types::{PrincipalKind, Value};
         use topgun_core::Principal;
@@ -18061,6 +18072,7 @@ mod tests {
             journal: Arc<JournalStore>,
             registry: Arc<ConnectionRegistry>,
             store: Arc<ArmableStore>,
+            schema: Arc<SchemaService>,
         }
 
         /// A service over a store whose writes a test can refuse, with a
@@ -18076,13 +18088,14 @@ mod tests {
             let frontier = Arc::new(TombstoneFrontier::new(None));
             frontier.set_epoch_width(1);
             let journal = Arc::new(JournalStore::new(10_000));
+            let schema = Arc::new(SchemaService::new());
             let svc = Arc::new(
                 CrdtService::new(
                     Arc::clone(&factory),
                     Arc::clone(&registry),
                     make_validator(),
                     Arc::new(QueryRegistry::new()),
-                    Arc::new(SchemaService::new()),
+                    Arc::clone(&schema) as Arc<dyn SchemaProvider>,
                 )
                 .with_frontier(Arc::clone(&frontier))
                 .with_journal(Arc::clone(&journal)),
@@ -18094,6 +18107,7 @@ mod tests {
                 journal,
                 registry,
                 store,
+                schema,
             }
         }
 
@@ -18704,6 +18718,321 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rig.journaled(), 4, "the owner's own copy is still a replay");
+        }
+
+        // -- R8: floors (service) ---------------------------------------------
+
+        fn floors(pairs: &[(&str, u64)]) -> OpOriginFloors {
+            OpOriginFloors::from_pairs(
+                pairs
+                    .iter()
+                    .map(|(o, v)| (OpOrigin::from_hex(o).expect("a valid origin"), *v)),
+            )
+        }
+
+        fn with_floors(
+            ctx: OperationContext,
+            floors: Option<OpOriginFloors>,
+            ops: Vec<ClientOp>,
+        ) -> Operation {
+            Operation::OpBatch {
+                ctx,
+                payload: OpBatchMessage {
+                    payload: OpBatchPayload {
+                        ops,
+                        op_origin_floors: floors,
+                        ..Default::default()
+                    },
+                },
+            }
+        }
+
+        /// A rig whose replay index reports to a recorder of its own, so its
+        /// gauges can be read.
+        fn recorded_rig() -> (metrics_exporter_prometheus::PrometheusRecorder, Rig) {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let rig = metrics::with_local_recorder(&recorder, rig);
+            (recorder, rig)
+        }
+
+        /// The value of one rendered series, `None` when it is not rendered.
+        fn series(
+            recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+            series: &str,
+        ) -> Option<f64> {
+            recorder.handle().render().lines().find_map(|line| {
+                let rest = line.strip_prefix(series)?;
+                rest.strip_prefix(' ')?.trim().parse().ok()
+            })
+        }
+
+        const FLOORS: &str = applied_ops::METRIC_OP_REPLAY_FLOORS;
+        const MARKS: &str = applied_ops::METRIC_OP_REPLAY_MARKS;
+        const SKIPPED_FLOOR: &str = r#"topgun_op_replay_skipped_total{evidence="floor"}"#;
+
+        /// Sends an LWW put of `ORIGIN_A` with `id`, on a key of its own, as
+        /// `who`; returns whether it was applied.
+        async fn applies(rig: &Rig, who: &Principal, id: &str) -> bool {
+            let key = format!("k{id}");
+            let before = rig.journaled();
+            let resp = rig
+                .send(single(
+                    http_ctx(who, &key),
+                    op(Kind::LwwPut, &key, Some(id), ORIGIN_A, "v"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ack_of(&resp).last_id, id, "a skipped op is acked too");
+            rig.journaled() > before
+        }
+
+        async fn raise(rig: &Rig, ctx: OperationContext, floors: OpOriginFloors) {
+            let resp = rig.send(with_floors(ctx, Some(floors), Vec::new())).await;
+            assert!(
+                matches!(resp, Ok(OperationResponse::Empty)),
+                "an op-less floors batch is answered with nothing, got {resp:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_op_less_batch_with_floors_raises_the_floor_and_answers_empty() {
+            let (recorder, rig) = recorded_rig();
+            let alice = user("alice");
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 10)])).await;
+            assert_eq!(series(&recorder, FLOORS), Some(1.0), "one floor installed");
+
+            assert!(
+                !applies(&rig, &alice, "9").await,
+                "id F - 1 is below the floor"
+            );
+            assert_eq!(series(&recorder, SKIPPED_FLOOR), Some(1.0));
+            assert!(
+                applies(&rig, &alice, "10").await,
+                "id F is not below the floor"
+            );
+            assert!(
+                applies(&rig, &user("bob"), "9").await,
+                "another principal's op is not covered by alice's floor"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_lower_floor_is_ignored() {
+            let (recorder, rig) = recorded_rig();
+            let alice = user("alice");
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 10)])).await;
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 3)])).await;
+            assert_eq!(series(&recorder, FLOORS), Some(1.0));
+            assert!(
+                !applies(&rig, &alice, "9").await,
+                "the floor stays at 10 after a report of 3"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_floor_jump_is_taken() {
+            let rig = rig();
+            let alice = user("alice");
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 3)])).await;
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 1000)])).await;
+            assert!(
+                !applies(&rig, &alice, "999").await,
+                "the jump to 1000 is taken"
+            );
+            assert!(applies(&rig, &alice, "1000").await);
+        }
+
+        #[tokio::test]
+        async fn marks_below_a_raised_floor_are_dropped_at_the_partitions_next_touch() {
+            let (recorder, rig) = recorded_rig();
+            let alice = user("alice");
+            assert!(applies(&rig, &alice, "5").await);
+            assert_eq!(
+                series(&recorder, MARKS),
+                Some(1.0),
+                "the applied op is marked"
+            );
+
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 10)])).await;
+            assert_eq!(
+                series(&recorder, MARKS),
+                Some(1.0),
+                "a raise locks no partition, so the mark stays until a touch"
+            );
+
+            assert!(!applies(&rig, &alice, "5").await, "the resend is a replay");
+            assert_eq!(
+                series(&recorder, SKIPPED_FLOOR),
+                Some(1.0),
+                "skipped by the floor"
+            );
+            assert_eq!(
+                series(&recorder, MARKS),
+                Some(0.0),
+                "the touch dropped the mark below the floor"
+            );
+        }
+
+        #[tokio::test]
+        async fn floors_with_no_scope_are_ignored() {
+            let (recorder, rig) = recorded_rig();
+            let (handle, _rx) = rig.registry.register(
+                ConnectionKind::Client,
+                &crate::network::config::ConnectionConfig::default(),
+            );
+            let conn = handle.id;
+            let no_auth_ws = make_ctx_with_conn(conn);
+            let mut anonymous = make_ctx();
+            anonymous.caller_origin = CallerOrigin::Anonymous;
+            let mut trusted = make_ctx();
+            trusted.caller_origin = CallerOrigin::Forwarded;
+            trusted.principal = Some(user("alice"));
+            let mut http_without_principal = make_ctx();
+            http_without_principal.caller_origin = CallerOrigin::HttpClient;
+            for ctx in [no_auth_ws, anonymous, trusted, http_without_principal] {
+                raise(&rig, ctx, floors(&[(ORIGIN_A, 10)])).await;
+            }
+            assert_eq!(series(&recorder, FLOORS), Some(0.0), "no scope, no floor");
+            assert!(applies(&rig, &user("alice"), "5").await);
+
+            let mut ws = make_ctx_with_conn(conn);
+            ws.principal = Some(user("alice"));
+            raise(&rig, ws, floors(&[(ORIGIN_A, 10)])).await;
+            assert_eq!(
+                series(&recorder, FLOORS),
+                Some(1.0),
+                "a WebSocket caller with a principal has a scope"
+            );
+        }
+
+        #[tokio::test]
+        async fn empty_decoded_floors_raise_nothing() {
+            let (recorder, rig) = recorded_rig();
+            let alice = user("alice");
+            let dropped = floors(&[(ORIGIN_A, applied_ops::MAX_OP_ID + 1)]);
+            assert!(dropped.is_empty(), "the decoder rules drop the entry");
+            for empty in [OpOriginFloors::default(), dropped] {
+                raise(&rig, http_ctx(&alice, "f"), empty.clone()).await;
+                assert_eq!(series(&recorder, FLOORS), Some(0.0));
+
+                let before = rig.journaled();
+                let the_op = op(Kind::LwwPut, "k", None, ORIGIN_A, "v");
+                let resp = rig
+                    .send(with_floors(
+                        http_ctx(&alice, "k"),
+                        Some(empty),
+                        vec![the_op],
+                    ))
+                    .await
+                    .unwrap();
+                ack_of(&resp);
+                assert_eq!(
+                    rig.journaled() - before,
+                    1,
+                    "the ops apply as without floors"
+                );
+            }
+            assert_eq!(series(&recorder, FLOORS), Some(0.0));
+        }
+
+        #[tokio::test]
+        async fn a_batch_carrying_floors_and_ops_raises_the_floors_before_its_ops() {
+            let rig = rig();
+            let alice = user("alice");
+            let below = op(Kind::LwwPut, "k5", Some("5"), ORIGIN_A, "v");
+            let at = op(Kind::LwwPut, "k10", Some("10"), ORIGIN_A, "v");
+            let resp = rig
+                .send(with_floors(
+                    http_ctx(&alice, "k5"),
+                    Some(floors(&[(ORIGIN_A, 10)])),
+                    vec![below, at],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(ack_of(&resp).last_id, "10");
+            assert_eq!(rig.journaled(), 1, "only the op at the floor applied");
+            assert_eq!(
+                rig.lww_value("k5").await,
+                None,
+                "the op below it was skipped"
+            );
+            assert_eq!(rig.lww_value("k10").await, Some(Value::String("v".into())));
+        }
+
+        // -- R11: no origin in a log ------------------------------------------
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn no_log_of_the_floors_and_replay_scenarios_names_the_origin() {
+            let capture = Capture::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let rig = rig();
+            let alice = user("alice");
+            assert!(applies(&rig, &alice, "5").await);
+            raise(&rig, http_ctx(&alice, "f"), floors(&[(ORIGIN_A, 10)])).await;
+            assert!(!applies(&rig, &alice, "5").await);
+            assert!(!applies(&rig, &alice, "9").await);
+            assert!(applies(&rig, &alice, "10").await);
+            assert!(!applies(&rig, &alice, "10").await);
+
+            let logged = String::from_utf8_lossy(&capture.0.lock()).to_lowercase();
+            let bytes: Vec<u8> = (0..ORIGIN_A.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&ORIGIN_A[i..i + 2], 16).unwrap())
+                .collect();
+            assert!(!logged.contains(ORIGIN_A), "the origin's hex is logged");
+            assert!(
+                !logged.contains(&format!("{bytes:?}")),
+                "the origin's bytes are logged"
+            );
+        }
+
+        // -- R13: admission runs before the check ------------------------------
+
+        #[tokio::test]
+        async fn a_replay_the_maps_schema_now_refuses_is_rejected_and_the_first_value_kept() {
+            let rig = rig();
+            let alice = user("alice");
+            let first = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            rig.send(batch(http_ctx(&alice, "k"), vec![first.clone()]))
+                .await
+                .unwrap();
+            rig.schema
+                .register_schema(MAP_LWW, make_required_string_schema())
+                .await
+                .unwrap();
+
+            for replay in [
+                batch(http_ctx(&alice, "k"), vec![first.clone()]),
+                single(http_ctx(&alice, "k"), first.clone()),
+            ] {
+                let result = rig.send(replay).await;
+                assert!(
+                    matches!(result, Err(OperationError::SchemaInvalid { .. })),
+                    "a replay no longer admitted is refused, got {result:?}"
+                );
+            }
+            assert_eq!(rig.lww_value("k").await, Some(Value::String("v".into())));
+            assert_eq!(rig.journaled(), 1, "only the first application wrote");
         }
     }
 }
