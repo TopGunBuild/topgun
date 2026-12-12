@@ -12,6 +12,7 @@
 //! still in flight. If no JWT secret is configured, Phase 1 is skipped.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -32,12 +33,13 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
-use topgun_core::hash_to_partition;
+use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
 use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
     OpAckMessage, OpAckPayload, WriteConcern,
 };
+use topgun_core::{hash_to_partition, PARTITION_COUNT};
 use tracing::{debug, warn};
 
 use super::auth::{
@@ -1526,6 +1528,84 @@ impl OpBatchDispatchContext<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Op-origin floors
+// ---------------------------------------------------------------------------
+
+/// The partition a floors operation is routed to: its first origin, hashed.
+///
+/// Floors are node-wide, so the partition only spreads the work. The origin is
+/// what both transports have, and every engine mints a random one, so the
+/// floors of one principal shared by many engines do not all land on one
+/// partition worker, as they would routed by the principal.
+fn op_origin_floors_partition(origin: OpOrigin) -> u32 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    origin.hash(&mut hasher);
+    u32::try_from(hasher.finish() % u64::from(PARTITION_COUNT)).expect("below the partition count")
+}
+
+/// The op-less operation that carries `floors` to the CRDT service, or `None`
+/// when there is nothing to carry.
+///
+/// Nothing is built without a principal: such a caller has no scope to raise
+/// floors under (TG-SYNC-005), and the service would ignore them. Nothing is
+/// built for floors that decoded empty either, which carry no evidence and
+/// have no first origin to route by.
+fn op_origin_floors_operation(
+    classify_svc: &OperationService,
+    floors: Option<&OpOriginFloors>,
+    caller_origin: CallerOrigin,
+    principal: Option<&Principal>,
+    connection_id: Option<ConnectionId>,
+) -> Option<Operation> {
+    let principal = principal?;
+    let floors = floors?;
+    let (first, _) = floors.iter().next()?;
+    let mut op = classify_svc.classify_op_batch_for_partition(
+        Vec::new(),
+        op_origin_floors_partition(first),
+        None,
+        caller_origin,
+        None,
+        None,
+    );
+    // The builder forces `None` on every batch it makes, so the floors are put
+    // back from the frame or request they arrived in.
+    if let Operation::OpBatch { payload, .. } = &mut op {
+        payload.payload.op_origin_floors = Some(floors.clone());
+    }
+    if let Some(connection_id) = connection_id {
+        op.set_connection_id(connection_id);
+    }
+    op.set_principal(principal.clone());
+    Some(op)
+}
+
+/// Dispatches the floors a frame or request carries and awaits the outcome,
+/// before any of its ops are dispatched, so those ops see the floors raised.
+///
+/// The outcome is ignored: a floors operation that fails raises nothing and is
+/// not retried here, because the client reports its floors again on the next
+/// rise and on the next socket (TG-SYNC-005).
+pub(crate) async fn dispatch_op_origin_floors(
+    classify_svc: &OperationService,
+    dispatcher: &PartitionDispatcher,
+    floors: Option<&OpOriginFloors>,
+    caller_origin: CallerOrigin,
+    principal: Option<&Principal>,
+    connection_id: Option<ConnectionId>,
+) {
+    if let Some(op) = op_origin_floors_operation(
+        classify_svc,
+        floors,
+        caller_origin,
+        principal,
+        connection_id,
+    ) {
+        let _ = dispatcher.dispatch(op).await;
+    }
+}
+
 /// Precedence of a transient error for the single `ERROR` frame, lowest first.
 ///
 /// `Unauthorized > Overloaded > Timeout > Internal` — auth first because it names
@@ -1889,6 +1969,18 @@ async fn dispatch_op_batch(
     dispatcher: &Arc<PartitionDispatcher>,
     tx: &mpsc::Sender<OutboundMessage>,
 ) {
+    // Ahead of the empty-batch return, because a frame that carries floors
+    // often carries nothing else.
+    dispatch_op_origin_floors(
+        classify_svc,
+        dispatcher,
+        batch_msg.payload.op_origin_floors.as_ref(),
+        CallerOrigin::Client,
+        principal.as_ref(),
+        Some(conn_id),
+    )
+    .await;
+
     let ops = &batch_msg.payload.ops;
 
     if ops.is_empty() {
@@ -3172,6 +3264,9 @@ mod tests {
         service_calls: Arc<std::sync::atomic::AtomicUsize>,
         /// What the domain service was handed, in arrival order.
         received: ReceivedOps,
+        /// The store the middleware's policies are read from, so a case can
+        /// change a policy between two writes.
+        policy_store: Arc<InMemoryPolicyStore>,
     }
 
     impl FoldFixture {
@@ -3368,6 +3463,20 @@ mod tests {
         shed_key: Option<String>,
         staged: StagedFailure,
     ) -> FoldFixture {
+        build_fold_fixture_with(policies, schema, shed_key, staged, false, None).await
+    }
+
+    /// The staging fixture with the tenant boundary set as given, and the CRDT
+    /// service built under `recorder` when one is given, so the replay index's
+    /// gauges report to it.
+    async fn build_fold_fixture_with(
+        policies: Vec<PermissionPolicy>,
+        schema: Option<(&str, MapSchema)>,
+        shed_key: Option<String>,
+        staged: StagedFailure,
+        tenancy: bool,
+        recorder: Option<&metrics_exporter_prometheus::PrometheusRecorder>,
+    ) -> FoldFixture {
         let server_config = Arc::new(ServerConfig::default());
         let factory = Arc::new(RecordStoreFactory::new(
             StorageConfig::default(),
@@ -3387,7 +3496,7 @@ mod tests {
                 .await
                 .expect("schema registers");
         }
-        let crdt = Arc::new(
+        let build_crdt = || {
             CrdtService::new(
                 Arc::clone(&factory),
                 Arc::clone(&connection_registry),
@@ -3396,10 +3505,14 @@ mod tests {
                     Arc::clone(&hlc),
                 )),
                 Arc::new(QueryRegistry::new()),
-                schema_svc,
+                Arc::clone(&schema_svc) as Arc<dyn SchemaProvider>,
             )
-            .with_journal(Arc::clone(&journal)),
-        );
+        };
+        let crdt = match recorder {
+            Some(recorder) => metrics::with_local_recorder(recorder, build_crdt),
+            None => build_crdt(),
+        };
+        let crdt = Arc::new(crdt.with_journal(Arc::clone(&journal)));
 
         let policy_store = Arc::new(InMemoryPolicyStore::new());
         for policy in policies {
@@ -3408,7 +3521,10 @@ mod tests {
                 .await
                 .expect("policy upsert");
         }
-        let evaluator = Arc::new(PolicyEvaluator::new(policy_store));
+        let evaluator = Arc::new(
+            PolicyEvaluator::new(Arc::clone(&policy_store) as Arc<dyn PolicyStore>)
+                .with_tenancy(tenancy),
+        );
 
         // One worker: every sub-batch and every singleton is served by the same
         // pipeline instance, so nothing in these tests depends on which worker a
@@ -3448,6 +3564,7 @@ mod tests {
             _outbound: outbound,
             service_calls,
             received,
+            policy_store,
         }
     }
 
@@ -5543,6 +5660,536 @@ mod tests {
             Some(stored.roles.clone()),
             "no refusal touches the stored principal"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Op-origin floors: dispatched and awaited before a frame's ops
+    // (TG-SYNC-005)
+    // -----------------------------------------------------------------------
+
+    mod op_origin_floors {
+        use super::*;
+        use crate::service::domain::crdt::applied_ops::METRIC_OP_REPLAY_FLOORS;
+        use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
+
+        const ORIGIN_A: &str = "0123456789abcdef0123456789abcdef";
+        const ORIGIN_B: &str = "fedcba9876543210fedcba9876543210";
+
+        fn origin(hex: &str) -> OpOrigin {
+            OpOrigin::from_hex(hex).expect("a valid origin")
+        }
+
+        fn floors(entries: &[(&str, u64)]) -> OpOriginFloors {
+            OpOriginFloors::from_pairs(entries.iter().map(|(hex, floor)| (origin(hex), *floor)))
+        }
+
+        /// A put of `key` on `map_name` written by the engine `origin_hex` as
+        /// its op `id`.
+        fn origin_put(map_name: &str, origin_hex: &str, id: &str, key: &str) -> ClientOp {
+            ClientOp {
+                op_origin: Some(origin(origin_hex)),
+                ..put_op(id, map_name, key, allowed_fields(key))
+            }
+        }
+
+        fn batch(floors: Option<OpOriginFloors>, ops: Vec<ClientOp>) -> OpBatchMessage {
+            OpBatchMessage {
+                payload: OpBatchPayload {
+                    ops,
+                    write_concern: Some(WriteConcern::APPLIED),
+                    timeout: Some(5_000),
+                    op_origin_floors: floors,
+                },
+            }
+        }
+
+        /// Runs `batch` through the batch handler for a connection
+        /// authenticated as `principal` (none on a `NO_AUTH` server) and
+        /// returns the frames it queued.
+        async fn frames_as(
+            fx: &FoldFixture,
+            principal: Option<Principal>,
+            batch: &OpBatchMessage,
+        ) -> Vec<TopGunMessage> {
+            let (tx, rx) = mpsc::channel(64);
+            dispatch_op_batch(
+                batch,
+                fx.conn_id,
+                principal,
+                &fx.classify_svc,
+                &fx.dispatcher,
+                &tx,
+            )
+            .await;
+            decode_frames(&queued_frames(tx, rx).await)
+        }
+
+        async fn frames(fx: &FoldFixture, batch: &OpBatchMessage) -> Vec<TopGunMessage> {
+            frames_as(fx, Some(fold_principal()), batch).await
+        }
+
+        /// A fixture over no policies whose replay index reports to a
+        /// recorder of its own, so its floors gauge can be read.
+        async fn recorded_fixture() -> (metrics_exporter_prometheus::PrometheusRecorder, FoldFixture)
+        {
+            recorded_fixture_with(Vec::new(), false).await
+        }
+
+        async fn recorded_fixture_with(
+            policies: Vec<PermissionPolicy>,
+            tenancy: bool,
+        ) -> (metrics_exporter_prometheus::PrometheusRecorder, FoldFixture) {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let fx = build_fold_fixture_with(
+                policies,
+                None,
+                None,
+                StagedFailure::Overloaded,
+                tenancy,
+                Some(&recorder),
+            )
+            .await;
+            (recorder, fx)
+        }
+
+        /// The floors gauge: how many floors the replay index holds.
+        fn floors_held(recorder: &metrics_exporter_prometheus::PrometheusRecorder) -> Option<f64> {
+            recorder.handle().render().lines().find_map(|line| {
+                let rest = line.strip_prefix(METRIC_OP_REPLAY_FLOORS)?;
+                rest.strip_prefix(' ')?.trim().parse().ok()
+            })
+        }
+
+        /// Partitions of the op-less operations the domain service was handed,
+        /// in arrival order: the floors operations.
+        fn floors_dispatched(fx: &FoldFixture) -> Vec<Option<u32>> {
+            fx.received
+                .lock()
+                .iter()
+                .filter(|(_, op_count)| *op_count == 0)
+                .map(|(partition_id, _)| *partition_id)
+                .collect()
+        }
+
+        /// `h(origin) mod 271`, computed here rather than through the handler's
+        /// own function, so the routing rule is checked and not restated.
+        fn routed(origin_hex: &str) -> u32 {
+            let mut hasher = std::hash::DefaultHasher::new();
+            origin(origin_hex).hash(&mut hasher);
+            u32::try_from(hasher.finish() % 271).expect("below 271")
+        }
+
+        /// The ack ids of `msgs`, in frame order.
+        fn acked(msgs: &[TopGunMessage]) -> Vec<String> {
+            ack_payloads(msgs)
+                .iter()
+                .map(|ack| ack.last_id.clone())
+                .collect()
+        }
+
+        /// A floors frame is dispatched as one op-less operation and answered
+        /// with no frame; an op of that origin below the floor sent later is
+        /// acknowledged and not applied, while one at the floor is applied.
+        #[tokio::test]
+        async fn a_floors_frame_is_dispatched_and_answered_with_no_frame() {
+            let (recorder, fx) = recorded_fixture().await;
+            let sent = frames(&fx, &batch(Some(floors(&[(ORIGIN_A, 10)])), Vec::new())).await;
+            assert!(sent.is_empty(), "a floors frame is answered with no frame");
+            assert_eq!(floors_dispatched(&fx), vec![Some(routed(ORIGIN_A))]);
+            assert_eq!(floors_held(&recorder), Some(1.0), "the floor is installed");
+
+            let below = frames(
+                &fx,
+                &batch(None, vec![origin_put(FOLD_MAP, ORIGIN_A, "9", "k9")]),
+            )
+            .await;
+            assert_eq!(
+                acked(&below),
+                vec!["9".to_string()],
+                "a skipped op is acked"
+            );
+            assert!(!fx.holds(FOLD_MAP, "k9").await, "id F - 1 is not applied");
+
+            let at = frames(
+                &fx,
+                &batch(None, vec![origin_put(FOLD_MAP, ORIGIN_A, "10", "k10")]),
+            )
+            .await;
+            assert_eq!(acked(&at), vec!["10".to_string()]);
+            assert!(fx.holds(FOLD_MAP, "k10").await, "id F is applied");
+        }
+
+        /// Inside a `BATCH` envelope a floors frame takes the same path
+        /// (TG-DISP-001): answered with no frame, and an op below it in a later
+        /// item of the same envelope is skipped.
+        #[tokio::test]
+        async fn a_floors_frame_inside_a_batch_envelope_raises_the_floors() {
+            let (recorder, fx) = recorded_fixture().await;
+            let sent = enveloped_frames(
+                &fx,
+                &[
+                    TopGunMessage::OpBatch(batch(Some(floors(&[(ORIGIN_A, 10)])), Vec::new())),
+                    TopGunMessage::OpBatch(batch(
+                        None,
+                        vec![origin_put(FOLD_MAP, ORIGIN_A, "5", "k5")],
+                    )),
+                ],
+            )
+            .await;
+            let sent = decode_frames(&sent);
+            assert_eq!(
+                acked(&sent),
+                vec!["5".to_string()],
+                "only the op is answered"
+            );
+            assert_eq!(sent.len(), 1, "the floors item is answered with no frame");
+            assert_eq!(floors_held(&recorder), Some(1.0));
+            assert!(
+                !fx.holds(FOLD_MAP, "k5").await,
+                "the op below the floor is skipped"
+            );
+        }
+
+        /// One frame with floors and ops: the floors are read from the frame
+        /// itself, not from the sub-batches its ops are split into (which
+        /// never carry floors), and they are raised before those ops run. An
+        /// op of the origin below the floor, never applied, is skipped; the
+        /// frame's other ops are applied.
+        #[tokio::test]
+        async fn a_websocket_frame_carrying_floors_and_ops_raises_the_floors() {
+            let (recorder, fx) = recorded_fixture().await;
+            let sent = frames(
+                &fx,
+                &batch(
+                    Some(floors(&[(ORIGIN_A, 10)])),
+                    vec![
+                        origin_put(FOLD_MAP, ORIGIN_A, "5", "below"),
+                        origin_put(FOLD_MAP, ORIGIN_B, "6", "other-origin"),
+                        put_op("7", FOLD_MAP, "no-origin", allowed_fields("x")),
+                    ],
+                ),
+            )
+            .await;
+            assert_eq!(acked(&sent), vec!["7".to_string()]);
+            assert!(rejections(&sent).is_empty());
+            assert_eq!(
+                floors_held(&recorder),
+                Some(1.0),
+                "the frame's floors are raised"
+            );
+            assert_eq!(floors_dispatched(&fx), vec![Some(routed(ORIGIN_A))]);
+            assert!(
+                !fx.holds(FOLD_MAP, "below").await,
+                "the op below the floor in the same frame is skipped"
+            );
+            assert!(fx.holds(FOLD_MAP, "other-origin").await);
+            assert!(fx.holds(FOLD_MAP, "no-origin").await);
+        }
+
+        /// A connection with no principal (a `NO_AUTH` server) has no scope:
+        /// its floors are not dispatched and its ops are applied as today.
+        #[tokio::test]
+        async fn floors_on_a_connection_without_a_principal_are_ignored() {
+            let (recorder, fx) = recorded_fixture().await;
+            let sent = frames_as(
+                &fx,
+                None,
+                &batch(
+                    Some(floors(&[(ORIGIN_A, 10)])),
+                    vec![origin_put(FOLD_MAP, ORIGIN_A, "5", "k5")],
+                ),
+            )
+            .await;
+            assert_eq!(acked(&sent), vec!["5".to_string()]);
+            assert!(floors_dispatched(&fx).is_empty(), "no floors operation");
+            assert_eq!(floors_held(&recorder), Some(0.0));
+            assert!(fx.holds(FOLD_MAP, "k5").await, "the op is applied");
+        }
+
+        /// Puts `raw` in place of the `opOriginFloors` value of `msg` and
+        /// decodes the result, so the floors go through the wire decoder.
+        fn with_raw_floors(msg: &TopGunMessage, raw: &rmpv::Value) -> TopGunMessage {
+            fn replace(value: &mut rmpv::Value, raw: &rmpv::Value) -> bool {
+                match value {
+                    rmpv::Value::Map(entries) => entries.iter_mut().any(|(key, value)| {
+                        if key.as_str() == Some("opOriginFloors") {
+                            *value = raw.clone();
+                            true
+                        } else {
+                            replace(value, raw)
+                        }
+                    }),
+                    _ => false,
+                }
+            }
+            let bytes = rmp_serde::to_vec_named(msg).expect("encode");
+            let mut value = rmpv::decode::read_value(&mut bytes.as_slice()).expect("read");
+            assert!(replace(&mut value, raw), "the frame carries opOriginFloors");
+            let mut out = Vec::new();
+            rmpv::encode::write_value(&mut out, &value).expect("write");
+            rmp_serde::from_slice(&out).expect("the frame decodes")
+        }
+
+        /// `{}`, and a map whose every entry the decoder drops.
+        fn empty_floors_on_the_wire() -> Vec<rmpv::Value> {
+            vec![
+                rmpv::Value::Map(Vec::new()),
+                rmpv::Value::Map(vec![
+                    (rmpv::Value::from("not-an-origin"), rmpv::Value::from(3)),
+                    (
+                        rmpv::Value::from(ORIGIN_A),
+                        rmpv::Value::from("not-a-floor"),
+                    ),
+                ]),
+            ]
+        }
+
+        /// Floors that decode empty dispatch nothing: no op-less operation
+        /// reaches the service and the floors gauge does not move. Without ops
+        /// the frame is answered with no frame; with ops they are applied and
+        /// acknowledged as without floors.
+        #[tokio::test]
+        async fn empty_floors_on_a_websocket_frame_dispatch_nothing() {
+            for raw in empty_floors_on_the_wire() {
+                let (recorder, fx) = recorded_fixture().await;
+                let alone = with_raw_floors(
+                    &TopGunMessage::OpBatch(batch(Some(floors(&[(ORIGIN_A, 1)])), Vec::new())),
+                    &raw,
+                );
+                let TopGunMessage::OpBatch(ref alone) = alone else {
+                    panic!("an op batch")
+                };
+                assert_eq!(
+                    alone.payload.op_origin_floors,
+                    Some(OpOriginFloors::default())
+                );
+                assert!(frames(&fx, alone).await.is_empty());
+
+                let with_ops = with_raw_floors(
+                    &TopGunMessage::OpBatch(batch(
+                        Some(floors(&[(ORIGIN_A, 1)])),
+                        vec![origin_put(FOLD_MAP, ORIGIN_A, "5", "k5")],
+                    )),
+                    &raw,
+                );
+                let TopGunMessage::OpBatch(ref with_ops) = with_ops else {
+                    panic!("an op batch")
+                };
+                assert_eq!(acked(&frames(&fx, with_ops).await), vec!["5".to_string()]);
+                assert!(fx.holds(FOLD_MAP, "k5").await);
+
+                assert!(
+                    floors_dispatched(&fx).is_empty(),
+                    "{raw}: nothing dispatched"
+                );
+                assert_eq!(floors_held(&recorder), Some(0.0), "{raw}");
+            }
+        }
+
+        /// Two floors frames of one principal whose first origins differ go to
+        /// `h(first origin) mod 271` each, whatever origins follow.
+        #[tokio::test]
+        async fn floors_frames_are_routed_by_their_first_origin() {
+            assert_ne!(
+                routed(ORIGIN_A),
+                routed(ORIGIN_B),
+                "the case needs two partitions"
+            );
+            let fx = build_fold_fixture(Vec::new(), None).await;
+            for entries in [
+                [(ORIGIN_A, 3), (ORIGIN_B, 4)],
+                [(ORIGIN_B, 4), (ORIGIN_A, 3)],
+            ] {
+                frames(&fx, &batch(Some(floors(&entries)), Vec::new())).await;
+            }
+            assert_eq!(
+                floors_dispatched(&fx),
+                vec![Some(routed(ORIGIN_A)), Some(routed(ORIGIN_B))]
+            );
+        }
+
+        /// The floors operation passes the real middleware stack with policies
+        /// configured and the tenant boundary on: an op-less batch names no
+        /// map, so neither refuses it.
+        #[tokio::test]
+        async fn a_floors_operation_passes_the_middleware_with_policies_and_tenancy_on() {
+            const TENANT_MAP: &str = "t1.notes";
+            let policies = vec![PermissionPolicy {
+                id: "allow-t1-notes".to_string(),
+                map_pattern: TENANT_MAP.to_string(),
+                key_pattern: None,
+                action: PermissionAction::Write,
+                effect: PolicyEffect::Allow,
+                condition: None,
+            }];
+            let (recorder, fx) = recorded_fixture_with(policies, true).await;
+            let tenant_writer = Principal {
+                tenant: Some("t1".to_string()),
+                ..fold_principal()
+            };
+            let sent = frames_as(
+                &fx,
+                Some(tenant_writer),
+                &batch(
+                    Some(floors(&[(ORIGIN_A, 10)])),
+                    vec![
+                        origin_put(TENANT_MAP, ORIGIN_A, "5", "below"),
+                        origin_put(TENANT_MAP, ORIGIN_A, "10", "at"),
+                    ],
+                ),
+            )
+            .await;
+            assert_eq!(acked(&sent), vec!["10".to_string()]);
+            assert_eq!(
+                floors_dispatched(&fx),
+                vec![Some(routed(ORIGIN_A))],
+                "the floors operation reached the service"
+            );
+            assert_eq!(floors_held(&recorder), Some(1.0));
+            assert!(!fx.holds(TENANT_MAP, "below").await);
+            assert!(fx.holds(TENANT_MAP, "at").await);
+        }
+
+        /// A replay of an applied op whose map a policy now denies is refused
+        /// by the middleware, ahead of the replay check, and the stored value
+        /// stays the first application's.
+        #[tokio::test]
+        async fn a_replay_of_an_op_a_policy_now_denies_is_refused_and_keeps_the_first_value() {
+            let fx = build_fold_fixture(deny_blocked_records(), None).await;
+            let write = || batch(None, vec![origin_put(FOLD_MAP, ORIGIN_A, "1", "k1")]);
+            assert_eq!(acked(&frames(&fx, &write()).await), vec!["1".to_string()]);
+            let first = fx.stored_stamp(FOLD_MAP, "k1").await.expect("applied");
+
+            fx.policy_store
+                .upsert_policy(PermissionPolicy {
+                    id: "deny-notes".to_string(),
+                    map_pattern: FOLD_MAP.to_string(),
+                    key_pattern: None,
+                    action: PermissionAction::Write,
+                    effect: PolicyEffect::Deny,
+                    condition: None,
+                })
+                .await
+                .expect("policy upsert");
+
+            let replay = frames(&fx, &write()).await;
+            let refused = rejections(&replay);
+            assert_eq!(refused.len(), 1, "the replay is refused: {replay:?}");
+            assert_eq!(refused[0].0, "1");
+            assert!(acked(&replay).is_empty(), "a refused replay is not acked");
+            assert_eq!(fx.stored_stamp(FOLD_MAP, "k1").await, Some(first));
+            assert_eq!(fx.journalled_keys(), vec!["k1".to_string()]);
+        }
+
+        /// In a batch that mixes a replay with a refused op, the ack's
+        /// `results` lists the replay as accepted: it was applied before.
+        #[tokio::test]
+        async fn a_replay_mixed_with_a_refused_op_is_acknowledged_as_accepted() {
+            let fx = build_fold_fixture(deny_blocked_records(), None).await;
+            let replayed = origin_put(FOLD_MAP, ORIGIN_A, "1", "k1");
+            frames(&fx, &batch(None, vec![replayed.clone()])).await;
+
+            let blocked = ClientOp {
+                op_origin: Some(origin(ORIGIN_A)),
+                ..put_op("2", FOLD_MAP, "k2", blocked_fields())
+            };
+            let sent = frames(&fx, &batch(None, vec![replayed, blocked])).await;
+            assert_eq!(
+                rejections(&sent)
+                    .iter()
+                    .map(|r| r.0.clone())
+                    .collect::<Vec<_>>(),
+                vec!["2".to_string()]
+            );
+            let acks = ack_payloads(&sent);
+            assert_eq!(acks.len(), 1, "{sent:?}");
+            let accepted: Vec<(String, bool)> = acks[0]
+                .results
+                .as_ref()
+                .expect("a partial ack names its ops")
+                .iter()
+                .map(|result| (result.op_id.clone(), result.success))
+                .collect();
+            assert_eq!(accepted, vec![("1".to_string(), true)]);
+            assert_eq!(fx.journalled_keys(), vec!["k1".to_string()], "applied once");
+        }
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// No log line of the handler's floors and replay scenarios names an
+        /// origin, as hex or as bytes.
+        #[tokio::test]
+        async fn no_log_of_the_websocket_floors_scenarios_names_the_origin() {
+            let capture = Capture::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish();
+            // While one dispatcher is registered, a callsite first hit on another
+            // test thread takes its interest from that thread's default alone and
+            // caches "never", so this capture would miss its events. A second live
+            // dispatcher makes every registration ask each of them, this one too.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let fx = build_fold_fixture(deny_blocked_records(), None).await;
+            let applied = origin_put(FOLD_MAP, ORIGIN_A, "5", "k5");
+            frames(&fx, &batch(None, vec![applied.clone()])).await;
+            frames(
+                &fx,
+                &batch(Some(floors(&[(ORIGIN_A, 10), (ORIGIN_B, 2)])), Vec::new()),
+            )
+            .await;
+            let blocked = ClientOp {
+                op_origin: Some(origin(ORIGIN_B)),
+                ..put_op("3", FOLD_MAP, "k3", blocked_fields())
+            };
+            frames(
+                &fx,
+                &batch(
+                    Some(floors(&[(ORIGIN_A, 11)])),
+                    vec![
+                        applied,
+                        blocked,
+                        origin_put(FOLD_MAP, ORIGIN_A, "11", "k11"),
+                    ],
+                ),
+            )
+            .await;
+            frames_as(
+                &fx,
+                None,
+                &batch(Some(floors(&[(ORIGIN_B, 9)])), Vec::new()),
+            )
+            .await;
+
+            let logged = String::from_utf8_lossy(&capture.0.lock()).to_lowercase();
+            assert!(!logged.is_empty(), "the capture saw the scenarios' log");
+            for hex in [ORIGIN_A, ORIGIN_B] {
+                let bytes: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                assert!(!logged.contains(hex), "an origin's hex is logged");
+                assert!(
+                    !logged.contains(&format!("{bytes:?}")),
+                    "an origin's bytes are logged"
+                );
+            }
+        }
     }
 }
 

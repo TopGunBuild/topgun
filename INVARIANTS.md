@@ -2887,7 +2887,11 @@ weaker than a test.
   (TG-SYNC-003), but an accepted op may have been applied: an accepted **OR add** re-applied
   changes nothing while its tag is live or tombstoned (TG-OR-009); an accepted **LWW** op
   re-applied rewrites the key under a fresh server stamp and can undo a newer write another device
-  made meanwhile, and a re-applied REMOVE deletes a newer value (tracker TODO-1069).
+  made meanwhile, and a re-applied REMOVE deletes a newer value. While the server runs, an op with
+  an origin and a decimal id from an authenticated client is not re-applied: its re-send is a
+  replay, acknowledged and not applied again (`TG-SYNC-005`); after a restart that holds only below
+  a re-reported floor, and an op applied before the restart and never acknowledged is applied again
+  (tracker TODO-1069).
   (d) `OP_REJECTED{permanent: true}` is terminal across exchanges: the client never re-sends that op.
 - **Stated residue — id-less ops are outside (b)/(b') by construction,** because the clauses say
   "id-bearing": an id-less op cannot be named; a non-SDK client whose id-less op is permanently
@@ -2975,8 +2979,11 @@ weaker than a test.
 - **Violation consequence:** double-apply on the fallback path. An OR add re-applied changes
   nothing while its tag is live or tombstoned (TG-OR-009), but an LWW op re-applied rewrites the
   key under a fresh server stamp and can undo a newer write another device made meanwhile, and a
-  re-applied REMOVE deletes a newer value — silent divergence, discovered long after the write
-  (tracker TODO-1069).
+  re-applied REMOVE deletes a newer value — silent divergence, discovered long after the write.
+  `TG-SYNC-005` turns such a re-application of an op with an origin and a decimal id from an
+  authenticated client into an acknowledged replay while the server runs; across a restart the
+  residue stays (an op applied before it and never acknowledged is applied again; tracker
+  TODO-1069).
 - **Discovered by:** the per-op rejection work resolving TODO-662; it is the precondition R5's
   singleton re-dispatch is only safe under.
 - **Status:** decided, **enforced**.
@@ -3029,7 +3036,7 @@ weaker than a test.
   largest id issued to the engine before the oldest such commit started; a commit that rejects
   freezes its origin's floor for the engine's life, because the adapter may have written the row all
   the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
-  reported floor never decreases. The server decodes both fields and acts on neither yet; this
+  reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
   meaning is fixed for every client that sends it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
@@ -3116,6 +3123,132 @@ weaker than a test.
   `OP_ACK` carrying a dispatcher counter, retired writes made offline); closed by SPEC-380;
   witnessed end-to-end by `tests/integration-rust/stray-op-ack.test.ts`.
 - **Status:** decided, **enforced** (clauses (b), (c), (d) and (e) client-side, as stated above).
+
+### TG-SYNC-005: A client op the server has already applied is acknowledged and not applied again while the server runs
+
+- **Scope:** the replay check and mark of a client operation under its key's writer
+  (`service/domain/crdt.rs`), the evidence they read and write (`service/domain/crdt/applied_ops.rs`),
+  and the floors operation both transports dispatch before a frame's or request's operations
+  (`network/handlers/websocket.rs`, `network/handlers/http_sync.rs`). The fields it reads are the
+  ones `TG-SYNC-004` (e) defines: `opOrigin` on an op and `opOriginFloors` on a floors frame or an
+  HTTP request.
+- **Statement:**
+  (a) *Identity.* An op has an identity `(origin, id)` only when it carries `opOrigin` and its `id`
+  is a decimal id: the text matches `0|[1-9][0-9]*` and its value is at most `2⁵³ − 1`. Any other id
+  (`"01"`, `"+1"`, `"1.0"`, `""`, `9007199254740992`), and an op without `opOrigin`, has none, and
+  such an op is applied exactly as before.
+  (b) *Scope.* Evidence is kept and looked up under the scope `(tenant, principal id, kind)` of the
+  op's authenticated principal together with the origin, never under the origin alone; roles are not
+  part of the scope. Only a WebSocket op or an authenticated HTTP op that carries a principal has a
+  scope. An anonymous HTTP op, a WebSocket op on a `TOPGUN_NO_AUTH` server, an op of a trusted
+  origin (cluster forward, backup, WAN) and the expiry sweep have none: they are applied as before,
+  and floors they carry are ignored.
+  (c) *Evidence,* in memory only. A *floor* `F(s, o)` is the largest floor this node received for
+  the scope and origin; it is node-wide. A *mark* is kept per partition — the partition of the op's
+  key, never the partition its context names — and maps an applied op's id to a 64-bit fingerprint
+  of its map name and key, keyed at process start. Nothing of it is written to the WAL or the store.
+  (d) *Check.* Under the key's writer, after every admission step (middleware and in-service) and
+  before the fan-out admission, the stamp and the apply, an op with an identity and a scope is a
+  replay iff `id < F(s, o)` or its partition holds a mark for that id with the op's fingerprint. A
+  mark with another fingerprint is not a replay. A replay is answered as an accepted op in every
+  respect (`TG-SYNC-001` (b)) and changes nothing: no stamp, no store or WAL write, no event, no
+  journal entry, no TTL re-anchor. An op that no longer passes admission is refused as any op, and
+  the first application's effect stays.
+  (e) *Mark.* An op whose apply returned `Ok` — also one that changed no entry — is marked after its
+  fan-out enqueue and journal record and before its writer is dropped, with no `.await` in production
+  code between the apply's return and the mark. Not marked: an apply that returned an error, an op
+  refused at admission, a replay, an op whose id is below its floor at mark time. One op has one key,
+  so every copy of it takes the same writer and the same mark partition, and check-and-mark is atomic
+  across copies.
+  (f) *Floors.* A floors frame or an HTTP request with a non-empty `opOriginFloors` from a caller
+  with a scope is dispatched as one op-less operation, awaited to its outcome before the frame's or
+  request's ops are dispatched, so on one frame or one request the ops see the floors it installed.
+  The service sets `F(s, o) = max(F(s, o), v)` per entry and answers with nothing; a lower value is
+  ignored. A floors operation that fails records nothing and is not retried by the server. A floor
+  means what `TG-SYNC-004` (e) defines: every op of that origin whose id is a decimal id below it was
+  accepted on an ack the reporting engine received; the batch-match ack is such an ack.
+  (g) *Bounds.* Marks are at most `2²⁰` on the node: every partition keeps up to 2048 (its reserve),
+  and above that takes from a shared pool of `2²⁰ − 271 · 2048 = 493 568`; floors are at most `2¹⁷`,
+  64 stripes of 2048. A bound never refuses, delays or fails a write: the least recently touched
+  evidence of the partition (marks, lowest ids first) or of the stripe (floors) is evicted, the mark
+  being inserted is never evicted, and a partition below its reserve always keeps a new mark.
+  (h) *Loss.* Evidence is lost at a process exit and on eviction, and lost evidence makes a later
+  replay apply — never a refusal and never a skip of an op that was not applied. After a restart the
+  clients re-report their floors on their new sockets, so replays below a floor are skipped again;
+  marks are not rebuilt.
+- **Visible to an operator:** `topgun_op_replay_skipped_total{evidence="floor"|"mark"}`,
+  `topgun_op_replay_evictions_total{evidence="mark"|"mark_superseded"|"floor"}` and the gauges
+  `topgun_op_replay_marks` and `topgun_op_replay_floors`, all registered at zero before the first
+  scrape. An evicted mark counts `mark` when its id was at or above its floor (a later replay of that
+  op is applied) and `mark_superseded` when it was below (the floor still covers it). No log line,
+  metric label or frame to another client carries an origin.
+- **Not claimed:**
+  - Applied once across a restart, except below a re-reported floor: an op applied before a restart
+    and never acknowledged is applied again when it is re-sent (tracker TODO-1069, durable evidence).
+  - A cluster: evidence is node-local, a re-send that reaches another node is applied there, and a
+    floors frame reaches one node.
+  - Unauthenticated callers (`TOPGUN_NO_AUTH`, anonymous HTTP): no de-duplication.
+  - An acknowledged write that a backup restore, an engine or data-directory rollback or a wiped
+    data directory removed, or that was lost in the `batched` fsync window (`TG-WAL-002`): it stays
+    absent even when a stale copy arrives below a re-reported floor, because a floor proves the op
+    was accepted, not that the store still holds it (TODO-653).
+  - An adapter that breaks the op-row contract by reissuing an id under a live origin for the same
+    key: the new op is taken for the applied one and skipped, a lost write the fingerprint cannot
+    catch.
+  - An op whose apply was cut after it changed something (an operation timeout inside the apply, a
+    refused write-through, a panic): it is not marked and is applied again, as before (TODO-992,
+    TODO-1090).
+  - Isolation between principals under a hostile authenticated principal: one principal can churn
+    the shared pool and the floor stripes and make other principals' replays at-least-once (never a
+    lost write); per-principal quotas are tracked as TODO-1107.
+  - Floor entries the decoder drops (more than 64 origins, a value above `2⁵³ − 1`): dropped silently
+    and counted nowhere — the safe direction.
+- **Maintaining code:** the identity, scope, check, mark, floor raise, eviction and series of
+  `AppliedOps` (`service/domain/crdt/applied_ops.rs`); the check and mark around the apply in
+  `apply_op_under_writer` and the floors arm of the batch handler (`service/domain/crdt.rs`); the
+  shared helper that builds the floors operation from the original frame and routes it by its first
+  origin, and its awaited dispatch before the ops (`network/handlers/websocket.rs`,
+  `network/handlers/http_sync.rs`). Citations are kept line-number-free on purpose, per `TG-OR-004`.
+- **Enforcing test:** in `crdt.rs`'s `tests::op_replay`: `a_replayed_lww_put_does_not_undo_a_newer_write_of_another_principal`,
+  `a_replayed_remove_does_not_delete_a_newer_value`,
+  `a_replayed_or_add_after_its_or_remove_and_the_tombstones_prune_adds_no_entry`,
+  `two_copies_of_one_op_parked_before_the_writer_apply_once`,
+  `a_batch_that_failed_at_op_n_after_applying_the_ops_before_it_applies_only_op_n_when_re_sent`,
+  `an_op_sent_as_client_op_with_no_partition_in_its_context_and_then_in_an_op_batch_is_applied_once`,
+  `an_apply_that_returns_an_error_leaves_no_mark_so_the_re_send_applies`,
+  `a_future_dropped_at_after_apply_park_leaves_no_mark_so_the_re_send_applies`,
+  `a_replay_is_acknowledged_as_accepted`, `an_anonymous_http_op_is_applied_twice`,
+  `a_trusted_origin_op_is_applied_twice`,
+  `evidence_of_one_scope_is_not_consulted_for_another_tenant_id_or_kind`,
+  `a_batch_carrying_floors_and_ops_raises_the_floors_before_its_ops`,
+  `no_log_of_the_floors_and_replay_scenarios_names_the_origin` and
+  `a_replay_the_maps_schema_now_refuses_is_rejected_and_the_first_value_kept` (clauses a, b, d, e, f);
+  in `applied_ops.rs`: `decimal_ids_have_identity_and_other_texts_do_not`,
+  `marks_are_not_consulted_across_scopes`, `principals_differing_only_in_roles_share_one_scope`,
+  `a_mark_with_another_fingerprint_is_not_a_replay`, `an_id_below_a_raised_floor_is_a_replay_by_floor`,
+  `a_lower_floor_is_ignored_and_a_higher_one_is_taken`, `no_false_skip_over_random_sequences`
+  (clauses a–d, f, h), `marks_never_exceed_reserve_plus_pool`, `the_inserting_mark_is_never_evicted`,
+  `a_partition_below_its_reserve_keeps_a_mark_while_the_pool_is_exhausted`,
+  `eviction_counts_mark_superseded_and_floor_separately`, `the_check_frees_a_node_emptied_by_its_floor`,
+  `concurrent_partitions_never_exceed_the_mark_cap_and_balance_the_pool` (clause g),
+  `replay_series_render_at_zero_on_a_fresh_recorder` and
+  `replay_series_move_on_replay_eviction_mark_and_floor` (the series); in `websocket.rs`:
+  `a_websocket_frame_carrying_floors_and_ops_raises_the_floors`,
+  `a_floors_frame_inside_a_batch_envelope_raises_the_floors`,
+  `floors_frames_are_routed_by_their_first_origin` and
+  `a_replay_of_an_op_a_policy_now_denies_is_refused_and_keeps_the_first_value`; in `http_sync.rs`:
+  `an_http_request_carrying_floors_and_ops_raises_the_floors`. End to end, against the real server
+  and the TypeScript client: `tests/integration-rust/op-replay.test.ts`.
+- **Violation consequence:** in one direction a lost write: an op skipped as a replay that was never
+  applied is acknowledged, retired on the client and missing on the server, with no error on either
+  side. In the other a duplicate: an applied op that is not skipped is applied again under a fresh
+  server stamp, so an LWW write or a REMOVE can undo a newer write another device made meanwhile —
+  the double-apply `TG-SYNC-001` (c) and `TG-SYNC-003` describe.
+- **Discovered by:** TODO-1069 (a client op re-sent after a lost acknowledgement, a timeout or a
+  reload was applied again and could undo a newer write); the server side of the op origin that
+  `TG-SYNC-004` (e) gave every op row.
+- **Status:** decided, **enforced** while the server runs; across a restart only below a re-reported
+  floor (Not claimed above).
 
 ### TG-NAME-001: Map names are stored as their bytes in the map registry; the table-per-map names exist only in a legacy file, which the one-time migration decodes totally and injectively and copies without renaming
 

@@ -2,8 +2,8 @@
  * Integration: every op a client sends carries the origin of the engine that
  * wrote its row, a resend carries the origin of its row, and the client reports
  * a floor per origin it minted in floors frames (an OP_BATCH with no ops)
- * (TG-SYNC-004 (e)). The server does not read either field yet: every op is
- * applied as before, and a floors frame gets no answer.
+ * (TG-SYNC-004 (e)). The server applies a replayed op once (TG-SYNC-005, the
+ * cases are in op-replay.test.ts), and a floors frame gets no answer.
  *
  * Frames are observed at the client's outbound boundary, through a wrapper of
  * the connection provider that decodes what the engine hands it; the same
@@ -54,7 +54,14 @@ interface WireOp {
 /** A connection provider wrapped so that every outbound frame is decoded and kept. */
 function observe(inner: IConnectionProvider) {
   const out: Frame[] = [];
-  const control = { dropAcks: 0, onDrop: () => undefined as void };
+  const control = {
+    dropAcks: 0,
+    /** Acks withheld by the id they name, each once. */
+    dropAckIds: new Set<string>(),
+    /** The id every OP_ACK named, withheld or not. */
+    ackedIds: new Set<string>(),
+    onDrop: () => undefined as void,
+  };
   const wrapped = new Map<unknown, unknown>();
   const proxy = new Proxy(inner, {
     get(target, prop) {
@@ -69,10 +76,14 @@ function observe(inner: IConnectionProvider) {
           if (event !== 'message') return target.on(event as never, handler as never);
           const filtered = (nodeId: unknown, data: Uint8Array) => {
             const message = deserialize<Frame>(new Uint8Array(data));
-            if (message?.type === 'OP_ACK' && control.dropAcks > 0) {
-              control.dropAcks -= 1;
-              control.onDrop();
-              return;
+            if (message?.type === 'OP_ACK') {
+              control.ackedIds.add(message.payload?.lastId);
+              const byId = control.dropAckIds.delete(message.payload?.lastId);
+              if (byId || control.dropAcks > 0) {
+                if (!byId) control.dropAcks -= 1;
+                control.onDrop();
+                return;
+              }
             }
             handler(nodeId, data);
           };
@@ -127,43 +138,59 @@ function wsEngine(port: number, storage: IStorageAdapter, token: string, nodeId 
   return { engine, inner, ...observed };
 }
 
-/** Writes one op of each type to an LWW map and an OR map. */
+/**
+ * Writes one op of each type to an LWW map and an OR map. `settle`, when given,
+ * is awaited after each op with the op's id.
+ */
 async function writeAll(
   engine: SyncEngine,
   nodeId: string,
   lww: string,
   or: string,
   key: string,
+  settle: (id: string) => Promise<void> = async () => undefined,
 ): Promise<string> {
   const hlc = new HLC(nodeId);
   const put = hlc.now();
-  await engine.recordOperation(lww, 'PUT', key, {
-    record: { value: { v: 1 }, timestamp: put },
-    timestamp: put,
-  });
+  await settle(
+    await engine.recordOperation(lww, 'PUT', key, {
+      record: { value: { v: 1 }, timestamp: put },
+      timestamp: put,
+    }),
+  );
   const gone = hlc.now();
-  await engine.recordOperation(lww, 'PUT', `${key}-gone`, {
-    record: { value: { v: 0 }, timestamp: gone },
-    timestamp: gone,
-  });
+  await settle(
+    await engine.recordOperation(lww, 'PUT', `${key}-gone`, {
+      record: { value: { v: 0 }, timestamp: gone },
+      timestamp: gone,
+    }),
+  );
   const remove = hlc.now();
-  await engine.recordOperation(lww, 'REMOVE', `${key}-gone`, {
-    record: { value: null, timestamp: remove },
-    timestamp: remove,
-  });
+  await settle(
+    await engine.recordOperation(lww, 'REMOVE', `${key}-gone`, {
+      record: { value: null, timestamp: remove },
+      timestamp: remove,
+    }),
+  );
   const orMap = new ORMap<string, unknown>(hlc);
   const kept = orMap.add(key, { v: 'kept' });
-  await engine.recordOperation(or, 'OR_ADD', key, { orRecord: kept, timestamp: kept.timestamp });
+  await settle(
+    await engine.recordOperation(or, 'OR_ADD', key, { orRecord: kept, timestamp: kept.timestamp }),
+  );
   const doomed = orMap.add(`${key}-gone`, { v: 'doomed' });
-  await engine.recordOperation(or, 'OR_ADD', `${key}-gone`, {
-    orRecord: doomed,
-    timestamp: doomed.timestamp,
-  });
+  await settle(
+    await engine.recordOperation(or, 'OR_ADD', `${key}-gone`, {
+      orRecord: doomed,
+      timestamp: doomed.timestamp,
+    }),
+  );
   const removed = hlc.now();
-  await engine.recordOperation(or, 'OR_REMOVE', `${key}-gone`, {
-    orTag: doomed.tag,
-    timestamp: removed,
-  });
+  await settle(
+    await engine.recordOperation(or, 'OR_REMOVE', `${key}-gone`, {
+      orTag: doomed.tag,
+      timestamp: removed,
+    }),
+  );
   return doomed.tag;
 }
 
@@ -253,7 +280,12 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
   test('every op type reaches the server with the writer origin and is applied as before (WebSocket)', async () => {
     const w = wsEngine(server.port, new MemoryStorageAdapter(), token);
     engines.push(w.engine);
-    const tag = await writeAll(w.engine, 'writer', 'oo_lww_ws', 'oo_or_ws', 'k');
+    // Each op is written once the one before it was applied: the server runs the
+    // frames of one socket concurrently, so a remove sent at once could be
+    // applied before its add.
+    const tag = await writeAll(w.engine, 'writer', 'oo_lww_ws', 'oo_or_ws', 'k', (id) =>
+      waitUntil(() => w.control.ackedIds.has(id), WAIT_MS),
+    );
     await waitUntil(() => w.engine.getPendingOpsCount() === 0, WAIT_MS);
     const ops = firstSent(w.out);
     for (const op of opsOf(w.out)) expect(op.opOrigin).toBe(ops[0].opOrigin);
@@ -319,12 +351,24 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
     const w = wsEngine(server.port, new MemoryStorageAdapter(), token);
     engines.push(w.engine);
     await waitUntil(() => w.engine.getConnectionState() === 'CONNECTED', WAIT_MS);
-    w.control.dropAcks = 1;
-    w.control.onDrop = () => setTimeout(() => w.inner.forceReconnect(), 0);
-    await writeAll(w.engine, 'writer', 'oo_lww_lost', 'oo_or_lost', 'k');
+    // The acks of the PUT and the OR_ADD of the keys removed next (ops 2 and 5)
+    // are lost, while their removes (ops 3 and 6) are acknowledged; the
+    // reconnect then resends the two adds after their removes. Each op is
+    // written once the one before it was applied: the server runs the frames
+    // of one socket concurrently, so a remove sent at once could be applied
+    // before its add.
+    w.control.dropAckIds = new Set(['2', '5']);
+    const tag = await writeAll(w.engine, 'writer', 'oo_lww_lost', 'oo_or_lost', 'k', (id) =>
+      waitUntil(() => w.control.ackedIds.has(id), WAIT_MS),
+    );
+    await waitUntil(
+      () => w.control.dropAckIds.size === 0 && w.engine.getPendingOpsCount() === 2,
+      WAIT_MS,
+    );
+    w.inner.forceReconnect();
     await waitUntil(() => w.engine.getPendingOpsCount() === 0, WAIT_MS);
-    // Acks arrive in any order, so which op lost its ack is not fixed: every op
-    // sent more than once must carry, each time, the origin of its first send.
+    // Every op sent more than once must carry, each time, the origin of its
+    // first send.
     const ops = opsOf(w.out);
     const firstSend = new Map<string, WireOp>();
     const resent: WireOp[] = [];
@@ -332,22 +376,24 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
       if (firstSend.has(op.id)) resent.push(op);
       else firstSend.set(op.id, op);
     }
-    expect(resent.length).toBeGreaterThanOrEqual(1);
+    expect(resent.map((op) => op.id).sort()).toEqual(['2', '5']);
     for (const op of resent) {
       expect(op.opOrigin).toMatch(HEX32);
       expect(op.opOrigin).toBe(firstSend.get(op.id)!.opOrigin);
     }
-    // Only the kept keys are checked: the server restamps a client write, so a
-    // resent PUT or OR_ADD that lands after the remove that followed it is
-    // applied again. Stopping that re-application is what the floors are for,
-    // once the server reads them.
-    await readServer(
-      server.port,
-      token,
-      'oo_lww_lost',
-      'oo_or_lost',
-      (l, o) => l.get('k') !== undefined && o.get('k').length > 0,
-    );
+    // The resent adds landed after their removes. The server re-stamps a client
+    // write, so applied again they would bring the removed keys back; applied
+    // once, the keys stay removed. Read half a second after the reader first
+    // holds the kept keys, so a removed key brought back has arrived too.
+    let gone: { lww: unknown; or: unknown[] } | undefined;
+    let since = 0;
+    await readServer(server.port, token, 'oo_lww_lost', 'oo_or_lost', (l, o) => {
+      if (!(l.get('k') !== undefined && o.get('k').length > 0 && o.isTombstoned(tag))) return false;
+      since ||= Date.now();
+      gone = { lww: l.get('k-gone'), or: o.get('k-gone') };
+      return Date.now() - since >= 500;
+    });
+    expect(gone).toEqual({ lww: undefined, or: [] });
   });
 
   test('a reloaded store sends its old rows under their old origin', async () => {
@@ -564,10 +610,15 @@ describe('op-origin: two tenants writing equal op ids', () => {
       return { tenant, ...w };
     });
     const tags = new Map<string, string>();
+    // Each op is written once the one before it was applied: the server runs the
+    // frames of one socket concurrently, so a remove sent at once could be
+    // applied before its add.
     for (const t of tenants) {
       tags.set(
         t.tenant,
-        await writeAll(t.engine, t.tenant, `${t.tenant}.lww`, `${t.tenant}.or`, 'k'),
+        await writeAll(t.engine, t.tenant, `${t.tenant}.lww`, `${t.tenant}.or`, 'k', (id) =>
+          waitUntil(() => t.control.ackedIds.has(id), WAIT_MS),
+        ),
       );
     }
     for (const t of tenants) await waitUntil(() => t.engine.getPendingOpsCount() === 0, WAIT_MS);

@@ -29,8 +29,8 @@ use topgun_core::types::tenant_owns;
 use topgun_core::Timestamp;
 
 use super::websocket::{
-    attribute_permanent_failure_per_op, numeric_max_op_id, register_client_op_refusal_series,
-    OpBatchDispatchContext, TransportKind,
+    attribute_permanent_failure_per_op, dispatch_op_origin_floors, numeric_max_op_id,
+    register_client_op_refusal_series, OpBatchDispatchContext, TransportKind,
 };
 use super::AppState;
 use crate::network::rate_limit::{
@@ -778,6 +778,18 @@ pub async fn http_sync_handler(
         server_hlc,
         ..Default::default()
     };
+
+    // Before the request's ops, so they see the floors raised; dispatched
+    // even when the request carries no op, since floors often come alone.
+    dispatch_op_origin_floors(
+        classify_svc,
+        dispatcher,
+        request.op_origin_floors.as_ref(),
+        caller_origin,
+        principal.as_ref(),
+        None,
+    )
+    .await;
 
     if let Some(ops) = request.operations {
         dispatch_operations(
@@ -2856,5 +2868,425 @@ mod tests {
             .await
             .expect("the router is infallible");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // -----------------------------------------------------------------------
+    // Op-origin floors: dispatched and awaited before a request's ops
+    // (TG-SYNC-005)
+    // -----------------------------------------------------------------------
+
+    mod op_origin_floors {
+        use super::*;
+        use crate::service::domain::crdt::applied_ops::METRIC_OP_REPLAY_FLOORS;
+        use crate::service::domain::journal::JournalStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
+
+        const ORIGIN_A: &str = "0123456789abcdef0123456789abcdef";
+        const ORIGIN_B: &str = "fedcba9876543210fedcba9876543210";
+
+        fn origin(hex: &str) -> OpOrigin {
+            OpOrigin::from_hex(hex).expect("a valid origin")
+        }
+
+        fn floors(entries: &[(&str, u64)]) -> OpOriginFloors {
+            OpOriginFloors::from_pairs(entries.iter().map(|(hex, floor)| (origin(hex), *floor)))
+        }
+
+        /// A put of `key` written by the engine `origin_hex` as its op `id`.
+        fn origin_put(origin_hex: &str, id: &str, key: &str) -> ClientOp {
+            ClientOp {
+                op_origin: Some(origin(origin_hex)),
+                ..put_op(id, key, allowed_fields(key))
+            }
+        }
+
+        /// The CRDT service, counting the op-less operations it is handed: the
+        /// floors operations.
+        #[derive(Clone)]
+        struct CountingCrdt {
+            inner: Arc<CrdtService>,
+            op_less: Arc<AtomicUsize>,
+        }
+
+        impl tower::Service<Operation> for CountingCrdt {
+            type Response = OperationResponse;
+            type Error = OperationError;
+            type Future = std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<OperationResponse, OperationError>>
+                        + Send,
+                >,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, op: Operation) -> Self::Future {
+                if matches!(&op, Operation::OpBatch { payload, .. } if payload.payload.ops.is_empty())
+                {
+                    self.op_less.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut inner = Arc::clone(&self.inner);
+                Box::pin(async move { tower::Service::call(&mut inner, op).await })
+            }
+        }
+
+        struct Rig {
+            state: AppState,
+            factory: Arc<RecordStoreFactory>,
+            journal: Arc<JournalStore>,
+            op_less: Arc<AtomicUsize>,
+            recorder: metrics_exporter_prometheus::PrometheusRecorder,
+        }
+
+        /// A `/sync` state over the real CRDT service, whose replay index
+        /// reports to a recorder of its own.
+        fn rig() -> Rig {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let server_config = Arc::new(ServerConfig::default());
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                Arc::new(NullDataStore),
+                Vec::new(),
+            ));
+            let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
+                "http-floors-node".to_string(),
+                Box::new(SystemClock),
+            )));
+            let journal = Arc::new(JournalStore::new(1_000));
+            let crdt = metrics::with_local_recorder(&recorder, || {
+                CrdtService::new(
+                    Arc::clone(&factory),
+                    Arc::new(ConnectionRegistry::new()),
+                    Arc::new(WriteAdmission::new(
+                        Arc::new(SecurityConfig::default()),
+                        Arc::clone(&hlc),
+                    )),
+                    Arc::new(QueryRegistry::new()),
+                    Arc::new(SchemaService::new()),
+                )
+            });
+            let crdt = Arc::new(crdt.with_journal(Arc::clone(&journal)));
+            let op_less = Arc::new(AtomicUsize::new(0));
+            let dispatch_config = DispatchConfig {
+                worker_count: 1,
+                channel_buffer_size: 64,
+            };
+            let dispatcher = {
+                let service = CountingCrdt {
+                    inner: crdt,
+                    op_less: Arc::clone(&op_less),
+                };
+                let server_config = Arc::clone(&server_config);
+                Arc::new(PartitionDispatcher::new(&dispatch_config, move || {
+                    let mut router = OperationRouter::new();
+                    router.register(service_names::CRDT, service.clone());
+                    build_operation_pipeline(router, &server_config, None)
+                }))
+            };
+            let state = AppState {
+                operation_service: Some(Arc::new(crate::service::classify::OperationService::new(
+                    hlc,
+                    server_config,
+                ))),
+                dispatcher: Some(dispatcher),
+                ..AppState::for_test()
+            };
+            Rig {
+                state,
+                factory,
+                journal,
+                op_less,
+                recorder,
+            }
+        }
+
+        impl Rig {
+            /// One `/sync` request with `body`, as `principal` (anonymous
+            /// when none); its status and decoded response.
+            async fn sync(
+                &self,
+                principal: Option<Principal>,
+                body: Vec<u8>,
+            ) -> (StatusCode, HttpSyncResponse) {
+                let presence = if principal.is_some() {
+                    TokenPresence::Present
+                } else {
+                    TokenPresence::Absent
+                };
+                let response = http_sync_handler(
+                    State(self.state.clone()),
+                    principal.map(|principal| ClientClaims { principal }),
+                    axum::Extension(presence),
+                    HeaderMap::new(),
+                    None,
+                    Bytes::from(body),
+                )
+                .await
+                .into_response();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .expect("body");
+                let decoded = rmp_serde::from_slice(&bytes).expect("a msgpack response");
+                (status, decoded)
+            }
+
+            async fn holds(&self, key: &str) -> bool {
+                self.factory
+                    .get_or_create(HTTP_MAP, hash_to_partition(key))
+                    .get(key, false)
+                    .await
+                    .expect("store read")
+                    .is_some()
+            }
+
+            fn floors_held(&self) -> Option<f64> {
+                self.recorder.handle().render().lines().find_map(|line| {
+                    let rest = line.strip_prefix(METRIC_OP_REPLAY_FLOORS)?;
+                    rest.strip_prefix(' ')?.trim().parse().ok()
+                })
+            }
+
+            fn floors_dispatched(&self) -> usize {
+                self.op_less.load(Ordering::SeqCst)
+            }
+
+            fn journalled(&self) -> usize {
+                self.journal.read(0, 1000, None, None).0.len()
+            }
+        }
+
+        fn writer() -> Principal {
+            Principal {
+                id: "writer-1".to_string(),
+                roles: vec!["user".to_string()],
+                tenant: None,
+                kind: PrincipalKind::User,
+            }
+        }
+
+        fn body(floors: Option<OpOriginFloors>, ops: Option<Vec<ClientOp>>) -> Vec<u8> {
+            rmp_serde::to_vec_named(&HttpSyncRequest {
+                client_id: "c1".to_string(),
+                operations: ops,
+                op_origin_floors: floors,
+                ..Default::default()
+            })
+            .expect("encode request")
+        }
+
+        /// The request of [`body`] with `raw` in place of its floors value, so
+        /// the floors go through the wire decoder.
+        fn raw_body(ops: Option<Vec<ClientOp>>, raw: &rmpv::Value) -> Vec<u8> {
+            let bytes = body(Some(floors(&[(ORIGIN_A, 1)])), ops);
+            let mut value = rmpv::decode::read_value(&mut bytes.as_slice()).expect("read");
+            let rmpv::Value::Map(entries) = &mut value else {
+                panic!("a request is a map")
+            };
+            let slot = entries
+                .iter_mut()
+                .find(|(key, _)| key.as_str() == Some("opOriginFloors"))
+                .expect("the request carries opOriginFloors");
+            slot.1 = raw.clone();
+            let mut out = Vec::new();
+            rmpv::encode::write_value(&mut out, &value).expect("write");
+            out
+        }
+
+        fn acked(response: &HttpSyncResponse) -> Option<&str> {
+            response.ack.as_ref().map(|ack| ack.last_id.as_str())
+        }
+
+        /// Body floors raise the floor of the caller's scope, so a later resend
+        /// of an op below it — over HTTP or, the scope being the principal's,
+        /// one first sent over WebSocket — is acknowledged and not applied.
+        #[tokio::test]
+        async fn http_body_floors_raise_the_floor_for_a_later_request() {
+            let rig = rig();
+            let (status, response) = rig
+                .sync(Some(writer()), body(Some(floors(&[(ORIGIN_A, 10)])), None))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(response.ack.is_none() && response.errors.is_none());
+            assert_eq!(rig.floors_dispatched(), 1);
+            assert_eq!(rig.floors_held(), Some(1.0), "the floor is installed");
+
+            let (_, response) = rig
+                .sync(
+                    Some(writer()),
+                    body(None, Some(vec![origin_put(ORIGIN_A, "5", "k5")])),
+                )
+                .await;
+            assert_eq!(acked(&response), Some("5"), "a skipped op is acked");
+            assert!(!rig.holds("k5").await, "the op below the floor is skipped");
+            assert_eq!(rig.journalled(), 0);
+        }
+
+        /// One request with floors and ops: the floors are read from the
+        /// request itself, not from the sub-batches its ops are split into,
+        /// and are raised before those ops run. An op of the origin below the
+        /// floor is skipped; the request's other ops are applied.
+        #[tokio::test]
+        async fn an_http_request_carrying_floors_and_ops_raises_the_floors() {
+            let rig = rig();
+            let (status, response) = rig
+                .sync(
+                    Some(writer()),
+                    body(
+                        Some(floors(&[(ORIGIN_A, 10)])),
+                        Some(vec![
+                            origin_put(ORIGIN_A, "5", "below"),
+                            origin_put(ORIGIN_B, "6", "other-origin"),
+                            put_op("7", "no-origin", allowed_fields("x")),
+                        ]),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(acked(&response), Some("7"));
+            assert!(response.errors.is_none());
+            assert_eq!(rig.floors_dispatched(), 1);
+            assert_eq!(
+                rig.floors_held(),
+                Some(1.0),
+                "the request's floors are raised"
+            );
+            assert!(
+                !rig.holds("below").await,
+                "the op below the floor is skipped"
+            );
+            assert!(rig.holds("other-origin").await);
+            assert!(rig.holds("no-origin").await);
+        }
+
+        /// An anonymous caller has no scope: its floors are not dispatched and
+        /// its ops are applied as today.
+        #[tokio::test]
+        async fn anonymous_http_floors_are_ignored() {
+            let rig = rig();
+            let (status, response) = rig
+                .sync(
+                    None,
+                    body(
+                        Some(floors(&[(ORIGIN_A, 10)])),
+                        Some(vec![origin_put(ORIGIN_A, "5", "k5")]),
+                    ),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(acked(&response), Some("5"));
+            assert_eq!(rig.floors_dispatched(), 0);
+            assert_eq!(rig.floors_held(), Some(0.0));
+            assert!(rig.holds("k5").await, "the op is applied");
+        }
+
+        /// A floors value that decodes empty — `{}`, a map whose every entry
+        /// the decoder drops, or no map at all — is answered 200 and dispatches
+        /// nothing; ops beside it are applied as without floors.
+        #[tokio::test]
+        async fn malformed_or_empty_http_floors_are_answered_200_and_dispatch_nothing() {
+            let raws = [
+                rmpv::Value::Map(Vec::new()),
+                rmpv::Value::Map(vec![
+                    (rmpv::Value::from("not-an-origin"), rmpv::Value::from(3)),
+                    (
+                        rmpv::Value::from(ORIGIN_A),
+                        rmpv::Value::from("not-a-floor"),
+                    ),
+                ]),
+                rmpv::Value::from("not-a-map"),
+            ];
+            for raw in raws {
+                let rig = rig();
+                let (status, response) = rig.sync(Some(writer()), raw_body(None, &raw)).await;
+                assert_eq!(status, StatusCode::OK, "{raw}");
+                assert!(response.ack.is_none() && response.errors.is_none(), "{raw}");
+
+                let (status, response) = rig
+                    .sync(
+                        Some(writer()),
+                        raw_body(Some(vec![origin_put(ORIGIN_A, "5", "k5")]), &raw),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{raw}");
+                assert_eq!(acked(&response), Some("5"), "{raw}");
+                assert!(rig.holds("k5").await, "{raw}");
+
+                assert_eq!(rig.floors_dispatched(), 0, "{raw}: nothing dispatched");
+                assert_eq!(rig.floors_held(), Some(0.0), "{raw}");
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// No log line of the `/sync` floors and replay scenarios names an
+        /// origin, as hex or as bytes.
+        #[tokio::test]
+        async fn no_log_of_the_http_floors_scenarios_names_the_origin() {
+            let capture = Capture::default();
+            let writer_sink = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer_sink.clone())
+                .finish();
+            // While one dispatcher is registered, a callsite first hit on another
+            // test thread takes its interest from that thread's default alone and
+            // caches "never", so this capture would miss its events. A second live
+            // dispatcher makes every registration ask each of them, this one too.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let rig = rig();
+            let applied = origin_put(ORIGIN_A, "5", "k5");
+            rig.sync(Some(writer()), body(None, Some(vec![applied.clone()])))
+                .await;
+            rig.sync(
+                Some(writer()),
+                body(Some(floors(&[(ORIGIN_A, 10), (ORIGIN_B, 2)])), None),
+            )
+            .await;
+            rig.sync(
+                Some(writer()),
+                body(
+                    Some(floors(&[(ORIGIN_A, 11)])),
+                    Some(vec![applied, origin_put(ORIGIN_A, "11", "k11")]),
+                ),
+            )
+            .await;
+            rig.sync(None, body(Some(floors(&[(ORIGIN_B, 9)])), None))
+                .await;
+
+            let logged = String::from_utf8_lossy(&capture.0.lock()).to_lowercase();
+            assert!(!logged.is_empty(), "the capture saw the scenarios' log");
+            for hex in [ORIGIN_A, ORIGIN_B] {
+                let bytes: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                assert!(!logged.contains(hex), "an origin's hex is logged");
+                assert!(
+                    !logged.contains(&format!("{bytes:?}")),
+                    "an origin's bytes are logged"
+                );
+            }
+        }
     }
 }
