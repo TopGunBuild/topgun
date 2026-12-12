@@ -31,6 +31,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
 use topgun_core::hash_to_partition;
 use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
 use topgun_core::messages::{
@@ -269,11 +270,14 @@ async fn handle_socket(
     // channel in queue order. Its framing is fixed here for the connection's
     // whole lifetime.
     let framing = OutboundFraming::new(&state.config.connection, chunked);
+    #[cfg(test)]
+    let sender = writer_fault::FaultSink::new(sender, &handle.stage);
     let outbound_handle = tokio::spawn(outbound_task(
         sender,
         rx,
         framing,
         Arc::clone(&handle.stage),
+        handle.cancel.clone(),
     ));
 
     // Tracks auth state for phase switching. AtomicBool avoids RwLock
@@ -309,7 +313,7 @@ async fn handle_socket(
                     debug!("connection {:?} reaped during auth phase", conn_id);
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -322,7 +326,7 @@ async fn handle_socket(
                     );
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -408,7 +412,7 @@ async fn handle_socket(
                                     // Drain semaphore and drop before returning
                                     semaphore.close();
                                     drop(handle);
-                                    join_outbound_with_timeout(outbound_handle).await;
+                                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                                     release_session_state(&state, conn_id);
                                     state.registry.remove(conn_id);
                                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -428,7 +432,7 @@ async fn handle_socket(
                     debug!("connection {:?} closed during auth phase", conn_id);
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -451,7 +455,7 @@ async fn handle_socket(
                     );
                     semaphore.close();
                     drop(handle);
-                    join_outbound_with_timeout(outbound_handle).await;
+                    join_outbound_with_timeout(outbound_handle, conn_id).await;
                     release_session_state(&state, conn_id);
                     state.registry.remove(conn_id);
                     debug!("WebSocket disconnected: {:?}", conn_id);
@@ -733,7 +737,7 @@ async fn handle_socket(
 
     // Wait for the outbound task to finish flushing, then abort it if it is
     // wedged so a stuck writer cannot linger holding the socket.
-    join_outbound_with_timeout(outbound_handle).await;
+    join_outbound_with_timeout(outbound_handle, conn_id).await;
 
     release_session_state(&state, conn_id);
     state.registry.remove(conn_id);
@@ -2118,13 +2122,22 @@ async fn send_operation_response(resp: OperationResponse, tx: &mpsc::Sender<Outb
 /// slow or dead client). We give it a bounded window to drain and close
 /// gracefully; if it does not, `abort()` reclaims the task so it cannot linger
 /// holding the socket sender and receiver until the OS TCP layer errors.
-async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>) {
+///
+/// A writer that ended by a panic is logged at `ERROR` with the connection:
+/// the panic is otherwise visible only as the panic hook's line on stderr,
+/// which names no connection.
+async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>, conn_id: ConnectionId) {
     let mut handle = handle;
-    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
-        .await
-        .is_err()
-    {
-        handle.abort();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle).await {
+        Err(_) => handle.abort(),
+        Ok(Err(error)) if error.is_panic() => {
+            tracing::error!(
+                conn_id = ?conn_id,
+                %error,
+                "the writer task of a client connection panicked; the connection is closed"
+            );
+        }
+        Ok(_) => {}
     }
 }
 
@@ -2143,14 +2156,25 @@ async fn join_outbound_with_timeout(handle: tokio::task::JoinHandle<()>) {
 /// The writer pumps the connection's delta stage before every await of the
 /// queue, under the lock a push also takes after it inserts, so an entry
 /// staged while the queue was full is pumped by one of the two (TG-LIVE-004).
+///
+/// Every end of the writer cancels `cancel`, the connection's token
+/// (`TG-LIVE-003`).
 async fn outbound_task<S>(
     mut sender: S,
     mut rx: mpsc::Receiver<OutboundMessage>,
     framing: OutboundFraming,
     stage: Arc<DeltaStage>,
+    cancel: CancellationToken,
 ) where
     S: Sink<Message> + Unpin,
 {
+    // A connection whose writer has ended, for any reason (a write error, a
+    // written `Close`, a panic, an abort), can receive nothing more, and the
+    // live events it is owed would be dropped while its pings keep it
+    // registered. Cancelling it makes its read loop end and its teardown remove
+    // it and its live registrations, so its client resyncs (`TG-LIVE-003`).
+    // A body local, so it drops before the receiver parameter.
+    let cancel_on_exit = cancel.drop_guard();
     if let Some(chunk_len) = framing.chunk_len {
         let _ = interleaving_writer(&mut sender, &mut rx, framing, chunk_len, &stage).await;
     } else {
@@ -2176,8 +2200,173 @@ async fn outbound_task<S>(
         }
     }
 
+    // Cancel before closing: the close of a write half that already failed
+    // can park until the kernel gives up on the peer (a client that stopped
+    // reading, a full send buffer), and the connection must not stay a silent
+    // target meanwhile. The guard still covers the early return, a panic and
+    // an abort.
+    drop(cancel_on_exit);
     // Gracefully close the WebSocket write half.
     let _ = sender.close().await;
+}
+
+/// A writer fault a test arms on one connection: the connection's write half
+/// breaks while its read half keeps working.
+///
+/// `handle_socket` wraps every connection's sink in a [`FaultSink`], which
+/// looks up the arming table on each item it is handed (the sink exists
+/// before a test can arm it). A connection is keyed by its delta stage's
+/// allocation, held as a `Weak` so the address is not reused while armed.
+#[cfg(test)]
+mod writer_fault {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
+    use std::task::{Context, Poll};
+
+    use futures_util::sink::Sink;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::network::delta_stage::DeltaStage;
+
+    /// What the sink does when the fault fires.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum FaultMode {
+        /// Panics inside the writer.
+        Panic,
+        /// Returns an error, and every later call errors without touching the
+        /// inner sink, so no Close frame goes out.
+        Error,
+        /// As `Error`, but the close of the write half never completes, as a
+        /// close parked on a peer that stopped reading.
+        ErrorHangingClose,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct WriterFault {
+        pub mode: FaultMode,
+        /// The fault fires on the `after_frames`-th item handed after arming.
+        pub after_frames: usize,
+    }
+
+    struct Armed {
+        stage: Weak<DeltaStage>,
+        fault: WriterFault,
+        handed: usize,
+        fired: Arc<AtomicUsize>,
+    }
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// Arms `fault` on the connection of `stage`; the returned counter is how
+    /// many times it fired.
+    pub(super) fn arm_writer_fault(
+        stage: &Arc<DeltaStage>,
+        fault: WriterFault,
+    ) -> Arc<AtomicUsize> {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let mut armed = ARMED.lock();
+        armed.retain(|a| a.stage.strong_count() > 0);
+        armed.push(Armed {
+            stage: Arc::downgrade(stage),
+            fault,
+            handed: 0,
+            fired: Arc::clone(&fired),
+        });
+        fired
+    }
+
+    /// The mode of the fault armed on `stage` if this item fires it.
+    fn fires_now(stage: &Weak<DeltaStage>) -> Option<FaultMode> {
+        let mut armed = ARMED.lock();
+        let entry = armed.iter_mut().find(|a| a.stage.ptr_eq(stage))?;
+        entry.handed += 1;
+        if entry.handed != entry.fault.after_frames {
+            return None;
+        }
+        entry.fired.fetch_add(1, Ordering::SeqCst);
+        Some(entry.fault.mode)
+    }
+
+    #[derive(Debug)]
+    pub(super) enum FaultSinkError<E> {
+        Inner(E),
+        Injected,
+    }
+
+    pub(super) struct FaultSink<S> {
+        inner: S,
+        stage: Weak<DeltaStage>,
+        broken: Option<FaultMode>,
+    }
+
+    impl<S> FaultSink<S> {
+        pub(super) fn new(inner: S, stage: &Arc<DeltaStage>) -> Self {
+            Self {
+                inner,
+                stage: Arc::downgrade(stage),
+                broken: None,
+            }
+        }
+    }
+
+    impl<S: Sink<Message> + Unpin> Sink<Message> for FaultSink<S> {
+        type Error = FaultSinkError<S::Error>;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.broken.is_some() {
+                return Poll::Ready(Err(FaultSinkError::Injected));
+            }
+            Pin::new(&mut self.inner)
+                .poll_ready(cx)
+                .map_err(FaultSinkError::Inner)
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if self.broken.is_some() {
+                return Err(FaultSinkError::Injected);
+            }
+            match fires_now(&self.stage) {
+                Some(FaultMode::Panic) => panic!("injected writer fault"),
+                Some(mode) => {
+                    self.broken = Some(mode);
+                    Err(FaultSinkError::Injected)
+                }
+                None => Pin::new(&mut self.inner)
+                    .start_send(item)
+                    .map_err(FaultSinkError::Inner),
+            }
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.broken.is_some() {
+                return Poll::Ready(Err(FaultSinkError::Injected));
+            }
+            Pin::new(&mut self.inner)
+                .poll_flush(cx)
+                .map_err(FaultSinkError::Inner)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            match self.broken {
+                Some(FaultMode::ErrorHangingClose) => return Poll::Pending,
+                Some(_) => return Poll::Ready(Err(FaultSinkError::Injected)),
+                None => {}
+            }
+            Pin::new(&mut self.inner)
+                .poll_close(cx)
+                .map_err(FaultSinkError::Inner)
+        }
+    }
 }
 
 /// The message types a small message may pass while they are sent as
@@ -5657,7 +5846,13 @@ mod writer_tests {
             tx.try_send(msg).expect("the queue holds every input");
         }
         let framing = OutboundFraming::new(&connection, chunked);
-        let writer = tokio::spawn(outbound_task(sink, rx, framing, writer_stage(&tx)));
+        let writer = tokio::spawn(outbound_task(
+            sink,
+            rx,
+            framing,
+            writer_stage(&tx),
+            CancellationToken::new(),
+        ));
         let (client_sink, client_stream) = client.split();
         Harness {
             tx,
@@ -6869,7 +7064,7 @@ mod writer_tests {
         let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
         tokio::time::timeout(
             Duration::from_secs(10),
-            outbound_task(sink, rx, framing, stage),
+            outbound_task(sink, rx, framing, stage, CancellationToken::new()),
         )
         .await
         .expect("the writer ends once every sender is gone");
@@ -6988,7 +7183,7 @@ mod writer_tests {
                 last_header: false,
             };
             let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
-            outbound_task(sink, rx, framing, stage).await;
+            outbound_task(sink, rx, framing, stage, CancellationToken::new()).await;
         });
         let frames = frames.lock().clone();
         let closed_last = frames
@@ -7166,7 +7361,13 @@ mod writer_tests {
             last_header: false,
         };
         let framing = OutboundFraming::new(&ConnectionConfig::default(), true);
-        let writer = tokio::spawn(outbound_task(sink, rx, framing, Arc::clone(&stage)));
+        let writer = tokio::spawn(outbound_task(
+            sink,
+            rx,
+            framing,
+            Arc::clone(&stage),
+            CancellationToken::new(),
+        ));
         let is_update = |bytes: &[u8]| {
             matches!(
                 rmp_serde::from_slice::<TopGunMessage>(bytes),
@@ -7210,5 +7411,604 @@ mod writer_tests {
             messages[..resp_at].iter().any(|(m, _)| !is_update(m)),
             "small messages passed the re-snapshot, so its gaps were taken"
         );
+    }
+
+    /// What an [`ExitSink`] does with the items it is handed.
+    #[derive(Debug, Clone, Copy)]
+    enum ExitSinkMode {
+        Accept,
+        ErrorOn(usize),
+        PanicOn(usize),
+        NeverReady,
+    }
+
+    /// For each item handed to an [`ExitSink`]: whether it was a `Close`, and
+    /// whether the connection's token was cancelled when it was handed.
+    type ExitSeen = Arc<parking_lot::Mutex<Vec<(bool, bool)>>>;
+
+    struct ExitSink {
+        mode: ExitSinkMode,
+        handed: usize,
+        token: CancellationToken,
+        seen: ExitSeen,
+        parked: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether the close of the write half never completes.
+        hang_close: bool,
+        /// Set once the writer is parked on a close that never completes.
+        closing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Sink<Message> for ExitSink {
+        type Error = ();
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            if matches!(self.mode, ExitSinkMode::NeverReady) {
+                self.parked.store(true, Ordering::SeqCst);
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), ()> {
+            self.handed += 1;
+            let entry = (matches!(item, Message::Close(_)), self.token.is_cancelled());
+            self.seen.lock().push(entry);
+            match self.mode {
+                ExitSinkMode::ErrorOn(n) if n == self.handed => Err(()),
+                ExitSinkMode::PanicOn(n) if n == self.handed => panic!("writer test sink panics"),
+                _ => Ok(()),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), ()>> {
+            if self.hang_close {
+                self.closing.store(true, Ordering::SeqCst);
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// One arm of [`every_writer_exit_cancels_its_connection`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ExitArm {
+        /// The sink errors on the first message.
+        ErrorFirst,
+        /// The sink errors on the second of two messages enqueued together.
+        ErrorInDrain,
+        /// The sink panics on its first message.
+        Panic,
+        /// A `Close` is queued and written.
+        Close,
+        /// Every sender is dropped.
+        SendersGone,
+        /// The writer is aborted while parked on a sink that never takes.
+        Abort,
+        /// The sink errors on the first message, and its close never
+        /// completes.
+        ErrorHangingClose,
+        /// A `Close` is queued and written, and the close never completes.
+        CloseHangingClose,
+    }
+
+    /// Runs one exit arm on a current-thread runtime. The token is checked to
+    /// be uncancelled at the named points before the exit, and cancelled after
+    /// it (for a close that never completes, while the writer is parked on it).
+    #[allow(clippy::too_many_lines)]
+    async fn writer_exit_arm(arm: ExitArm, chunked: bool) {
+        let ctx = format!("{arm:?}, chunked={chunked}");
+        let mode = match arm {
+            ExitArm::ErrorFirst | ExitArm::ErrorHangingClose => ExitSinkMode::ErrorOn(1),
+            ExitArm::ErrorInDrain => ExitSinkMode::ErrorOn(2),
+            ExitArm::Panic => ExitSinkMode::PanicOn(1),
+            ExitArm::Close | ExitArm::CloseHangingClose | ExitArm::SendersGone => {
+                ExitSinkMode::Accept
+            }
+            ExitArm::Abort => ExitSinkMode::NeverReady,
+        };
+        let token = CancellationToken::new();
+        let seen: ExitSeen = Arc::default();
+        let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hanging = matches!(arm, ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose);
+        let sink = ExitSink {
+            mode,
+            handed: 0,
+            token: token.clone(),
+            seen: Arc::clone(&seen),
+            parked: Arc::clone(&parked),
+            hang_close: hanging,
+            closing: Arc::clone(&closing),
+        };
+        let (tx, rx) = mpsc::channel(16);
+        let framing = OutboundFraming::new(&ConnectionConfig::default(), chunked);
+        let writer = tokio::spawn(outbound_task(
+            sink,
+            rx,
+            framing,
+            writer_stage(&tx),
+            token.clone(),
+        ));
+
+        // On this current-thread runtime the writer runs until it awaits its
+        // empty queue, and only then does this task run again.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !writer.is_finished(),
+            "{ctx}: the writer ended on an empty queue"
+        );
+        assert!(
+            seen.lock().is_empty(),
+            "{ctx}: the writer wrote before any enqueue"
+        );
+        assert!(
+            !token.is_cancelled(),
+            "{ctx}: cancelled while the writer is parked on its queue"
+        );
+
+        let message = || OutboundMessage::Binary(vec![1, 2, 3]);
+        match arm {
+            ExitArm::ErrorFirst | ExitArm::Panic => {
+                tx.try_send(message()).expect("slot");
+            }
+            ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose => {
+                let msg = if arm == ExitArm::ErrorHangingClose {
+                    message()
+                } else {
+                    OutboundMessage::Close(Some("bye".to_string()))
+                };
+                tx.try_send(msg).expect("slot");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !closing.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{ctx}: the writer never reached the close"));
+                // The writer is still parked on its close: the connection must
+                // already be cancelled.
+                assert!(!writer.is_finished(), "{ctx}: the close completed");
+                assert!(
+                    token.is_cancelled(),
+                    "{ctx}: not cancelled while the writer is parked on its close"
+                );
+                writer.abort();
+            }
+            ExitArm::ErrorInDrain => {
+                // No await between the two, so the writer finds the second in
+                // its `try_recv` drain.
+                tx.try_send(message()).expect("slot");
+                tx.try_send(message()).expect("slot");
+            }
+            ExitArm::Close => {
+                tx.try_send(OutboundMessage::Close(Some("bye".to_string())))
+                    .expect("slot");
+            }
+            ExitArm::SendersGone => {}
+            ExitArm::Abort => {
+                tx.try_send(message()).expect("slot");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !parked.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{ctx}: the writer never reached the sink"));
+                assert!(
+                    !token.is_cancelled(),
+                    "{ctx}: cancelled while the writer is parked on the sink"
+                );
+                writer.abort();
+            }
+        }
+        // The arms that end by the queue's end must drop every sender; the
+        // others drop theirs only after the writer ended, so the queue's end
+        // cannot be what ended it.
+        let tx = (arm != ExitArm::SendersGone).then_some(tx);
+
+        let joined = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap_or_else(|_| panic!("{ctx}: the writer did not end"));
+        match arm {
+            ExitArm::Panic => assert!(
+                joined.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+                "{ctx}: {joined:?}"
+            ),
+            ExitArm::Abort | ExitArm::ErrorHangingClose | ExitArm::CloseHangingClose => assert!(
+                joined
+                    .as_ref()
+                    .is_err_and(tokio::task::JoinError::is_cancelled),
+                "{ctx}: {joined:?}"
+            ),
+            _ => assert!(joined.is_ok(), "{ctx}: {joined:?}"),
+        }
+        let seen = seen.lock().clone();
+        match arm {
+            ExitArm::ErrorInDrain => {
+                assert_eq!(seen.len(), 2, "{ctx}: {seen:?}");
+                assert!(
+                    !seen[1].1,
+                    "{ctx}: cancelled before the second message was handed"
+                );
+            }
+            ExitArm::Close | ExitArm::CloseHangingClose => {
+                assert!(seen.iter().any(|(close, _)| *close), "{ctx}: {seen:?}");
+            }
+            ExitArm::SendersGone => assert!(seen.iter().all(|(close, _)| !close), "{ctx}"),
+            _ => {}
+        }
+        assert!(
+            token.is_cancelled(),
+            "{ctx}: the writer ended and its connection was not cancelled"
+        );
+        drop(tx);
+    }
+
+    /// Every way the writer task can end cancels its connection's token
+    /// (`TG-LIVE-003`): a write error (also the one met in the `try_recv`
+    /// drain, which leaves without closing the sink), a panic, a written
+    /// `Close`, the end of the queue, and an abort. On the exits that close
+    /// the write half, the token is cancelled before that close, so a close
+    /// that never completes does not hold the connection.
+    ///
+    /// Each arm runs on its own current-thread runtime, and every arm runs
+    /// before the test fails, so a red run names each arm that failed.
+    #[test]
+    fn every_writer_exit_cancels_its_connection() {
+        let mut arms = vec![
+            (ExitArm::ErrorInDrain, false),
+            (ExitArm::SendersGone, false),
+        ];
+        for chunked in [false, true] {
+            for arm in [
+                ExitArm::ErrorFirst,
+                ExitArm::Panic,
+                ExitArm::Close,
+                ExitArm::Abort,
+                ExitArm::ErrorHangingClose,
+                ExitArm::CloseHangingClose,
+            ] {
+                arms.push((arm, chunked));
+            }
+        }
+        let failures: Vec<String> = arms
+            .into_iter()
+            .filter_map(|(arm, chunked)| {
+                let run = std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime")
+                        .block_on(writer_exit_arm(arm, chunked));
+                })
+                .join();
+                // Every assertion message of an arm names the arm.
+                run.err().map(|panic| {
+                    panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+                        .unwrap_or_else(|| format!("{arm:?}, chunked={chunked}: a panic"))
+                })
+            })
+            .collect();
+        assert!(failures.is_empty(), "failed arms: {failures:#?}");
+    }
+
+    /// One cell of
+    /// [`a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions`]:
+    /// a real socket whose writer breaks while its client keeps pinging. Every
+    /// condition of the teardown is required within its bound after arming; a
+    /// cell that misses one returns the connection's state.
+    #[allow(clippy::too_many_lines)]
+    async fn writer_fault_cell(mode: writer_fault::FaultMode, chunked: bool) -> Result<(), String> {
+        use crate::network::connection::ConnectionRegistry;
+        use crate::query::delta_buffer::DeltaBuffer;
+        use crate::query::window::LiveWindow;
+        use crate::service::domain::crdt::broadcast_server_event;
+        use crate::service::domain::query::{QueryRegistry, QuerySubscription};
+        use crate::service::domain::search::{SearchSubscription, SubscriptionRegistry};
+        use topgun_core::messages::base::Query;
+        use topgun_core::messages::search::SearchOptions;
+        use topgun_core::messages::PingData;
+        use topgun_core::messages::{ServerEventPayload, ServerEventType};
+        use topgun_core::{LWWRecord, ORMapRecord, Timestamp};
+
+        let ctx = format!("{mode:?}, chunked={chunked}");
+        let registry = Arc::new(ConnectionRegistry::new());
+        let query_registry = Arc::new(QueryRegistry::new());
+        let search_registry = Arc::new(SubscriptionRegistry::<SearchSubscription>::new());
+        let state = AppState {
+            registry: Arc::clone(&registry),
+            query_registry: Some(Arc::clone(&query_registry)),
+            search_registry: Some(Arc::clone(&search_registry)),
+            ..AppState::for_test()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_upgrade_handler))
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let query = if chunked { "?tg_chunks=1" } else { "" };
+        let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws{query}"))
+            .await
+            .expect("connect");
+        let handle = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(handle) = registry.connections().into_iter().next() {
+                    return handle;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{ctx}: S was never registered"));
+        let id = handle.id;
+
+        for (query_id, map) in [("q-lww", "lww"), ("q-or", "orm")] {
+            let query = Query::default();
+            let live_window = Arc::new(LiveWindow::new(
+                query.sort.clone().unwrap_or_default(),
+                query.limit,
+            ));
+            query_registry.register(QuerySubscription {
+                query_id: query_id.to_string(),
+                connection_id: id,
+                map_name: map.to_string(),
+                query,
+                live_window,
+                fields: None,
+                delta_buffer: Arc::new(DeltaBuffer::new(64)),
+            });
+        }
+        search_registry.register(SearchSubscription::new(
+            "s-lww".to_string(),
+            id,
+            "lww".to_string(),
+            "hello".to_string(),
+            SearchOptions::default(),
+        ));
+        assert_eq!(query_registry.subscription_count(), 2, "{ctx}");
+
+        let fired = writer_fault::arm_writer_fault(
+            &handle.stage,
+            writer_fault::WriterFault {
+                mode,
+                after_frames: 1,
+            },
+        );
+        let armed_at = tokio::time::Instant::now();
+
+        // W: the production fan-out, alternating a staged LWW event and an
+        // owed OR-Map event.
+        let w = {
+            let query_registry = Arc::clone(&query_registry);
+            let registry = Arc::clone(&registry);
+            tokio::spawn(async move {
+                for i in 0u32.. {
+                    let timestamp = Timestamp {
+                        millis: 1_700_000_000_000 + u64::from(i),
+                        counter: 0,
+                        node_id: "w".to_string(),
+                    };
+                    let payload = if i % 2 == 0 {
+                        ServerEventPayload {
+                            map_name: "lww".to_string(),
+                            event_type: ServerEventType::PUT,
+                            key: format!("k{i}"),
+                            record: Some(LWWRecord {
+                                value: Some(rmpv::Value::from(i)),
+                                timestamp,
+                                ttl_ms: None,
+                            }),
+                            or_record: None,
+                            or_tag: None,
+                        }
+                    } else {
+                        let tag = format!("t{i}");
+                        ServerEventPayload {
+                            map_name: "orm".to_string(),
+                            event_type: ServerEventType::OR_ADD,
+                            key: format!("k{i}"),
+                            record: None,
+                            or_record: Some(ORMapRecord {
+                                value: rmpv::Value::from(i),
+                                timestamp,
+                                tag: tag.clone(),
+                                ttl_ms: None,
+                            }),
+                            or_tag: Some(tag),
+                        }
+                    };
+                    broadcast_server_event(&query_registry, &registry, &payload, None)
+                        .expect("encodes");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        // S's client keeps pinging, and a separate task records how its
+        // stream ended. Both stop quietly once the socket closes.
+        let (mut client_sink, mut client_stream) = client.split();
+        let pinger = tokio::spawn(async move {
+            let ping = rmp_serde::to_vec_named(&TopGunMessage::Ping(PingData { timestamp: 0 }))
+                .expect("encodes");
+            loop {
+                if client_sink
+                    .send(Message::Binary(ping.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let ended: Arc<parking_lot::Mutex<Option<String>>> = Arc::default();
+        let reader = {
+            let ended = Arc::clone(&ended);
+            tokio::spawn(async move {
+                let how = loop {
+                    match client_stream.next().await {
+                        None => break "end".to_string(),
+                        Some(Err(error)) => break format!("error: {error}"),
+                        Some(Ok(Message::Close(frame))) => break format!("close: {frame:?}"),
+                        Some(Ok(_)) => {}
+                    }
+                };
+                *ended.lock() = Some(how);
+            })
+        };
+
+        let state_line = || {
+            format!(
+                "{ctx}: registered={}, cancelled={}, owed_closed={}, subscriptions={}, \
+                 search_subscriptions={}, seam_fired={}, client_stream={:?}",
+                registry.get(id).is_some(),
+                handle.is_cancelled(),
+                handle.owed_closed(),
+                query_registry.subscription_count(),
+                search_registry.get_subscriptions_for_map("lww").len(),
+                fired.load(Ordering::SeqCst),
+                ended.lock().clone(),
+            )
+        };
+        let torn_down = || {
+            fired.load(Ordering::SeqCst) == 1
+                && registry.get(id).is_none()
+                && query_registry.subscription_count() == 0
+                && search_registry.get_subscriptions_for_map("lww").is_empty()
+                && handle.is_cancelled()
+                && !handle.owed_closed()
+                && ended.lock().is_some()
+        };
+        // A writer parked on a close that never completes is joined only after
+        // the teardown's 2 s join timeout, so that cell is torn down later; its
+        // cancel is still required within 2 s.
+        let bound = if mode == writer_fault::FaultMode::ErrorHangingClose {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        };
+        let mut cancelled_at = None;
+        loop {
+            if cancelled_at.is_none() && handle.is_cancelled() {
+                cancelled_at = Some(armed_at.elapsed());
+            }
+            if torn_down() || armed_at.elapsed() >= bound {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let outcome = if torn_down() && cancelled_at.is_some_and(|at| at <= Duration::from_secs(2))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} (bound {bound:?}, cancelled at {cancelled_at:?})",
+                state_line()
+            ))
+        };
+        w.abort();
+        pinger.abort();
+        reader.abort();
+        server.abort();
+        outcome
+    }
+
+    /// A client connection whose writer panics or meets a write error while
+    /// its read side works and its client keeps pinging is torn down with its
+    /// LWW, OR-Map and search registrations within 2 s, and its client's
+    /// stream ends (`TG-LIVE-003`). When the close of the failed write half
+    /// never completes, the connection is still cancelled within 2 s and torn
+    /// down once the teardown's 2 s writer join gives up, within 5 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions() {
+        let mut failures = Vec::new();
+        for mode in [
+            writer_fault::FaultMode::Panic,
+            writer_fault::FaultMode::Error,
+            writer_fault::FaultMode::ErrorHangingClose,
+        ] {
+            for chunked in [false, true] {
+                if let Err(state) = writer_fault_cell(mode, chunked).await {
+                    failures.push(state);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "not torn down within the bound after arming the fault: {failures:#?}"
+        );
+    }
+
+    /// A writer that ended by a panic is logged at `ERROR` with its connection
+    /// once the teardown joins it; a writer that ended cleanly is not.
+    #[test]
+    fn a_writer_panic_is_logged_at_error_with_its_connection() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Errors(Arc<parking_lot::Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Errors {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::ERROR {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().push(fields.0);
+                }
+            }
+        }
+
+        let errors = Errors::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let clean = tokio::spawn(async {});
+            join_outbound_with_timeout(clean, ConnectionId(41)).await;
+            assert!(errors.0.lock().is_empty(), "{:?}", errors.0.lock());
+            let panicked = tokio::spawn(async { panic!("writer test panic") });
+            join_outbound_with_timeout(panicked, ConnectionId(42)).await;
+        });
+        let logged = errors.0.lock().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("conn_id=ConnectionId(42)"), "{logged:?}");
+        assert!(logged[0].contains("writer test panic"), "{logged:?}");
     }
 }
