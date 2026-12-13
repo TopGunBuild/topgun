@@ -551,6 +551,7 @@ mod prototype_tests {
                 last_id: "op-42".into(),
                 achieved_level: None,
                 results: None,
+                stamps: None,
             },
         };
 
@@ -610,6 +611,7 @@ mod prototype_tests {
                         last_id: "x".into(),
                         achieved_level: None,
                         results: None,
+                        stamps: None,
                     },
                 },
                 "OP_ACK",

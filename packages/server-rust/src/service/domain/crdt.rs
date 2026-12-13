@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tower::Service;
 
+use topgun_core::messages::sync::OpStamp;
 use topgun_core::messages::{
     ClientOp, ClientOpMessage, JournalEventData, JournalEventType, Message, OpAckMessage,
     OpAckPayload, OpBatchMessage, ServerEventPayload, ServerEventType, WriteConcern,
@@ -450,7 +451,8 @@ impl CrdtService {
         // both sides. The push path (ORMapPushDiff) keeps its load-bearing gate.
 
         let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
-        self.apply_op_under_writer(op, partition_id, stamp, ctx.connection_id, replay)
+        let minted = self
+            .apply_op_under_writer(op, partition_id, stamp, ctx.connection_id, replay)
             .await?;
 
         let last_id = op.id.clone().unwrap_or_else(|| "unknown".to_string());
@@ -461,6 +463,7 @@ impl CrdtService {
                     // CRDT merge succeeded in memory — report APPLIED durability
                     achieved_level: Some(WriteConcern::APPLIED),
                     results: None,
+                    stamps: ack_stamp(op, minted).map(|entry| vec![entry]),
                 },
             },
         ))))
@@ -498,6 +501,7 @@ impl CrdtService {
         }
 
         let mut last_id = "unknown".to_string();
+        let mut stamps = Vec::new();
 
         // Validate all ops before applying any (atomic batch rejection).
         // Snapshot metadata once at batch start to avoid per-op lock acquisition.
@@ -522,8 +526,10 @@ impl CrdtService {
             // dispatches is already split and carries its partition; a batch built
             // by hand may still carry none, so the batch's own label is not relied on.
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
+                let minted = self
+                    .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
+                stamps.extend(ack_stamp(op, minted));
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -556,8 +562,10 @@ impl CrdtService {
             }
             // All ops validated — apply them sequentially with sanitized timestamps.
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
+                let minted = self
+                    .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
+                stamps.extend(ack_stamp(op, minted));
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -574,8 +582,10 @@ impl CrdtService {
                 self.admit_or_op(op, None, true).await?;
             }
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, None)
+                let minted = self
+                    .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, None)
                     .await?;
+                stamps.extend(ack_stamp(op, minted));
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -597,8 +607,10 @@ impl CrdtService {
                 self.admit_or_op(op, None, false).await?;
             }
             for op in ops {
-                self.apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id, None)
+                let minted = self
+                    .apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id, None)
                     .await?;
+                stamps.extend(ack_stamp(op, minted));
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -612,6 +624,7 @@ impl CrdtService {
                     // All ops in the batch merged successfully in memory — report APPLIED
                     achieved_level: Some(WriteConcern::APPLIED),
                     results: None,
+                    stamps: (!stamps.is_empty()).then_some(stamps),
                 },
             },
         ))))
@@ -1080,7 +1093,7 @@ impl CrdtService {
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
         scope: Option<ReplayScope<'_>>,
-    ) -> Result<(), OperationError> {
+    ) -> Result<Option<Timestamp>, OperationError> {
         let partition_id = hash_to_partition(&op.key);
         let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
         self.apply_op_under_writer(op, partition_id, stamp, exclude_connection_id, replay)
@@ -1116,6 +1129,11 @@ impl CrdtService {
     /// by the operation timeout is dropped inside the apply (unmarked, so a
     /// re-send applies it again) or not at all before the mark.
     ///
+    /// Returns the stamp minted for the op — the one value `apply_single_op`
+    /// stored and the fan-out broadcast — so the acknowledgement names that
+    /// stamp and not a second one. `None` for a `Verbatim` op and for a replay,
+    /// which minted nothing.
+    ///
     /// The caller must hold no key writer: a task takes one at a time.
     async fn apply_op_under_writer(
         &self,
@@ -1124,13 +1142,13 @@ impl CrdtService {
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
         replay: Option<ReplayKey<'_>>,
-    ) -> Result<(), OperationError> {
+    ) -> Result<Option<Timestamp>, OperationError> {
         #[cfg(test)]
         self.before_acquire_park.pass(&op.map_name, &op.key).await;
         let key_guard = self.key_writer.acquire(&op.map_name, &op.key).await;
         if let Some(key) = &replay {
             if let ReplayCheck::Replay(_) = self.applied_ops.check(key) {
-                return Ok(());
+                return Ok(None);
             }
         }
         // Only an op answered *apply* carries its mark: the token is checked
@@ -1183,7 +1201,7 @@ impl CrdtService {
         drop(key_guard);
         #[cfg(test)]
         self.after_release_park.pass(&op.map_name, &op.key).await;
-        Ok(())
+        Ok(sanitized_ts)
     }
 
     /// Removes `key` of `map_name` if it is still expired as the expiry sweep
@@ -1549,6 +1567,20 @@ enum OpClass {
     OrRemove,
     /// Last-Write-Wins put: stores no tag.
     Lww,
+}
+
+/// The acknowledgement entry of `op` stamped `minted`, for an LWW write with
+/// an id: a REMOVE, or a PUT that carries a record. A PUT without a record
+/// stores nothing, and an OR op keeps its stamp per tag, so neither has a stamp
+/// the client could hold its key under.
+fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
+    let lww_write = match classify_op(op) {
+        OpClass::Remove => true,
+        OpClass::Lww => matches!(&op.record, Some(Some(_))),
+        OpClass::OrAdd | OpClass::OrRemove => false,
+    };
+    let minted = minted.filter(|_| lww_write)?;
+    Some(OpStamp::new(op.id.clone()?, minted))
 }
 
 /// Counts an expiry op that removed nothing, under `reason`, and answers it.
@@ -4943,6 +4975,111 @@ mod tests {
         }
         assert_eq!(stamps.len(), 2, "both events: {stamps:?}");
         assert!(stamps[0] < stamps[1], "rising stamps: {stamps:?}");
+    }
+
+    /// A client's LWW write is acknowledged with the stamp minted for it under
+    /// the key's writer: a PUT that carries a record with the stamp it was
+    /// stored under, a REMOVE with a stamp above the key's earlier writes
+    /// (TG-KEY-001). A PUT without a record stores nothing and has no entry, in
+    /// a single op and in a batch alike.
+    #[tokio::test]
+    async fn the_ack_of_an_lww_write_names_its_minted_stamp() {
+        let (svc, conn_registry, _query_registry) = make_broadcast_test_setup();
+        let config = crate::network::config::ConnectionConfig::default();
+        let (writer, _writer_rx) = conn_registry.register(ConnectionKind::Client, &config);
+        let ctx = || {
+            let mut ctx = make_ctx();
+            ctx.connection_id = Some(writer.id);
+            ctx
+        };
+        let op = |id: &str, key: &str, record: Option<Option<LWWRecord<rmpv::Value>>>| ClientOp {
+            id: Some(id.to_string()),
+            map_name: "users".to_string(),
+            key: key.to_string(),
+            record,
+            ..Default::default()
+        };
+        let put = |id: &str, key: &str| {
+            op(
+                id,
+                key,
+                Some(Some(LWWRecord {
+                    value: Some(rmpv::Value::String("v".into())),
+                    timestamp: make_timestamp(),
+                    ttl_ms: None,
+                })),
+            )
+        };
+        let stamps = |resp: OperationResponse| match resp {
+            OperationResponse::Message(msg) => match *msg {
+                Message::OpAck(ack) => ack.payload.stamps,
+                other => panic!("expected OpAck, got {other:?}"),
+            },
+            other => panic!("expected OpAck, got {other:?}"),
+        };
+        // A transport routes a single op to its key's partition.
+        let single = |op: ClientOp| {
+            let mut ctx = ctx();
+            ctx.partition_id = Some(hash_to_partition(&op.key));
+            Arc::clone(&svc).oneshot(Operation::ClientOp {
+                ctx,
+                payload: ClientOpMessage { payload: op },
+            })
+        };
+        let stored = |key: &str| {
+            let store = svc
+                .record_store_factory
+                .get_or_create("users", hash_to_partition(key));
+            let key = key.to_string();
+            async move {
+                match store.get(&key, false).await.unwrap().map(|r| r.value) {
+                    Some(RecordValue::Lww { timestamp, .. }) => timestamp,
+                    other => panic!("expected a stored LWW record, got {other:?}"),
+                }
+            }
+        };
+        let at = |entry: &OpStamp| (entry.millis, entry.counter, entry.node_id.clone());
+
+        let put_ack = stamps(single(put("1", "k")).await.unwrap()).expect("a PUT's stamp");
+        let ts = stored("k").await;
+        assert_eq!(put_ack.len(), 1);
+        assert_eq!(put_ack[0].op_id, "1");
+        assert_eq!(at(&put_ack[0]), (ts.millis, ts.counter, ts.node_id));
+
+        let remove_ack =
+            stamps(single(op("2", "k", Some(None))).await.unwrap()).expect("a REMOVE's stamp");
+        assert_eq!(remove_ack.len(), 1);
+        assert_eq!(remove_ack[0].op_id, "2");
+        assert!(
+            (remove_ack[0].millis, remove_ack[0].counter)
+                > (put_ack[0].millis, put_ack[0].counter),
+            "the REMOVE is after the PUT in the key's server order: {remove_ack:?} {put_ack:?}"
+        );
+
+        assert_eq!(
+            stamps(single(op("3", "k2", None)).await.unwrap()),
+            None,
+            "a PUT without a record has no entry"
+        );
+
+        let batch = Operation::OpBatch {
+            ctx: ctx(),
+            payload: OpBatchMessage {
+                payload: topgun_core::messages::sync::OpBatchPayload {
+                    ops: vec![put("4", "k3"), op("5", "k4", None), op("6", "k3", Some(None))],
+                    ..Default::default()
+                },
+            },
+        };
+        let batch_ack = stamps(Arc::clone(&svc).oneshot(batch).await.unwrap())
+            .expect("the batch's stamps");
+        let ids: Vec<&str> = batch_ack.iter().map(|e| e.op_id.as_str()).collect();
+        assert_eq!(ids, ["4", "6"], "the PUT and the REMOVE, not the empty PUT");
+        assert!(
+            (batch_ack[1].millis, batch_ack[1].counter)
+                > (batch_ack[0].millis, batch_ack[0].counter),
+            "the batch's REMOVE is after its PUT: {batch_ack:?}"
+        );
     }
 
     /// AC7: zero subscribers => no serialization, no bytes sent.
@@ -15302,7 +15439,11 @@ mod tests {
                         } else {
                             StampPolicy::Verbatim
                         };
-                        apply_only.svc.apply_batch_op(&op, policy, None, None).await
+                        apply_only
+                            .svc
+                            .apply_batch_op(&op, policy, None, None)
+                            .await
+                            .map(|_| ())
                     } else {
                         let writer = KeyWriteToken::for_test(&op.map_name, &op.key);
                         apply_only

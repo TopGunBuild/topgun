@@ -806,6 +806,10 @@ pub(crate) struct OpOutcome {
     /// cannot be named back to the client. That residue is TG-SYNC-001's stated
     /// exclusion.
     pub accepted: Vec<messages::OpResult>,
+    /// The stamps the accepted sub-batches' acknowledgements named, for the
+    /// `OpAckPayload.stamps` of this exchange. Unlike `accepted` it is always
+    /// collected: the aggregated acknowledgement carries it too.
+    pub stamps: Vec<messages::sync::OpStamp>,
     /// Permanent refusals attributed to a named operation — one `OP_REJECTED`
     /// frame each, emitted before any acknowledgement (TG-SYNC-002).
     pub refused: Vec<OpVerdict>,
