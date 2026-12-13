@@ -5437,19 +5437,20 @@ mod tests {
                     assert_eq!(tasks().as_deref(), Some("1"));
                     client.close(None).await.expect("close");
 
+                    // Ended by the read loop's exit, well before the writer's
+                    // 2 s join timeout would cancel the connection.
+                    let ended = tokio::time::timeout(Duration::from_secs(1), end.ended())
+                        .await
+                        .expect("the subscribe task ends within 1 s of the close");
+                    assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+                    assert_eq!(tasks().as_deref(), Some("0"));
                     let torn_down = tokio::time::timeout(Duration::from_secs(3), async {
-                        while registry.get(conn).is_some() || tasks().as_deref() != Some("0") {
+                        while registry.get(conn).is_some() {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     })
                     .await;
-                    assert!(
-                        torn_down.is_ok(),
-                        "within 3 s: registered {}, tasks {:?}",
-                        registry.get(conn).is_some(),
-                        tasks()
-                    );
-                    assert!(matches!(end.ended().await, TailEnd::Cancelled));
+                    assert!(torn_down.is_ok(), "the connection is torn down within 3 s");
                     assert_eq!(query_registry.subscription_count(), 0);
                     drop(hold);
                 });
