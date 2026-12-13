@@ -178,7 +178,7 @@ pub fn classify_cursor_status(
 /// Computes the predicate and sort hashes for a query in a single authoritative place.
 ///
 /// Both the cursor *consumption* path (`build_cursor_vertex_config` in `dag/converter.rs`)
-/// and the cursor *emission* path (`query.rs::handle_query_subscribe`) must call this
+/// and the cursor *emission* path (`query.rs::snapshot_page`) must call this
 /// function so their hashes are identical by construction — making hash divergence
 /// structurally impossible regardless of how query fields evolve.
 ///

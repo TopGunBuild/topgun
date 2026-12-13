@@ -235,15 +235,29 @@ async fn a_panicking_batch_is_answered_500_and_the_next_one_is_acked() {
 }
 
 /// `TG-DISP-002` on the global worker: the subscribe that panics costs neither a
-/// later subscribe nor the heartbeat.
+/// later subscribe nor the heartbeat, and is answered `QUERY_FAILED`
+/// (TG-LIVE-006).
 #[tokio::test]
 async fn the_global_worker_answers_after_a_panicking_subscribe() {
     let mut ws = connect(boot().await).await;
 
     send(&mut ws, &query_sub("q1", PANICS)).await;
-    // The panicking subscribe gets no frame to wait for, and each message has its
-    // own dispatch task: the silence is what puts the next one behind it.
-    receive_rest(&mut ws).await;
+    match receive(&mut ws, "the QUERY_FAILED of q1").await {
+        Message::QueryResp(resp) => {
+            assert_eq!(resp.payload.query_id, "q1");
+            assert_eq!(resp.payload.code.as_deref(), Some("QUERY_FAILED"));
+            assert_eq!(
+                resp.payload.error.as_deref(),
+                Some("the query could not be served: internal")
+            );
+        }
+        other => panic!("the panicking subscribe must be answered, got {other:?}"),
+    }
+    let quiet = receive_rest(&mut ws).await;
+    assert!(
+        quiet.is_empty(),
+        "one QUERY_FAILED and nothing else, got {quiet:?}"
+    );
     send(&mut ws, &query_sub("q2", "notes")).await;
     match receive(&mut ws, "a QUERY_RESP").await {
         Message::QueryResp(resp) => assert_eq!(resp.payload.query_id, "q2"),

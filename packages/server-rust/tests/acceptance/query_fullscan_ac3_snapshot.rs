@@ -87,7 +87,11 @@ async fn run_scan(
             matches!(returned, OperationResponse::Empty),
             "a live subscribe enqueues its snapshot itself"
         );
-        let frame = rx.try_recv().expect("the enqueued snapshot");
+        // The subscribe's task sends the snapshot after the call returns.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the snapshot within 5 s")
+            .expect("the enqueued snapshot");
         let Some(bytes) = frame.payload() else {
             panic!("expected the enqueued snapshot, got {frame:?}");
         };

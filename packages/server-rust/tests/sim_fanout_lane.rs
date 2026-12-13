@@ -86,14 +86,39 @@ fn subscribe_op(node_id: &str, map: &str, connection: ConnectionId) -> Operation
     }
 }
 
-/// The subscriber's view: its frames applied as the client applies them.
-/// Asserts that no `QUERY_UPDATE` precedes the one `QUERY_RESP`.
-fn view(rx: &mut mpsc::Receiver<OutboundMessage>) -> BTreeMap<String, i64> {
-    let mut rows = BTreeMap::new();
-    let mut snapshot = false;
+/// The frames on `rx` up to the subscription's `QUERY_RESP`, waited for (the
+/// subscribe's task sends it after the call returned), then every frame
+/// already queued after it.
+async fn frames_through_snapshot(rx: &mut mpsc::Receiver<OutboundMessage>) -> Vec<Message> {
+    let mut frames = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(frame) = rx.recv().await {
+            let Some(bytes) = frame.payload() else { break };
+            let msg = rmp_serde::from_slice::<Message>(bytes).expect("decodes");
+            let snapshot =
+                matches!(&msg, Message::QueryResp(resp) if resp.payload.query_id == QUERY_ID);
+            frames.push(msg);
+            if snapshot {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the snapshot within 5 s");
     while let Ok(frame) = rx.try_recv() {
         let Some(bytes) = frame.payload() else { break };
-        match rmp_serde::from_slice::<Message>(bytes).expect("decodes") {
+        frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
+    }
+    frames
+}
+
+/// The subscriber's view: its frames applied as the client applies them.
+/// Asserts that no `QUERY_UPDATE` precedes the one `QUERY_RESP`.
+fn view(frames: Vec<Message>) -> BTreeMap<String, i64> {
+    let mut rows = BTreeMap::new();
+    let mut snapshot = false;
+    for frame in frames {
+        match frame {
             Message::QueryResp(resp) if resp.payload.query_id == QUERY_ID => {
                 assert!(!snapshot, "one snapshot per subscribe");
                 assert_eq!(resp.payload.code, None, "a delivered snapshot");
@@ -158,7 +183,7 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         let connections = Arc::clone(&cluster.nodes[0].connection_registry);
         let (subscriber, mut rx) =
             connections.register(ConnectionKind::Client, &ConnectionConfig::default());
-        let (other, _other_rx) =
+        let (other, mut other_rx) =
             connections.register(ConnectionKind::Client, &ConnectionConfig::default());
         let map = format!("fanout-{iteration}");
         let keys: Vec<String> = (0..4).map(|i| format!("k{i}")).collect();
@@ -173,6 +198,8 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         .await
         .expect("watch");
         assert!(matches!(watched, OperationResponse::Empty), "{watched:?}");
+        // Registered, and past its own fence, once its snapshot is sent.
+        let _ = frames_through_snapshot(&mut other_rx).await;
 
         cluster.inject_partition(&[1], &[2]);
         registry.park_fanout_lanes();
@@ -183,29 +210,31 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         }
 
         let begun = registry.fanout_fences_begun();
-        let response = {
-            let subscribe = Service::call(
-                &mut cluster.nodes[0].operation_router,
-                subscribe_op(&node_id, &map, subscriber.id),
-            );
-            tokio::pin!(subscribe);
-            let early = tokio::select! {
-                response = &mut subscribe => Some(response),
-                () = registry.wait_fanout_fences_begun(begun + 1) => None,
-            };
-            registry.release_fanout_lanes();
-            match early {
-                Some(response) => response,
-                None => subscribe.await,
-            }
-            .expect("subscribe")
-        };
+        let response = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, subscriber.id),
+        )
+        .await
+        .expect("subscribe");
         assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        // The subscribe's task fences with the writes still queued.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            registry.wait_fanout_fences_begun(begun + 1),
+        )
+        .await
+        .expect("the subscribe fences");
+        registry.release_fanout_lanes();
+        let mut frames = frames_through_snapshot(&mut rx).await;
         cluster.heal_partition();
         registry.fence_lanes().await;
+        while let Ok(frame) = rx.try_recv() {
+            let Some(bytes) = frame.payload() else { break };
+            frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
+        }
 
         assert_eq!(
-            view(&mut rx),
+            view(frames),
             stored(&cluster, &map, &keys).await,
             "iteration {iteration}: the view is the stored rows"
         );

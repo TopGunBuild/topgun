@@ -29,6 +29,15 @@
  *   burst. S must then receive the snapshot, then QUERY_SNAPSHOT_OVERFLOW, and
  *   resubscribe once; the resubscribed rows must equal every key of `m`, the
  *   row count must never fall, and S's connection must never change state.
+ * - Case D (the global worker). S subscribes `qD` and is held. Meanwhile W's
+ *   PING, SYNC_INIT and a one-shot query of another map are each answered
+ *   within 1 s: a held scan holds its own task, not the node's global worker
+ *   (TG-LIVE-006). Needs a host with at least two cores, so one held scan
+ *   leaves a scan permit.
+ * - Case E (no operation timeout). S subscribes `qE` and is held for 6 s,
+ *   longer than the 5 s operation timeout, while W writes three keys. S's
+ *   first frame for `qE` is its snapshot holding them, no overflow follows and
+ *   S does not resubscribe.
  *
  * Inbound frames are recorded through the engine's generic message listener
  * (`SyncEngine.on('message')`, which sees every frame a BATCH envelope carries
@@ -79,11 +88,17 @@ const OVERFLOW_CODE = 'QUERY_SNAPSHOT_OVERFLOW';
 const OVERFLOW_SERIES = 'topgun_query_snapshot_overflow_total{reason="buffer"}';
 
 /**
- * The longest a hold may last: half of the client's 15 s heartbeat timeout
- * (its 5 s interval is the client default too), so a held global worker can
- * never make a connection look dead.
+ * The longest a hold may last. A hold holds only its subscribe's task, not the
+ * global worker that answers the heartbeat (TG-LIVE-006); the bound keeps the
+ * run short and is above case E's hold, which must outlast the 5 s operation
+ * timeout.
  */
 const MAX_HOLD_MS = 7_500;
+/** Case E's hold: longer than the server's 5 s operation timeout. */
+const LONG_HOLD_MS = 6_000;
+/** How soon case D's requests must be answered while a subscribe is held. */
+const ANSWER_WITHIN_MS = 1_000;
+const OTHER_MAP = 'snapshot_overflow_other';
 const CONNECT_WAIT_MS = 20_000;
 const STEP_WAIT_MS = 10_000;
 /** Covers the client's first resubscribe after an overflow (250 ms with jitter) and a 4157-row scan. */
@@ -116,7 +131,7 @@ async function metricLine(port: number, series: string): Promise<string | undefi
   return text.split('\n').find((line) => line.startsWith(`${series} `));
 }
 
-describe('Integration: a live subscribe folds the writes of its scan and overflows in order', () => {
+describe('Integration: a live subscribe folds the writes of its scan, overflows in order, and holds no other request', () => {
   let dir = '';
   let server: SpawnedBinary | null = null;
   const clients: TopGunClient[] = [];
@@ -145,7 +160,7 @@ describe('Integration: a live subscribe folds the writes of its scan and overflo
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test('case B folds the held writes into the snapshot; case C overflows after it and recovers', async () => {
+  test('case B folds the held writes into the snapshot; case C overflows after it and recovers; a held subscribe holds no other request (D) and outlasts the operation timeout (E)', async () => {
     const { binary, commit } = requireFaultBinary();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-query-overflow-'));
     const holdFile = path.join(dir, 'hold');
@@ -369,12 +384,65 @@ describe('Integration: a live subscribe folds the writes of its scan and overflo
     expect(c.removes).toEqual([]);
     c.unsubscribe();
 
+    // ---- Case D: a held subscribe holds neither heartbeat, sync nor another query. ----
+    const d = await heldSubscribe('qD');
+    const answered = async (message: Record<string, unknown>, type: string) => {
+      w.messages.length = 0;
+      const sentAt = Date.now();
+      w.send(message);
+      const frame = await firstFrame(w, [type], ANSWER_WITHIN_MS);
+      notes.push(`case D: ${type} after ${Date.now() - sentAt} ms`);
+      return frame;
+    };
+    expect((await answered({ type: 'PING', timestamp: Date.now() }, 'PONG'))?.type).toBe('PONG');
+    expect((await answered({ type: 'SYNC_INIT', mapName: MAP }, 'SYNC_RESP_ROOT'))?.type).toBe(
+      'SYNC_RESP_ROOT',
+    );
+    const once = await answered(
+      {
+        type: 'QUERY_SUB',
+        payload: { queryId: 'w-once', mapName: OTHER_MAP, query: {}, snapshotOnly: true },
+      },
+      'QUERY_RESP',
+    );
+    expect(once?.payload?.queryId).toBe('w-once');
+    expect(once?.payload?.code).toBeUndefined();
+    expect(firstFrameOf(idsOf(d.handle))).toBeUndefined();
+    const heldD = release('case D', d.createdAt);
+    await until('the qD snapshot', () => firstFrameOf(idsOf(d.handle)) !== undefined, STEP_WAIT_MS);
+    d.unsubscribe();
+
+    // ---- Case E: a hold longer than the operation timeout still delivers. ----
+    const e = await heldSubscribe('qE');
+    const longKeys = ['e-0', 'e-1', 'e-2'];
+    await writeAcked(longKeys.map((k, i): [string, { v: number }] => [k, { v: i }]));
+    await sleep(Math.max(0, LONG_HOLD_MS - (Date.now() - e.createdAt)));
+    const heldE = release('case E', e.createdAt);
+    await until('the qE snapshot', () => firstFrameOf(idsOf(e.handle)) !== undefined, STEP_WAIT_MS);
+    const firstE = firstFrameOf(idsOf(e.handle))!;
+    expect(firstE.type).toBe('QUERY_RESP');
+    expect(firstE.code).toBeUndefined();
+    for (const key of longKeys) expect(firstE.results?.has(key)).toBe(true);
+    // An overflow would follow the snapshot at once; the client would resubscribe.
+    await sleep(500);
+    notes.push(
+      `case E frames for qE: ${framesOf(idsOf(e.handle))
+        .map((f) => `${f.type}${f.code ? `(${f.code})` : ''}`)
+        .join(',')}`,
+    );
+    expect(framesOf(idsOf(e.handle)).some((f) => f.code === OVERFLOW_CODE)).toBe(false);
+    expect(idsOf(e.handle).size).toBe(1);
+    expect(heldE).toBeGreaterThanOrEqual(LONG_HOLD_MS);
+    e.unsubscribe();
+
     // Isolation: the holds harmed nobody.
     expect(stateChanges).toEqual([]);
     expect(lines().some((l) => l.includes(SLOW_CONSUMER_TEXT))).toBe(false);
     expect(lines().some((l) => l.includes(LIVE_LOSS_TEXT))).toBe(false);
     expect(heldB).toBeLessThanOrEqual(MAX_HOLD_MS);
     expect(heldC).toBeLessThanOrEqual(MAX_HOLD_MS);
+    expect(heldD).toBeLessThanOrEqual(MAX_HOLD_MS);
+    expect(heldE).toBeLessThanOrEqual(MAX_HOLD_MS);
     expect(await metricLine(port, OVERFLOW_SERIES)).toBe(`${OVERFLOW_SERIES} 1`);
   }, 120_000);
 });

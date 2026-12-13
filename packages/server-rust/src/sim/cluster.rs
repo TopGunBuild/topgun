@@ -1149,7 +1149,7 @@ impl SimCluster {
     ///
     /// This method drives `coordinator.execute_distributed` directly to exercise
     /// the DAG execution engine (and its single-node bypass) under fault injection.
-    /// Note: it does NOT go through `classify` or `QueryService::handle_query_subscribe`
+    /// Note: it does NOT go through `classify` or `QueryService::subscribe_tail`
     /// — it tests the engine, not the production routing/handler wiring. End-to-end
     /// routing is covered by the TS integration suite and the classify unit tests.
     ///
@@ -1995,7 +1995,7 @@ mod tests {
     //
     // Coverage note: this sim drives SimCluster::query directly (which calls
     // coordinator.execute_distributed) and does NOT exercise the production
-    // routing through handle_query_subscribe or the bin dispatch-loop wiring.
+    // routing through subscribe_tail or the bin dispatch-loop wiring.
     // The dispatch-loop↔completion_registry link (bin:343-356) is verified by
     // source inspection per the Validation Checklist, not by this sim.
     // -----------------------------------------------------------------------
@@ -2264,7 +2264,7 @@ mod tests {
     // Partition emission test: paged WS query under network fault emits a cursor
     // whose follow-up page returns the correct next slice.
     //
-    // Verifies end-to-end cursor emission from handle_query_subscribe via the
+    // Verifies end-to-end cursor emission from subscribe_tail via the
     // SimCluster::query wrapper (which calls execute_distributed). A network
     // partition is injected between the two pages to exercise the fault-tolerant
     // path; healing restores connectivity before the follow-up query.
@@ -2375,7 +2375,7 @@ mod tests {
         );
 
         // Compute hashes via cursor_query_hashes — the same function used by
-        // handle_query_subscribe — so the emitted cursor's hashes match.
+        // snapshot_page — so the emitted cursor's hashes match.
         let (predicate_hash, sort_hash) = cursor_query_hashes(&page1_query);
         let sort_values_template: Vec<SortValue> = sort_fields
             .iter()
@@ -2386,7 +2386,7 @@ mod tests {
             })
             .collect();
 
-        // Build a cursor from the last page-1 row the same way handle_query_subscribe
+        // Build a cursor from the last page-1 row the same way snapshot_page
         // would — using build_next_cursor with the correct hashes.
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2695,7 +2695,7 @@ mod tests {
         query: Query,
     ) -> mpsc::Receiver<OutboundMessage> {
         let config = ConnectionConfig::default();
-        let (handle, rx) = node
+        let (handle, mut rx) = node
             .connection_registry
             .register(ConnectionKind::Client, &config);
 
@@ -2723,6 +2723,9 @@ mod tests {
         Service::call(&mut node.operation_router, op)
             .await
             .expect("QuerySubscribe should seed the live window and register the subscription");
+        // The subscribe's task registers and sends the snapshot after the call
+        // returned: once it has arrived, the subscription is live.
+        crate::service::domain::query::recv_query_resp(&mut rx, query_id).await;
 
         rx
     }

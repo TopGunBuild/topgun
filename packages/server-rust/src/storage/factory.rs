@@ -1062,7 +1062,7 @@ mod tests {
     use crate::storage::datastores::RedbDataStore;
 
     /// Collect every resident key visible to the full-scan path, exactly as
-    /// `handle_query_subscribe` does: iterate every partition store for the map
+    /// `QueryService::scan` does on its linear engine: iterate every partition store for the map
     /// and call `for_each_boxed` (the synchronous in-memory scan).
     fn scan_resident_keys(factory: &RecordStoreFactory, map: &str) -> Vec<String> {
         let mut keys = Vec::new();

@@ -138,16 +138,20 @@ function httpRows(body: any): unknown[] {
   return (body.queryResults ?? []).find((r: any) => r.queryId === 'q')?.results ?? [];
 }
 
-/** Sends `PING` and returns the frames that arrived from `from` up to its `PONG`. */
-async function framesBeforePong(client: TestClient, from: number): Promise<any[]> {
-  const pingFrom = client.messages.length;
-  client.send({ type: 'PING', timestamp: Date.now() });
-  let pong = -1;
+/** The frames that arrived from `from` up to and including the `QUERY_RESP` of `queryId`. */
+async function framesThroughQueryResp(
+  client: TestClient,
+  from: number,
+  queryId: string,
+): Promise<any[]> {
+  let resp = -1;
   await waitUntil(() => {
-    pong = client.messages.findIndex((m, i) => i >= pingFrom && m.type === 'PONG');
-    return pong >= 0;
+    resp = client.messages.findIndex(
+      (m, i) => i >= from && m.type === 'QUERY_RESP' && m.payload?.queryId === queryId,
+    );
+    return resp >= 0;
   }, 5000);
-  return client.messages.slice(from, pong);
+  return client.messages.slice(from, resp + 1);
 }
 
 /**
@@ -339,9 +343,18 @@ describe('Integration: tenant deletion (DELETE /api/admin/tenants/{tenant})', ()
 
     const from = b.messages.length;
     b.send({ type: 'QUERY_SUB', payload: { queryId: 'b-sub', mapName: 'b.x', query: {} } });
-    await waitForSync(200);
-    const frames = await framesBeforePong(b, from);
-    expect(frames.filter((m) => JSON.stringify(m).includes('b-sub'))).toEqual([]);
+    const frames = await framesThroughQueryResp(b, from, 'b-sub');
+    const answers = frames.filter((m) => JSON.stringify(m).includes('b-sub'));
+    expect(answers).toHaveLength(1);
+    expect(answers[0].payload).toMatchObject({ queryId: 'b-sub', code: 'QUERY_FAILED' });
+    expect(answers[0].payload.results ?? []).toEqual([]);
+    // A fixed text naming the error's kind: neither the tenant nor the map.
+    expect(answers[0].payload.error).toBe('the query could not be served: forbidden');
+    // Nothing of the refused subscription follows its answer.
+    await waitForSync(300);
+    expect(b.messages.slice(from).filter((m) => JSON.stringify(m).includes('b-sub'))).toHaveLength(
+      1,
+    );
 
     const maps = await admin(port, 'GET', '/api/admin/maps');
     expect(maps.status).toBe(200);

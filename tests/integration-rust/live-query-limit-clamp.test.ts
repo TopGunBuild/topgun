@@ -22,7 +22,7 @@
  * — every seed op has drained and been OP_ACKed. But OP_ACK only proves the op was
  * accepted, not that it is already VISIBLE to a query scan: on a cold/slow start
  * the per-record apply into the partition RecordStore can lag the ack, and
- * `handle_query_subscribe` scans the snapshot BEFORE it registers the subscription
+ * the server then scanned the snapshot BEFORE it registered the subscription
  * — so a not-yet-applied seed can land in the gap and surface in neither the
  * initial snapshot nor a delta, freezing a live handle at an incomplete window
  * forever (the intermittent PR #65 red: got `[]`, or `["a"]` after the first fix).

@@ -21,7 +21,7 @@ use super::domain::crdt::panic_payload_message;
 use super::operation::{Operation, OperationError, OperationPipeline, OperationResponse};
 
 /// Operations that ended in a panic of their handler (`TG-DISP-002`).
-const OPERATION_PANICS_TOTAL: &str = "topgun_operation_panics_total";
+pub(crate) const OPERATION_PANICS_TOTAL: &str = "topgun_operation_panics_total";
 
 // ---------------------------------------------------------------------------
 // DispatchRequest

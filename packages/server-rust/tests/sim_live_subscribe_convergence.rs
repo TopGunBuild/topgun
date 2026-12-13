@@ -92,14 +92,43 @@ fn int(value: &rmpv::Value) -> i64 {
     value.as_i64().expect("an integer row")
 }
 
-/// Applies the query's frames waiting on `rx` the way the client does: a
-/// `QUERY_RESP` replaces the rows, a `QUERY_UPDATE` edits them. Returns
-/// whether a snapshot arrived.
-fn replay(rx: &mut mpsc::Receiver<OutboundMessage>, rows: &mut BTreeMap<String, i64>) -> bool {
-    let mut snapshot = false;
+/// The frames on `rx` up to the query's next `QUERY_RESP`, waited for: the
+/// subscribe's task sends it after the call returned.
+async fn until_query_resp(rx: &mut mpsc::Receiver<OutboundMessage>) -> Vec<Message> {
+    let mut frames = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(frame) = rx.recv().await {
+            let Some(bytes) = frame.payload() else { break };
+            let msg = rmp_serde::from_slice::<Message>(bytes).expect("decodes");
+            let resp = matches!(&msg, Message::QueryResp(r) if r.payload.query_id == QUERY_ID);
+            frames.push(msg);
+            if resp {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a QUERY_RESP of the query within 5 s");
+    frames
+}
+
+/// The frames already waiting on `rx`.
+fn queued(rx: &mut mpsc::Receiver<OutboundMessage>) -> Vec<Message> {
+    let mut frames = Vec::new();
     while let Ok(frame) = rx.try_recv() {
         let Some(bytes) = frame.payload() else { break };
-        match rmp_serde::from_slice::<Message>(bytes).expect("decodes") {
+        frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
+    }
+    frames
+}
+
+/// Applies the query's `frames` the way the client does: a `QUERY_RESP`
+/// replaces the rows, a `QUERY_UPDATE` edits them. Returns whether a snapshot
+/// arrived.
+fn replay(frames: Vec<Message>, rows: &mut BTreeMap<String, i64>) -> bool {
+    let mut snapshot = false;
+    for frame in frames {
+        match frame {
             Message::QueryResp(resp) if resp.payload.query_id == QUERY_ID => {
                 assert!(!snapshot, "one snapshot per subscribe");
                 assert_eq!(resp.payload.code, None, "a delivered snapshot");
@@ -193,29 +222,43 @@ async fn sim_live_subscribe_converges_under_concurrent_writes() {
             })
         };
         let response = subscribe(&mut cluster.nodes[0], handle.id, &map).await;
+        assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        let mut frames = until_query_resp(&mut rx).await;
+        // An overflowing close removes the registration before its task sends
+        // the snapshot and then the overflow.
+        let overflowed = crdt
+            .query_registry()
+            .get_subscription(&map, handle.id, QUERY_ID)
+            .is_none();
+        if overflowed {
+            frames.extend(until_query_resp(&mut rx).await);
+        }
         writer.await.expect("writer");
         cluster.heal_partition();
         // Delivery runs on the fan-out lanes: replay only once every write is delivered.
         crdt.query_registry().fence_lanes().await;
+        frames.extend(queued(&mut rx));
 
         let mut rows = BTreeMap::new();
-        match response {
-            OperationResponse::Empty => {
-                assert!(replay(&mut rx, &mut rows), "the snapshot is on the channel");
-            }
-            OperationResponse::Messages(frames) => {
-                assert!(
-                    matches!(&frames[..], [Message::QueryResp(s), Message::QueryResp(o)]
-                        if s.payload.code.is_none()
-                            && o.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)),
-                    "an overflow follows the snapshot: {frames:?}"
-                );
-                assert!(!replay(&mut rx, &mut rows), "nothing was enqueued");
-                let again = subscribe(&mut cluster.nodes[0], handle.id, &map).await;
-                assert!(matches!(again, OperationResponse::Empty));
-                assert!(replay(&mut rx, &mut rows), "the resubscribe's snapshot");
-            }
-            other => panic!("unexpected subscribe response: {other:?}"),
+        if overflowed {
+            let answers: Vec<&Message> = frames
+                .iter()
+                .filter(|f| matches!(f, Message::QueryResp(_)))
+                .collect();
+            assert!(
+                matches!(&answers[..], [Message::QueryResp(s), Message::QueryResp(o)]
+                    if s.payload.code.is_none()
+                        && o.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)),
+                "an overflow follows the snapshot: {frames:?}"
+            );
+            let again = subscribe(&mut cluster.nodes[0], handle.id, &map).await;
+            assert!(matches!(again, OperationResponse::Empty));
+            let mut again = until_query_resp(&mut rx).await;
+            crdt.query_registry().fence_lanes().await;
+            again.extend(queued(&mut rx));
+            assert!(replay(again, &mut rows), "the resubscribe's snapshot");
+        } else {
+            assert!(replay(frames, &mut rows), "the snapshot is on the channel");
         }
         assert_eq!(
             rows,
