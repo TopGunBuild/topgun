@@ -5,7 +5,7 @@
 //! no covering index exists. Every candidate key is verified against the
 //! original predicate via [`evaluate_predicate`] to guarantee correctness.
 //!
-//! Integration point: called from `QueryService::handle_query_subscribe` before
+//! Integration point: called from `QueryService::scan` before
 //! delegating to the query backend, so that only candidate keys are passed to
 //! predicate evaluation rather than the full key space.
 
