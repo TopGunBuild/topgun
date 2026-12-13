@@ -20284,15 +20284,18 @@ mod tests {
             /// sequence: 3870 LWW puts of distinct keys in every partition,
             /// marked or not, with the mix of the replay index's cap
             /// measurement: one principal, 1000 origins in rotation.
-            fn write_cost_frames(wal_dir: &Path, marked: bool) -> usize {
+            fn write_cost_frames(
+                engine: &Arc<SwitchEngine>,
+                wal_dir: &Path,
+                marked: bool,
+            ) -> usize {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
                 rt.block_on(async {
-                    let inner: Arc<dyn MapDataStore> = Arc::new(
-                        crate::storage::map_data_store::WatermarkKeeping::new(NullDataStore),
-                    );
+                    let inner: Arc<dyn MapDataStore> =
+                        Arc::new(EngineMapDataStore::open(Arc::clone(engine)).unwrap());
                     let writer = WalWriter::open_over_store(
                         wal_dir.to_path_buf(),
                         WalFsyncPolicy::None,
@@ -20346,6 +20349,7 @@ mod tests {
                         written += 1;
                     }
                     writer.sync().await.unwrap();
+                    writer.finish(false).await.unwrap();
                     written
                 })
             }
@@ -20353,15 +20357,19 @@ mod tests {
             /// Recovers `wal_dir` into an empty store, checks that it
             /// rebuilt `marks` marks, then builds a service over it, which
             /// seeds them; prints both times.
-            fn recover_and_seed(wal_dir: &Path, label: &str, marks: usize) {
+            fn recover_and_seed(
+                engine: &Arc<SwitchEngine>,
+                wal_dir: &Path,
+                label: &str,
+                marks: usize,
+            ) {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
-                let engine = SwitchEngine::new();
                 let (recovery_time, store) = rt.block_on(async {
                     let inner: Arc<dyn MapDataStore> =
-                        Arc::new(EngineMapDataStore::open(Arc::clone(&engine)).unwrap());
+                        Arc::new(EngineMapDataStore::open(Arc::clone(engine)).unwrap());
                     let writer = WalWriter::open_over_store(
                         wal_dir.to_path_buf(),
                         WalFsyncPolicy::None,
@@ -20420,9 +20428,10 @@ mod tests {
             #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
             fn cost_of_recovering_and_seeding_marked_frames() {
                 let dir = tempfile::tempdir().unwrap();
-                let written = write_cost_frames(dir.path(), true);
+                let engine = SwitchEngine::new();
+                let written = write_cost_frames(&engine, dir.path(), true);
                 assert_eq!(written, 1_048_770);
-                recover_and_seed(dir.path(), "marked", 1_048_770);
+                recover_and_seed(&engine, dir.path(), "marked", 1_048_770);
             }
 
             /// The unmarked twin of the measurement above.
@@ -20430,9 +20439,10 @@ mod tests {
             #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
             fn cost_of_recovering_unmarked_frames() {
                 let dir = tempfile::tempdir().unwrap();
-                let written = write_cost_frames(dir.path(), false);
+                let engine = SwitchEngine::new();
+                let written = write_cost_frames(&engine, dir.path(), false);
                 assert_eq!(written, 1_048_770);
-                recover_and_seed(dir.path(), "unmarked", 0);
+                recover_and_seed(&engine, dir.path(), "unmarked", 0);
             }
         }
     }
