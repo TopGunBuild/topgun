@@ -33,9 +33,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use topgun_core::hlc::Timestamp;
-use topgun_core::types::Value;
+use topgun_core::messages::base::OpOrigin;
+use topgun_core::types::{PrincipalKind, Value};
 use topgun_core::PARTITION_COUNT;
 
+use crate::storage::key_writer::OpMarkRef;
 use crate::storage::map_data_store::{MapDataStore, StoreSyncFailed};
 use crate::storage::record::{OrMapEntry, RecordValue};
 use crate::storage::sealing::Keyring;
@@ -426,6 +428,66 @@ impl WalEntry {
 }
 
 // ---------------------------------------------------------------------------
+// OpMark
+// ---------------------------------------------------------------------------
+
+/// The replay mark of the client op whose apply wrote a frame (TG-WAL-016):
+/// the scope its evidence is kept under, the engine that wrote it and its
+/// decimal id, exactly as the in-memory replay index holds them
+/// (TG-SYNC-005). The owned form of [`OpMarkRef`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpMark {
+    /// The principal's tenant, `None` when its token carried no tenant claim.
+    pub tenant: Option<String>,
+    /// The principal's id (`sub`).
+    pub principal_id: String,
+    /// Whether the token named a user or a guest.
+    pub kind: PrincipalKind,
+    /// The engine that wrote the op.
+    pub origin: OpOrigin,
+    /// The op's decimal id.
+    pub id: u64,
+}
+
+/// Prints no field: a principal id and an origin must not reach a log line,
+/// and every debug print of a frame prints its mark.
+impl std::fmt::Debug for OpMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpMark(..)")
+    }
+}
+
+impl From<OpMarkRef<'_>> for OpMark {
+    fn from(mark: OpMarkRef<'_>) -> Self {
+        Self {
+            tenant: mark.tenant.map(str::to_owned),
+            principal_id: mark.principal_id.to_owned(),
+            kind: mark.kind,
+            origin: mark.origin,
+            id: mark.id,
+        }
+    }
+}
+
+/// The mark of a frame recovery replayed into the store, with the frame's map
+/// and key, which the replay index needs to rebuild the mark's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredOpMark {
+    /// The frame's map.
+    pub map: String,
+    /// The frame's key.
+    pub key: String,
+    /// The frame's mark.
+    pub mark: OpMark,
+}
+
+/// The most marks recovery keeps per WAL partition: the replay index's whole
+/// mark cap (2^20) spread over the partitions, rounded up, so the marks
+/// recovery hands over are bounded by what the index can hold.
+pub const MAX_RECOVERED_OP_MARKS_PER_PARTITION: usize =
+    (1usize << 20).div_ceil(PARTITION_COUNT as usize);
+
+// ---------------------------------------------------------------------------
 // Wal trait
 // ---------------------------------------------------------------------------
 
@@ -504,6 +566,15 @@ pub trait Wal: Send + Sync {
     async fn finish(&self, write_hints: bool) -> anyhow::Result<usize> {
         let _ = write_hints;
         Ok(0)
+    }
+
+    /// The op marks of the frames the last recovery over this WAL replayed
+    /// into the store, once: a second call returns nothing (TG-WAL-016).
+    ///
+    /// The default returns nothing, which is right for a WAL that recovers
+    /// nothing.
+    fn take_recovered_op_marks(&self) -> Vec<RecoveredOpMark> {
+        Vec::new()
     }
 }
 

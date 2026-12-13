@@ -17,9 +17,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::engine::SlotCell;
+use super::key_writer::OpMarkRef;
 use super::record::RecordValue;
 use super::sealing::Keyring;
-use super::wal::OrDelta;
+use super::wal::{OrDelta, RecoveredOpMark};
 use topgun_core::hash::{fnv1a_hash, fnv1a_update, FNV1A_OFFSET_BASIS};
 
 /// Which CRDT-kind tree a durable leaf belongs to.
@@ -766,6 +767,49 @@ pub trait MapDataStore: Send + Sync {
                 self.add(map, key, &value, now).await
             }
         }
+    }
+
+    /// [`add_with_witness()`](MapDataStore::add_with_witness) for the write of
+    /// a client op's apply, with the op's replay mark: a store that frames
+    /// its writes into a WAL records the mark in the write's frame, so
+    /// recovery can rebuild it (TG-WAL-016). `mark` is the writer token's,
+    /// `None` for every write that is not such an apply.
+    ///
+    /// The default drops the mark and calls `add_with_witness`. Dropping a
+    /// mark is always safe: a mark that is not rebuilt only means a re-send of
+    /// the op after a restart is applied again, as an op without evidence is.
+    async fn add_marked(
+        &self,
+        map: &str,
+        key: &str,
+        src: WriteSource<'_>,
+        now: i64,
+        witness: Option<&OrDelta>,
+        mark: Option<OpMarkRef<'_>>,
+    ) -> anyhow::Result<()> {
+        let _ = mark;
+        self.add_with_witness(map, key, src, now, witness).await
+    }
+
+    /// [`remove()`](MapDataStore::remove) with the replay mark of the client
+    /// op whose apply removes, as [`add_marked()`](MapDataStore::add_marked).
+    /// The default drops the mark and calls `remove`.
+    async fn remove_marked(
+        &self,
+        map: &str,
+        key: &str,
+        now: i64,
+        mark: Option<OpMarkRef<'_>>,
+    ) -> anyhow::Result<()> {
+        let _ = mark;
+        self.remove(map, key, now).await
+    }
+
+    /// The op marks the recovery of this store's WAL rebuilt, once: a second
+    /// call returns nothing (TG-WAL-016). The default returns nothing, for a
+    /// store with no WAL.
+    fn take_recovered_op_marks(&self) -> Vec<RecoveredOpMark> {
+        Vec::new()
     }
 
     /// Whether [`add_encoded()`](MapDataStore::add_encoded) persists a record
