@@ -4699,6 +4699,7 @@ fn queued_entry(store_time: i64, sequence: u64) -> DelayedEntry {
         buffered_at: tokio::time::Instant::now(),
         sequence,
         wal_sequences: BTreeSet::from([sequence]),
+        holds_mark: false,
     }
 }
 

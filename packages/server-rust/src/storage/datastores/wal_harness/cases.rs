@@ -1967,6 +1967,7 @@ fn tg_or_003_ac7b_an_or_delta_survivor_carries_the_retired_sequences_forward() {
         buffered_at: tokio::time::Instant::now(),
         sequence: 1,
         wal_sequences: BTreeSet::from([11]),
+        holds_mark: false,
     };
     let retired = BTreeSet::from([7, 9]);
 
