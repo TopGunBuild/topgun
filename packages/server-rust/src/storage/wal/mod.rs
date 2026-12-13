@@ -403,6 +403,18 @@ pub struct WalEntry {
     /// total ordering within a partition WAL file for ordered replay, and is
     /// the record version a replayed or flushed write stores (`TG-WAL-015`).
     pub sequence: u64,
+    /// The replay mark of the client op whose apply wrote this frame, `None`
+    /// for every other frame (TG-WAL-016). Omitted when `None`, so an
+    /// unmarked frame is byte for byte what a binary without the field
+    /// writes, and a reader without it skips the key. `default` is what lets
+    /// a frame without the key decode: with `deserialize_with` alone a
+    /// missing key is an error.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_op_mark"
+    )]
+    pub op_mark: Option<OpMark>,
 }
 
 impl WalEntry {
@@ -423,6 +435,7 @@ impl WalEntry {
             op,
             timestamp,
             sequence,
+            op_mark: None,
         }
     }
 }
@@ -455,6 +468,89 @@ impl std::fmt::Debug for OpMark {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OpMark(..)")
     }
+}
+
+/// The largest op id a mark carries: every id a client issues is a JS safe
+/// integer, and the replay index parses none above it.
+const MAX_OP_MARK_ID: u64 = (1 << 53) - 1;
+
+/// The code of a principal kind in an encoded mark. Exhaustive, so a new kind
+/// cannot be encoded before it is given a code.
+fn op_mark_kind_code(kind: PrincipalKind) -> u8 {
+    match kind {
+        PrincipalKind::User => 0,
+        PrincipalKind::Guest => 1,
+    }
+}
+
+/// Encoded as an array of exactly five elements:
+/// `[tenant: str | nil, principal_id: str, kind: 0 | 1, origin: 32 lowercase
+/// hex, id: uint]`.
+impl Serialize for OpMark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple as _;
+        let mut tuple = serializer.serialize_tuple(5)?;
+        tuple.serialize_element(&self.tenant)?;
+        tuple.serialize_element(&self.principal_id)?;
+        tuple.serialize_element(&op_mark_kind_code(self.kind))?;
+        tuple.serialize_element(&self.origin)?;
+        tuple.serialize_element(&self.id)?;
+        tuple.end()
+    }
+}
+
+impl OpMark {
+    /// The mark a decoded `opMark` value holds, or `None` for any value that
+    /// is not exactly the encoded shape. An integer is read by its value, not
+    /// by its marker, so an encoder that writes a small non-negative integer
+    /// under a signed marker is understood.
+    fn from_value(value: &rmpv::Value) -> Option<Self> {
+        use rmpv::Value;
+        let Value::Array(items) = value else {
+            return None;
+        };
+        let [tenant, principal_id, kind, origin, id] = items.as_slice() else {
+            return None;
+        };
+        let tenant = match tenant {
+            Value::Nil => None,
+            Value::String(tenant) => Some(tenant.as_str()?.to_owned()),
+            _ => return None,
+        };
+        let Value::String(principal_id) = principal_id else {
+            return None;
+        };
+        let kind = match kind.as_u64()? {
+            0 => PrincipalKind::User,
+            1 => PrincipalKind::Guest,
+            _ => return None,
+        };
+        let Value::String(origin) = origin else {
+            return None;
+        };
+        Some(Self {
+            tenant,
+            principal_id: principal_id.as_str()?.to_owned(),
+            kind,
+            origin: OpOrigin::from_hex(origin.as_str()?)?,
+            id: id.as_u64().filter(|&id| id <= MAX_OP_MARK_ID)?,
+        })
+    }
+}
+
+/// Decodes `opMark` leniently: the whole value is read first, as one
+/// `rmpv::Value`, whose decoder consumes every well-formed msgpack value, and
+/// only then matched against the encoded shape. A value of another shape is
+/// "no mark", never an error, so a frame is never refused as corrupt because
+/// of evidence this binary does not understand; a mark it cannot read means
+/// the op is applied again if re-sent (TG-WAL-016). Reading the elements as
+/// typed values instead would leave a nested value an element read failed on
+/// unconsumed, and the frame would no longer decode.
+fn deserialize_op_mark<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OpMark>, D::Error> {
+    let value = rmpv::Value::deserialize(deserializer)?;
+    Ok(OpMark::from_value(&value))
 }
 
 impl From<OpMarkRef<'_>> for OpMark {
@@ -770,6 +866,10 @@ pub struct WalWriter {
     max_version_at_open: u64,
     /// The collection tick's state.
     collection: Collection,
+    /// The op marks the last recovery over this WAL rebuilt, until the store
+    /// that consumes them takes them (TG-WAL-016). Touched twice a process:
+    /// the deposit and the take.
+    recovered_op_marks: std::sync::Mutex<Vec<RecoveredOpMark>>,
     /// The sealed stream segments on disk, by `stream_seq`, each with the
     /// highest sequence of every partition it holds a frame of. Built from
     /// the frame headers at open and extended by the syncer as it seals a
@@ -1354,6 +1454,7 @@ impl WalWriter {
             },
             stream,
             legacy_max_seq: std::sync::Mutex::new(HashMap::new()),
+            recovered_op_marks: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_stream_frame_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -2237,6 +2338,15 @@ impl Wal for WalWriter {
         }
         Ok(written)
     }
+
+    fn take_recovered_op_marks(&self) -> Vec<RecoveredOpMark> {
+        std::mem::take(
+            &mut *self
+                .recovered_op_marks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 impl WalWriter {
@@ -2705,6 +2815,15 @@ impl WalWriter {
         );
     }
 
+    /// Keeps the op marks a recovery over this WAL rebuilt, for
+    /// [`Wal::take_recovered_op_marks`].
+    pub(crate) fn deposit_recovered_op_marks(&self, marks: Vec<RecoveredOpMark>) {
+        self.recovered_op_marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(marks);
+    }
+
     /// Highest sequence this node has ever durably used across **all**
     /// partitions: the max over every applied watermark, the store's
     /// `max_version` as the open read it, and every log's max sequence,
@@ -2848,6 +2967,8 @@ struct ReplayProgress {
     broken: bool,
     /// The keys whose version must not advance past an unresolved frame.
     held: HeldKeys,
+    /// The sequences of the marked frames that settled as stored.
+    marked: Vec<u64>,
 }
 
 /// What the replay of one partition did.
@@ -2858,6 +2979,8 @@ struct PartitionReplay {
     first_failed: Option<u64>,
     /// The batches committed.
     batches: usize,
+    /// The sequences of the marked frames whose effect is in the store.
+    marked: Vec<u64>,
 }
 
 /// Replays all un-applied WAL entries through an inner `MapDataStore` on startup.
@@ -2897,6 +3020,10 @@ pub struct WalRecovery {
     /// make small windows span several batches.
     #[cfg(test)]
     test_batch_limits: Option<(usize, usize)>,
+    /// The per-partition cap of recovered op marks used instead of
+    /// [`MAX_RECOVERED_OP_MARKS_PER_PARTITION`].
+    #[cfg(test)]
+    test_op_mark_cap: Option<usize>,
 }
 
 impl WalRecovery {
@@ -2914,7 +3041,57 @@ impl WalRecovery {
             re_replayed_frames: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_batch_limits: None,
+            #[cfg(test)]
+            test_op_mark_cap: None,
         }
+    }
+
+    /// Test-only: keep at most `cap` recovered op marks per partition.
+    #[cfg(test)]
+    pub(crate) fn test_set_op_mark_cap(&mut self, cap: usize) {
+        self.test_op_mark_cap = Some(cap);
+    }
+
+    /// The per-partition cap of recovered op marks.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn op_mark_cap(&self) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = self.test_op_mark_cap {
+            return cap;
+        }
+        MAX_RECOVERED_OP_MARKS_PER_PARTITION
+    }
+
+    /// The op marks of `entries` — a partition's replayed frames, ascending —
+    /// whose sequences are in `marked`, at most `cap` of them: those of the
+    /// highest sequences, the ops most likely to be re-sent, as they were in
+    /// flight at the crash. Returns them, ascending, and how many were
+    /// dropped. The frames are consumed, so a mark's strings are moved, not
+    /// copied.
+    fn recovered_marks(
+        entries: Vec<WalEntry>,
+        mut marked: Vec<u64>,
+        cap: usize,
+    ) -> (Vec<RecoveredOpMark>, usize) {
+        marked.sort_unstable();
+        marked.dedup();
+        let dropped = marked.len().saturating_sub(cap);
+        let mut kept = marked[dropped..].iter().copied().peekable();
+        let mut marks = Vec::with_capacity(marked.len() - dropped);
+        for entry in entries {
+            if kept.peek() != Some(&entry.sequence) {
+                continue;
+            }
+            kept.next();
+            if let Some(mark) = entry.op_mark {
+                marks.push(RecoveredOpMark {
+                    map: entry.map,
+                    key: entry.key,
+                    mark,
+                });
+            }
+        }
+        (marks, dropped)
     }
 
     /// Test-only: replay batches of at most `frames` frames or `bytes` encoded
@@ -3080,6 +3257,8 @@ impl WalRecovery {
         let store_watermarks = Self::store_watermarks(&inner_store)?;
         let mut frames = 0usize;
         let mut batches = 0usize;
+        let mut op_marks = Vec::new();
+        let mut op_marks_dropped = 0usize;
 
         // One partition's frames at a time: a stream segment is read by the
         // locations of that partition's frames only.
@@ -3139,6 +3318,14 @@ impl WalRecovery {
                 }
             }
 
+            // Collected also when the replay stopped at a broken store: the
+            // parts committed before the stop are in the store, and only
+            // their frames settled.
+            let (marks, dropped) =
+                Self::recovered_marks(entries, replay.marked, self.op_mark_cap());
+            op_marks.extend(marks);
+            op_marks_dropped += dropped;
+
             if frontier < highest_enumerated {
                 // An idle partition never receives a live write, so write-behind
                 // never seeds it and its watchdog never samples it. Without this
@@ -3165,9 +3352,12 @@ impl WalRecovery {
         tracing::info!(
             frames,
             batches,
+            op_marks = op_marks.len(),
+            op_marks_dropped,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "WAL recovery complete"
         );
+        self.wal.deposit_recovered_op_marks(op_marks);
         Ok(())
     }
 
@@ -3501,6 +3691,7 @@ impl WalRecovery {
             row: watermark,
             broken: false,
             held: HeldKeys::new(),
+            marked: Vec::new(),
         };
         let mut batches = 0;
         let mut next = 0;
@@ -3550,6 +3741,7 @@ impl WalRecovery {
             frontier: progress.frontier,
             first_failed: progress.first_failed,
             batches,
+            marked: progress.marked,
         })
     }
 
@@ -3805,6 +3997,13 @@ impl ReplayProgress {
             if matches!(frame, Prepared::Failed) {
                 self.first_failed.get_or_insert(entry.sequence);
                 continue;
+            }
+            // Settled as stored: written by a commit that returned, or
+            // discarded by the version gate because its key's stored version
+            // covers it. Either way its effect is in the store, so its op's
+            // mark may be rebuilt (TG-WAL-016); a failed frame's may not.
+            if entry.op_mark.is_some() {
+                self.marked.push(entry.sequence);
             }
             if self.first_failed.is_none() {
                 self.frontier = entry.sequence;
@@ -7842,5 +8041,790 @@ mod sealed_frame_tests {
         assert_eq!(sealed.len(), 7);
         assert!(sealed.iter().all(|v| sealing::sealed_key_id(v) == Some(2)));
         node.close().await;
+    }
+}
+
+#[cfg(test)]
+mod op_mark_tests {
+    //! The op mark of a frame (TG-WAL-016): its encoding, its lenient
+    //! decoding, an older reader's view of it, and which marks recovery
+    //! rebuilds.
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use serde::Deserialize;
+    use topgun_core::hlc::Timestamp;
+    use topgun_core::messages::base::OpOrigin;
+    use topgun_core::types::PrincipalKind;
+
+    use super::batched_replay_tests::{FaultNode, Refusal};
+    use super::format::{decode_all, FrameDecodeResult, FRAME_MAGIC, FRAME_VERSION};
+    use super::store_mode_tests::{lww, store_frame, Root, MAP};
+    use super::tests::delta_frame;
+    use super::{OpMark, OrDelta, RecoveredOpMark, Wal, WalEntry, WalOp};
+    use crate::storage::map_data_store::{
+        AppliedWatermarks, FlushCommit, KeyVersion, LeafSink, MapDataStore, PutValue, ScanBatch,
+        ScanCursor, StoreBrokenCause, StoreErrorClass, StoreWrite,
+    };
+    use crate::storage::record::{OrMapEntry, RecordValue};
+
+    const PRINCIPAL: &str = "user-0123456789";
+    const ORIGIN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn origin() -> OpOrigin {
+        OpOrigin::from_hex(ORIGIN).expect("a valid origin")
+    }
+
+    fn mark(tenant: Option<&str>, kind: PrincipalKind, id: u64) -> OpMark {
+        OpMark {
+            tenant: tenant.map(str::to_owned),
+            principal_id: PRINCIPAL.to_string(),
+            kind,
+            origin: origin(),
+            id,
+        }
+    }
+
+    fn user_mark(id: u64) -> OpMark {
+        mark(None, PrincipalKind::User, id)
+    }
+
+    fn unmarked() -> WalEntry {
+        WalEntry::new("m".to_string(), "k".to_string(), WalOp::Remove, None, 7)
+    }
+
+    fn marked(mark: OpMark) -> WalEntry {
+        let mut entry = unmarked();
+        entry.op_mark = Some(mark);
+        entry
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let text: String = text.split_whitespace().collect();
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// The payload of `unmarked()` as a binary without the field writes it.
+    const UNMARKED_GOLDEN: &str = "84 a3 6d6170 a1 6d a3 6b6579 a1 6b a2 6f70 a6 72656d6f7665 \
+                                   a8 73657175656e6365 07";
+
+    /// The bytes of the `opMark` key and value of `user_mark(123456)`.
+    const USER_MARK_GOLDEN: &str = "a6 6f704d61726b 95 c0 af 757365722d30313233343536373839 00 \
+                                    d9 20 3031323334353637383961626364656630313233343536373839616263646566 \
+                                    ce 0001e240";
+
+    /// The bytes of the `opMark` key and value of a guest mark of tenant
+    /// `t1`, id 123456.
+    const GUEST_MARK_GOLDEN: &str = "a6 6f704d61726b 95 a2 7431 af 757365722d30313233343536373839 01 \
+                                     d9 20 3031323334353637383961626364656630313233343536373839616263646566 \
+                                     ce 0001e240";
+
+    /// The payload of a frame holding `mark_golden` after its other keys.
+    fn marked_golden(mark_golden: &str) -> Vec<u8> {
+        let mut bytes = unhex(UNMARKED_GOLDEN);
+        bytes[0] = 0x85;
+        bytes.extend(unhex(mark_golden));
+        bytes
+    }
+
+    #[test]
+    fn an_unmarked_frame_encodes_to_the_bytes_of_a_frame_without_the_field() {
+        let bytes = rmp_serde::to_vec_named(&unmarked()).unwrap();
+        assert_eq!(hex(&bytes), hex(&unhex(UNMARKED_GOLDEN)));
+    }
+
+    #[test]
+    fn a_marked_frame_encodes_its_mark_and_round_trips() {
+        let user = marked(user_mark(123_456));
+        let bytes = rmp_serde::to_vec_named(&user).unwrap();
+        assert_eq!(hex(&bytes), hex(&marked_golden(USER_MARK_GOLDEN)), "user");
+        assert_eq!(rmp_serde::from_slice::<WalEntry>(&bytes).unwrap(), user);
+
+        let guest = marked(mark(Some("t1"), PrincipalKind::Guest, 123_456));
+        let bytes = rmp_serde::to_vec_named(&guest).unwrap();
+        assert_eq!(hex(&bytes), hex(&marked_golden(GUEST_MARK_GOLDEN)), "guest");
+        assert_eq!(rmp_serde::from_slice::<WalEntry>(&bytes).unwrap(), guest);
+    }
+
+    /// A mark with no tenant, a principal id of 15 characters and id 123456
+    /// adds: the key `opMark` (1 + 6), the array header (1), nil (1), the
+    /// principal id (1 + 15), the kind (1), the origin (2 + 32) and the id
+    /// (1 + 4).
+    #[test]
+    fn a_mark_adds_the_bytes_of_its_encoding() {
+        let without = rmp_serde::to_vec_named(&unmarked()).unwrap().len();
+        let with = rmp_serde::to_vec_named(&marked(user_mark(123_456)))
+            .unwrap()
+            .len();
+        assert_eq!(with - without, 7 + 1 + 1 + 16 + 1 + 34 + 5);
+    }
+
+    #[test]
+    fn a_debug_print_of_a_frame_names_neither_the_principal_nor_the_origin() {
+        let printed = format!("{:?}", marked(mark(Some("t1"), PrincipalKind::User, 9)));
+        assert!(!printed.contains(PRINCIPAL), "{printed}");
+        assert!(!printed.contains(ORIGIN), "{printed}");
+        assert!(printed.contains("OpMark(..)"), "{printed}");
+    }
+
+    /// The encoded pairs of `unmarked()`'s map, each as its raw bytes.
+    fn unmarked_pairs() -> Vec<Vec<u8>> {
+        let bytes = rmp_serde::to_vec_named(&unmarked()).unwrap();
+        let rmpv::Value::Map(pairs) = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("a frame payload is a map");
+        };
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                let mut out = Vec::new();
+                rmpv::encode::write_value(&mut out, k).unwrap();
+                rmpv::encode::write_value(&mut out, v).unwrap();
+                out
+            })
+            .collect()
+    }
+
+    /// A payload of `unmarked()`'s keys with `opMark` = `value` (raw msgpack
+    /// bytes), first or last.
+    fn payload_with(value: &[u8], first: bool) -> Vec<u8> {
+        let pairs = unmarked_pairs();
+        let mut op_mark = unhex("a6 6f704d61726b");
+        op_mark.extend_from_slice(value);
+        let mut out = vec![0x80 | u8::try_from(pairs.len() + 1).unwrap()];
+        if first {
+            out.extend(&op_mark);
+        }
+        for pair in &pairs {
+            out.extend(pair);
+        }
+        if !first {
+            out.extend(&op_mark);
+        }
+        out
+    }
+
+    fn encode(value: &rmpv::Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        rmpv::encode::write_value(&mut out, value).unwrap();
+        out
+    }
+
+    /// A v1 frame of `payload`.
+    fn v1_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = FRAME_MAGIC.to_be_bytes().to_vec();
+        frame.push(FRAME_VERSION);
+        frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&crc32c::crc32c(payload).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// The five elements of a valid mark, encoded; a case replaces one.
+    fn valid_elements() -> Vec<rmpv::Value> {
+        vec![
+            rmpv::Value::Nil,
+            rmpv::Value::from(PRINCIPAL),
+            rmpv::Value::from(0u8),
+            rmpv::Value::from(ORIGIN),
+            rmpv::Value::from(123_456u64),
+        ]
+    }
+
+    fn with_element(position: usize, element: rmpv::Value) -> rmpv::Value {
+        let mut elements = valid_elements();
+        elements[position] = element;
+        rmpv::Value::Array(elements)
+    }
+
+    /// Every `opMark` value that is not exactly the encoded shape, as raw
+    /// msgpack bytes, each with its name.
+    fn not_a_mark() -> Vec<(String, Vec<u8>)> {
+        use rmpv::Value;
+        let ext = || Value::Ext(5, vec![1, 2, 3]);
+        let bin = || Value::Binary(vec![1, 2, 3]);
+        let nested_map = || Value::Map(vec![(Value::from("a"), Value::from(1))]);
+        let nested_array = || Value::Array(vec![Value::from(1), Value::from("a")]);
+        let mut cases: Vec<(String, Vec<u8>)> = vec![
+            ("an integer".into(), encode(&Value::from(7))),
+            ("a string".into(), encode(&Value::from("x"))),
+            ("an empty map".into(), encode(&Value::Map(Vec::new()))),
+            ("an empty array".into(), encode(&Value::Array(Vec::new()))),
+            (
+                "four elements".into(),
+                encode(&Value::Array(valid_elements()[..4].to_vec())),
+            ),
+            ("six elements".into(), {
+                let mut six = valid_elements();
+                six.push(Value::from(1));
+                encode(&Value::Array(six))
+            }),
+            (
+                "an unknown kind".into(),
+                encode(&with_element(2, Value::from(2))),
+            ),
+            (
+                "an origin of 31 characters".into(),
+                encode(&with_element(3, Value::from(&ORIGIN[..31]))),
+            ),
+            (
+                "an upper-case origin".into(),
+                encode(&with_element(3, Value::from(ORIGIN.to_uppercase()))),
+            ),
+            (
+                "an id of 2^53".into(),
+                encode(&with_element(4, Value::from(1u64 << 53))),
+            ),
+            (
+                "a negative id".into(),
+                encode(&with_element(4, Value::from(-1i64))),
+            ),
+            (
+                "a float id".into(),
+                encode(&with_element(4, Value::from(1.5f64))),
+            ),
+            ("an ext value".into(), encode(&ext())),
+            ("a bin value".into(), encode(&bin())),
+        ];
+        for position in 0..5 {
+            cases.push((
+                format!("an ext element at {position}"),
+                encode(&with_element(position, ext())),
+            ));
+            cases.push((
+                format!("a bin element at {position}"),
+                encode(&with_element(position, bin())),
+            ));
+            cases.push((
+                format!("a nested map at {position}"),
+                encode(&with_element(position, nested_map())),
+            ));
+            cases.push((
+                format!("a nested array at {position}"),
+                encode(&with_element(position, nested_array())),
+            ));
+        }
+        // A str whose bytes are not UTF-8, written by hand: the value type
+        // cannot hold one.
+        let mut invalid_origin = unhex("95 c0 af 757365722d30313233343536373839 00 d9 20");
+        invalid_origin.extend([0xff; 32]);
+        invalid_origin.extend(unhex("ce 0001e240"));
+        cases.push(("an origin of invalid UTF-8".into(), invalid_origin));
+        cases
+    }
+
+    #[test]
+    fn an_op_mark_of_another_shape_decodes_as_no_mark_and_the_frame_as_without_it() {
+        let expected = unmarked();
+        for (name, value) in not_a_mark() {
+            for first in [true, false] {
+                let payload = payload_with(&value, first);
+                let decoded = rmp_serde::from_slice::<WalEntry>(&payload)
+                    .unwrap_or_else(|e| panic!("{name} (first: {first}): {e}"));
+                assert_eq!(decoded, expected, "{name} (first: {first})");
+
+                let normal = v1_frame(&rmp_serde::to_vec_named(&expected).unwrap());
+                let odd = v1_frame(&payload);
+                for (position, stream) in [
+                    ("mid-segment", [odd.clone(), normal.clone()].concat()),
+                    ("last", [normal.clone(), odd.clone()].concat()),
+                ] {
+                    match decode_all(&stream) {
+                        FrameDecodeResult::Complete(entries) => {
+                            assert_eq!(entries, vec![expected.clone(), expected.clone()]);
+                        }
+                        other => panic!("{name} (first: {first}) {position}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Another encoder may write a small non-negative integer under a signed
+    /// marker; it is read by its value.
+    #[test]
+    fn a_kind_and_an_id_under_signed_markers_decode_as_the_same_mark() {
+        let guest = mark(None, PrincipalKind::Guest, 123_456);
+        let mut value = unhex("95 c0 af 757365722d30313233343536373839 d0 01 d9 20");
+        value.extend(ORIGIN.as_bytes());
+        value.extend(unhex("d3 000000000001e240"));
+        for first in [true, false] {
+            let decoded = rmp_serde::from_slice::<WalEntry>(&payload_with(&value, first)).unwrap();
+            assert_eq!(decoded.op_mark, Some(guest.clone()), "first: {first}");
+        }
+    }
+
+    #[test]
+    fn a_frame_without_the_key_decodes_with_no_mark() {
+        let decoded = rmp_serde::from_slice::<WalEntry>(&unhex(UNMARKED_GOLDEN)).unwrap();
+        assert_eq!(decoded, unmarked());
+        assert_eq!(decoded.op_mark, None);
+    }
+
+    /// A reader without the field: the base frame's five fields, as they
+    /// are declared there.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EarlierWalEntry {
+        map: String,
+        key: String,
+        op: WalOp,
+        #[serde(default)]
+        timestamp: Option<Timestamp>,
+        sequence: u64,
+    }
+
+    #[test]
+    fn an_older_reader_decodes_a_marked_frame_as_the_frame_without_its_mark() {
+        let entry = WalEntry::new(
+            "m".to_string(),
+            "k".to_string(),
+            WalOp::Store {
+                value: super::WalStorePayload::Record(lww("v", 3)),
+            },
+            Some(Timestamp {
+                millis: 3,
+                counter: 0,
+                node_id: "n".to_string(),
+            }),
+            11,
+        );
+        let mut with_mark = entry.clone();
+        with_mark.op_mark = Some(mark(Some("t1"), PrincipalKind::Guest, 5));
+        let earlier: EarlierWalEntry =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&with_mark).unwrap()).unwrap();
+        assert_eq!(
+            earlier,
+            EarlierWalEntry {
+                map: entry.map,
+                key: entry.key,
+                op: entry.op,
+                timestamp: entry.timestamp,
+                sequence: entry.sequence,
+            }
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Recovery
+    // -----------------------------------------------------------------------
+
+    const P: u32 = 17;
+
+    fn with_mark(mut entry: WalEntry, id: u64) -> WalEntry {
+        entry.op_mark = Some(user_mark(id));
+        entry
+    }
+
+    fn marked_put(key: &str, id: u64, sequence: u64) -> WalEntry {
+        with_mark(store_frame(key, &lww(key, sequence), sequence), id)
+    }
+
+    fn recovered(key: &str, id: u64) -> RecoveredOpMark {
+        RecoveredOpMark {
+            map: MAP.to_string(),
+            key: key.to_string(),
+            mark: user_mark(id),
+        }
+    }
+
+    /// Frames written by a commit that returned, and frames the version gate
+    /// discards because their key's stored version covers them, are marked;
+    /// a frame that fails to prepare, one the store refuses to the end, and
+    /// one held by an earlier failed frame of its key are not.
+    #[tokio::test]
+    async fn recovery_marks_the_frames_that_settled_as_stored_and_only_them() {
+        let root = Root::new();
+        let node = FaultNode::open(&root);
+        // `g` holds version 10 and the partition no watermark: its frame at 2
+        // is above the watermark and below the version.
+        let g_value = lww("g-later", 10);
+        node.store
+            .inner
+            .commit(&FlushCommit {
+                writes: vec![StoreWrite::Put {
+                    map: MAP,
+                    key: "g",
+                    value: PutValue::Value(&g_value),
+                    store_time: 0,
+                    seq: 10,
+                }],
+                applied: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let poison = lww("poison", 5);
+        let frames = [
+            marked_put("a", 1, 1),
+            marked_put("g", 2, 2),
+            store_frame("b", &lww("b", 3), 3),
+            with_mark(
+                WalEntry::new(
+                    MAP.to_string(),
+                    "c".to_string(),
+                    WalOp::TestNonSubsuming,
+                    None,
+                    4,
+                ),
+                4,
+            ),
+            with_mark(store_frame("d", &poison, 5), 5),
+            with_mark(
+                delta_frame(
+                    "c",
+                    OrDelta::Add {
+                        entry: OrMapEntry {
+                            value: topgun_core::types::Value::String("x".into()),
+                            tag: "t".into(),
+                            timestamp: Timestamp {
+                                millis: 6,
+                                counter: 0,
+                                node_id: "n".into(),
+                            },
+                            ttl_ms: None,
+                        },
+                    },
+                    6,
+                ),
+                6,
+            ),
+        ];
+        for frame in &frames {
+            node.append(P, frame).await;
+        }
+        node.store.refuse_poisoned(Some(Refusal::Commit));
+        node.recover().await.unwrap();
+
+        assert_eq!(
+            node.wal.take_recovered_op_marks(),
+            vec![recovered("a", 1), recovered("g", 2)]
+        );
+        assert_eq!(node.wal.take_recovered_op_marks(), Vec::new(), "taken once");
+        assert_eq!(node.load("a").await, Some(lww("a", 1)));
+        assert_eq!(node.load("g").await, Some(g_value));
+        assert_eq!(
+            node.load("d").await,
+            None,
+            "the refused frame is not stored"
+        );
+        node.close().await;
+    }
+
+    /// Frames at or below the watermark are not read, so they give no mark.
+    #[tokio::test]
+    async fn recovery_reads_no_frame_at_or_below_the_watermark_for_marks() {
+        let root = Root::new();
+        let node = FaultNode::open(&root);
+        for sequence in 1..=4 {
+            node.append(P, &marked_put(&format!("k{sequence}"), sequence, sequence))
+                .await;
+        }
+        node.store
+            .inner
+            .commit(&FlushCommit {
+                writes: Vec::new(),
+                applied: vec![(P, 2)],
+            })
+            .await
+            .unwrap();
+        node.wal.mark_applied(P, 2).await.unwrap();
+        node.wal
+            .test_stream_frame_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        node.recover().await.unwrap();
+        assert_eq!(
+            node.wal
+                .test_stream_frame_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only the two frames above the watermark are read"
+        );
+        assert_eq!(
+            node.wal.take_recovered_op_marks(),
+            vec![recovered("k3", 3), recovered("k4", 4)]
+        );
+        node.close().await;
+    }
+
+    /// The store that reports itself broken once `ok` more commits have
+    /// returned; everything else is the inner store's.
+    struct BreakingStore {
+        inner: Arc<dyn MapDataStore>,
+        ok: Mutex<usize>,
+    }
+
+    #[derive(Debug)]
+    struct Broken;
+
+    impl std::fmt::Display for Broken {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("injected: the store is broken")
+        }
+    }
+
+    impl std::error::Error for Broken {}
+
+    #[async_trait]
+    impl MapDataStore for BreakingStore {
+        async fn add(
+            &self,
+            map: &str,
+            key: &str,
+            value: &RecordValue,
+            now: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.add(map, key, value, now).await
+        }
+
+        fn accepts_encoded(&self) -> bool {
+            self.inner.accepts_encoded()
+        }
+
+        async fn add_encoded(
+            &self,
+            map: &str,
+            key: &str,
+            bytes: &[u8],
+            now: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.add_encoded(map, key, bytes, now).await
+        }
+
+        async fn add_backup(
+            &self,
+            map: &str,
+            key: &str,
+            value: &RecordValue,
+            now: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.add_backup(map, key, value, now).await
+        }
+
+        async fn remove(&self, map: &str, key: &str, now: i64) -> anyhow::Result<()> {
+            self.inner.remove(map, key, now).await
+        }
+
+        async fn remove_backup(&self, map: &str, key: &str, now: i64) -> anyhow::Result<()> {
+            self.inner.remove_backup(map, key, now).await
+        }
+
+        async fn load(&self, map: &str, key: &str) -> anyhow::Result<Option<RecordValue>> {
+            self.inner.load(map, key).await
+        }
+
+        async fn load_all(
+            &self,
+            map: &str,
+            keys: &[String],
+        ) -> anyhow::Result<Vec<(String, RecordValue)>> {
+            self.inner.load_all(map, keys).await
+        }
+
+        async fn enumerate_leaves(
+            &self,
+            map: &str,
+            is_backup: bool,
+            sink: &mut dyn LeafSink,
+        ) -> anyhow::Result<()> {
+            self.inner.enumerate_leaves(map, is_backup, sink).await
+        }
+
+        async fn scan_values(
+            &self,
+            map: &str,
+            is_backup: bool,
+            max_batch_cost: u64,
+        ) -> anyhow::Result<ScanBatch> {
+            self.inner.scan_values(map, is_backup, max_batch_cost).await
+        }
+
+        async fn scan_values_batched(
+            &self,
+            map: &str,
+            is_backup: bool,
+            cursor: ScanCursor,
+            max_batch_cost: u64,
+        ) -> anyhow::Result<ScanBatch> {
+            self.inner
+                .scan_values_batched(map, is_backup, cursor, max_batch_cost)
+                .await
+        }
+
+        async fn remove_all(&self, map: &str, keys: &[String]) -> anyhow::Result<()> {
+            self.inner.remove_all(map, keys).await
+        }
+
+        fn is_loadable(&self, key: &str) -> bool {
+            self.inner.is_loadable(key)
+        }
+
+        fn pending_operation_count(&self) -> u64 {
+            self.inner.pending_operation_count()
+        }
+
+        async fn soft_flush(&self) -> anyhow::Result<u64> {
+            self.inner.soft_flush().await
+        }
+
+        async fn hard_flush(&self) -> anyhow::Result<()> {
+            self.inner.hard_flush().await
+        }
+
+        fn classify_error(&self, err: &anyhow::Error) -> StoreErrorClass {
+            if err.chain().any(|e| e.downcast_ref::<Broken>().is_some()) {
+                return StoreErrorClass::StoreBroken(StoreBrokenCause::Corrupted);
+            }
+            self.inner.classify_error(err)
+        }
+
+        async fn commit(&self, commit: &FlushCommit<'_>) -> anyhow::Result<()> {
+            {
+                let mut ok = self.ok.lock();
+                if *ok == 0 {
+                    return Err(anyhow::Error::new(Broken));
+                }
+                *ok -= 1;
+            }
+            self.inner.commit(commit).await
+        }
+
+        fn keeps_applied_watermarks(&self) -> bool {
+            self.inner.keeps_applied_watermarks()
+        }
+
+        fn applied_watermarks(&self) -> anyhow::Result<Option<AppliedWatermarks>> {
+            self.inner.applied_watermarks()
+        }
+
+        fn import_applied_watermarks(&self, rows: &[(u32, u64)]) -> anyhow::Result<()> {
+            self.inner.import_applied_watermarks(rows)
+        }
+
+        async fn load_version(&self, map: &str, key: &str) -> anyhow::Result<Option<KeyVersion>> {
+            self.inner.load_version(map, key).await
+        }
+
+        fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
+            self.inner.reclaim_record_versions(watermarks)
+        }
+    }
+
+    /// A replay that stops at a broken store keeps the marks of the parts
+    /// committed before the stop, whose effect is in the store, and gives
+    /// none for the part the store refused or any frame after it.
+    #[tokio::test]
+    async fn recovery_stopped_by_a_broken_store_marks_the_parts_committed_before_it() {
+        let root = Root::new();
+        let node = FaultNode::open(&root);
+        for sequence in 1..=6 {
+            node.append(P, &marked_put(&format!("k{sequence}"), sequence, sequence))
+                .await;
+        }
+        let breaking: Arc<dyn MapDataStore> = Arc::new(BreakingStore {
+            inner: node.dyn_store(),
+            ok: Mutex::new(1),
+        });
+        let mut recovery = node.recovery();
+        recovery.test_set_replay_batch_limits(2, usize::MAX);
+        recovery.run(Arc::clone(&breaking)).await.unwrap();
+        drop((recovery, breaking));
+
+        assert_eq!(
+            node.wal.take_recovered_op_marks(),
+            vec![recovered("k1", 1), recovered("k2", 2)]
+        );
+        assert_eq!(node.load("k1").await, Some(lww("k1", 1)));
+        assert_eq!(node.load("k2").await, Some(lww("k2", 2)));
+        assert_eq!(node.load("k3").await, None);
+        node.close().await;
+    }
+
+    /// One log event's fields as text.
+    type Fields = BTreeMap<String, String>;
+
+    struct Collector<'a>(&'a mut Fields);
+
+    impl tracing::field::Visit for Collector<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    struct Capture(Arc<Mutex<Vec<Fields>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = Fields::new();
+            event.record(&mut Collector(&mut fields));
+            self.0.lock().push(fields);
+        }
+    }
+
+    /// Above the per-partition cap, the marks of the highest sequences are
+    /// kept and the others dropped and counted, on the recovery line, which
+    /// names no principal and no origin.
+    #[test]
+    fn recovery_keeps_the_newest_marks_up_to_the_cap_and_counts_the_rest() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&events)));
+        let marks = super::with_thread_subscriber(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let root = Root::new();
+                    let node = FaultNode::open(&root);
+                    for sequence in 1..=5 {
+                        node.append(P, &marked_put(&format!("k{sequence}"), sequence, sequence))
+                            .await;
+                    }
+                    let mut recovery = node.recovery();
+                    recovery.test_set_op_mark_cap(2);
+                    recovery.run(node.dyn_store()).await.unwrap();
+                    drop(recovery);
+                    let marks = node.wal.take_recovered_op_marks();
+                    node.close().await;
+                    marks
+                })
+        });
+        assert_eq!(marks, vec![recovered("k4", 4), recovered("k5", 5)]);
+
+        let events = events.lock();
+        let line = events
+            .iter()
+            .find(|e| e.get("message").map(String::as_str) == Some("WAL recovery complete"))
+            .expect("the recovery line");
+        assert_eq!(line.get("op_marks").map(String::as_str), Some("2"));
+        assert_eq!(line.get("op_marks_dropped").map(String::as_str), Some("3"));
+        for fields in events.iter() {
+            for value in fields.values() {
+                assert!(
+                    !value.contains(PRINCIPAL) && !value.contains(ORIGIN),
+                    "{fields:?}"
+                );
+            }
+        }
     }
 }
