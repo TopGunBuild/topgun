@@ -4429,7 +4429,7 @@ mod tests {
 
     /// A key whose partition is not `partition_id`.
     fn key_outside_partition(partition_id: u32) -> String {
-        (0..)
+        (0..100_000_u32)
             .map(|i| format!("stamp-key-{i}"))
             .find(|key| hash_to_partition(key) != partition_id)
             .expect("some key hashes elsewhere")
@@ -4509,7 +4509,7 @@ mod tests {
         let fx = build_fold_fixture(Vec::new(), None).await;
         let origin = OpOrigin::from_hex(&format!("{:032x}", 7)).expect("a valid origin");
         let with_origin = |mut op: ClientOp| {
-            op.op_origin = Some(origin.clone());
+            op.op_origin = Some(origin);
             op
         };
         let first = with_origin(put_op("21", FOLD_MAP, "replayed", allowed_fields("a")));
