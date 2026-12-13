@@ -210,6 +210,8 @@ export type OpResult = z.infer<typeof OpResultSchema>;
 /**
  * The stamp the server minted for one acknowledged LWW write (a PUT that
  * carries a record, or a REMOVE). Each entry names its own node.
+ * An accepted op with no entry keeps its own timestamp (a replayed or verbatim
+ * op, an OR_ADD or OR_REMOVE, a PUT without a record).
  */
 export const OpStampSchema = TimestampSchema.extend({
   opId: z.string(),

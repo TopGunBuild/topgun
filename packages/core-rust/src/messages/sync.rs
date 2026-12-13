@@ -543,15 +543,17 @@ pub struct OpAckPayload {
     /// two different verdicts for the same operation.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub results: Option<Vec<OpResult>>,
-    /// The stamp the server minted for each acknowledged LWW write — a PUT that
-    /// carries a record, or a REMOVE — that has an id.
+    /// The stamp the server minted for each acknowledged write with an id that
+    /// is a PUT carrying a record or a REMOVE; an explicit REMOVE is stamped
+    /// whatever the map's kind.
     ///
-    /// Minted under the key's writer, so for one key these stamps are in the
-    /// order the server applied the writes (TG-KEY-001); for a PUT it is the
-    /// stamp stored and broadcast. An op answered as a replay (TG-SYNC-005) was
-    /// not applied again and has no entry; OR-Map ops have none either. When
-    /// `results` is present, only operations it lists have an entry. Absent when
-    /// no entry was produced.
+    /// Minted under the key's writer, so for one key the stamps order the
+    /// writes as the server applied them (TG-KEY-001); for a PUT it is the
+    /// stamp stored and broadcast. The order of the entries in this list is
+    /// unspecified: match them to operations by `op_id`. An op answered as a
+    /// replay (TG-SYNC-005) was not applied again and has no entry; `OR_ADD`
+    /// and `OR_REMOVE` have none either. When `results` is present, only
+    /// operations it lists have an entry. Absent when no entry was produced.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub stamps: Option<Vec<OpStamp>>,
 }
