@@ -1,0 +1,21 @@
+{
+  "type": "OP_ACK",
+  "payload": {
+    "lastId": "7",
+    "achievedLevel": "APPLIED",
+    "stamps": [
+      {
+        "opId": "6",
+        "millis": 1700000000000,
+        "counter": 3,
+        "nodeId": "server-a"
+      },
+      {
+        "opId": "7",
+        "millis": 1700000000001,
+        "counter": 0,
+        "nodeId": "server-b"
+      }
+    ]
+  }
+}

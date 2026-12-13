@@ -207,12 +207,24 @@ export const OpResultSchema = z.object({
 });
 export type OpResult = z.infer<typeof OpResultSchema>;
 
+/**
+ * The stamp the server minted for one acknowledged LWW write (a PUT that
+ * carries a record, or a REMOVE). Each entry names its own node.
+ * An accepted op with no entry keeps its own timestamp (a replayed or verbatim
+ * op, an OR_ADD or OR_REMOVE, a PUT without a record).
+ */
+export const OpStampSchema = TimestampSchema.extend({
+  opId: z.string(),
+});
+export type OpStamp = z.infer<typeof OpStampSchema>;
+
 export const OpAckMessageSchema = z.object({
   type: z.literal('OP_ACK'),
   payload: z.object({
     lastId: z.string(),
     achievedLevel: WriteConcernSchema.optional(),
     results: z.array(OpResultSchema).optional(),
+    stamps: z.array(OpStampSchema).optional(),
   }),
 });
 export type OpAckMessage = z.infer<typeof OpAckMessageSchema>;

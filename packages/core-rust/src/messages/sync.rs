@@ -543,6 +543,51 @@ pub struct OpAckPayload {
     /// two different verdicts for the same operation.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub results: Option<Vec<OpResult>>,
+    /// The stamp the server minted for each acknowledged write with an id that
+    /// is a PUT carrying a record or a REMOVE; an explicit REMOVE is stamped
+    /// whatever the map's kind.
+    ///
+    /// Minted under the key's writer, so for one key the stamps order the
+    /// writes as the server applied them (TG-KEY-001); for a PUT it is the
+    /// stamp stored and broadcast. The order of the entries in this list is
+    /// unspecified: match them to operations by `op_id`. An op answered as a
+    /// replay (TG-SYNC-005) was not applied again and has no entry; `OR_ADD`
+    /// and `OR_REMOVE` have none either. When `results` is present, only
+    /// operations it lists have an entry. Absent when no entry was produced.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stamps: Option<Vec<OpStamp>>,
+}
+
+/// The stamp the server minted for one acknowledged operation.
+///
+/// Maps to `OpStampSchema` in `sync-schemas.ts`. Every entry carries its own
+/// node id, so one acknowledgement can name stamps minted by different nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpStamp {
+    /// Identifier of the operation the stamp was minted for.
+    pub op_id: String,
+    /// Physical milliseconds of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u64")]
+    pub millis: u64,
+    /// Logical counter of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u32")]
+    pub counter: u32,
+    /// Node that minted the stamp.
+    pub node_id: String,
+}
+
+impl OpStamp {
+    /// The entry for operation `op_id` stamped `ts`.
+    #[must_use]
+    pub fn new(op_id: String, ts: Timestamp) -> Self {
+        Self {
+            op_id,
+            millis: ts.millis,
+            counter: ts.counter,
+            node_id: ts.node_id,
+        }
+    }
 }
 
 /// Operation acknowledgement message.
@@ -1060,6 +1105,20 @@ mod tests {
                         error: Some("timeout".to_string()),
                     },
                 ]),
+                stamps: Some(vec![
+                    OpStamp {
+                        op_id: "op-1".to_string(),
+                        millis: 1_700_000_000_000,
+                        counter: 3,
+                        node_id: "server-a".to_string(),
+                    },
+                    OpStamp {
+                        op_id: "op-3".to_string(),
+                        millis: 1_700_000_000_001,
+                        counter: 0,
+                        node_id: "server-b".to_string(),
+                    },
+                ]),
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
@@ -1072,6 +1131,7 @@ mod tests {
                 last_id: "op-1".to_string(),
                 achieved_level: None,
                 results: None,
+                stamps: None,
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
@@ -1175,6 +1235,7 @@ mod tests {
                 last_id: "op-1".to_string(),
                 achieved_level: None,
                 results: None,
+                stamps: None,
             },
         };
         let bytes = rmp_serde::to_vec_named(&msg).expect("serialize");
@@ -1198,6 +1259,11 @@ mod tests {
             .iter()
             .any(|(k, _)| k.as_str() == Some("results"));
         assert!(!has_results, "results should be omitted when None");
+
+        let has_stamps = payload_map
+            .iter()
+            .any(|(k, _)| k.as_str() == Some("stamps"));
+        assert!(!has_stamps, "stamps should be omitted when None");
     }
 
     // ---- camelCase verification ----
@@ -1265,5 +1331,6 @@ mod tests {
         assert_eq!(p.last_id, "");
         assert_eq!(p.achieved_level, None);
         assert_eq!(p.results, None);
+        assert_eq!(p.stamps, None);
     }
 }

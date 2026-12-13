@@ -35,6 +35,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
 use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
+use topgun_core::messages::sync::OpStamp;
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
     OpAckMessage, OpAckPayload, WriteConcern,
@@ -1786,12 +1787,14 @@ pub(crate) async fn attribute_permanent_failure_per_op(
         });
     }
 
-    let mut accepted_groups: Vec<(u32, Vec<ClientOp>)> = Vec::new();
+    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, Vec<OpStamp>)> = Vec::new();
     let mut permanent_failures: Vec<(u32, Vec<ClientOp>, OperationError)> = Vec::new();
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok((partition_id, ops, Ok(_resp))) => accepted_groups.push((partition_id, ops)),
+            Ok((partition_id, ops, Ok(resp))) => {
+                accepted_groups.push((partition_id, ops, ack_stamps(resp)));
+            }
             Ok((partition_id, ops, Err(e))) => match e.disposition() {
                 ErrorDisposition::Transient => {
                     keep_by_precedence(&mut outcome.transient, e, transient_precedence);
@@ -1811,9 +1814,14 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     }
 
     // Sub-batches complete in whatever order the runtime finishes them, so the
-    // fallback is walked in partition order instead: which frames a client
-    // receives for one batch must not depend on a task-completion race.
+    // fallback and the accepted sub-batches are walked in partition order
+    // instead: which frames a client receives for one batch must not depend on
+    // a task-completion race.
     permanent_failures.sort_by_key(|(partition_id, _, _)| *partition_id);
+    accepted_groups.sort_by_key(|(partition_id, _, _)| *partition_id);
+    for (_, _, stamps) in &mut accepted_groups {
+        outcome.stamps.append(stamps);
+    }
 
     let mut singleton_accepted: Vec<String> = Vec::new();
     for (partition_id, ops, error) in permanent_failures {
@@ -1839,7 +1847,10 @@ pub(crate) async fn attribute_permanent_failure_per_op(
         for (op, op_id) in ops.into_iter().zip(op_ids) {
             let singleton = cx.sub_batch_operation(vec![op], partition_id);
             match cx.dispatcher.dispatch(singleton).await {
-                Ok(_) => singleton_accepted.push(op_id),
+                Ok(resp) => {
+                    singleton_accepted.push(op_id);
+                    outcome.stamps.extend(ack_stamps(resp));
+                }
                 Err(e) => match e.disposition() {
                     ErrorDisposition::Permanent => {
                         metrics::counter!(
@@ -1868,10 +1879,9 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     // id with no `results` at all, so materializing the per-operation vector
     // there would be hot-path cost for something no caller reads.
     if !outcome.refused.is_empty() {
-        accepted_groups.sort_by_key(|(partition_id, _)| *partition_id);
         outcome.accepted = accepted_groups
             .into_iter()
-            .flat_map(|(_, ops)| ops)
+            .flat_map(|(_, ops, _)| ops)
             .filter_map(|op| op.id)
             .chain(singleton_accepted)
             .map(accepted_result)
@@ -1879,6 +1889,22 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     }
 
     outcome
+}
+
+/// The stamps the `OP_ACK` of an accepted sub-batch names; none for any other
+/// answer.
+fn ack_stamps(resp: OperationResponse) -> Vec<OpStamp> {
+    match resp {
+        OperationResponse::Message(msg) => match *msg {
+            TopGunMessage::OpAck(ack) => ack.payload.stamps.unwrap_or_default(),
+            // A message other than `OP_ACK` acknowledges no write.
+            _ => Vec::new(),
+        },
+        // `Empty`, `Messages`, `NotImplemented` and the other non-message
+        // shapes are not the CRDT service's acknowledgement of a batch, so
+        // they carry no stamps.
+        _ => Vec::new(),
+    }
 }
 
 /// The `lastId` an acknowledgement that names operations individually may carry.
@@ -1958,9 +1984,8 @@ async fn send_op_rejected_frames(refused: &[OpVerdict], tx: &mpsc::Sender<Outbou
 ///
 /// - a transient (or non-attributed permanent) error → one `ERROR` frame and **no
 ///   acknowledgement**, even when some operations were accepted;
-/// - nothing refused → today's `OP_ACK { lastId, achievedLevel }` with no
-///   `results`, byte-identical to the acknowledgement a server without per-operation
-///   verdicts sends;
+/// - nothing refused → `OP_ACK { lastId, achievedLevel, stamps }` with no
+///   `results`;
 /// - everything refused → **nothing further**: the last `OP_REJECTED` terminates
 ///   the exchange, because a batch in which every operation was refused has
 ///   nothing to acknowledge;
@@ -2061,9 +2086,10 @@ async fn dispatch_op_batch(
         return;
     }
 
-    // (ii) Nothing refused — today's aggregated acknowledgement, unchanged.
-    //      `achievedLevel` is set explicitly because each sub-batch's CRDT merge
-    //      succeeded in memory, and the per-sub-batch acks were folded away.
+    // (ii) Nothing refused — the aggregated acknowledgement, with the stamps
+    //      the sub-batches' acks named. `achievedLevel` is set explicitly because
+    //      each sub-batch's CRDT merge succeeded in memory, and the per-sub-batch
+    //      acks were folded away.
     //
     //      This branch MUST stay ahead of the one below: the fold populates
     //      `accepted` only once something was refused, so an empty `accepted`
@@ -2073,7 +2099,8 @@ async fn dispatch_op_batch(
             payload: OpAckPayload {
                 last_id,
                 achieved_level: Some(WriteConcern::APPLIED),
-                ..Default::default()
+                results: None,
+                stamps: Some(std::mem::take(&mut outcome.stamps)).filter(|s| !s.is_empty()),
             },
         });
         send_frame(&ack, tx).await;
@@ -2100,12 +2127,14 @@ async fn dispatch_op_batch(
     };
 
     // (iv) Partial: `results` is the authoritative acceptance set, and it is
-    //      never empty on this path.
+    //      never empty on this path. Every stamp was named by an accepted
+    //      sub-batch or singleton, so it belongs to an operation `results` lists.
     let ack = TopGunMessage::OpAck(OpAckMessage {
         payload: OpAckPayload {
             last_id: partial_last_id,
             achieved_level: Some(WriteConcern::APPLIED),
             results: Some(std::mem::take(&mut outcome.accepted)),
+            stamps: Some(std::mem::take(&mut outcome.stamps)).filter(|s| !s.is_empty()),
         },
     });
     send_frame(&ack, tx).await;
@@ -3321,6 +3350,10 @@ mod tests {
         /// The store the middleware's policies are read from, so a case can
         /// change a policy between two writes.
         policy_store: Arc<InMemoryPolicyStore>,
+        /// The CRDT service's subscriptions and fan-out lanes, so a case can
+        /// subscribe a second connection and wait for its events.
+        query_registry: Arc<QueryRegistry>,
+        connection_registry: Arc<ConnectionRegistry>,
     }
 
     impl FoldFixture {
@@ -3544,6 +3577,7 @@ mod tests {
             Box::new(SystemClock),
         )));
         let schema_svc = Arc::new(SchemaService::new());
+        let query_registry = Arc::new(QueryRegistry::new());
         if let Some((map_name, map_schema)) = schema {
             schema_svc
                 .register_schema(map_name, map_schema)
@@ -3558,7 +3592,7 @@ mod tests {
                     Arc::new(SecurityConfig::default()),
                     Arc::clone(&hlc),
                 )),
-                Arc::new(QueryRegistry::new()),
+                Arc::clone(&query_registry),
                 Arc::clone(&schema_svc) as Arc<dyn SchemaProvider>,
             )
         };
@@ -3619,6 +3653,8 @@ mod tests {
             service_calls,
             received,
             policy_store,
+            query_registry,
+            connection_registry,
         }
     }
 
@@ -4304,12 +4340,15 @@ mod tests {
         );
     }
 
-    /// A batch nobody refused anything in is acknowledged with the exact bytes a
-    /// server without per-operation verdicts sent (AC6, constraint C7).
+    /// A batch nobody refused anything in is acknowledged with the bytes of
+    /// `lastId`, `achievedLevel` and the stamps of its writes, and nothing else
+    /// (AC6, constraint C7).
     ///
     /// Byte equality against a hand-built acknowledgement, not a field-by-field
     /// comparison: an added-but-defaulted field is invisible to the latter and is
-    /// exactly what would change the hot path's wire output.
+    /// exactly what would change the hot path's wire output. The stamps are
+    /// minted by the server, so the expected frame takes them from the decoded
+    /// one, after checking which operations they name.
     #[tokio::test]
     async fn uniformly_accepted_batch_ack_is_byte_identical() {
         let fx = build_fold_fixture(deny_blocked_records(), None).await;
@@ -4323,11 +4362,18 @@ mod tests {
         let frames = dispatch_batch_frames(&fx, ops).await;
 
         assert_eq!(frames.len(), 1, "the happy path emits exactly one frame");
+        let stamps = ack_payloads(&decode_frames(&frames))[0]
+            .stamps
+            .clone()
+            .expect("the writes' stamps");
+        let stamped: Vec<&str> = stamps.iter().map(|s| s.op_id.as_str()).collect();
+        assert_eq!(stamped, ["901", "902", "903"], "one stamp per write");
         let expected = TopGunMessage::OpAck(OpAckMessage {
             payload: OpAckPayload {
                 last_id: "903".to_string(),
                 achieved_level: Some(WriteConcern::APPLIED),
-                ..Default::default()
+                results: None,
+                stamps: Some(stamps),
             },
         });
         assert_eq!(
@@ -4339,6 +4385,216 @@ mod tests {
         let msgs = decode_frames(&frames);
         assert!(rejections(&msgs).is_empty());
         assert!(ack_payloads(&msgs)[0].results.is_none(), "no results field");
+    }
+
+    /// A second connection subscribed to `map_names`, as a reader of their
+    /// `SERVER_EVENT`s.
+    fn subscribe_reader(
+        fx: &FoldFixture,
+        map_names: &[&str],
+    ) -> (Arc<ConnectionHandle>, mpsc::Receiver<OutboundMessage>) {
+        let (reader, rx) = fx
+            .connection_registry
+            .register(ConnectionKind::Client, &ConnectionConfig::default());
+        for map_name in map_names {
+            fx.query_registry.register(QuerySubscription {
+                query_id: format!("reader-{map_name}"),
+                connection_id: reader.id,
+                map_name: (*map_name).to_string(),
+                query: Query::default(),
+                live_window: Arc::new(LiveWindow::new(vec![], None)),
+                fields: None,
+                delta_buffer: Arc::new(DeltaBuffer::new(64)),
+            });
+        }
+        (reader, rx)
+    }
+
+    /// The record stamps of the PUT events the reader has received, by key,
+    /// once every fan-out enqueued so far was delivered.
+    async fn put_event_stamps(
+        fx: &FoldFixture,
+        rx: &mut mpsc::Receiver<OutboundMessage>,
+    ) -> HashMap<String, Timestamp> {
+        fx.query_registry.fence_lanes().await;
+        let mut stamps = HashMap::new();
+        while let Ok(frame) = rx.try_recv() {
+            let Some(bytes) = frame.payload() else {
+                continue;
+            };
+            if let Ok(TopGunMessage::ServerEvent { payload }) = rmp_serde::from_slice(bytes) {
+                if let Some(record) = payload.record {
+                    stamps.insert(payload.key, record.timestamp);
+                }
+            }
+        }
+        stamps
+    }
+
+    /// A key whose partition is not `partition_id`.
+    fn key_outside_partition(partition_id: u32) -> String {
+        (0..100_000_u32)
+            .map(|i| format!("stamp-key-{i}"))
+            .find(|key| hash_to_partition(key) != partition_id)
+            .expect("some key hashes elsewhere")
+    }
+
+    /// The `(millis, counter, node_id)` of the entry for `op_id`.
+    fn stamp_for(stamps: &[OpStamp], op_id: &str) -> (u64, u32, String) {
+        let entries: Vec<&OpStamp> = stamps.iter().filter(|s| s.op_id == op_id).collect();
+        assert_eq!(entries.len(), 1, "one entry for {op_id}: {stamps:?}");
+        (
+            entries[0].millis,
+            entries[0].counter,
+            entries[0].node_id.clone(),
+        )
+    }
+
+    fn triple(ts: &Timestamp) -> (u64, u32, String) {
+        (ts.millis, ts.counter, ts.node_id.clone())
+    }
+
+    /// An `OR_ADD` of tag `tag-{op_id}` to key `t` of map `tags`.
+    fn or_add_op(op_id: &str) -> ClientOp {
+        ClientOp {
+            id: Some(op_id.to_string()),
+            map_name: "tags".to_string(),
+            key: "t".to_string(),
+            or_record: Some(Some(topgun_core::ORMapRecord {
+                value: rmpv::Value::String("x".into()),
+                timestamp: Timestamp {
+                    millis: 1_700_000_000_000,
+                    counter: 1,
+                    node_id: "fold-test-node".to_string(),
+                },
+                tag: format!("tag-{op_id}"),
+                ttl_ms: None,
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// An aggregated acknowledgement names, for each LWW write of the batch,
+    /// the stamp a subscriber receives for that write — the one minted under
+    /// the key's writer, stored and broadcast — across sub-batches of
+    /// different partitions; an OR op of the batch has no entry.
+    #[tokio::test]
+    async fn the_aggregated_ack_names_the_stamp_each_lww_write_was_broadcast_with() {
+        let fx = build_fold_fixture(Vec::new(), None).await;
+        let (_reader, mut reader_rx) = subscribe_reader(&fx, &[FOLD_MAP, "tags"]);
+        let first = "stamp-first".to_string();
+        let second = key_outside_partition(hash_to_partition(&first));
+        let ops = vec![
+            put_op("1", FOLD_MAP, &first, allowed_fields("first")),
+            or_add_op("2"),
+            put_op("3", FOLD_MAP, &second, allowed_fields("second")),
+        ];
+
+        let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
+
+        assert!(rejections(&msgs).is_empty(), "nothing refused: {msgs:?}");
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1);
+        assert!(acks[0].results.is_none(), "the aggregated ack");
+        let stamps = acks[0].stamps.clone().expect("the LWW writes' stamps");
+        assert_eq!(stamps.len(), 2, "two LWW writes, no OR entry: {stamps:?}");
+        let events = put_event_stamps(&fx, &mut reader_rx).await;
+        for (op_id, key) in [("1", &first), ("3", &second)] {
+            let event = events.get(key).expect("the reader got the write's event");
+            assert_eq!(
+                stamp_for(&stamps, op_id),
+                triple(event),
+                "op {op_id}: the ack's stamp is the broadcast one"
+            );
+        }
+    }
+
+    /// An op applied once and sent again in a later batch (TG-SYNC-005) is
+    /// acknowledged without an entry: it was not applied again, so nothing was
+    /// minted for it.
+    #[tokio::test]
+    async fn a_replayed_op_is_acked_with_no_stamp() {
+        let fx = build_fold_fixture(Vec::new(), None).await;
+        let origin = OpOrigin::from_hex(&format!("{:032x}", 7)).expect("a valid origin");
+        let with_origin = |mut op: ClientOp| {
+            op.op_origin = Some(origin);
+            op
+        };
+        let first = with_origin(put_op("21", FOLD_MAP, "replayed", allowed_fields("a")));
+
+        let msgs = decode_frames(&dispatch_batch_frames(&fx, vec![first.clone()]).await);
+        let stamps = ack_payloads(&msgs)[0].stamps.clone().expect("first apply");
+        let stored = fx.stored_stamp(FOLD_MAP, "replayed").await.expect("stored");
+        assert_eq!(stamp_for(&stamps, "21"), triple(&stored));
+
+        let fresh = with_origin(put_op("22", FOLD_MAP, "fresh", allowed_fields("b")));
+        let msgs = decode_frames(&dispatch_batch_frames(&fx, vec![first, fresh]).await);
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].last_id, "22");
+        let stamps = acks[0].stamps.clone().expect("the fresh op's stamp");
+        let ids: Vec<&str> = stamps.iter().map(|s| s.op_id.as_str()).collect();
+        assert_eq!(ids, ["22"], "no entry for the replay");
+        assert_eq!(
+            fx.stored_stamp(FOLD_MAP, "replayed").await,
+            Some(stored),
+            "the replay changed nothing"
+        );
+    }
+
+    /// A partial acknowledgement carries entries for the accepted operations
+    /// only — one accepted by the optimistic pass, one by its singleton
+    /// re-dispatch — each the stamp its key is stored under, and none for the
+    /// refused one.
+    #[tokio::test]
+    async fn a_partial_ack_names_stamps_of_accepted_ops_only() {
+        let fx = build_fold_fixture(deny_blocked_records(), None).await;
+        let shared = keys_in_one_partition(2);
+        let alone = key_outside_partition(hash_to_partition(&shared[0]));
+        let ops = vec![
+            put_op("31", FOLD_MAP, &alone, allowed_fields("alone")),
+            put_op("32", FOLD_MAP, &shared[0], blocked_fields()),
+            put_op("33", FOLD_MAP, &shared[1], allowed_fields("singleton")),
+        ];
+
+        let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
+
+        assert_eq!(rejections(&msgs).len(), 1);
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1);
+        assert!(acks[0].results.is_some(), "the partial ack");
+        let stamps = acks[0].stamps.clone().expect("the accepted ops' stamps");
+        assert_eq!(stamps.len(), 2, "no entry for the refused op: {stamps:?}");
+        for (op_id, key) in [("31", &alone), ("33", &shared[1])] {
+            let stored = fx.stored_stamp(FOLD_MAP, key).await.expect("stored");
+            assert_eq!(stamp_for(&stamps, op_id), triple(&stored), "op {op_id}");
+        }
+    }
+
+    /// A single `CLIENT_OP` is acknowledged on the wire with the stamp its
+    /// record was stored under; a single OR op with none.
+    #[tokio::test]
+    async fn a_single_client_op_ack_names_its_stored_stamp_on_the_wire() {
+        let fx = build_fold_fixture(Vec::new(), None).await;
+
+        let msgs = decode_frames(
+            &top_level_frames(
+                &fx,
+                client_op_message(put_op("41", FOLD_MAP, "single", allowed_fields("a"))),
+            )
+            .await,
+        );
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one ack: {msgs:?}");
+        let stamps = acks[0].stamps.clone().expect("the PUT's stamp");
+        assert_eq!(stamps.len(), 1);
+        let stored = fx.stored_stamp(FOLD_MAP, "single").await.expect("stored");
+        assert_eq!(stamp_for(&stamps, "41"), triple(&stored));
+
+        let msgs = decode_frames(&top_level_frames(&fx, client_op_message(or_add_op("42"))).await);
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one ack: {msgs:?}");
+        assert_eq!(acks[0].stamps, None, "an OR op has no entry");
     }
 
     /// A transient sub-batch failure is reported as the retryable `ERROR` frame,
@@ -4865,8 +5121,57 @@ mod tests {
         );
     }
 
+    /// `frames` with the stamps of every `OP_ACK` taken out, beside the op ids
+    /// each `OP_ACK` stamped, sorted. The server mints a stamp for every write
+    /// it applies, so two runs of one write are answered with different stamps;
+    /// everything else of their answers can be compared byte for byte.
+    fn stamps_blanked(frames: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<Vec<String>>) {
+        let mut stamped = Vec::new();
+        let blanked = frames
+            .iter()
+            .map(|bytes| match rmp_serde::from_slice(bytes) {
+                Ok(TopGunMessage::OpAck(mut ack)) => {
+                    let mut ids: Vec<String> = ack
+                        .payload
+                        .stamps
+                        .take()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|stamp| stamp.op_id)
+                        .collect();
+                    ids.sort_unstable();
+                    stamped.push(ids);
+                    rmp_serde::to_vec_named(&TopGunMessage::OpAck(ack)).expect("an ack encodes")
+                }
+                _ => bytes.clone(),
+            })
+            .collect();
+        (blanked, stamped)
+    }
+
+    /// The ids every `OP_ACK` among `frames` names in `results`, sorted, one
+    /// list per acknowledgement: what its stamps must name when every
+    /// operation of the batch is an LWW write.
+    fn accepted_ids_per_ack(frames: &[Vec<u8>]) -> Vec<Vec<String>> {
+        ack_payloads(&decode_frames(frames))
+            .iter()
+            .map(|ack| {
+                let mut ids: Vec<String> = ack
+                    .results
+                    .iter()
+                    .flatten()
+                    .map(|result| result.op_id.clone())
+                    .collect();
+                ids.sort_unstable();
+                ids
+            })
+            .collect()
+    }
+
     /// A batch with one refused operation is answered with the same bytes inside
     /// an envelope as on its own, and applies the same operations.
+    /// The stamps the server minted differ between the two runs, so they are
+    /// compared by the operations they name.
     ///
     /// The refusal comes from the real Authorization middleware. It evaluates
     /// whatever it is handed as a unit, so a batch that reaches it whole is
@@ -4901,13 +5206,18 @@ mod tests {
             "precondition: the top-level batch acknowledges its accepted operations by id, \
              got {top_level_msgs:?}"
         );
+        assert_eq!(
+            stamps_blanked(&top_level).1,
+            accepted_ids_per_ack(&top_level),
+            "precondition: the top-level ack stamps exactly its accepted operations"
+        );
 
         let enveloped_fx = build_fold_fixture(deny_blocked_records(), None).await;
         let enveloped = enveloped_frames(&enveloped_fx, &[op_batch_message(ops())]).await;
 
         assert_eq!(
             (
-                enveloped == top_level,
+                stamps_blanked(&enveloped) == stamps_blanked(&top_level),
                 enveloped_fx.holds(FOLD_MAP, &keys[0]).await,
                 enveloped_fx.holds(FOLD_MAP, &keys[1]).await,
             ),
@@ -5018,13 +5328,20 @@ mod tests {
                 rejections(&second_msgs).len(),
                 ack_payloads(&first_msgs).len(),
                 ack_payloads(&second_msgs).len(),
-                top_level_first == top_level_second,
+                stamps_blanked(&top_level_first) == stamps_blanked(&top_level_second),
             ),
             (1, 2, 1, 1, false),
             "precondition: (refusals for the first principal, for the second, acknowledgements \
              for the first, for the second, both answered with the same bytes); \
              first: {first_msgs:?}, second: {second_msgs:?}"
         );
+        for frames in [&top_level_first, &top_level_second] {
+            assert_eq!(
+                stamps_blanked(frames).1,
+                accepted_ids_per_ack(frames),
+                "precondition: each top-level ack stamps exactly its accepted operations"
+            );
+        }
 
         let enveloped_fx_first = build_fold_fixture(allow_own_records(), None).await;
         let enveloped_first = enveloped_frames_as(
@@ -5043,8 +5360,8 @@ mod tests {
 
         assert_eq!(
             (
-                enveloped_first == top_level_first,
-                enveloped_second == top_level_second,
+                stamps_blanked(&enveloped_first) == stamps_blanked(&top_level_first),
+                stamps_blanked(&enveloped_second) == stamps_blanked(&top_level_second),
                 enveloped_fx_first.holds(FOLD_MAP, &keys[0]).await,
                 enveloped_fx_first.holds(FOLD_MAP, &keys[1]).await,
                 enveloped_fx_second.holds(FOLD_MAP, &keys[0]).await,
@@ -5061,9 +5378,14 @@ mod tests {
     }
 
     /// What one path did with two single writes: the frames each was answered
-    /// with, whether the first kept the stamp its client sent, and whether the
-    /// second was stored.
-    type SingleWriteOutcome = (Vec<Vec<u8>>, bool, Vec<Vec<u8>>, bool);
+    /// with (stamps blanked, see [`stamps_blanked`]), whether the first kept the
+    /// stamp its client sent, and whether the second was stored.
+    type SingleWriteOutcome = (
+        (Vec<Vec<u8>>, Vec<Vec<String>>),
+        bool,
+        (Vec<Vec<u8>>, Vec<Vec<String>>),
+        bool,
+    );
 
     /// A single write inside an envelope is handled as a write from the
     /// connection it arrived on, exactly as the same write is on its own
@@ -5109,9 +5431,9 @@ mod tests {
 
         let top_level_fx = build_fold_fixture(Vec::new(), schema()).await;
         let top_level: SingleWriteOutcome = (
-            top_level_frames(&top_level_fx, valid()).await,
+            stamps_blanked(&top_level_frames(&top_level_fx, valid()).await),
             top_level_fx.stored_stamp(TYPED_MAP, valid_key).await == Some(client_stamp.clone()),
-            top_level_frames(&top_level_fx, invalid()).await,
+            stamps_blanked(&top_level_frames(&top_level_fx, invalid()).await),
             top_level_fx.holds(TYPED_MAP, invalid_key).await,
         );
         // Each element is one the envelope could match by doing nothing, or by
@@ -5119,26 +5441,27 @@ mod tests {
         // opposite.
         assert_eq!(
             (
-                ack_payloads(&decode_frames(&top_level.0)).len(),
+                ack_payloads(&decode_frames(&top_level.0 .0)).len(),
+                top_level.0 .1.clone(),
                 top_level_fx
                     .stored_stamp(TYPED_MAP, valid_key)
                     .await
                     .is_some(),
                 top_level.1,
-                top_level.2.len(),
+                top_level.2 .0.len(),
                 top_level.3,
             ),
-            (1, true, false, 0, false),
-            "precondition, top-level: (acknowledgements of the valid write, valid write stored, \
-             stored under the client's stamp, frames for the schema-invalid write, \
-             schema-invalid write stored)"
+            (1, vec![vec!["1801".to_string()]], true, false, 0, false),
+            "precondition, top-level: (acknowledgements of the valid write, the ops its ack \
+             stamped, valid write stored, stored under the client's stamp, frames for the \
+             schema-invalid write, schema-invalid write stored)"
         );
 
         let enveloped_fx = build_fold_fixture(Vec::new(), schema()).await;
         let enveloped: SingleWriteOutcome = (
-            enveloped_frames(&enveloped_fx, &[valid()]).await,
+            stamps_blanked(&enveloped_frames(&enveloped_fx, &[valid()]).await),
             enveloped_fx.stored_stamp(TYPED_MAP, valid_key).await == Some(client_stamp),
-            enveloped_frames(&enveloped_fx, &[invalid()]).await,
+            stamps_blanked(&enveloped_frames(&enveloped_fx, &[invalid()]).await),
             enveloped_fx.holds(TYPED_MAP, invalid_key).await,
         );
 
@@ -5148,8 +5471,8 @@ mod tests {
             "(frames for the valid write, valid write stored under the client's stamp, frames \
              for the schema-invalid write, schema-invalid write stored) — enveloped on the left, \
              top-level on the right; enveloped frames decoded: {:?} and {:?}",
-            decode_frames(&enveloped.0),
-            decode_frames(&enveloped.2)
+            decode_frames(&enveloped.0 .0),
+            decode_frames(&enveloped.2 .0)
         );
     }
 

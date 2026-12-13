@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Added (server): `OP_ACK` names the timestamp the server minted for each LWW write.** An
+  acknowledgement over WebSocket now carries `stamps`, one `{ opId, millis, counter, nodeId }` per
+  acknowledged LWW `PUT` with a record and per `REMOVE`: the timestamp the server minted for that
+  write under the key's writer — for a `PUT` the one it stored and broadcast — so for one key the
+  stamps follow the server's apply order (`TG-KEY-001`); the order of the entries is unspecified,
+  match them by `opId`. `OR_ADD` and `OR_REMOVE`, operations without an id, a `PUT` without a
+  record and an operation answered as already applied (`TG-SYNC-005`) get no entry, while an
+  explicit `REMOVE` is stamped whatever the map's kind; the field is absent when there is none, and
+  HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field; the client does not use it
+  yet.
+
 - **Changed (server): each floors entry is charged to the op budget like one operation
   (`TG-RATE-001`, `TG-RATE-002`, `TG-SYNC-005` (i)).** An `OP_BATCH` now costs its operations plus
   the decoded entries of its `opOriginFloors`, and a `/sync` request its operations, queries and
