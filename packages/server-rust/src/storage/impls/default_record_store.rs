@@ -523,13 +523,17 @@ impl RecordStore for DefaultRecordStore {
             self.observer.on_put(key, &record, None, false);
         }
         if writes_through {
+            // The writer token carries the mark of the client op whose apply
+            // this is, and only for this key (TG-KEY-002), so the mark reaches
+            // the frame of exactly this write (TG-WAL-016).
             self.data_store
-                .add_with_witness(
+                .add_marked(
                     &self.name,
                     key,
                     WriteSource::Value(&record.value),
                     now,
                     None,
+                    writer.op_mark(),
                 )
                 .await?;
         }
@@ -733,12 +737,13 @@ impl RecordStore for DefaultRecordStore {
             // store that records none takes the defaulted body, which drops the
             // witness and persists exactly the bytes a plain add() would have.
             self.data_store
-                .add_with_witness(
+                .add_marked(
                     &self.name,
                     key,
                     WriteSource::Cell(&cell),
                     now,
                     witness.as_ref(),
+                    writer.op_mark(),
                 )
                 .await?;
 
@@ -794,7 +799,9 @@ impl RecordStore for DefaultRecordStore {
         // Step 1: Stage the durable delete.
         let now = now_millis();
         let _ = provenance; // provenance available for future use
-        self.data_store.remove(&self.name, key, now).await?;
+        self.data_store
+            .remove_marked(&self.name, key, now, writer.op_mark())
+            .await?;
 
         // Step 2: Remove from the engine, advancing the vacancy generation.
         let old_record = self.engine.remove(key);
@@ -4161,6 +4168,276 @@ mod tests {
                 "with its own key's token each mutator: (is accepted, changes the engine \
                  value, reaches the data store or an observer, closure runs, ERROR events)"
             );
+        }
+    }
+
+    /// What reached the data store: each write call with the mark it carried.
+    mod forwarded_marks {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use topgun_core::messages::base::OpOrigin;
+        use topgun_core::types::PrincipalKind;
+
+        use super::*;
+        use crate::storage::key_writer::OpMarkRef;
+        use crate::storage::map_data_store::{LeafSink, ScanBatch, ScanCursor, WriteSource};
+        use crate::storage::wal::OrDelta;
+
+        /// A mark's fields, owned, so a test can compare them.
+        type Seen = (Option<String>, String, PrincipalKind, OpOrigin, u64);
+
+        fn seen(mark: Option<OpMarkRef<'_>>) -> Option<Seen> {
+            mark.map(|m| {
+                (
+                    m.tenant.map(str::to_owned),
+                    m.principal_id.to_owned(),
+                    m.kind,
+                    m.origin,
+                    m.id,
+                )
+            })
+        }
+
+        /// A null store that records every write call made to it.
+        #[derive(Default)]
+        struct Spy {
+            calls: Mutex<Vec<(&'static str, Option<Seen>)>>,
+        }
+
+        impl Spy {
+            fn calls(&self) -> Vec<(&'static str, Option<Seen>)> {
+                std::mem::take(&mut *self.calls.lock().unwrap())
+            }
+
+            fn note(&self, call: &'static str, mark: Option<Seen>) {
+                self.calls.lock().unwrap().push((call, mark));
+            }
+        }
+
+        #[async_trait]
+        impl MapDataStore for Spy {
+            async fn add(&self, _: &str, _: &str, _: &RecordValue, _: i64) -> anyhow::Result<()> {
+                self.note("add", None);
+                Ok(())
+            }
+
+            async fn add_marked(
+                &self,
+                _: &str,
+                _: &str,
+                _: WriteSource<'_>,
+                _: i64,
+                _: Option<&OrDelta>,
+                mark: Option<OpMarkRef<'_>>,
+            ) -> anyhow::Result<()> {
+                self.note("add_marked", seen(mark));
+                Ok(())
+            }
+
+            async fn remove_marked(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+                mark: Option<OpMarkRef<'_>>,
+            ) -> anyhow::Result<()> {
+                self.note("remove_marked", seen(mark));
+                Ok(())
+            }
+
+            async fn add_backup(
+                &self,
+                _: &str,
+                _: &str,
+                _: &RecordValue,
+                _: i64,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn remove(&self, _: &str, _: &str, _: i64) -> anyhow::Result<()> {
+                self.note("remove", None);
+                Ok(())
+            }
+
+            async fn remove_backup(&self, _: &str, _: &str, _: i64) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn load(&self, map: &str, key: &str) -> anyhow::Result<Option<RecordValue>> {
+                NullDataStore.load(map, key).await
+            }
+
+            async fn load_all(
+                &self,
+                map: &str,
+                keys: &[String],
+            ) -> anyhow::Result<Vec<(String, RecordValue)>> {
+                NullDataStore.load_all(map, keys).await
+            }
+
+            async fn enumerate_leaves(
+                &self,
+                map: &str,
+                is_backup: bool,
+                sink: &mut dyn LeafSink,
+            ) -> anyhow::Result<()> {
+                NullDataStore.enumerate_leaves(map, is_backup, sink).await
+            }
+
+            async fn scan_values(
+                &self,
+                map: &str,
+                is_backup: bool,
+                max_batch_cost: u64,
+            ) -> anyhow::Result<ScanBatch> {
+                NullDataStore
+                    .scan_values(map, is_backup, max_batch_cost)
+                    .await
+            }
+
+            async fn scan_values_batched(
+                &self,
+                map: &str,
+                is_backup: bool,
+                cursor: ScanCursor,
+                max_batch_cost: u64,
+            ) -> anyhow::Result<ScanBatch> {
+                NullDataStore
+                    .scan_values_batched(map, is_backup, cursor, max_batch_cost)
+                    .await
+            }
+
+            async fn remove_all(&self, _: &str, _: &[String]) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn is_loadable(&self, _: &str) -> bool {
+                true
+            }
+
+            fn pending_operation_count(&self) -> u64 {
+                0
+            }
+
+            async fn soft_flush(&self) -> anyhow::Result<u64> {
+                Ok(0)
+            }
+
+            async fn hard_flush(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        const ORIGIN: &str = "00112233445566778899aabbccddeeff";
+
+        fn mark_ref() -> OpMarkRef<'static> {
+            OpMarkRef {
+                tenant: Some("t1"),
+                principal_id: "p-1",
+                kind: PrincipalKind::Guest,
+                origin: OpOrigin::from_hex(ORIGIN).unwrap(),
+                id: 42,
+            }
+        }
+
+        fn store(spy: &Arc<Spy>) -> DefaultRecordStore {
+            DefaultRecordStore::new(
+                "m".to_string(),
+                0,
+                Box::new(HashMapStorage::new()),
+                Arc::clone(spy) as Arc<dyn MapDataStore>,
+                Arc::new(CompositeMutationObserver::default()),
+                StorageConfig::default(),
+            )
+        }
+
+        fn change(value: &mut RecordValue) -> MutateOutcome {
+            *value = make_value("changed");
+            MutateOutcome {
+                changed: true,
+                witness: None,
+            }
+        }
+
+        fn keep(_: &mut RecordValue) -> MutateOutcome {
+            MutateOutcome {
+                changed: false,
+                witness: None,
+            }
+        }
+
+        /// Every write of a client op's apply hands the data store the mark
+        /// of the writer token it was given, and a token without one hands
+        /// it `None`.
+        #[tokio::test]
+        async fn every_write_forwards_the_mark_of_its_writer_token() {
+            for marked in [true, false] {
+                let spy = Arc::new(Spy::default());
+                let store = store(&spy);
+                let token = |key: &'static str| {
+                    let token = KeyWriteToken::for_test("m", key);
+                    if marked {
+                        token.with_op_mark(mark_ref())
+                    } else {
+                        token
+                    }
+                };
+                let expected = marked.then(|| seen(Some(mark_ref())).unwrap());
+
+                store
+                    .put(&token("k"), "k", make_value("v"), CallerProvenance::Client)
+                    .await
+                    .unwrap();
+                assert_eq!(spy.calls(), vec![("add_marked", expected.clone())], "put");
+
+                assert!(store
+                    .update_in_place(
+                        &token("k"),
+                        "k",
+                        None,
+                        CallerProvenance::Client,
+                        &mut change
+                    )
+                    .await
+                    .unwrap());
+                assert_eq!(
+                    spy.calls(),
+                    vec![("add_marked", expected.clone())],
+                    "update_in_place"
+                );
+
+                assert!(!store
+                    .update_in_place(&token("k"), "k", None, CallerProvenance::Client, &mut keep)
+                    .await
+                    .unwrap());
+                assert_eq!(
+                    spy.calls(),
+                    Vec::new(),
+                    "an in-place write that changed nothing"
+                );
+
+                store
+                    .remove(&token("k"), "k", CallerProvenance::Client)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    spy.calls(),
+                    vec![("remove_marked", expected.clone())],
+                    "remove"
+                );
+
+                store
+                    .remove(&token("absent"), "absent", CallerProvenance::Client)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    spy.calls(),
+                    vec![("remove_marked", expected.clone())],
+                    "remove of an absent key"
+                );
+            }
         }
     }
 }
