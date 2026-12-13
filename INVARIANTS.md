@@ -3386,7 +3386,8 @@ weaker than a test.
   resident records only and write nothing. HTTP `/sync` **operations** do pass through it, by the
   same per-op fold as an `OpBatch`, and are covered. (c) The invariant states what the server
   does, not what the client is told: on the single-message WebSocket path a refusal produces no
-  frame. (d) A pipeline built **without** the authorization layer is outside the invariant:
+  frame, except a refused `QUERY_SUB`, which is answered with one `QUERY_RESP` carrying its query
+  id and `code: QUERY_FAILED` and naming no map (`TG-LIVE-006`). (d) A pipeline built **without** the authorization layer is outside the invariant:
   `build_operation_pipeline` installs `AuthorizationLayer` only when it is given an evaluator. The
   callers that pass `None` are the bench load harness and tests; no shipped path builds such a
   pipeline.
@@ -3399,14 +3400,16 @@ weaker than a test.
   `a_refused_op_in_any_batch_position_refuses_the_whole_dispatch` (an offending op in a non-first
   position), both in `authorization.rs`'s test module. The two `OpBatch` outcomes (with ids / with
   an id-less op) and the per-path wire behaviour are proven at the wire by
-  `tests/integration-rust/map-name-refusal.test.ts`.
+  `tests/integration-rust/map-name-refusal.test.ts`, including the `QUERY_FAILED` answer to a
+  refused `QUERY_SUB`.
 - **Violation consequence:** a write the store cannot hold is acknowledged and then lost at flush
   — acked-then-not-durable — and its WAL frame fails replay on every boot and pins that
   partition's WAL GC.
 - **Discovered by:** the same investigation as TG-NAME-001: nothing checked a map name before the
   ack; SPEC-381a.
 - **Status:** decided, **enforced**. Stated limit, not a gap in the invariant: on the
-  single-message paths the refusal sends no frame (tracker TODO-744).
+  single-message paths the refusal sends no frame (tracker TODO-744), except a refused
+  `QUERY_SUB`, answered `QUERY_FAILED` (`TG-LIVE-006`).
 
 ### TG-AUTHZ-001: A client operation that names a map or a topic is authorized against it, and a journal event reaches a principal only for a map it may read
 
@@ -3753,7 +3756,9 @@ weaker than a test.
   exist, except that an HTTP `/sync` query on a reserved map is refused either way.
 - **Stated limits:** a journal read or subscription without a map withholds other tenants' events
   but not their sequence numbers, so the gaps show when and how much other tenants write. A refusal
-  on a single-message WebSocket path sends no frame (as in TG-NAME-002). A refreshed token would
+  on a single-message WebSocket path sends no frame (as in TG-NAME-002), except a refused
+  `QUERY_SUB`, answered with one `QUERY_RESP { queryId, code: QUERY_FAILED }` whose text names no
+  map and no tenant (`TG-LIVE-006`; at the wire, `tenant-delete.test.ts`). A refreshed token would
   carry no tenant and be refused (token refresh is not wired in production).
 - **Maintaining code:** `service/middleware/authorization.rs` `tenant_violation` and its call in
   `call_with_principal`; `service/domain/journal.rs` `JournalStore::visible`;
@@ -4094,7 +4099,9 @@ weaker than a test.
 ### TG-DISP-002: A panic in an operation's handler costs exactly that operation
 
 - **Scope:** what `PartitionDispatcher`'s workers run (`service/dispatch.rs`): every operation
-  dispatched to a partition worker or to the global worker.
+  dispatched to a partition worker or to the global worker; and the tail of a `QUERY_SUB`, which
+  runs in a subscribe task off the worker: `spawn_subscribe_task`'s outer task contains its tail's
+  panic in the same way, counted in the same series (`TG-LIVE-006`).
 - **Statement:** a panic while a worker serves an operation — in the pipeline's `poll_ready`, in the
   synchronous part of `call`, in a poll of the future it returns, or in the `Drop` of the panic
   payload — ends that operation and nothing else. Its caller is answered
@@ -4104,8 +4111,9 @@ weaker than a test.
   partition and the cut, escaped panic message; the operation itself is never formatted, but that
   message may hold a value of it. Its load-shed permit is released. The worker serves the next request, one already queued included.
 - **Not claimed:**
-  - **A frame for a single-message request that failed** (tracker TODO-1089), or progress of a
-    frame that holds an operation panicking every time (tracker TODO-1090).
+  - **A frame for a single-message request that failed** (tracker TODO-1089), except a `QUERY_SUB`,
+    which is answered (`TG-LIVE-006`), or progress of a frame that holds an operation panicking
+    every time (tracker TODO-1090).
   - **That an LWW op is applied once**, or the fan-out a panic skipped. An OR add sent again
     after a panic that came behind its mutation changes nothing (TG-OR-009), and nothing tells a
     subscriber of the entry the panic did not announce; an OR-Map sync client receives it with its
@@ -4124,7 +4132,8 @@ weaker than a test.
   - **Panicked operations in `topgun_operations_total`**, `topgun_operation_errors_total` and
     `/api/status`.
 - **Maintaining code:** `service/dispatch.rs` — `spawn_worker`, and the registration of the counter
-  in `PartitionDispatcher::new`. Citations are line-number-free, per `TG-OR-004`.
+  in `PartitionDispatcher::new`; `service/domain/query.rs` — `spawn_subscribe_task`. Citations are
+  line-number-free, per `TG-OR-004`.
 - **Enforcing test:** `a_handler_panic_costs_its_operation_only`,
   `a_handler_panic_returns_its_load_shed_permit`, `a_handler_panic_is_answered_without_its_message`,
   `a_handler_panic_is_logged_once_with_its_worker_and_service` and
@@ -4180,7 +4189,11 @@ weaker than a test.
   (`s`, its structure; `conns`, its connection set; `tracking`, the shards of its reverse index),
   the windows and the snapshot buffers: `lane < buffer < outer guard < s < conns`, and `outer guard
   < window < tracking shard`. The `s`/`conns` branch and the `window`/`tracking` branch are never
-  held together. Under a lane lock only an outer read guard and the load of the count are taken; a
+  held together. The registry's reservation lock (`TG-LIVE-006`) comes first: `reservation <
+  buffer < outer guard < s < conns`; it is taken only by `reserve`, `register_reserved`,
+  `unregister`, `unregister_by_connection` and a reservation guard's drop, none of them under
+  another lock of this list or a lane or stage lock, and the public `register` does not take it.
+  Under a lane lock only an outer read guard and the load of the count are taken; a
   delivery holds no lane lock. Under a buffer lock the close takes the fold's window and shard locks
   and, after them, outer and `s`. `register` and the removals hold the outer guard across the change
   of `s`; every other reader or change of an index clones its handle and releases the outer guard
@@ -4296,11 +4309,13 @@ weaker than a test.
   frame of that registration the connection is sent that concerns the key reflects it, except a
   write of the subscriber's own connection after the snapshot, which is not sent;
   (c) an overflow (more than 4096 distinct keys of any event kind captured, or no free slot for
-  the snapshot) answers with the snapshot and then `QUERY_SNAPSHOT_OVERFLOW` on the response path,
-  and that registration is removed; a subscribe that the operation timeout ends, or that is shed,
-  before its snapshot is enqueued is answered with an empty snapshot and then
-  `QUERY_SNAPSHOT_OVERFLOW`, so the client resubscribes instead of waiting for a snapshot that
-  will not come (an overflow alone would be held by the client until a snapshot came); the
+  the snapshot) answers with the snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, sent by the
+  subscribe's task, and that registration is removed; a live subscribe that is shed, or that the
+  operation timeout ends, before its registration (in its prefix on the global worker, or refused
+  admission, `TG-LIVE-006`) is answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW`,
+  so the client resubscribes instead of waiting for a snapshot that will not come (an overflow
+  alone would be held by the client until a snapshot came); a registered subscribe is not ended by
+  the operation timeout (`TG-LIVE-006`); the
   TypeScript client applies that empty snapshot as an answer (`QueryManager.handleQueryResp`,
   `applyQueryResp`; `QueryHandle.onResult`): the handle is settled with no rows and no error —
   `whenSettled()` resolves, the rows it held leave with change events, an MCP `subscribe` takes
@@ -4379,13 +4394,15 @@ weaker than a test.
     write was not acknowledged, so it is not lost.
   - A subscribe that ends without a falsely empty settled view: the timeout and shed answer of (c)
     empties and settles the client's handle until its resubscribe answers. An answer the client
-    resubscribes on without applying rows is TODO-1102.
-  - An answer to a live subscribe that ends in `Internal` (a handler panic, `TG-DISP-002`, or a
-    snapshot that cannot be encoded), or to a one-shot query that the operation timeout ends: it
-    gets no frame (TODO-1102).
+    resubscribes on without applying rows is TODO-1110.
+  - A frame of a subscription already in flight when the client sends `QUERY_UNSUB` and a new
+    `QUERY_SUB` of the same id is routed by the client to the new one; the server sends none after
+    it processed the unsubscribe (`TG-LIVE-006`).
 - **Maintaining code:** `service/domain/query.rs` — `QueryRegistry::deliver_mutation`,
-  `QueryRegistry::remove_if_same`, `QuerySubscription::apply_and_project`,
-  `handle_query_subscribe` and `deliver_live_snapshot`, the subscribe guard and the fold;
+  `QueryRegistry::remove_if_same`, `QuerySubscription::apply_and_project`, `subscribe_prefix`,
+  `subscribe_tail`, `spawn_subscribe_task`, `QueryRegistry::reserve` / `register_reserved` (the
+  capturing registration is installed in the tail, immediately before the scan; the reservation
+  captures nothing), `deliver_live_snapshot`, the subscribe guard and the fold;
   `query/delta_buffer.rs`; `query/window.rs` (`LiveWindow::apply_batch`, which the fold, the
   window's first load and each live write share); `query/sub_index.rs` (a capturing subscription
   is a candidate of every write, `TG-LIVE-005`); the two fan-out sites of `service/domain/crdt.rs`
@@ -4688,6 +4705,9 @@ weaker than a test.
     send (TODO-1016).
   - An outbound queue head-age metric (TODO-931). The queue's depth is
     `topgun_outbound_queue_depth_max` (`TG-LIVE-004`).
+  - An owed loss that occurs after the read loop of its connection ended is not counted as a loss
+    disconnect: the token is already cancelled (as for (c)'s connection cancelled before by another
+    path). A re-snapshot in flight at a clean close is counted `abandoned`.
 - **Maintaining code:** `network/connection.rs` — `ConnectionHandle::try_send_owed`,
   `ConnectionHandle::owed_event_lost`, `ConnectionHandle::owed_closed`,
   `ConnectionRegistry::send_owed_to_connections`, the loss metric's registration in
@@ -4695,8 +4715,8 @@ weaker than a test.
   route);
   `service/domain/query.rs` — `QueryService::resnapshot_failed`; `service/domain/search/mod.rs` —
   `send_to_connection`, `notify_key`, `SearchService::close_subscribe`;
-  `network/handlers/websocket.rs` — `outbound_task` (its exit guard). Citations are
-  line-number-free.
+  `network/handlers/websocket.rs` — `outbound_task` (its exit guard), `handle_socket`'s cancel of
+  the connection token at read-loop exit. Citations are line-number-free.
 - **Enforcing test:** `an_owed_event_lost_on_a_full_queue_disconnects_at_the_first_loss`,
   `a_loss_between_successful_sends_disconnects`, `a_threshold_of_zero_does_not_spare_an_owed_loss`,
   `a_draining_subscriber_is_never_disconnected_by_owed_events`,
@@ -5031,6 +5051,95 @@ weaker than a test.
 | `a_delivery_parked_between_its_reads_across_the_close_is_delivered` (`query.rs`) | the reader's order. Shown red on the tree that reads the reverse index first | CI (`cargo test`) |
 | `a_close_ends_the_capturing` (`query.rs`) | the close ends the capturing, also with nothing captured. Shown red on the tree that ends it only after a fold | CI (`cargo test`) |
 | `a_window_is_the_oracle_over_any_sequence` (`window.rs`, proptest, 4 000 cases) | the window's deltas, keys and ranks are those of the algorithm that sorted every row per write. Shown red on four trees: the old place searched with the new value's key; no ENTER for the row a removal lets in; an unlimited window's ranks in arbitrary order; a trimmed row kept in the membership set | CI (`cargo test`) |
+
+### TG-LIVE-006: A QUERY_SUB holds the global worker only for its registration, its scan is bounded by its connection's lifetime and by the node's scan permits, and every QUERY_SUB that fails is answered with a frame carrying its query id
+
+- **Scope:** a `QUERY_SUB` (live or one-shot) a WebSocket client sends to one node, from
+  `dispatch_one_message` through the global worker to its answer; and the re-snapshots of
+  `TG-LIVE-004`, which share the scan permits.
+- **Statement:**
+  (a) **Prefix.** On the global worker, inside the future the query service returns (never in its
+  `call` before the future), a `QUERY_SUB` runs only its prefix, which awaits nothing: the checks
+  (live aggregate, cursor), the lookup of its connection (none: answered `Empty`, nothing reserved
+  or spawned), the admission (below), and, for a live subscribe, the **reservation** of its
+  `(map, connection, query id)`. A reservation captures nothing, stages nothing and no fan-out sees
+  it; it replaces a registration or a reservation of the same id on the map, and `QUERY_UNSUB` and
+  the connection's removal remove it as they remove a registration. A `QUERY_SUB` that the
+  authorization layer refuses, or that the operation timeout ends while the policy gate is pending,
+  runs no part of the prefix.
+  (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
+  operation timeout: it waits for a scan permit, then, for a live subscribe, turns its reservation
+  into the capturing registration — the buffer switched on before `register` — only if the
+  reservation is still its own (else it ends and sends nothing), and then scans, seeds, gives the
+  permit back, fences and closes as `TG-LIVE-001` states. A subscribe waiting for a scan permit
+  captures nothing. The read loop of a connection cancels the connection's token when it ends,
+  before it waits for its in-flight requests; a task whose token is cancelled ends and sends
+  nothing.
+  (c) **Bounds.** A node admits at most 256 subscribe tasks; one past it is refused before anything
+  is reserved, with the transient `Overloaded`. Subscribe and re-snapshot scans hold one of the
+  node's scan permits each, `available_parallelism` clamped to 1..16: a subscribe from before its
+  registration to its seed, a re-snapshot from after its frame slot to its seed; neither holds one
+  across a fence, a close or a send. Waiting is a FIFO queue with no timeout, metered by
+  `topgun_query_scan_waiters` and `topgun_query_scan_oldest_wait_seconds` (at most 1 s stale).
+  (d) **Answer.** A `QUERY_SUB` that fails gets a frame carrying its query id: at the transport, a
+  live subscribe shed or timed out before its registration gets the empty snapshot and
+  `QUERY_SNAPSHOT_OVERFLOW` of `TG-LIVE-001`(c), and every other error one
+  `QUERY_RESP { queryId, code: QUERY_FAILED, error }`; in the task, an error or a panic gets that
+  `QUERY_FAILED`, for a live subscribe only if its registration was still its own when the
+  failure removed it (the removal by buffer identity says so). The `error` text is
+  `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
+  message. A panic in the task is counted in `topgun_operation_panics_total` and logged once at
+  `ERROR` without the query id (`TG-DISP-002`).
+  (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks`, the two waiter gauges,
+  `topgun_query_sub_failures_total{kind}` with every error kind (every error answer sent).
+  **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
+  `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
+  (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
+  is fixed and carries no map name, tenant or text of the error. It tells the caller only that its
+  own request was refused.
+- **Not claimed:**
+  - A frame of a subscription already in flight when the client sends `QUERY_UNSUB` and a
+    `QUERY_SUB` reusing the id is routed to the new subscription: a wire race every frame of a
+    reused id shares (the TypeScript client uses a fresh id per send).
+  - A distinct, retryable answer for a transiently failed `QUERY_SUB`: `QUERY_FAILED` is terminal
+    for `QueryManager` (TODO-1110).
+  - A frame for the other single-message request kinds that fail (TODO-1089); `SEARCH_SUB`,
+    `HYBRID_SEARCH_SUB` and the sync requests still run on the global worker.
+  - Fairness between connections inside the admission bound and the scan-permit queue; DAG
+    fragments a peer runs for a coordinator take no scan permit.
+  - `topgun_operations_total` and its duration histogram measure a `QUERY_SUB`'s prefix only.
+- **Maintaining code:** `service/domain/query.rs` — `subscribe_prefix`, `spawn_subscribe_task`,
+  `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
+  `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
+  `query_sub_failed_frame`, `QueryService::resnapshot` (its scan permit);
+  `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms) and
+  `handle_socket` (the cancel at read-loop exit). Lock order: as `TG-FAN-001` states it.
+  Citations are line-number-free.
+- **Enforcing test:** `a_held_subscribe_does_not_hold_the_global_worker`,
+  `a_subscribe_slower_than_the_operation_timeout_delivers_its_snapshot`,
+  `a_closed_socket_ends_its_held_subscribe`,
+  `a_failed_one_shot_and_live_subscribe_are_answered_query_failed`,
+  `a_policy_refused_subscribe_registers_nothing_and_is_answered` (`websocket.rs`);
+  `a_cancelled_connection_ends_its_subscribe_task`,
+  `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
+  `an_unsubscribe_while_waiting_for_a_permit_leaves_nothing`,
+  `a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing`,
+  `subscribe_tasks_past_the_bound_are_refused_before_registering`,
+  `a_tail_that_cannot_encode_is_answered_query_failed`,
+  `a_panicking_subscribe_task_is_answered_and_counted`, `subscribe_metrics_render_from_zero`,
+  `scans_wait_for_a_scan_permit_and_the_wait_is_metered`,
+  `a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow` (`query.rs`);
+  `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
+  at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `map-name-refusal.test.ts`,
+  `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
+  `query-snapshot-overflow.test.ts` (liveness suite).
+- **Violation consequence:** a heartbeat and every sync request of the node stall behind one slow
+  scan; a query slower than the operation timeout can never be served; a client query waits for
+  ever for an answer; a failure is routed to a newer subscription of the same id and ends it; a
+  subscribe waiting for a permit overflows its buffer and goes terminal after its resubscribes.
+- **Discovered by:** TODO-1102 (a reconnect scan of 2.4 s and 5.0 s on the global worker, and the
+  `[empty, overflow]` loop of a scan longer than the operation timeout).
+- **Status:** decided, **enforced**.
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
