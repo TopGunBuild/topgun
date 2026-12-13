@@ -1897,8 +1897,12 @@ fn ack_stamps(resp: OperationResponse) -> Vec<OpStamp> {
     match resp {
         OperationResponse::Message(msg) => match *msg {
             TopGunMessage::OpAck(ack) => ack.payload.stamps.unwrap_or_default(),
+            // A message other than `OP_ACK` acknowledges no write.
             _ => Vec::new(),
         },
+        // `Empty`, `Messages`, `NotImplemented` and the other non-message
+        // shapes are not the CRDT service's acknowledgement of a batch, so
+        // they carry no stamps.
         _ => Vec::new(),
     }
 }
@@ -4450,6 +4454,26 @@ mod tests {
         (ts.millis, ts.counter, ts.node_id.clone())
     }
 
+    /// An `OR_ADD` of tag `tag-{op_id}` to key `t` of map `tags`.
+    fn or_add_op(op_id: &str) -> ClientOp {
+        ClientOp {
+            id: Some(op_id.to_string()),
+            map_name: "tags".to_string(),
+            key: "t".to_string(),
+            or_record: Some(Some(topgun_core::ORMapRecord {
+                value: rmpv::Value::String("x".into()),
+                timestamp: Timestamp {
+                    millis: 1_700_000_000_000,
+                    counter: 1,
+                    node_id: "fold-test-node".to_string(),
+                },
+                tag: format!("tag-{op_id}"),
+                ttl_ms: None,
+            })),
+            ..Default::default()
+        }
+    }
+
     /// An aggregated acknowledgement names, for each LWW write of the batch,
     /// the stamp a subscriber receives for that write — the one minted under
     /// the key's writer, stored and broadcast — across sub-batches of
@@ -4460,25 +4484,9 @@ mod tests {
         let (_reader, mut reader_rx) = subscribe_reader(&fx, &[FOLD_MAP, "tags"]);
         let first = "stamp-first".to_string();
         let second = key_outside_partition(hash_to_partition(&first));
-        let or_add = ClientOp {
-            id: Some("2".to_string()),
-            map_name: "tags".to_string(),
-            key: "t".to_string(),
-            or_record: Some(Some(topgun_core::ORMapRecord {
-                value: rmpv::Value::String("x".into()),
-                timestamp: Timestamp {
-                    millis: 1_700_000_000_000,
-                    counter: 1,
-                    node_id: "fold-test-node".to_string(),
-                },
-                tag: "tag-1".to_string(),
-                ttl_ms: None,
-            })),
-            ..Default::default()
-        };
         let ops = vec![
             put_op("1", FOLD_MAP, &first, allowed_fields("first")),
-            or_add,
+            or_add_op("2"),
             put_op("3", FOLD_MAP, &second, allowed_fields("second")),
         ];
 
@@ -4561,6 +4569,32 @@ mod tests {
             let stored = fx.stored_stamp(FOLD_MAP, key).await.expect("stored");
             assert_eq!(stamp_for(&stamps, op_id), triple(&stored), "op {op_id}");
         }
+    }
+
+    /// A single `CLIENT_OP` is acknowledged on the wire with the stamp its
+    /// record was stored under; a single OR op with none.
+    #[tokio::test]
+    async fn a_single_client_op_ack_names_its_stored_stamp_on_the_wire() {
+        let fx = build_fold_fixture(Vec::new(), None).await;
+
+        let msgs = decode_frames(
+            &top_level_frames(
+                &fx,
+                client_op_message(put_op("41", FOLD_MAP, "single", allowed_fields("a"))),
+            )
+            .await,
+        );
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one ack: {msgs:?}");
+        let stamps = acks[0].stamps.clone().expect("the PUT's stamp");
+        assert_eq!(stamps.len(), 1);
+        let stored = fx.stored_stamp(FOLD_MAP, "single").await.expect("stored");
+        assert_eq!(stamp_for(&stamps, "41"), triple(&stored));
+
+        let msgs = decode_frames(&top_level_frames(&fx, client_op_message(or_add_op("42"))).await);
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one ack: {msgs:?}");
+        assert_eq!(acks[0].stamps, None, "an OR op has no entry");
     }
 
     /// A transient sub-batch failure is reported as the retryable `ERROR` frame,
