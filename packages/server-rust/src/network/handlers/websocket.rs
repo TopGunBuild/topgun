@@ -1059,15 +1059,25 @@ fn count_batch_items(data: &[u8]) -> usize {
 
 /// Cost, in op-rate-limiter tokens, of one message.
 ///
-/// An `OpBatch` costs the number of operations it carries, so a peer cannot
-/// lower its cost by packing many operations into one message. Every other
+/// An `OpBatch` costs the number of operations plus the number of decoded
+/// `opOriginFloors` entries it carries, so a peer cannot lower its cost by
+/// packing many operations into one message. A floors entry is charged like an
+/// operation, whether or not the connection has a principal, because on one
+/// that has a principal each entry inserts replay evidence like an applied op,
+/// so what one subject displaces of others' evidence stays within its budget
+/// (TG-RATE-001, TG-SYNC-005 (i)). Every other
 /// message costs one token — a transport `Batch` included: one found inside an
 /// envelope is refused at classification and dispatches nothing, and a
 /// top-level one is costed by [`UnpackedEnvelope::cost`], not here. Always at
 /// least 1, so an empty batch still consumes a token and cannot be used to spin.
 fn message_cost(msg: &TopGunMessage) -> u32 {
     let count = match msg {
-        TopGunMessage::OpBatch(b) => b.payload.ops.len(),
+        TopGunMessage::OpBatch(b) => b.payload.ops.len().saturating_add(
+            b.payload
+                .op_origin_floors
+                .as_ref()
+                .map_or(0, OpOriginFloors::len),
+        ),
         _ => 1,
     };
     u32::try_from(count.max(1)).unwrap_or(u32::MAX)
@@ -3102,6 +3112,50 @@ mod tests {
             data: pack_n_minimal_items(3),
         };
         assert_eq!(UnpackedEnvelope::unpack(&over_declared.data).cost(), 3);
+    }
+
+    /// A floors-carrying `OP_BATCH` with `ops` operations and `floors` entries;
+    /// `None` sends no floors field at all.
+    fn floors_batch(ops: usize, floors: Option<usize>) -> TopGunMessage {
+        let op_origin_floors = floors.map(|n| {
+            OpOriginFloors::from_pairs((0..n).map(|i| {
+                let origin = OpOrigin::from_hex(&format!("{i:032x}")).expect("a valid origin");
+                (origin, 7)
+            }))
+        });
+        TopGunMessage::OpBatch(OpBatchMessage {
+            payload: OpBatchPayload {
+                ops: vec![ClientOp::default(); ops],
+                op_origin_floors,
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Every floors entry inserts replay evidence like an operation does, so it
+    /// is charged like one (TG-RATE-001, TG-SYNC-005 (i)): the cost is the sum
+    /// of operations and decoded entries, at least one.
+    #[test]
+    fn a_floors_entry_costs_one_token_like_an_operation() {
+        assert_eq!(message_cost(&floors_batch(0, Some(1))), 1);
+        assert_eq!(message_cost(&floors_batch(0, Some(64))), 64);
+        assert_eq!(message_cost(&floors_batch(3, Some(5))), 8);
+        assert_eq!(message_cost(&floors_batch(0, Some(0))), 1);
+        assert_eq!(message_cost(&floors_batch(3, Some(0))), 3);
+        assert_eq!(message_cost(&floors_batch(0, None)), 1);
+
+        // Inside an envelope the floors are charged as they are on their own.
+        let mut data = Vec::new();
+        for msg in [
+            floors_batch(0, Some(5)),
+            floors_batch(3, None),
+            TopGunMessage::Ping(topgun_core::messages::PingData { timestamp: 0 }),
+        ] {
+            data.extend_from_slice(&frame_inner_item(
+                &rmp_serde::to_vec_named(&msg).expect("inner message serializes"),
+            ));
+        }
+        assert_eq!(UnpackedEnvelope::unpack(&data).cost(), 9);
     }
 
     /// Disconnect cleanup must drain a connection's standing subscriptions from
