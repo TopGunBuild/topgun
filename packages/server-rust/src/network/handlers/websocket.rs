@@ -60,6 +60,7 @@ use crate::network::{ConnectionKind, OutboundMessage};
 use crate::query::delta_buffer::QUERY_SNAPSHOT_OVERFLOW;
 use crate::service::classify::OperationService;
 use crate::service::dispatch::PartitionDispatcher;
+use crate::service::domain::query::{count_query_sub_failure, query_sub_failed_frame};
 use crate::service::operation::{
     CallerOrigin, ClassifyError, ErrorDisposition, OpOutcome, OpVerdict, Operation, OperationError,
     OperationResponse, ALL_ERROR_KINDS,
@@ -724,6 +725,10 @@ async fn handle_socket(
         }
     }
 
+    // The connection is ending: its subscribe tasks stop now, before the wait
+    // below, rather than scanning for a client that is gone (TG-LIVE-006).
+    cancel.cancel();
+
     // Graceful shutdown: acquire all permits to wait for in-flight dispatch
     // tasks to complete. Each task holds one permit and drops it when done.
     // Once all permits are re-acquired, close the semaphore so any racing
@@ -1303,6 +1308,10 @@ async fn dispatch_one_message(
         }
         _ => None,
     };
+    let query_sub_id = match &tg_msg {
+        TopGunMessage::QuerySub(sub) => Some(sub.payload.query_id.clone()),
+        _ => None,
+    };
 
     // Classify the message into a typed Operation
     match classify_svc.classify(tg_msg, None, CallerOrigin::Client) {
@@ -1320,10 +1329,11 @@ async fn dispatch_one_message(
                 Ok(resp) => {
                     send_operation_response(resp, tx).await;
                 }
-                Err(OperationError::Overloaded | OperationError::Timeout { .. })
+                Err(e @ (OperationError::Overloaded | OperationError::Timeout { .. }))
                     if live_query_id.is_some() =>
                 {
                     let query_id = live_query_id.unwrap_or_default();
+                    count_query_sub_failure(&e);
                     let snapshot = TopGunMessage::QueryResp(QueryRespMessage {
                         payload: QueryRespPayload {
                             query_id: query_id.clone(),
@@ -1344,6 +1354,13 @@ async fn dispatch_one_message(
                         },
                     });
                     send_frame(&resp, tx).await;
+                }
+                // Every other failure of a `QUERY_SUB` gets an answer the client
+                // routes to the query (TG-LIVE-006).
+                Err(e) if query_sub_id.is_some() => {
+                    let query_id = query_sub_id.unwrap_or_default();
+                    count_query_sub_failure(&e);
+                    send_frame(&query_sub_failed_frame(&query_id, &e), tx).await;
                 }
                 Err(OperationError::Overloaded) => {
                     // Worker inbox is full; tell the client to back off and retry.
