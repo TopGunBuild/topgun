@@ -10,8 +10,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { pack } from 'msgpackr';
-import { QueryRespMessageSchema } from '../schemas';
+import { pack, unpack } from 'msgpackr';
+import { OpAckMessageSchema, QueryRespMessageSchema } from '../schemas';
 import { serialize } from '../serializer';
 
 // Fixture output directory (relative to repo root)
@@ -143,6 +143,27 @@ describe('Cross-language fixture generation', () => {
         ],
       },
     });
+  });
+
+  test('OP_ACK_STAMPS', () => {
+    // Two entries minted by different nodes: each entry names its own node.
+    const data = {
+      type: 'OP_ACK',
+      payload: {
+        lastId: '7',
+        achievedLevel: 'APPLIED',
+        stamps: [
+          { opId: '6', millis: 1700000000000, counter: 3, nodeId: 'server-a' },
+          { opId: '7', millis: 1700000000001, counter: 0, nodeId: 'server-b' },
+        ],
+      },
+    };
+    writeFixture('OP_ACK_STAMPS', data);
+
+    const read = OpAckMessageSchema.parse(
+      unpack(fs.readFileSync(path.join(FIXTURES_DIR, 'OP_ACK_STAMPS.msgpack'))),
+    );
+    expect(read.payload.stamps).toEqual(data.payload.stamps);
   });
 
   test('OP_REJECTED', () => {

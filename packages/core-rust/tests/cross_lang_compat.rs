@@ -28,7 +28,7 @@ fn read_fixture(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| panic!("Failed to read fixture {name}: {e}"))
 }
 
-/// All Message enum fixture names (63 fixtures -- excludes `HTTP_SYNC_REQUEST` and `HTTP_SYNC_RESPONSE` standalone types).
+/// All Message enum fixture names (64 fixtures -- excludes `HTTP_SYNC_REQUEST` and `HTTP_SYNC_RESPONSE` standalone types).
 const MESSAGE_FIXTURES: &[&str] = &[
     // Base domain
     "AUTH",
@@ -41,6 +41,7 @@ const MESSAGE_FIXTURES: &[&str] = &[
     "SYNC_RESP_BUCKETS",
     "MERKLE_REQ_BUCKET",
     "OP_ACK",
+    "OP_ACK_STAMPS",
     "OP_REJECTED",
     "BATCH",
     "ORMAP_SYNC_INIT",
@@ -187,6 +188,56 @@ fn message_fixtures_roundtrip() {
     );
 
     assert_eq!(success_count, MESSAGE_FIXTURES.len());
+}
+
+// ---------------------------------------------------------------------------
+// OP_ACK stamps: each entry carries its own node id
+// ---------------------------------------------------------------------------
+
+#[test]
+fn op_ack_stamps_decode_and_encode_with_camel_case_fields() {
+    use topgun_core::messages::sync::OpStamp;
+
+    let bytes = read_fixture("OP_ACK_STAMPS");
+    let msg: Message = rmp_serde::from_slice(&bytes).expect("decode OP_ACK_STAMPS");
+    let Message::OpAck(ack) = &msg else {
+        panic!("expected OpAck message");
+    };
+    assert_eq!(
+        ack.payload.stamps,
+        Some(vec![
+            OpStamp {
+                op_id: "6".to_string(),
+                millis: 1_700_000_000_000,
+                counter: 3,
+                node_id: "server-a".to_string(),
+            },
+            OpStamp {
+                op_id: "7".to_string(),
+                millis: 1_700_000_000_001,
+                counter: 0,
+                node_id: "server-b".to_string(),
+            },
+        ])
+    );
+
+    // What the server sends must carry the field names the TS schema reads.
+    let re_bytes = rmp_serde::to_vec_named(&msg).expect("re-encode");
+    let raw: rmpv::Value = rmpv::decode::read_value(&mut &re_bytes[..]).expect("decode as Value");
+    let payload = get_value_field(&raw, "payload").expect("payload");
+    let stamps = get_value_field(payload, "stamps")
+        .and_then(rmpv::Value::as_array)
+        .expect("stamps array");
+    for entry in stamps {
+        let mut keys: Vec<&str> = entry
+            .as_map()
+            .expect("an entry is a map")
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["counter", "millis", "nodeId", "opId"]);
+    }
 }
 
 // ---------------------------------------------------------------------------
