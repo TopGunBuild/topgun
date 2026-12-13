@@ -523,9 +523,7 @@ impl RecordStore for DefaultRecordStore {
             self.observer.on_put(key, &record, None, false);
         }
         if writes_through {
-            // The writer token carries the mark of the client op whose apply
-            // this is, and only for this key (TG-KEY-002), so the mark reaches
-            // the frame of exactly this write (TG-WAL-016).
+            // The token's mark is the client op's, of this key only (TG-WAL-016).
             self.data_store
                 .add_marked(
                     &self.name,
@@ -598,6 +596,10 @@ impl RecordStore for DefaultRecordStore {
     /// never counted here. A slot grown past `C` from below the clone
     /// threshold — more than one message's growth — is admitted and logged at
     /// `ERROR`.
+    // One in-place write in order — admission, load, mutation, census,
+    // observers, write-through — read top to bottom; split, the order its
+    // TG-OR-007 argument rests on would be harder to see.
+    #[allow(clippy::too_many_lines)]
     async fn update_in_place(
         &self,
         writer: &KeyWriteToken<'_>,

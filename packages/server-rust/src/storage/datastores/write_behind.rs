@@ -1110,6 +1110,9 @@ pub(crate) struct DelayedEntry {
 impl DelayedEntry {
     /// The entry of a first buffered write of a key, carrying the one WAL
     /// sequence of its own frame.
+    // Every argument is a field of the entry; a parameter struct would only
+    // restate them.
+    #[allow(clippy::too_many_arguments)]
     fn fresh(
         map: &str,
         key: &str,

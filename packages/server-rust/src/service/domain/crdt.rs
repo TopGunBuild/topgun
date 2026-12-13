@@ -19728,8 +19728,10 @@ mod tests {
                     self.journal.read(0, 100_000, None, None).0.len()
                 }
 
-                fn skipped_by_mark(&self) -> f64 {
-                    series(&self.recorder, SKIPPED_MARK).unwrap_or(0.0)
+                /// The replays skipped by a mark; the series is registered
+                /// at zero, so `Some(0.0)` until one is.
+                fn skipped_by_mark(&self) -> Option<f64> {
+                    series(&self.recorder, SKIPPED_MARK)
                 }
 
                 /// Stores everything buffered; the engine must accept.
@@ -19874,7 +19876,7 @@ mod tests {
                     .map(|e| e.unwrap().path())
                     .filter(|p| {
                         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-                        name.starts_with("stream-") && name.ends_with(".log")
+                        name.starts_with("stream-") && p.extension().is_some_and(|ext| ext == "log")
                     })
                     .collect();
                 segments.sort();
@@ -19904,7 +19906,11 @@ mod tests {
                     life.apply(&bob, bobs_write(kind, "k"));
                     let before = life.journaled();
                     life.apply(&alice, a);
-                    assert_eq!(life.skipped_by_mark(), 1.0, "{kind:?}: skipped by its mark");
+                    assert_eq!(
+                        life.skipped_by_mark(),
+                        Some(1.0),
+                        "{kind:?}: skipped by its mark"
+                    );
                     assert_eq!(
                         life.journaled(),
                         before,
@@ -19918,7 +19924,7 @@ mod tests {
             /// A key of `map` in `key`'s WAL partition other than `key`.
             fn partition_mate(map: &str, key: &str, prefix: &str) -> String {
                 let p = wal_partition(map, key);
-                (0..)
+                (0..u32::MAX)
                     .map(|i| format!("{prefix}{i}"))
                     .find(|k| k != key && wal_partition(map, k) == p)
                     .unwrap()
@@ -19958,7 +19964,7 @@ mod tests {
                 let life = start(&engine, dir.path());
                 let before = life.journaled();
                 life.apply(&alice, a);
-                assert_eq!(life.skipped_by_mark(), 1.0, "skipped by its mark");
+                assert_eq!(life.skipped_by_mark(), Some(1.0), "skipped by its mark");
                 assert_eq!(life.journaled(), before);
                 assert_eq!(life.lww_value("k"), Some(Value::String("v2".into())));
                 life.crash();
@@ -19970,11 +19976,11 @@ mod tests {
             /// skipped and the key keeps B's value.
             #[test]
             fn a_coalesced_earlier_op_survives_a_crash() {
+                const KEY: &str = "the-key-under-test";
                 for kind in [Kind::LwwPut, Kind::LwwRemove] {
                     let engine = SwitchEngine::new();
                     let dir = tempfile::tempdir().unwrap();
                     let (alice, bob) = (user("alice"), user("bob"));
-                    const KEY: &str = "the-key-under-test";
                     let p = wal_partition(MAP_LWW, KEY);
 
                     let life = start(&engine, dir.path());
@@ -20053,7 +20059,11 @@ mod tests {
                     let life = start(&engine, dir.path());
                     let before = life.journaled();
                     life.apply(&alice, a);
-                    assert_eq!(life.skipped_by_mark(), 1.0, "{kind:?}: skipped by its mark");
+                    assert_eq!(
+                        life.skipped_by_mark(),
+                        Some(1.0),
+                        "{kind:?}: skipped by its mark"
+                    );
                     assert_eq!(life.journaled(), before);
                     assert_eq!(
                         life.lww_value(KEY),
@@ -20085,7 +20095,7 @@ mod tests {
                     let life = start(&engine, dir.path());
                     let before = life.journaled();
                     life.apply(&alice, a);
-                    assert_eq!(life.skipped_by_mark(), 0.0, "{kind:?}");
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
                     assert_eq!(
                         life.journaled() - before,
                         reapplied_entries(kind),
@@ -20123,7 +20133,7 @@ mod tests {
                     let life = start(&engine, dir.path());
                     let before = life.journaled();
                     life.apply(&alice, a);
-                    assert_eq!(life.skipped_by_mark(), 0.0, "{kind:?}");
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
                     assert_eq!(life.journaled() - before, 1, "{kind:?}: applied once");
                     life.crash();
                 }
@@ -20151,7 +20161,7 @@ mod tests {
                     engine.accept();
                     let before = life.journaled();
                     life.apply(&alice, a);
-                    assert_eq!(life.skipped_by_mark(), 0.0, "{kind:?}");
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
                     assert_eq!(life.journaled() - before, 1, "{kind:?}: applied");
                     life.crash();
                 }
@@ -20235,7 +20245,7 @@ mod tests {
             /// mark.
             #[test]
             fn the_service_seeds_the_recovered_marks_into_the_keys_partition() {
-                let key = (0..)
+                let key = (0..u32::MAX)
                     .map(|i| format!("s{i}"))
                     .find(|k| wal_partition(MAP_LWW, k) != hash_to_partition(k))
                     .unwrap();
