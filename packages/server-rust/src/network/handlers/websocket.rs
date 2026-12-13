@@ -5121,8 +5121,57 @@ mod tests {
         );
     }
 
+    /// `frames` with the stamps of every `OP_ACK` taken out, beside the op ids
+    /// each `OP_ACK` stamped, sorted. The server mints a stamp for every write
+    /// it applies, so two runs of one write are answered with different stamps;
+    /// everything else of their answers can be compared byte for byte.
+    fn stamps_blanked(frames: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<Vec<String>>) {
+        let mut stamped = Vec::new();
+        let blanked = frames
+            .iter()
+            .map(|bytes| match rmp_serde::from_slice(bytes) {
+                Ok(TopGunMessage::OpAck(mut ack)) => {
+                    let mut ids: Vec<String> = ack
+                        .payload
+                        .stamps
+                        .take()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|stamp| stamp.op_id)
+                        .collect();
+                    ids.sort_unstable();
+                    stamped.push(ids);
+                    rmp_serde::to_vec_named(&TopGunMessage::OpAck(ack)).expect("an ack encodes")
+                }
+                _ => bytes.clone(),
+            })
+            .collect();
+        (blanked, stamped)
+    }
+
+    /// The ids every `OP_ACK` among `frames` names in `results`, sorted, one
+    /// list per acknowledgement: what its stamps must name when every
+    /// operation of the batch is an LWW write.
+    fn accepted_ids_per_ack(frames: &[Vec<u8>]) -> Vec<Vec<String>> {
+        ack_payloads(&decode_frames(frames))
+            .iter()
+            .map(|ack| {
+                let mut ids: Vec<String> = ack
+                    .results
+                    .iter()
+                    .flatten()
+                    .map(|result| result.op_id.clone())
+                    .collect();
+                ids.sort_unstable();
+                ids
+            })
+            .collect()
+    }
+
     /// A batch with one refused operation is answered with the same bytes inside
     /// an envelope as on its own, and applies the same operations.
+    /// The stamps the server minted differ between the two runs, so they are
+    /// compared by the operations they name.
     ///
     /// The refusal comes from the real Authorization middleware. It evaluates
     /// whatever it is handed as a unit, so a batch that reaches it whole is
@@ -5157,13 +5206,18 @@ mod tests {
             "precondition: the top-level batch acknowledges its accepted operations by id, \
              got {top_level_msgs:?}"
         );
+        assert_eq!(
+            stamps_blanked(&top_level).1,
+            accepted_ids_per_ack(&top_level),
+            "precondition: the top-level ack stamps exactly its accepted operations"
+        );
 
         let enveloped_fx = build_fold_fixture(deny_blocked_records(), None).await;
         let enveloped = enveloped_frames(&enveloped_fx, &[op_batch_message(ops())]).await;
 
         assert_eq!(
             (
-                enveloped == top_level,
+                stamps_blanked(&enveloped) == stamps_blanked(&top_level),
                 enveloped_fx.holds(FOLD_MAP, &keys[0]).await,
                 enveloped_fx.holds(FOLD_MAP, &keys[1]).await,
             ),
@@ -5274,13 +5328,20 @@ mod tests {
                 rejections(&second_msgs).len(),
                 ack_payloads(&first_msgs).len(),
                 ack_payloads(&second_msgs).len(),
-                top_level_first == top_level_second,
+                stamps_blanked(&top_level_first) == stamps_blanked(&top_level_second),
             ),
             (1, 2, 1, 1, false),
             "precondition: (refusals for the first principal, for the second, acknowledgements \
              for the first, for the second, both answered with the same bytes); \
              first: {first_msgs:?}, second: {second_msgs:?}"
         );
+        for frames in [&top_level_first, &top_level_second] {
+            assert_eq!(
+                stamps_blanked(frames).1,
+                accepted_ids_per_ack(frames),
+                "precondition: each top-level ack stamps exactly its accepted operations"
+            );
+        }
 
         let enveloped_fx_first = build_fold_fixture(allow_own_records(), None).await;
         let enveloped_first = enveloped_frames_as(
@@ -5299,8 +5360,8 @@ mod tests {
 
         assert_eq!(
             (
-                enveloped_first == top_level_first,
-                enveloped_second == top_level_second,
+                stamps_blanked(&enveloped_first) == stamps_blanked(&top_level_first),
+                stamps_blanked(&enveloped_second) == stamps_blanked(&top_level_second),
                 enveloped_fx_first.holds(FOLD_MAP, &keys[0]).await,
                 enveloped_fx_first.holds(FOLD_MAP, &keys[1]).await,
                 enveloped_fx_second.holds(FOLD_MAP, &keys[0]).await,
@@ -5317,9 +5378,14 @@ mod tests {
     }
 
     /// What one path did with two single writes: the frames each was answered
-    /// with, whether the first kept the stamp its client sent, and whether the
-    /// second was stored.
-    type SingleWriteOutcome = (Vec<Vec<u8>>, bool, Vec<Vec<u8>>, bool);
+    /// with (stamps blanked, see [`stamps_blanked`]), whether the first kept the
+    /// stamp its client sent, and whether the second was stored.
+    type SingleWriteOutcome = (
+        (Vec<Vec<u8>>, Vec<Vec<String>>),
+        bool,
+        (Vec<Vec<u8>>, Vec<Vec<String>>),
+        bool,
+    );
 
     /// A single write inside an envelope is handled as a write from the
     /// connection it arrived on, exactly as the same write is on its own
@@ -5365,9 +5431,9 @@ mod tests {
 
         let top_level_fx = build_fold_fixture(Vec::new(), schema()).await;
         let top_level: SingleWriteOutcome = (
-            top_level_frames(&top_level_fx, valid()).await,
+            stamps_blanked(&top_level_frames(&top_level_fx, valid()).await),
             top_level_fx.stored_stamp(TYPED_MAP, valid_key).await == Some(client_stamp.clone()),
-            top_level_frames(&top_level_fx, invalid()).await,
+            stamps_blanked(&top_level_frames(&top_level_fx, invalid()).await),
             top_level_fx.holds(TYPED_MAP, invalid_key).await,
         );
         // Each element is one the envelope could match by doing nothing, or by
@@ -5375,26 +5441,27 @@ mod tests {
         // opposite.
         assert_eq!(
             (
-                ack_payloads(&decode_frames(&top_level.0)).len(),
+                ack_payloads(&decode_frames(&top_level.0 .0)).len(),
+                top_level.0 .1.clone(),
                 top_level_fx
                     .stored_stamp(TYPED_MAP, valid_key)
                     .await
                     .is_some(),
                 top_level.1,
-                top_level.2.len(),
+                top_level.2 .0.len(),
                 top_level.3,
             ),
-            (1, true, false, 0, false),
-            "precondition, top-level: (acknowledgements of the valid write, valid write stored, \
-             stored under the client's stamp, frames for the schema-invalid write, \
-             schema-invalid write stored)"
+            (1, vec![vec!["1801".to_string()]], true, false, 0, false),
+            "precondition, top-level: (acknowledgements of the valid write, the ops its ack \
+             stamped, valid write stored, stored under the client's stamp, frames for the \
+             schema-invalid write, schema-invalid write stored)"
         );
 
         let enveloped_fx = build_fold_fixture(Vec::new(), schema()).await;
         let enveloped: SingleWriteOutcome = (
-            enveloped_frames(&enveloped_fx, &[valid()]).await,
+            stamps_blanked(&enveloped_frames(&enveloped_fx, &[valid()]).await),
             enveloped_fx.stored_stamp(TYPED_MAP, valid_key).await == Some(client_stamp),
-            enveloped_frames(&enveloped_fx, &[invalid()]).await,
+            stamps_blanked(&enveloped_frames(&enveloped_fx, &[invalid()]).await),
             enveloped_fx.holds(TYPED_MAP, invalid_key).await,
         );
 
@@ -5404,8 +5471,8 @@ mod tests {
             "(frames for the valid write, valid write stored under the client's stamp, frames \
              for the schema-invalid write, schema-invalid write stored) — enveloped on the left, \
              top-level on the right; enveloped frames decoded: {:?} and {:?}",
-            decode_frames(&enveloped.0),
-            decode_frames(&enveloped.2)
+            decode_frames(&enveloped.0 .0),
+            decode_frames(&enveloped.2 .0)
         );
     }
 
