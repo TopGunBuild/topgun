@@ -253,10 +253,10 @@ async fn the_global_worker_answers_after_a_panicking_subscribe() {
         }
         other => panic!("the panicking subscribe must be answered, got {other:?}"),
     }
-    let rest = receive_rest(&mut ws).await;
+    let quiet = receive_rest(&mut ws).await;
     assert!(
-        rest.is_empty(),
-        "one QUERY_FAILED and nothing else, got {rest:?}"
+        quiet.is_empty(),
+        "one QUERY_FAILED and nothing else, got {quiet:?}"
     );
     send(&mut ws, &query_sub("q2", "notes")).await;
     match receive(&mut ws, "a QUERY_RESP").await {

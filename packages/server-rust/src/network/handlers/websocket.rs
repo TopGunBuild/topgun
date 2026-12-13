@@ -4922,7 +4922,7 @@ mod tests {
     fn subscribe_fixture(
         server_config: ServerConfig,
         scan_permits: usize,
-        evaluator: Option<Arc<PolicyEvaluator>>,
+        evaluator: Option<&Arc<PolicyEvaluator>>,
     ) -> SubscribeFixture {
         let server_config = Arc::new(server_config);
         let factory = Arc::new(RecordStoreFactory::new(
@@ -4967,7 +4967,7 @@ mod tests {
             router.register(service_names::QUERY, Arc::clone(&svc));
             router.register(service_names::SYNC, AnswersAtOnce);
             router.register(service_names::COORDINATION, AnswersAtOnce);
-            build_operation_pipeline(router, &server_config, evaluator.clone())
+            build_operation_pipeline(router, &server_config, evaluator.cloned())
         }));
         let (conn, rx) = connections.register(ConnectionKind::Client, &ConnectionConfig::default());
         let (writer, writer_rx) =
@@ -5280,7 +5280,7 @@ mod tests {
                     let evaluator = Arc::new(PolicyEvaluator::new(
                         Arc::clone(&policy_store) as Arc<dyn PolicyStore>
                     ));
-                    let mut fx = subscribe_fixture(ServerConfig::default(), 2, Some(evaluator));
+                    let mut fx = subscribe_fixture(ServerConfig::default(), 2, Some(&evaluator));
                     let conn = fx.conn.id;
 
                     // Live.
@@ -5339,6 +5339,7 @@ mod tests {
     /// ends the subscribe's task: the connection is torn down and the task gauge
     /// is back to 0, without the hold being released.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_closed_socket_ends_its_held_subscribe() {
         let recorder = PrometheusBuilder::new().build_recorder();
         let render = recorder.handle();

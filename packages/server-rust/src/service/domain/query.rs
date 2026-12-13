@@ -3346,12 +3346,9 @@ pub(crate) async fn recv_query_resp(
         }
         None
     })
-    .await;
-    match found {
-        Ok(Some(resp)) => resp,
-        Ok(None) => panic!("the channel closed before a QUERY_RESP of {query_id}"),
-        Err(_) => panic!("no QUERY_RESP of {query_id} within 5 s"),
-    }
+    .await
+    .unwrap_or_else(|_| panic!("no QUERY_RESP of {query_id} within 5 s"));
+    found.unwrap_or_else(|| panic!("the channel closed before a QUERY_RESP of {query_id}"))
 }
 
 #[cfg(test)]
@@ -9808,7 +9805,7 @@ mod tests {
     }
 
     /// TG-LIVE-006: a subscribe whose connection's token is cancelled while it
-    /// is held ends at once: its task is gone, nothing of it stays registered or
+    /// is task_a ends at once: its task is gone, nothing of it stays registered or
     /// reserved, and it sends nothing once the hold would have let it go on.
     #[test]
     fn a_cancelled_connection_ends_its_subscribe_task() {
@@ -9864,7 +9861,7 @@ mod tests {
         let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
         let (a, mut a_rx) = fx.connect();
         let mut hold = fx.svc.test_hold_after_scan("a");
-        let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
         hold.wait_reached().await;
 
         let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
@@ -9882,7 +9879,7 @@ mod tests {
         assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
 
         hold.release();
-        held.await.expect("join").expect("a");
+        task_a.await.expect("join").expect("a");
         let ended = end.ended().await;
         assert!(matches!(ended, TailEnd::ReservationLost), "{ended:?}");
         assert!(fx
@@ -9904,7 +9901,7 @@ mod tests {
     /// `QUERY_FAILED` and leaves the newer registration in place; a panic is
     /// still counted.
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::float_cmp)]
     fn a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing() {
         with_recorder(|render| async move {
             let internal = || {
@@ -9981,7 +9978,7 @@ mod tests {
         let mut fx = live_bounded(2, 1);
         let (a, _a_rx) = fx.connect();
         let mut hold = fx.svc.test_hold_after_scan("a");
-        let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
         hold.wait_reached().await;
 
         let live = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
@@ -10000,7 +9997,7 @@ mod tests {
         assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
 
         hold.release();
-        held.await.expect("join").expect("a");
+        task_a.await.expect("join").expect("a");
         let third = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
             .await
             .expect("the third subscribe");
@@ -10136,13 +10133,13 @@ mod tests {
         });
     }
 
-    /// TG-LIVE-006: with one scan permit held, a subscribe waits for it
+    /// TG-LIVE-006: with one scan permit task_a, a subscribe waits for it
     /// reserved and unregistered, a re-snapshot waits for it too, the wait is
     /// metered by depth and oldest age, a cancelled connection leaves the queue,
     /// and the release lets the next one scan; a waiting re-snapshot whose
     /// connection is cancelled is abandoned and never scans.
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::float_cmp)]
     fn scans_wait_for_a_scan_permit_and_the_wait_is_metered() {
         with_recorder(|render| async move {
             let gauge = |series: &str| rendered_value(&render.render(), series);
@@ -10157,7 +10154,7 @@ mod tests {
             let (a, _a_rx) = fx.connect();
             let (b, mut b_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
             hold.wait_reached().await;
 
             let b_end = fx.svc.test_tail_end(b, "b");
@@ -10194,7 +10191,7 @@ mod tests {
             assert!(!fx.registry.is_reserved(LIVE_MAP, b, "b"));
 
             hold.release();
-            held.await.expect("join").expect("a");
+            task_a.await.expect("join").expect("a");
             let s = fx.conns.get(fx.s).expect("s");
             let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
             assert!(
@@ -10222,7 +10219,7 @@ mod tests {
             assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1);
             let (a, _a_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
             hold.wait_reached().await;
             // Armed once A holds: the slot is free again, and a scan of C
             // would reach it.
@@ -10240,7 +10237,7 @@ mod tests {
             .await;
             eventually("it is abandoned", second, || abandoned() == before + 1.0).await;
             hold.release();
-            held.await.expect("join").expect("a");
+            task_a.await.expect("join").expect("a");
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert!(!c_scan.is_reached(), "a scan of C ran");
         });
@@ -10251,7 +10248,10 @@ mod tests {
     /// written meanwhile, and its snapshot holds them all, with no overflow and
     /// no update before it.
     #[test]
+    #[allow(clippy::float_cmp)]
     fn a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow() {
+        const KEYS: usize = 5_000;
+        const { assert!(KEYS > SNAPSHOT_BUFFER_CAPACITY) };
         with_recorder(|render| async move {
             let overflows = || {
                 rendered_value(
@@ -10264,7 +10264,7 @@ mod tests {
             let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
             let (a, _a_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
             hold.wait_reached().await;
             let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
             assert!(matches!(
@@ -10275,10 +10275,9 @@ mod tests {
                 rendered_value(&render.render(), "topgun_query_scan_waiters") == Some(1.0)
             })
             .await;
-            const KEYS: i64 = 5_000;
-            assert!(KEYS as usize > SNAPSHOT_BUFFER_CAPACITY);
             for i in 0..KEYS {
-                fx.client_queued(fx.w, put(&format!("hot-{i}"), v(i))).await;
+                let n = i64::try_from(i).expect("small");
+                fx.client_queued(fx.w, put(&format!("hot-{i}"), v(n))).await;
             }
             fx.registry.fence_lanes().await;
             assert!(fx
@@ -10291,7 +10290,7 @@ mod tests {
             );
 
             hold.release();
-            held.await.expect("join").expect("a");
+            task_a.await.expect("join").expect("a");
             let ended = end.ended().await;
             assert!(
                 matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
@@ -10299,7 +10298,7 @@ mod tests {
             );
             let (rows, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
             assert!(after.is_empty(), "{after:?}");
-            assert_eq!(rows.len(), usize::try_from(KEYS).expect("small"));
+            assert_eq!(rows.len(), KEYS);
             assert_eq!(overflows(), before);
             assert_eq!(rows, fx.fresh_rows(Query::default()).await);
         });
