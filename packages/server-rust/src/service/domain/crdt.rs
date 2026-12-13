@@ -5051,8 +5051,7 @@ mod tests {
         assert_eq!(remove_ack.len(), 1);
         assert_eq!(remove_ack[0].op_id, "2");
         assert!(
-            (remove_ack[0].millis, remove_ack[0].counter)
-                > (put_ack[0].millis, put_ack[0].counter),
+            (remove_ack[0].millis, remove_ack[0].counter) > (put_ack[0].millis, put_ack[0].counter),
             "the REMOVE is after the PUT in the key's server order: {remove_ack:?} {put_ack:?}"
         );
 
@@ -5066,13 +5065,17 @@ mod tests {
             ctx: ctx(),
             payload: OpBatchMessage {
                 payload: topgun_core::messages::sync::OpBatchPayload {
-                    ops: vec![put("4", "k3"), op("5", "k4", None), op("6", "k3", Some(None))],
+                    ops: vec![
+                        put("4", "k3"),
+                        op("5", "k4", None),
+                        op("6", "k3", Some(None)),
+                    ],
                     ..Default::default()
                 },
             },
         };
-        let batch_ack = stamps(Arc::clone(&svc).oneshot(batch).await.unwrap())
-            .expect("the batch's stamps");
+        let batch_ack =
+            stamps(Arc::clone(&svc).oneshot(batch).await.unwrap()).expect("the batch's stamps");
         let ids: Vec<&str> = batch_ack.iter().map(|e| e.op_id.as_str()).collect();
         assert_eq!(ids, ["4", "6"], "the PUT and the REMOVE, not the empty PUT");
         assert!(

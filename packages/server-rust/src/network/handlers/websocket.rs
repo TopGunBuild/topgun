@@ -4439,7 +4439,11 @@ mod tests {
     fn stamp_for(stamps: &[OpStamp], op_id: &str) -> (u64, u32, String) {
         let entries: Vec<&OpStamp> = stamps.iter().filter(|s| s.op_id == op_id).collect();
         assert_eq!(entries.len(), 1, "one entry for {op_id}: {stamps:?}");
-        (entries[0].millis, entries[0].counter, entries[0].node_id.clone())
+        (
+            entries[0].millis,
+            entries[0].counter,
+            entries[0].node_id.clone(),
+        )
     }
 
     fn triple(ts: &Timestamp) -> (u64, u32, String) {
