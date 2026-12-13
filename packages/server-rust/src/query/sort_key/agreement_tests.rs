@@ -423,10 +423,12 @@ impl Fixture {
                 Message::QueryResp(resp) => resp.payload,
                 other => panic!("expected QueryResp, got {other:?}"),
             },
-            _ => match self.frames().remove(0) {
-                Message::QueryResp(resp) => resp.payload,
-                other => panic!("expected QueryResp, got {other:?}"),
-            },
+            // The subscribe's task sends the answer after the call returned.
+            _ => {
+                crate::service::domain::query::recv_query_resp(&mut self.rx, query_id)
+                    .await
+                    .payload
+            }
         };
         assert_eq!(payload.code, None);
         let keys = payload.results.into_iter().map(|e| e.key).collect();

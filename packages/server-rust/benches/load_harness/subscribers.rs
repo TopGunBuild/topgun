@@ -54,10 +54,11 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const QUIESCE_CAP: Duration = Duration::from_secs(300);
 
 /// Live subscribes a reader keeps unanswered at once, and how long it waits
-/// for one's snapshot before sending it again. The server answers a
-/// subscribe it sheds (worker inbox full) with an `ERROR 429` that names no
-/// query, and one that times out in the pipeline with nothing, so an
-/// unbounded burst loses subscribes for good.
+/// for one's snapshot before sending it again. The server answers a live
+/// subscribe it sheds or times out before registering it with an empty
+/// snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, which this harness counts as
+/// a snapshot and does not resubscribe, and any other failure with
+/// `QUERY_FAILED`, so an unbounded burst loses subscribes for good.
 const SUBSCRIBE_WINDOW: usize = 8;
 const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(10);
 

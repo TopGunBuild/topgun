@@ -2695,7 +2695,7 @@ mod tests {
         query: Query,
     ) -> mpsc::Receiver<OutboundMessage> {
         let config = ConnectionConfig::default();
-        let (handle, rx) = node
+        let (handle, mut rx) = node
             .connection_registry
             .register(ConnectionKind::Client, &config);
 
@@ -2723,6 +2723,9 @@ mod tests {
         Service::call(&mut node.operation_router, op)
             .await
             .expect("QuerySubscribe should seed the live window and register the subscription");
+        // The subscribe's task registers and sends the snapshot after the call
+        // returned: once it has arrived, the subscription is live.
+        crate::service::domain::query::recv_query_resp(&mut rx, query_id).await;
 
         rx
     }

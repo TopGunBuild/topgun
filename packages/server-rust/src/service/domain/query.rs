@@ -3128,9 +3128,9 @@ type DrainHoldGate = (
 /// At most one armed hold, for one `query_id`, at one point of a live
 /// subscribe, so a test can write while the snapshot buffer is active,
 /// deterministically. It belongs to one service, so tests running side by side
-/// in one process cannot consume each other's hold. A hold must stay far below
-/// the pipeline's operation timeout (30 s by default), which would cancel the
-/// handler.
+/// in one process cannot consume each other's hold. A held subscribe runs in
+/// its own task, so no operation timeout ends the hold; its connection's
+/// close does.
 #[derive(Default)]
 pub(crate) struct DrainHold(std::sync::Mutex<Option<(String, DrainHoldGate)>>);
 
@@ -3194,6 +3194,13 @@ impl DrainHoldHandle {
             .expect("hold dropped before it was reached");
     }
 
+    /// Whether the subscribe has reached the hold, without waiting.
+    pub(crate) fn is_reached(&mut self) -> bool {
+        self.reached
+            .as_mut()
+            .is_some_and(|reached| reached.try_recv().is_ok())
+    }
+
     pub(crate) fn release(&mut self) {
         if let Some(release) = self.release.take() {
             let _ = release.send(());
@@ -3207,13 +3214,13 @@ impl QueryService {
     /// it stops between the end of its scan (after the `max_query_records`
     /// clamp) and the seeding of its window, with the buffer active, the scan
     /// rows fixed and the window still empty.
-    fn test_hold_after_scan(&self, query_id: &str) -> DrainHoldHandle {
+    pub(crate) fn test_hold_after_scan(&self, query_id: &str) -> DrainHoldHandle {
         self.scan_hold.arm(query_id)
     }
 
     /// Arms the hold for the next live subscribe of `query_id` on this service:
     /// it stops right after `register`, before the scan, with the buffer active.
-    fn test_hold_after_register(&self, query_id: &str) -> DrainHoldHandle {
+    pub(crate) fn test_hold_after_register(&self, query_id: &str) -> DrainHoldHandle {
         self.register_hold.arm(query_id)
     }
 
@@ -3689,7 +3696,7 @@ mod tests {
             },
         };
         let op = Operation::QuerySubscribe { ctx, payload };
-        let resp = live_snapshot(&svc.oneshot(op).await.unwrap(), &mut rx);
+        let resp = live_snapshot(&subscribe(&svc, op).await.unwrap(), &mut rx);
         assert_eq!(resp.payload.query_id, "q-1");
         assert!(resp.payload.results.is_empty());
 
@@ -3787,7 +3794,7 @@ mod tests {
             },
         };
         let op = Operation::QuerySubscribe { ctx, payload };
-        let resp = live_snapshot(&svc.oneshot(op).await.unwrap(), &mut rx);
+        let resp = live_snapshot(&subscribe(&svc, op).await.unwrap(), &mut rx);
 
         let results = resp.payload.results;
         assert_eq!(results.len(), 5);
@@ -3881,7 +3888,7 @@ mod tests {
             },
         };
         let op = Operation::QuerySubscribe { ctx, payload };
-        let resp = live_snapshot(&svc.oneshot(op).await.unwrap(), &mut rx);
+        let resp = live_snapshot(&subscribe(&svc, op).await.unwrap(), &mut rx);
 
         // (1) COMPLETENESS — the TODO-530 invariant (holds for both designs).
         assert_eq!(
@@ -3975,7 +3982,7 @@ mod tests {
             },
         };
         let op = Operation::QuerySubscribe { ctx, payload };
-        let resp = live_snapshot(&svc.oneshot(op).await.unwrap(), &mut rx);
+        let resp = live_snapshot(&subscribe(&svc, op).await.unwrap(), &mut rx);
 
         // (1) PAGE CORRECTNESS — exactly LIMIT rows, the first LIMIT keys ascending.
         let keys: Vec<String> = resp.payload.results.iter().map(|e| e.key.clone()).collect();
@@ -4067,7 +4074,7 @@ mod tests {
             },
         };
         let resp = live_snapshot(
-            &svc.oneshot(Operation::QuerySubscribe { ctx, payload })
+            &subscribe(&svc, Operation::QuerySubscribe { ctx, payload })
                 .await
                 .unwrap(),
             &mut rx,
@@ -4167,7 +4174,7 @@ mod tests {
             ctx: ctx.clone(),
             payload: sub_payload,
         };
-        let _ = svc.clone().oneshot(op).await.unwrap();
+        let _ = subscribe(&svc, op).await.unwrap();
         assert_eq!(registry.subscription_count(), 1);
 
         // Now unsubscribe
@@ -4204,7 +4211,7 @@ mod tests {
                 },
             },
         };
-        svc.clone().oneshot(op).await.unwrap();
+        subscribe(svc, op).await.unwrap();
     }
 
     /// The `(query_id, key)` of every `QUERY_UPDATE` waiting on `rx`.
@@ -4695,8 +4702,9 @@ mod tests {
     }
 
     /// Subscribes `fx`'s connection to `orders`. A live subscribe's snapshot is
-    /// read from the connection; a one-shot or refused request is answered on
-    /// the response path and enqueues no frame.
+    /// read from the connection; a one-shot's answer is the one frame its task
+    /// sends, and a refused request is answered on the response path and
+    /// enqueues no frame.
     async fn subscribe_orders(
         fx: &mut AggFixture,
         query_id: &str,
@@ -4715,16 +4723,23 @@ mod tests {
                 },
             },
         };
-        match fx.svc.clone().oneshot(op).await.unwrap() {
+        match subscribe(&fx.svc, op).await.unwrap() {
             OperationResponse::Message(msg) => {
-                assert!(
-                    fx.rx.try_recv().is_err(),
-                    "a one-shot or refused request enqueues no frame"
-                );
-                match *msg {
-                    Message::QueryResp(resp) => resp.payload,
-                    other => panic!("expected QueryResp, got {other:?}"),
+                let Message::QueryResp(resp) = *msg else {
+                    panic!("expected QueryResp, got {msg:?}");
+                };
+                let refused =
+                    resp.payload.code.as_deref() == Some(QUERY_LIVE_AGGREGATE_UNSUPPORTED);
+                let mut frames = 0;
+                while fx.rx.try_recv().is_ok() {
+                    frames += 1;
                 }
+                assert_eq!(
+                    frames,
+                    usize::from(!refused),
+                    "a one-shot's task sends its answer once; a refused request enqueues no frame"
+                );
+                resp.payload
             }
             live => live_snapshot(&live, &mut fx.rx).payload,
         }
@@ -5841,7 +5856,7 @@ mod tests {
             ctx: make_ctx(Some(conn)),
             payload,
         };
-        let resp = live_snapshot(&Arc::clone(svc).oneshot(op).await.unwrap(), rx);
+        let resp = live_snapshot(&subscribe(svc, op).await.unwrap(), rx);
         let mut results: Vec<(String, rmpv::Value)> = resp
             .payload
             .results
@@ -5967,6 +5982,10 @@ mod tests {
         s_rx: Rx,
         w: ConnectionId,
         _w_rx: Rx,
+        /// The connection the fixture's own one-shot queries are sent from, so
+        /// their answers reach no receiver a test reads.
+        f: ConnectionId,
+        f_rx: parking_lot::Mutex<Rx>,
     }
 
     fn live_over(factory: Arc<RecordStoreFactory>, s_capacity: usize) -> Live {
@@ -5978,6 +5997,7 @@ mod tests {
         };
         let (s, s_rx) = conns.register(ConnectionKind::Client, &s_config);
         let (w, w_rx) = conns.register(ConnectionKind::Client, &test_config());
+        let (f, f_rx) = conns.register(ConnectionKind::Client, &test_config());
         let svc = Arc::new(QueryService::new(
             Arc::clone(&registry),
             Arc::clone(&factory),
@@ -6011,6 +6031,8 @@ mod tests {
             s_rx,
             w: w.id,
             _w_rx: w_rx,
+            f: f.id,
+            f_rx: parking_lot::Mutex::new(f_rx),
         }
     }
 
@@ -6155,39 +6177,34 @@ mod tests {
             }
         }
 
-        fn spawn_subscribe(
-            &self,
-            fields: Option<Vec<String>>,
-        ) -> tokio::task::JoinHandle<Result<OperationResponse, OperationError>> {
-            tokio::spawn(
-                Arc::clone(&self.svc).oneshot(self.subscribe_op(LIVE_ID, LIVE_MAP, fields)),
-            )
+        fn spawn_subscribe(&self, fields: Option<Vec<String>>) -> Subscribe {
+            spawn_subscribe_op(&self.svc, self.subscribe_op(LIVE_ID, LIVE_MAP, fields))
         }
 
         /// Spawns a live subscribe of `query` on the live map.
-        fn spawn_subscribe_query(
-            &self,
-            query: Query,
-        ) -> tokio::task::JoinHandle<Result<OperationResponse, OperationError>> {
+        fn spawn_subscribe_query(&self, query: Query) -> Subscribe {
             let mut op = self.subscribe_op(LIVE_ID, LIVE_MAP, None);
             if let Operation::QuerySubscribe { payload, .. } = &mut op {
                 payload.payload.query = query;
             }
-            tokio::spawn(Arc::clone(&self.svc).oneshot(op))
+            spawn_subscribe_op(&self.svc, op)
         }
 
-        /// What a fresh one-shot query of `query` answers now.
+        /// What a fresh one-shot query of `query` answers now, sent from the
+        /// fixture's own connection.
         async fn fresh(&self, query: Query) -> QueryRespPayload {
             let mut op = self.subscribe_op("fresh", LIVE_MAP, None);
-            if let Operation::QuerySubscribe { payload, .. } = &mut op {
+            if let Operation::QuerySubscribe { ctx, payload } = &mut op {
+                ctx.connection_id = Some(self.f);
                 payload.payload.query = query;
                 payload.payload.snapshot_only = true;
             }
-            let OperationResponse::Message(msg) =
-                Arc::clone(&self.svc).oneshot(op).await.expect("one-shot")
+            let OperationResponse::Message(msg) = subscribe(&self.svc, op).await.expect("one-shot")
             else {
-                panic!("a one-shot answers on the response path");
+                panic!("a one-shot answers with its QUERY_RESP");
             };
+            // Its task also sent it to the fixture's connection.
+            while self.f_rx.lock().try_recv().is_ok() {}
             let Message::QueryResp(resp) = *msg else {
                 panic!("a QUERY_RESP");
             };
@@ -6207,6 +6224,49 @@ mod tests {
                 .expect("registered");
             Arc::clone(&sub.delta_buffer)
         }
+    }
+
+    /// A subscribe sent through [`spawn_subscribe_op`]: it finishes when the
+    /// subscribe's task has ended, with what the task answered.
+    type Subscribe = tokio::task::JoinHandle<Result<OperationResponse, OperationError>>;
+
+    /// Spawns the `QuerySubscribe` `op` through the service and its task: the
+    /// returned handle finishes with the prefix's answer when the prefix
+    /// spawned no task, else once the task has ended — after its fence, its
+    /// close and every frame it sends — with the tail's result.
+    fn spawn_subscribe_op(svc: &Arc<QueryService>, op: Operation) -> Subscribe {
+        let Operation::QuerySubscribe { ctx, payload } = &op else {
+            panic!("a QuerySubscribe");
+        };
+        let tail_end = ctx
+            .connection_id
+            .map(|connection| svc.test_tail_end(connection, &payload.payload.query_id));
+        let svc = Arc::clone(svc);
+        tokio::spawn(async move {
+            let answered = svc.oneshot(op).await;
+            let (Ok(OperationResponse::Empty), Some(tail_end)) = (&answered, tail_end) else {
+                return answered;
+            };
+            match tail_end.ended().await {
+                TailEnd::Completed(result) => result,
+                TailEnd::ReservationLost => Ok(OperationResponse::Empty),
+                TailEnd::Panicked => Err(OperationError::Internal(anyhow::anyhow!(
+                    "the subscribe task panicked"
+                ))),
+                TailEnd::Cancelled => panic!("the subscribe task was cancelled"),
+            }
+        })
+    }
+
+    /// Runs the `QuerySubscribe` `op` as [`spawn_subscribe_op`] does and
+    /// returns what it answered.
+    async fn subscribe(
+        svc: &Arc<QueryService>,
+        op: Operation,
+    ) -> Result<OperationResponse, OperationError> {
+        spawn_subscribe_op(svc, op)
+            .await
+            .expect("the subscribe joins")
     }
 
     /// Every `QUERY_RESP` and `QUERY_UPDATE` of `query_id` waiting on `rx`, in
@@ -6722,11 +6782,8 @@ mod tests {
             .expect("runtime");
         rt.block_on(async {
             let fx = live();
-            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(true));
-            let answer = Arc::clone(&fx.svc)
-                .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
-                .await;
-            SNAPSHOT_ENCODE_FAILS.with(|fails| fails.set(false));
+            fx.svc.fail_snapshot_encode_once(LIVE_ID);
+            let answer = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
             assert!(answer.is_err(), "the encode error is the answer");
             assert!(
                 fx.registry
@@ -6791,8 +6848,7 @@ mod tests {
         let mut fx = live();
         let ids = ["q0", "q1", "q2"];
         for id in ids {
-            Arc::clone(&fx.svc)
-                .oneshot(fx.subscribe_op(id, LIVE_MAP, None))
+            subscribe(&fx.svc, fx.subscribe_op(id, LIVE_MAP, None))
                 .await
                 .expect("subscribes");
         }
@@ -6851,7 +6907,7 @@ mod tests {
         if let Operation::QuerySubscribe { ctx, .. } = &mut op {
             ctx.connection_id = Some(fx.w);
         }
-        Arc::clone(&fx.svc).oneshot(op).await.expect("w subscribes");
+        subscribe(&fx.svc, op).await.expect("w subscribes");
         let w = fx.conns.get(fx.w).expect("w registered");
         fill_queue(&w);
         fx.client(fx.w, put("k1", v(1))).await;
@@ -6905,8 +6961,7 @@ mod tests {
                 for i in 0..3 {
                     fx.client(fx.w, put(&format!("seed-{i}"), v(i))).await;
                 }
-                Arc::clone(&fx.svc)
-                    .oneshot(fx.subscribe_op(LIVE_ID, "other", None))
+                subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, "other", None))
                     .await
                     .expect("other map");
                 let _ = query_frames(&mut fx.s_rx, LIVE_ID);
@@ -6947,9 +7002,12 @@ mod tests {
                     .is_some_and(|e| e.starts_with("Too many")));
                 assert!(overflow.payload.results.is_empty());
 
+                let sent = query_frames(&mut fx.s_rx, LIVE_ID);
                 assert!(
-                    query_frames(&mut fx.s_rx, LIVE_ID).is_empty(),
-                    "nothing of the query was enqueued"
+                    matches!(&sent[..], [Message::QueryResp(s), Message::QueryResp(o)]
+                        if s.payload.code.is_none()
+                            && o.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)),
+                    "the task sends what it answered, nothing else of the query: {sent:?}"
                 );
                 assert!(fx
                     .registry
@@ -6964,8 +7022,7 @@ mod tests {
                 fx.client(fx.w, put("late", v(1))).await;
                 assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
 
-                let again = Arc::clone(&fx.svc)
-                    .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                let again = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
                     .await
                     .expect("resubscribe");
                 assert!(matches!(again, OperationResponse::Empty));
@@ -7007,18 +7064,27 @@ mod tests {
             .expect("an integer")
     }
 
-    /// A full outbound channel answers with the snapshot and the overflow on
-    /// the response path and removes the registration.
+    /// A full outbound channel answers with the snapshot and the overflow and
+    /// removes the registration; the task sends them once the channel has room.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow() {
-        let fx = live_over(make_factory(), 2);
+        let mut fx = live_over(make_factory(), 2);
         let handle = fx.conns.get(fx.s).expect("s");
         assert!(handle.try_send(OutboundMessage::Binary(vec![1])));
         assert!(handle.try_send(OutboundMessage::Binary(vec![2])));
-        let returned = Arc::clone(&fx.svc)
-            .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
-            .await
-            .expect("subscribe");
+        let mut hold = fx.svc.test_hold_after_register(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        hold.release();
+        // The close on the full channel removes the registration; only then is
+        // the channel given room for the answer.
+        while fx.registry.subscription_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for _ in 0..2 {
+            assert!(fx.s_rx.try_recv().is_ok(), "a filler");
+        }
+        let returned = task.await.expect("join").expect("subscribe");
         let OperationResponse::Messages(frames) = returned else {
             panic!("expected [snapshot, overflow], got {returned:?}");
         };
@@ -7071,8 +7137,7 @@ mod tests {
             .oneshot(query_unsubscribe(fx.s, LIVE_ID))
             .await
             .expect("unsubscribe");
-        let again = Arc::clone(&fx.svc)
-            .oneshot(fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+        let again = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
             .await
             .expect("resubscribe");
         assert!(matches!(again, OperationResponse::Empty));
@@ -7092,17 +7157,19 @@ mod tests {
         assert!(weak.upgrade().is_none(), "the buffer is freed");
     }
 
-    /// A subscribe cancelled during its scan leaves no registration.
+    /// A subscribe cancelled during its scan, by its connection's token,
+    /// leaves no registration.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_subscribe_leaves_no_registration() {
         let mut fx = live();
         let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
-        let task = fx.spawn_subscribe(None);
+        let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+        let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+        assert!(matches!(answered, Ok(OperationResponse::Empty)));
         hold.wait_reached().await;
         let weak = Arc::downgrade(&fx.buffer());
-        task.abort();
-        let joined = task.await;
-        assert!(joined.is_err_and(|e| e.is_cancelled()));
+        fx.conns.get(fx.s).expect("s").cancel.cancel();
+        assert!(matches!(end.ended().await, TailEnd::Cancelled));
         drop(hold);
         assert_eq!(fx.registry.subscription_count(), 0);
         fx.client(fx.w, put("k", v(1))).await;
@@ -7427,11 +7494,16 @@ mod tests {
                 },
             },
         };
-        let response = Arc::clone(svc).oneshot(op).await.expect("subscribe");
+        let response = subscribe(svc, op).await.expect("subscribe");
         if snapshot_only {
             let OperationResponse::Message(msg) = response else {
-                panic!("a one-shot answers on the response path: {response:?}");
+                panic!("a one-shot answers with its QUERY_RESP: {response:?}");
             };
+            assert_eq!(
+                query_frames(s_rx, query_id).len(),
+                1,
+                "its task also sends it to the connection"
+            );
             let Message::QueryResp(resp) = *msg else {
                 panic!("a QUERY_RESP");
             };
@@ -7881,7 +7953,7 @@ mod tests {
         if let Operation::QuerySubscribe { payload, .. } = &mut op {
             payload.payload.query = by_v(2);
         }
-        let subscribed = Arc::clone(&fx.svc).oneshot(op).await;
+        let subscribed = subscribe(&fx.svc, op).await;
         assert!(matches!(subscribed, Ok(OperationResponse::Empty)));
         let _ = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
         fx.client(fx.w, put("x", v(0))).await;
@@ -7921,7 +7993,7 @@ mod tests {
             payload.payload.query = query;
             payload.payload.snapshot_only = true;
         }
-        assert!(Arc::clone(&fx.svc).oneshot(op).await.is_err());
+        assert!(subscribe(&fx.svc, op).await.is_err());
     }
 
     /// A live update that moves a row of the page before its cursor takes the
@@ -9275,8 +9347,7 @@ mod tests {
                 let mut fx = live();
                 let ids = ["q0", "q1", "q2"];
                 for id in ids {
-                    Arc::clone(&fx.svc)
-                        .oneshot(fx.subscribe_op(id, LIVE_MAP, None))
+                    subscribe(&fx.svc, fx.subscribe_op(id, LIVE_MAP, None))
                         .await
                         .expect("subscribes");
                 }
@@ -9347,8 +9418,6 @@ mod tests {
 
     // --- TG-FAN-001 / TG-LIVE-001: the snapshot under the fan-out lane ---
 
-    type Subscribe = tokio::task::JoinHandle<Result<OperationResponse, OperationError>>;
-
     impl Live {
         fn lanes(&self) -> &crate::service::domain::fanout_lane::FanoutLanes {
             self.registry.fanout_lanes()
@@ -9365,7 +9434,7 @@ mod tests {
             if let Operation::QuerySubscribe { ctx, .. } = &mut op {
                 ctx.connection_id = Some(self.w);
             }
-            let watched = Arc::clone(&self.svc).oneshot(op).await.expect("watch");
+            let watched = subscribe(&self.svc, op).await.expect("watch");
             assert!(matches!(watched, OperationResponse::Empty), "{watched:?}");
         }
 
@@ -9397,6 +9466,9 @@ mod tests {
             mut task: Subscribe,
         ) -> (BTreeMap<String, rmpv::Value>, BTreeMap<String, rmpv::Value>) {
             let early = self.fence_or_return(begun, &mut task).await;
+            // Every caller parks the lanes with entries queued before the
+            // subscribe, so its fence begins before it can end.
+            assert!(early.is_none(), "the subscribe fences before it ends");
             self.registry.release_fanout_lanes();
             let returned = match early {
                 Some(returned) => returned,
@@ -9582,8 +9654,7 @@ mod tests {
     /// so a new subscriber whose scan read `W2` ends on `W2`, not on `W1`.
     async fn a_newer_write_after_the_last_unsubscribe(own: bool) {
         let mut fx = live();
-        let old = Arc::clone(&fx.svc)
-            .oneshot(fx.subscribe_op("old", LIVE_MAP, None))
+        let old = subscribe(&fx.svc, fx.subscribe_op("old", LIVE_MAP, None))
             .await
             .expect("the old subscribe");
         assert!(matches!(old, OperationResponse::Empty), "{old:?}");
@@ -9652,5 +9723,585 @@ mod tests {
             Some(&v(1)),
             "the live-query delivery captured S's own write"
         );
+    }
+
+    // ---- TG-LIVE-006: the subscribe task, its bounds and its answers ----
+
+    /// A [`live`] fixture whose query service runs `scan_permits` scans and
+    /// admits `tasks_max` subscribe tasks at once.
+    fn live_bounded(scan_permits: usize, tasks_max: usize) -> Live {
+        let mut fx = live();
+        fx.svc = Arc::new(
+            QueryService::new(
+                Arc::clone(&fx.registry),
+                Arc::clone(&fx.factory),
+                Arc::clone(&fx.conns),
+                10_000,
+                None,
+                #[cfg(feature = "datafusion")]
+                None,
+            )
+            .with_scan_permits(scan_permits)
+            .with_subscribe_tasks_max(tasks_max),
+        );
+        fx
+    }
+
+    impl Live {
+        /// A live subscribe of the whole of `map` as `query_id` from `conn`.
+        fn subscribe_from(&self, conn: ConnectionId, query_id: &str, map: &str) -> Operation {
+            let mut op = self.subscribe_op(query_id, map, None);
+            if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+                ctx.connection_id = Some(conn);
+            }
+            op
+        }
+
+        /// Sends `op` and returns once its prefix answered, with that answer.
+        async fn prefix(&self, op: Operation) -> Result<OperationResponse, OperationError> {
+            Arc::clone(&self.svc).oneshot(op).await
+        }
+
+        /// A connection of its own, with its receiver.
+        fn connect(&self) -> (ConnectionId, Rx) {
+            let (handle, rx) = self.conns.register(ConnectionKind::Client, &test_config());
+            (handle.id, rx)
+        }
+    }
+
+    /// The value of the gauge or counter line `series` in a render, `None` when
+    /// absent.
+    fn rendered_value(rendered: &str, series: &str) -> Option<f64> {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .map(|value| value.trim().parse().expect("a number"))
+    }
+
+    /// Polls `cond` every 10 ms until it holds; panics naming `what` after
+    /// `within`.
+    async fn eventually(what: &str, within: std::time::Duration, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + within;
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "not within {within:?}: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Runs `body` on a current-thread runtime under a fresh recorder, so the
+    /// subscribe tasks report to it, and returns the recorder's handle.
+    fn with_recorder<F: std::future::Future<Output = ()>>(
+        body: impl FnOnce(metrics_exporter_prometheus::PrometheusHandle) -> F,
+    ) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(body(render));
+        });
+    }
+
+    /// TG-LIVE-006: a subscribe whose connection's token is cancelled while it
+    /// is held ends at once: its task is gone, nothing of it stays registered or
+    /// reserved, and it sends nothing once the hold would have let it go on.
+    #[test]
+    fn a_cancelled_connection_ends_its_subscribe_task() {
+        with_recorder(|render| async move {
+            let tasks = || rendered_value(&render.render(), "topgun_query_subscribe_tasks");
+            let mut fx = live();
+            let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+            let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            hold.wait_reached().await;
+            assert_eq!(tasks(), Some(1.0));
+            fx.conns.get(fx.s).expect("s").cancel.cancel();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(1), end.ended())
+                .await
+                .expect("the task ends within 1 s");
+            assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+            assert_eq!(tasks(), Some(0.0));
+            assert!(fx
+                .registry
+                .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                .is_none());
+            assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+            hold.release();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+        });
+    }
+
+    /// TG-LIVE-006: an unsubscribe that runs while the subscribe scans leaves
+    /// no registration, and the subscribe sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsubscribe_after_a_held_subscribe_leaves_no_registration() {
+        let mut fx = live();
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        Arc::clone(&fx.svc)
+            .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+            .await
+            .expect("unsubscribe");
+        let returned = release(hold, task).await;
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        assert_eq!(fx.registry.subscription_count(), 0);
+        assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+    }
+
+    /// TG-LIVE-006: an unsubscribe that runs while the subscribe waits for its
+    /// scan permit removes the reservation; the subscribe then registers and
+    /// sends nothing, and passes the permit on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsubscribe_while_waiting_for_a_permit_leaves_nothing() {
+        let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
+        let (a, mut a_rx) = fx.connect();
+        let mut hold = fx.svc.test_hold_after_scan("a");
+        let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        hold.wait_reached().await;
+
+        let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+        let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+        assert!(matches!(answered, Ok(OperationResponse::Empty)));
+        assert!(fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+        assert!(fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+            .is_none());
+        Arc::clone(&fx.svc)
+            .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+            .await
+            .expect("unsubscribe");
+        assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+
+        hold.release();
+        held.await.expect("join").expect("a");
+        let ended = end.ended().await;
+        assert!(matches!(ended, TailEnd::ReservationLost), "{ended:?}");
+        assert!(fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+            .is_none());
+        assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+        assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+        assert_eq!(query_frames(&mut a_rx, "a").len(), 1, "a's snapshot");
+        assert_eq!(
+            fx.svc.scan_permits.available_permits(),
+            1,
+            "the permit is back"
+        );
+    }
+
+    /// TG-LIVE-006: a live subscribe that fails after the client unsubscribed
+    /// it, or after a newer subscribe of the same id replaced it, sends no
+    /// `QUERY_FAILED` and leaves the newer registration in place; a panic is
+    /// still counted.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing() {
+        with_recorder(|render| async move {
+            let internal = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_sub_failures_total{kind=\"internal\"}",
+                )
+            };
+            let panics = || rendered_value(&render.render(), "topgun_operation_panics_total");
+            let panics_before = panics().unwrap_or(0.0);
+
+            // (b) A failure after an unsubscribe.
+            let mut fx = live();
+            let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+            let first = fx.spawn_subscribe(None);
+            hold.wait_reached().await;
+            Arc::clone(&fx.svc)
+                .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+                .await
+                .expect("unsubscribe");
+            fx.svc.fail_snapshot_encode_once(LIVE_ID);
+            hold.release();
+            assert!(first.await.expect("join").is_err(), "the encode failure");
+            assert_eq!(fx.registry.subscription_count(), 0);
+            assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+            assert_eq!(internal(), Some(0.0));
+
+            // (c) An encode failure of a replaced subscribe; (d) a panic.
+            for panic in [false, true] {
+                let mut fx = live();
+                let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+                let first = fx.spawn_subscribe(None);
+                hold.wait_reached().await;
+                Arc::clone(&fx.svc)
+                    .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+                    .await
+                    .expect("unsubscribe");
+                let second = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                    .await
+                    .expect("the second subscribe");
+                assert!(matches!(second, OperationResponse::Empty));
+                assert_eq!(
+                    query_frames(&mut fx.s_rx, LIVE_ID).len(),
+                    1,
+                    "#2's snapshot"
+                );
+                let second_buffer = fx.buffer();
+                if panic {
+                    fx.svc.panic_tail_once(LIVE_ID);
+                } else {
+                    fx.svc.fail_snapshot_encode_once(LIVE_ID);
+                }
+                hold.release();
+                assert!(first.await.expect("join").is_err(), "panic={panic}");
+                assert!(
+                    query_frames(&mut fx.s_rx, LIVE_ID).is_empty(),
+                    "panic={panic}: no QUERY_FAILED of the replaced subscribe"
+                );
+                assert!(
+                    Arc::ptr_eq(&fx.buffer(), &second_buffer),
+                    "panic={panic}: the registration is #2's"
+                );
+            }
+            assert_eq!(internal(), Some(0.0));
+            assert_eq!(panics(), Some(panics_before + 1.0));
+        });
+    }
+
+    /// TG-LIVE-006: past the bound of admitted subscribe tasks a subscribe,
+    /// live or one-shot, is refused `Overloaded` before anything is reserved or
+    /// registered; once a task ends, the next one is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subscribe_tasks_past_the_bound_are_refused_before_registering() {
+        let mut fx = live_bounded(2, 1);
+        let (a, _a_rx) = fx.connect();
+        let mut hold = fx.svc.test_hold_after_scan("a");
+        let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        hold.wait_reached().await;
+
+        let live = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+        assert!(matches!(live, Err(OperationError::Overloaded)), "{live:?}");
+        assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+        assert!(fx
+            .registry
+            .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+            .is_none());
+        let mut once = fx.subscribe_op("once", LIVE_MAP, None);
+        if let Operation::QuerySubscribe { payload, .. } = &mut once {
+            payload.payload.snapshot_only = true;
+        }
+        let once = fx.prefix(once).await;
+        assert!(matches!(once, Err(OperationError::Overloaded)), "{once:?}");
+        assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+
+        hold.release();
+        held.await.expect("join").expect("a");
+        let third = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+            .await
+            .expect("the third subscribe");
+        assert!(matches!(third, OperationResponse::Empty));
+        assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1, "its snapshot");
+    }
+
+    /// TG-LIVE-006: a live subscribe whose snapshot cannot be encoded is
+    /// answered `QUERY_FAILED` by its task and leaves no registration; the
+    /// operation itself answered `Empty`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tail_that_cannot_encode_is_answered_query_failed() {
+        let mut fx = live();
+        fx.svc.fail_snapshot_encode_once(LIVE_ID);
+        let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+        let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+        assert!(
+            matches!(answered, Ok(OperationResponse::Empty)),
+            "{answered:?}"
+        );
+        let ended = end.ended().await;
+        assert!(
+            matches!(ended, TailEnd::Completed(Err(OperationError::Internal(_)))),
+            "{ended:?}"
+        );
+        let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+        assert!(
+            matches!(&frames[..], [Message::QueryResp(r)]
+                if r.payload.code.as_deref() == Some(QUERY_FAILED)
+                    && r.payload.error.as_deref()
+                        == Some("the query could not be served: internal")),
+            "{frames:?}"
+        );
+        assert_eq!(fx.registry.subscription_count(), 0);
+    }
+
+    /// TG-LIVE-006, TG-DISP-002: a subscribe task that panics is answered
+    /// `QUERY_FAILED`, counted once, logged once at `ERROR` without its query
+    /// id, leaves no registration, and the connection's next subscribe is
+    /// served.
+    #[test]
+    fn a_panicking_subscribe_task_is_answered_and_counted() {
+        #[derive(Clone, Default)]
+        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const SECRET_ID: &str = "q-panics-a-secret-id";
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        tracing::dispatcher::with_default(&dispatch, || {
+            with_recorder(|render| async move {
+                let panics = || rendered_value(&render.render(), "topgun_operation_panics_total");
+                let before = panics().unwrap_or(0.0);
+                let mut fx = live();
+                fx.svc.panic_tail_once(SECRET_ID);
+                let answered = subscribe(&fx.svc, fx.subscribe_op(SECRET_ID, LIVE_MAP, None)).await;
+                assert!(matches!(answered, Err(OperationError::Internal(_))));
+                let frames = query_frames(&mut fx.s_rx, SECRET_ID);
+                assert!(
+                    matches!(&frames[..], [Message::QueryResp(r)]
+                        if r.payload.code.as_deref() == Some(QUERY_FAILED)),
+                    "{frames:?}"
+                );
+                assert_eq!(panics(), Some(before + 1.0));
+                assert_eq!(fx.registry.subscription_count(), 0);
+                let next = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                    .await
+                    .expect("the next subscribe");
+                assert!(matches!(next, OperationResponse::Empty));
+                assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1);
+            });
+        });
+        let log = String::from_utf8(captured.0.lock().expect("log").clone()).expect("utf-8");
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("a query subscribe task panicked"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("ERROR"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("task=\"query-subscribe\""),
+            "{}",
+            lines[0]
+        );
+        assert!(!log.contains(SECRET_ID), "the query id is logged: {log}");
+    }
+
+    /// TG-LIVE-006: the subscribe-task and scan-permit series are on the first
+    /// render at zero, the failure counter with every error kind, and an error
+    /// answer moves its kind's series.
+    #[test]
+    fn subscribe_metrics_render_from_zero() {
+        with_recorder(|render| async move {
+            let fx = live();
+            let rendered = render.render();
+            for series in [
+                "topgun_query_subscribe_tasks",
+                "topgun_query_scan_waiters",
+                "topgun_query_scan_oldest_wait_seconds",
+            ] {
+                assert_eq!(rendered_value(&rendered, series), Some(0.0), "{series}");
+            }
+            for kind in ALL_ERROR_KINDS {
+                let series = format!("topgun_query_sub_failures_total{{kind=\"{kind}\"}}");
+                assert_eq!(rendered_value(&rendered, &series), Some(0.0), "{series}");
+            }
+            fx.svc.fail_snapshot_encode_once(LIVE_ID);
+            let failed = subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+            assert!(failed.is_err());
+            assert_eq!(
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_sub_failures_total{kind=\"internal\"}"
+                ),
+                Some(1.0)
+            );
+        });
+    }
+
+    /// TG-LIVE-006: with one scan permit held, a subscribe waits for it
+    /// reserved and unregistered, a re-snapshot waits for it too, the wait is
+    /// metered by depth and oldest age, a cancelled connection leaves the queue,
+    /// and the release lets the next one scan; a waiting re-snapshot whose
+    /// connection is cancelled is abandoned and never scans.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn scans_wait_for_a_scan_permit_and_the_wait_is_metered() {
+        with_recorder(|render| async move {
+            let gauge = |series: &str| rendered_value(&render.render(), series);
+            let second = std::time::Duration::from_secs(1);
+
+            // C: a live subscribe on s, its snapshot received before A holds.
+            let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
+            subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                .await
+                .expect("C");
+            assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1);
+            let (a, _a_rx) = fx.connect();
+            let (b, mut b_rx) = fx.connect();
+            let mut hold = fx.svc.test_hold_after_scan("a");
+            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            hold.wait_reached().await;
+
+            let b_end = fx.svc.test_tail_end(b, "b");
+            assert!(matches!(
+                fx.prefix(fx.subscribe_from(b, "b", LIVE_MAP)).await,
+                Ok(OperationResponse::Empty)
+            ));
+            eventually("tasks 2 and waiters 1", second, || {
+                gauge("topgun_query_subscribe_tasks") == Some(2.0)
+                    && gauge("topgun_query_scan_waiters") == Some(1.0)
+            })
+            .await;
+            eventually(
+                "the oldest wait reaches 1 s",
+                std::time::Duration::from_millis(2500),
+                || gauge("topgun_query_scan_oldest_wait_seconds").is_some_and(|age| age >= 1.0),
+            )
+            .await;
+            assert!(query_frames(&mut b_rx, "b").is_empty(), "no snapshot of B");
+            assert!(fx.registry.get_subscription(LIVE_MAP, b, "b").is_none());
+            assert!(fx.registry.is_reserved(LIVE_MAP, b, "b"));
+
+            mark_for_resnapshot(&fx, LIVE_ID);
+            eventually("the re-snapshot of C waits", second, || {
+                gauge("topgun_query_scan_waiters") == Some(2.0)
+            })
+            .await;
+            fx.conns.get(b).expect("b").cancel.cancel();
+            eventually("B leaves the queue", second, || {
+                gauge("topgun_query_scan_waiters") == Some(1.0)
+            })
+            .await;
+            assert!(matches!(b_end.ended().await, TailEnd::Cancelled));
+            assert!(!fx.registry.is_reserved(LIVE_MAP, b, "b"));
+
+            hold.release();
+            held.await.expect("join").expect("a");
+            let s = fx.conns.get(fx.s).expect("s");
+            let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+            assert!(
+                matches!(frames.last(), Some(Message::QueryResp(r)) if r.payload.code.is_none()),
+                "C's re-snapshot: {frames:?}"
+            );
+            eventually("the queue is empty", second, || {
+                gauge("topgun_query_scan_waiters") == Some(0.0)
+                    && gauge("topgun_query_scan_oldest_wait_seconds") == Some(0.0)
+            })
+            .await;
+
+            // A waiting re-snapshot whose connection is cancelled.
+            let abandoned = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_live_resnapshots_total{outcome=\"abandoned\"}",
+                )
+                .unwrap_or(0.0)
+            };
+            let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
+            subscribe(&fx.svc, fx.subscribe_op(LIVE_ID, LIVE_MAP, None))
+                .await
+                .expect("C");
+            assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1);
+            let (a, _a_rx) = fx.connect();
+            let mut hold = fx.svc.test_hold_after_scan("a");
+            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            hold.wait_reached().await;
+            // Armed once A holds: the slot is free again, and a scan of C
+            // would reach it.
+            let mut c_scan = fx.svc.test_hold_after_scan(LIVE_ID);
+            let before = abandoned();
+            mark_for_resnapshot(&fx, LIVE_ID);
+            eventually("the re-snapshot of C waits", second, || {
+                gauge("topgun_query_scan_waiters") == Some(1.0)
+            })
+            .await;
+            fx.conns.get(fx.s).expect("s").cancel.cancel();
+            eventually("C's re-snapshot leaves the queue", second, || {
+                gauge("topgun_query_scan_waiters") == Some(0.0)
+            })
+            .await;
+            eventually("it is abandoned", second, || abandoned() == before + 1.0).await;
+            hold.release();
+            held.await.expect("join").expect("a");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!c_scan.is_reached(), "a scan of C ran");
+        });
+    }
+
+    /// TG-LIVE-006: a live subscribe waiting for its scan permit captures
+    /// nothing: more distinct keys of its map than its buffer holds are
+    /// written meanwhile, and its snapshot holds them all, with no overflow and
+    /// no update before it.
+    #[test]
+    fn a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow() {
+        with_recorder(|render| async move {
+            let overflows = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_snapshot_overflow_total{reason=\"buffer\"}",
+                )
+                .unwrap_or(0.0)
+            };
+            let before = overflows();
+            let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
+            let (a, _a_rx) = fx.connect();
+            let mut hold = fx.svc.test_hold_after_scan("a");
+            let held = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            hold.wait_reached().await;
+            let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            assert!(matches!(
+                fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await,
+                Ok(OperationResponse::Empty)
+            ));
+            eventually("B waits", std::time::Duration::from_secs(1), || {
+                rendered_value(&render.render(), "topgun_query_scan_waiters") == Some(1.0)
+            })
+            .await;
+            const KEYS: i64 = 5_000;
+            assert!(KEYS as usize > SNAPSHOT_BUFFER_CAPACITY);
+            for i in 0..KEYS {
+                fx.client_queued(fx.w, put(&format!("hot-{i}"), v(i))).await;
+            }
+            fx.registry.fence_lanes().await;
+            assert!(fx
+                .registry
+                .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                .is_none());
+            assert!(
+                query_frames(&mut fx.s_rx, LIVE_ID).is_empty(),
+                "nothing of B yet"
+            );
+
+            hold.release();
+            held.await.expect("join").expect("a");
+            let ended = end.ended().await;
+            assert!(
+                matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
+                "{ended:?}"
+            );
+            let (rows, after) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
+            assert!(after.is_empty(), "{after:?}");
+            assert_eq!(rows.len(), usize::try_from(KEYS).expect("small"));
+            assert_eq!(overflows(), before);
+            assert_eq!(rows, fx.fresh_rows(Query::default()).await);
+        });
     }
 }
