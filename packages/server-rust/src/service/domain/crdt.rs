@@ -192,7 +192,9 @@ pub struct CrdtService {
     after_release_park: BeforeAcquirePark,
     #[cfg(test)]
     /// The mark the writer token of each client op answered *apply* carried,
-    /// in apply order: nothing reads the mark yet, so this is what observes it.
+    /// taken before fan-out admission, so an op admission then refuses is in
+    /// it too; ordered per key only, as ops on different keys interleave.
+    /// Nothing reads the mark yet, so this is what observes it.
     op_marks_seen: std::sync::Mutex<Vec<Option<SeenOpMark>>>,
 }
 
@@ -2813,7 +2815,7 @@ impl CrdtService {
         self.op_marks_seen.lock().expect("not poisoned").push(seen);
     }
 
-    /// The marks seen so far, in apply order.
+    /// The marks seen so far, ordered per key.
     fn op_marks_seen(&self) -> Vec<Option<SeenOpMark>> {
         self.op_marks_seen.lock().expect("not poisoned").clone()
     }
