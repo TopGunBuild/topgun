@@ -542,8 +542,10 @@ impl OpMark {
 /// `rmpv::Value`, whose decoder consumes every well-formed msgpack value, and
 /// only then matched against the encoded shape. A value of another shape is
 /// "no mark", never an error, so a frame is never refused as corrupt because
-/// of evidence this binary does not understand; a mark it cannot read means
-/// the op is applied again if re-sent (TG-WAL-016). Reading the elements as
+/// of evidence this binary does not understand. A mark it cannot read falls
+/// back to the behaviour without marks: a re-send of that op is applied
+/// again, which for an LWW op re-stamps it and can overwrite a newer write
+/// (TG-WAL-016, TG-SYNC-005). Reading the elements as
 /// typed values instead would leave a nested value an element read failed on
 /// unconsumed, and the frame would no longer decode.
 fn deserialize_op_mark<'de, D: serde::Deserializer<'de>>(
@@ -3325,6 +3327,17 @@ impl WalRecovery {
                 Self::recovered_marks(entries, replay.marked, self.op_mark_cap());
             op_marks.extend(marks);
             op_marks_dropped += dropped;
+            if dropped > 0 {
+                // A dropped mark makes a re-send of its op apply again, so an
+                // operator sees it; no principal or origin is named.
+                tracing::warn!(
+                    partition = partition_id,
+                    dropped,
+                    kept = self.op_mark_cap(),
+                    "WAL recovery: more marked frames than the per-partition cap; the marks of \
+                     the oldest are dropped and re-sends of those ops are applied again"
+                );
+            }
 
             if frontier < highest_enumerated {
                 // An idle partition never receives a live write, so write-behind
