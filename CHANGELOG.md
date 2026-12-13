@@ -21,6 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field; the client does not use it
   yet.
 
+- **Changed (server): a client operation applied before a crash is still known after the restart,
+  while its write-ahead-log entry is (`TG-WAL-016`).** The WAL entry of a client operation with an
+  id and `opOrigin` from an authenticated client now carries the operation's replay mark — the
+  writer's tenant, principal id and kind, the origin and the operation id — under the payload key
+  `opMark`, and the recovery after a crash rebuilds the mark of every entry it stores, so a re-send
+  of such an operation after the restart is acknowledged and not applied again. It covers the
+  entries above each partition's applied watermark at the restart, at most 3870 per WAL partition
+  (the newest); an operation the store already held before the stop — so every operation after a
+  clean stop — is applied again when re-sent, as before. The `WAL recovery complete` line gains
+  `op_marks` and `op_marks_dropped`. No format change: unmarked entries are byte for byte what they
+  were, the segment format is unchanged, and an older binary that reads this WAL replays a marked
+  entry as before and ignores the mark. With encryption at rest off, WAL segments now hold the
+  tenant, principal id, origin and operation id of marked writes until they are collected.
+
 - **Changed (server): each floors entry is charged to the op budget like one operation
   (`TG-RATE-001`, `TG-RATE-002`, `TG-SYNC-005` (i)).** An `OP_BATCH` now costs its operations plus
   the decoded entries of its `opOriginFloors`, and a `/sync` request its operations, queries and

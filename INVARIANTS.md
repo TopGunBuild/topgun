@@ -723,6 +723,93 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
 - **Discovered by:** SPEC-419 (TODO-849).
 - **Status:** decided, **enforced**.
 
+### TG-WAL-016: A client op's WAL frame carries its replay mark, and recovery rebuilds the mark of every frame it stores
+
+- **Scope:** the frame of a client op's write (`WalEntry::op_mark`, encoded as the payload key
+  `opMark`), the writer token that carries the mark to it (`KeyWriteToken::op_mark`, forwarded by
+  `DefaultRecordStore` through `MapDataStore::add_marked` / `remove_marked` to
+  `WriteBehindDataStore`), the coalesce of buffered entries (`DelayedEntry::holds_mark`), WAL
+  recovery (`ReplayProgress::settle`, `WalRecovery::run`), the hand-off
+  (`Wal::take_recovered_op_marks`, `MapDataStore::take_recovered_op_marks`) and the seed in
+  `CrdtService::new`.
+- **Statement:**
+  (a) *Which frames.* A frame carries the mark `(tenant, principal id, kind, origin, id)` of the op
+  whose apply wrote it iff that op had an identity and a scope and its replay check answered
+  *apply* (`TG-SYNC-005` (a), (b), (d)). Every other frame — the expiry sweep, the prune pass, push
+  diffs, cross-node merges, backups, `remove_all`, anonymous or `TOPGUN_NO_AUTH` callers, ops
+  without `opOrigin` or a decimal id — carries none and is byte for byte what a binary without the
+  field writes. The mark rides the writer token of the op's own key, so it never reaches a frame of
+  another key (`TG-KEY-002`).
+  (b) *Encoding.* `opMark` is a msgpack array of exactly five elements
+  `[tenant: str | nil, principal_id: str, kind: 0 (user) | 1 (guest), origin: 32 lowercase hex,
+  id: uint ≤ 2⁵³ − 1]`, omitted when there is no mark. The segment header, `payload_schema` (1),
+  frame version, CRC and length rules are unchanged, and no store row is added; a sealed segment
+  seals the mark with its frame (`TG-ENC-003`).
+  (c) *Lenient decoding.* Any well-formed msgpack value under `opMark` is consumed whole, and one
+  that is not exactly the shape of (b) decodes as no mark; the rest of the frame decodes as without
+  it. A frame never becomes corrupt or a dropped tail because of its mark, and a reader without the
+  field skips the key.
+  (d) *Coalescing.* An entry that carries the sequence of a marked frame (`holds_mark`) and is
+  retired by a subsuming survivor hands it the lowest of its sequences, which stays pending until
+  the survivor is stored; the others resolve early. So, the applied watermark being a prefix
+  (`TG-WAL-005`), a marked frame stays above the watermark until the entry that carries its effect
+  is stored. A non-subsuming survivor and `retire_into_queued` carry every sequence, and the flag,
+  as before.
+  (e) *Rebuild.* Recovery reads only frames above the applied watermark (`TG-WAL-015`). A frame
+  contributes its mark iff it settles as stored: written by a replay commit that returned `Ok`, or
+  discarded by the record-version gate because its key's stored version covers it. A frame that
+  fails to prepare, is held by an earlier failed frame of its key, or is refused contributes
+  nothing; when a partition's replay stops at a broken store, the parts committed before the stop
+  contribute and the rest does not. At most 3870 marks (⌈2²⁰ / 271⌉) per WAL partition are kept,
+  those of the highest sequences; the others are dropped and counted.
+  (f) *Seed.* The marks pass from recovery through the WAL writer to the write-behind store, which
+  hands them out once; `CrdtService::new` keys each through `AppliedOps::replay_key` on the op it
+  names and marks it, so it lives in the partition of its key, never of its frame, and counts
+  against the index's bounds like any mark. Marking is idempotent, so two frames of one op give one
+  mark.
+- **Warrant:** a mark exists after a restart only through its frame, and only when the frame's
+  effect is in the store, so a re-send skipped by a rebuilt mark is an op whose effect the node
+  holds; a lost frame loses the mark with the effect, and the re-send is applied once.
+- **Visible to an operator:** the `WAL recovery complete` line carries `op_marks` (kept) and
+  `op_marks_dropped` (dropped by the cap). No log line and no debug print of a frame names a
+  principal id or an origin (`OpMark` prints `OpMark(..)`).
+- **Enforcing test:** `a_resend_after_a_crash_of_an_op_whose_frame_was_above_the_watermark_is_not_applied_again`,
+  `a_coalesced_earlier_op_survives_a_crash`,
+  `a_resend_of_an_op_whose_frame_the_gate_discards_is_not_applied_again`,
+  `a_resend_of_an_op_whose_frame_recovery_could_not_apply_is_applied`,
+  `the_service_seeds_the_recovered_marks_into_the_keys_partition` (`service/domain/crdt.rs`);
+  `recovery_marks_the_frames_that_settled_as_stored_and_only_them`,
+  `recovery_stopped_by_a_broken_store_marks_the_parts_committed_before_it`,
+  `recovery_keeps_the_newest_marks_up_to_the_cap_and_counts_the_rest`,
+  `recovery_reads_no_frame_at_or_below_the_watermark_for_marks`,
+  `an_op_mark_of_another_shape_decodes_as_no_mark_and_the_frame_as_without_it`,
+  `an_unmarked_frame_encodes_to_the_bytes_of_a_frame_without_the_field` (`storage/wal/mod.rs`);
+  `a_marked_write_frames_its_mark_and_no_other_write_frames_one`,
+  `a_marked_frame_stays_pending_until_its_subsuming_survivor_is_stored`,
+  `a_retry_entry_retired_into_the_queue_hands_its_mark_on`,
+  `a_subsuming_coalesce_keeps_the_lowest_of_the_carried_sequences`
+  (`storage/datastores/write_behind.rs`);
+  `every_write_forwards_the_mark_of_its_writer_token` (`storage/impls/default_record_store.rs`).
+- **Not claimed:**
+  - A mark for an op whose frame was at or below its partition's applied watermark at the restart
+    — every op flushed before the stop, so every op after a clean (drained) stop. Frames still in
+    the WAL directory below the watermark are not read. Durable evidence below the watermark is
+    TODO-1069's next step.
+  - An op whose apply wrote no frame (an OR in-place write that changed nothing), and maps with no
+    WAL (`STORAGE_BACKEND=null`, ephemeral maps).
+  - An acked op whose frame the `batched` window lost (`TG-WAL-002`): the mark is lost with it and
+    the re-send is applied once.
+  - An op applied twice before the crash (its apply cut after the frame, then re-sent live) stays
+    applied twice; its two frames give one mark.
+  - Marks beyond the caps: the recovery cap of (e) and the index's bounds at the seed
+    (`TG-SYNC-005` (g)); those re-sends are applied.
+  - A cluster: frames and marks are node-local.
+  - A rollback to an older binary: it ignores the marks, and the frames it writes carry none.
+  - Privacy at rest: with encryption at rest off, WAL segments hold the tenant, principal id,
+    origin and op id of every marked client write until the segment is collected.
+- **Discovered by:** SPEC-446b (TODO-1069).
+- **Status:** decided, **enforced**.
+
 ### TG-WB-001: The flushed watermark is prefix-complete — no mid-range hole
 
 - **Scope:** entry-ordering-space `pending_seqs` / `flushed_watermark()` (tombstone fence
@@ -3175,7 +3262,8 @@ weaker than a test.
   (h) *Loss.* Evidence is lost at a process exit and on eviction, and lost evidence makes a later
   replay apply — never a refusal and never a skip of an op that was not applied. After a restart the
   clients re-report their floors on their new sockets, so replays below a floor are skipped again;
-  marks are not rebuilt.
+  the marks of ops whose WAL frames were above their partition's applied watermark at the restart
+  are rebuilt from those frames (`TG-WAL-016`), and no other mark is.
   (i) *Displacement.* What one subject (`TG-RATE-002` (a)) displaces of other scopes' evidence on a
   node is bounded by its op budget: *evidence entries it displaces in time t ≤ the tokens it is
   charged in t ≤ burst + rate · t*. Every eviction of another scope's evidence is caused by exactly
@@ -3200,8 +3288,10 @@ weaker than a test.
   op is applied) and `mark_superseded` when it was below (the floor still covers it). No log line,
   metric label or frame to another client carries an origin.
 - **Not claimed:**
-  - Applied once across a restart, except below a re-reported floor: an op applied before a restart
-    and never acknowledged is applied again when it is re-sent (tracker TODO-1069, durable evidence).
+  - Applied once across a restart, except below a re-reported floor or for an op whose frame was
+    above its partition's applied watermark at the restart (`TG-WAL-016`): an op applied before a
+    restart, never acknowledged and already stored is applied again when it is re-sent (tracker
+    TODO-1069, durable evidence).
   - A cluster: evidence is node-local, a re-send that reaches another node is applied there, and a
     floors frame reaches one node.
   - Unauthenticated callers (`TOPGUN_NO_AUTH`, anonymous HTTP): no de-duplication.
