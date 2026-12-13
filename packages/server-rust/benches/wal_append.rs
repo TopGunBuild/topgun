@@ -14,6 +14,11 @@
 //! cargo bench --bench wal_append -- --policy per_op --partitions 271 \
 //!     --appenders 8 --duration 10 --repeat 3 --json-output wal_append.json
 //! ```
+//!
+//! With `--op-mark` every appended entry carries a fixed op mark (no tenant,
+//! a principal id of 15 characters), as the frame of a client op with
+//! identity and scope does, so a marked and an unmarked run compare the cost
+//! of the mark alone.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -26,12 +31,13 @@ use hdrhistogram::Histogram;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use topgun_core::hlc::Timestamp;
-use topgun_core::types::Value;
+use topgun_core::messages::base::OpOrigin;
+use topgun_core::types::{PrincipalKind, Value};
 use topgun_server::storage::datastores::RedbDataStore;
 use topgun_server::storage::map_data_store::MapDataStore;
 use topgun_server::storage::record::RecordValue;
 use topgun_server::storage::wal::{
-    Wal, WalEntry, WalFsyncPolicy, WalOp, WalStorePayload, WalWriter,
+    OpMark, Wal, WalEntry, WalFsyncPolicy, WalOp, WalStorePayload, WalWriter,
 };
 
 /// Bytes of the string value every appended record carries.
@@ -58,6 +64,9 @@ struct Args {
     /// Writes the report as JSON to this file.
     #[arg(long)]
     json_output: Option<PathBuf>,
+    /// Every appended entry carries an op mark.
+    #[arg(long)]
+    op_mark: bool,
     /// Passed by `cargo bench` to every bench binary; ignored.
     #[arg(long, hide = true)]
     bench: bool,
@@ -83,6 +92,7 @@ struct Config {
     duration_s: u64,
     repeat: usize,
     value_bytes: usize,
+    op_mark: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,13 +131,24 @@ fn binary_sha256() -> Option<String> {
     Some(hex::encode(Sha256::digest(bytes)))
 }
 
-fn entry(sequence: u64, value: &str) -> WalEntry {
+/// The mark every entry of an `--op-mark` run carries.
+fn op_mark() -> OpMark {
+    OpMark {
+        tenant: None,
+        principal_id: "user-0123456789".to_string(),
+        kind: PrincipalKind::User,
+        origin: OpOrigin::from_hex("0123456789abcdef0123456789abcdef").expect("a valid origin"),
+        id: 123_456,
+    }
+}
+
+fn entry(sequence: u64, value: &str, mark: Option<&OpMark>) -> WalEntry {
     let timestamp = Timestamp {
         millis: sequence,
         counter: 0,
         node_id: "bench".to_string(),
     };
-    WalEntry::new(
+    let mut entry = WalEntry::new(
         "bench".to_string(),
         format!("k{sequence}"),
         WalOp::Store {
@@ -139,7 +160,10 @@ fn entry(sequence: u64, value: &str) -> WalEntry {
         },
         Some(timestamp),
         sequence,
-    )
+    );
+    // Cloned per append, as the write path builds an owned mark per frame.
+    entry.op_mark = mark.cloned();
+    entry
 }
 
 async fn run_once(
@@ -147,6 +171,7 @@ async fn run_once(
     partitions: u32,
     appenders: usize,
     duration: Duration,
+    mark: Option<OpMark>,
 ) -> anyhow::Result<Run> {
     let dir = tempfile::tempdir()?;
     let store: Arc<dyn MapDataStore> = Arc::new(RedbDataStore::new(dir.path().join("data"))?);
@@ -156,7 +181,8 @@ async fn run_once(
     // without this a short run would time segment creation, not appends.
     for partition in 0..partitions {
         let sequence = u64::from(partition) + 1;
-        wal.append(partition, &entry(sequence, &value)).await?;
+        wal.append(partition, &entry(sequence, &value, mark.as_ref()))
+            .await?;
     }
     let next = Arc::new(AtomicU64::new(u64::from(partitions) + 1));
     let started = Instant::now();
@@ -166,11 +192,12 @@ async fn run_once(
         let wal = Arc::clone(&wal);
         let next = Arc::clone(&next);
         let value = value.clone();
+        let mark = mark.clone();
         tasks.push(tokio::spawn(async move {
             let mut histogram = Histogram::<u64>::new(3)?;
             while Instant::now() < deadline {
                 let sequence = next.fetch_add(1, Ordering::Relaxed);
-                let entry = entry(sequence, &value);
+                let entry = entry(sequence, &value, mark.as_ref());
                 let partition = u32::try_from(sequence % u64::from(partitions))?;
                 let at = Instant::now();
                 wal.append(partition, &entry).await?;
@@ -218,11 +245,14 @@ fn main() -> anyhow::Result<()> {
         .build()?;
     let mut runs = Vec::with_capacity(args.repeat);
     for run in 1..=args.repeat.max(1) {
-        let result = runtime.block_on(run_once(policy, partitions, appenders, duration))?;
+        let mark = args.op_mark.then(op_mark);
+        let result = runtime.block_on(run_once(policy, partitions, appenders, duration, mark))?;
         println!(
-            "wal_append run={run} policy={} partitions={partitions} appenders={appenders} \
-             appends={} appends_per_sec={:.0} p50_us={} p99_us={} p999_us={} max_us={}",
+            "wal_append run={run} policy={} op_mark={} partitions={partitions} \
+             appenders={appenders} appends={} appends_per_sec={:.0} p50_us={} p99_us={} \
+             p999_us={} max_us={}",
             args.policy,
+            args.op_mark,
             result.appends,
             result.appends_per_sec,
             result.p50_us,
@@ -249,6 +279,7 @@ fn main() -> anyhow::Result<()> {
             duration_s: args.duration,
             repeat: runs.len(),
             value_bytes: VALUE_BYTES,
+            op_mark: args.op_mark,
         },
         runs,
     };
