@@ -25,7 +25,7 @@ use tracing::Instrument;
 use crate::network::connection::{ConnectionId, ConnectionMetadata, ConnectionRegistry, OwedLoss};
 use crate::network::delta_stage::MapEventKind;
 use crate::service::domain::journal::JournalStore;
-use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry};
+use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry, OpMarkRef};
 use crate::service::domain::query::QueryRegistry;
 use crate::service::operation::{
     service_names, CallerOrigin, Operation, OperationContext, OperationError, OperationResponse,
@@ -190,6 +190,12 @@ pub struct CrdtService {
     /// The park a test may arm right after a client op released its key's
     /// writer, as a preempted task would stop there.
     after_release_park: BeforeAcquirePark,
+    #[cfg(test)]
+    /// The mark the writer token of each client op answered *apply* carried,
+    /// taken before fan-out admission, so an op admission then refuses is in
+    /// it too; ordered per key only, as ops on different keys interleave.
+    /// Nothing reads the mark yet, so this is what observes it.
+    op_marks_seen: std::sync::Mutex<Vec<Option<SeenOpMark>>>,
 }
 
 impl CrdtService {
@@ -218,6 +224,8 @@ impl CrdtService {
             after_apply_park: BeforeAcquirePark::default(),
             #[cfg(test)]
             after_release_park: BeforeAcquirePark::default(),
+            #[cfg(test)]
+            op_marks_seen: std::sync::Mutex::default(),
         }
     }
 
@@ -1125,6 +1133,24 @@ impl CrdtService {
                 return Ok(());
             }
         }
+        // Only an op answered *apply* carries its mark: the token is checked
+        // against every key it writes (TG-KEY-002), so the mark reaches only
+        // this op's own key.
+        let key_guard = match &replay {
+            Some(key) => {
+                let scope = key.scope();
+                key_guard.with_op_mark(OpMarkRef {
+                    tenant: scope.tenant,
+                    principal_id: scope.principal_id,
+                    kind: scope.kind,
+                    origin: key.origin(),
+                    id: key.id(),
+                })
+            }
+            None => key_guard,
+        };
+        #[cfg(test)]
+        self.see_op_mark(&key_guard);
         let ticket = self.query_registry.admit_fanout(&op.map_name, &op.key)?;
 
         let sanitized_ts = match stamp {
@@ -2745,6 +2771,16 @@ impl BeforeAcquireParkHandle {
 }
 
 #[cfg(test)]
+/// An owned copy of a token's mark: tenant, principal id, kind, origin, id.
+type SeenOpMark = (
+    Option<String>,
+    String,
+    topgun_core::types::PrincipalKind,
+    topgun_core::messages::base::OpOrigin,
+    u64,
+);
+
+#[cfg(test)]
 impl CrdtService {
     /// Arms the park for the next client op of `(map, key)` on this service:
     /// that op stops immediately before it asks for the key's writer, holding
@@ -2764,6 +2800,24 @@ impl CrdtService {
     /// that op stops right after it released the key's writer.
     fn test_park_after_release(&self, map: &str, key: &str) -> BeforeAcquireParkHandle {
         self.after_release_park.arm(map, key)
+    }
+
+    fn see_op_mark(&self, token: &KeyWriteToken<'_>) {
+        let seen = token.op_mark().map(|m| {
+            (
+                m.tenant.map(str::to_owned),
+                m.principal_id.to_owned(),
+                m.kind,
+                m.origin,
+                m.id,
+            )
+        });
+        self.op_marks_seen.lock().expect("not poisoned").push(seen);
+    }
+
+    /// The marks seen so far, ordered per key.
+    fn op_marks_seen(&self) -> Vec<Option<SeenOpMark>> {
+        self.op_marks_seen.lock().expect("not poisoned").clone()
     }
 }
 
@@ -16445,6 +16499,20 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_expiry_removal_takes_no_client_op_token() {
+            let rig = rig();
+            let stamp = ts(wall(), 1);
+            rig.put("m", "k", Some("v".into()), &stamp, Some(DAY)).await;
+            rig.clock.set(expired_now());
+            let before = rig.svc.op_marks_seen();
+
+            rig.expire("m", "k", lww(&stamp)).await;
+
+            assert_eq!(rig.stored("m", "k").await, None, "precondition: removed");
+            assert_eq!(rig.svc.op_marks_seen(), before, "the removal is not seen");
+        }
+
+        #[tokio::test]
         async fn expire_journals_delete_with_reason_expired() {
             let rig = rig();
             let stamp = ts(wall(), 1);
@@ -19060,6 +19128,198 @@ mod tests {
             }
             assert_eq!(rig.lww_value("k").await, Some(Value::String("v".into())));
             assert_eq!(rig.journaled(), 1, "only the first application wrote");
+        }
+
+        // -- the writer token carries the mark of the op it was taken for ---
+
+        fn origin(hex: &str) -> OpOrigin {
+            OpOrigin::from_hex(hex).expect("a valid origin")
+        }
+
+        #[tokio::test]
+        async fn an_applied_op_with_identity_and_scope_is_seen_with_its_mark() {
+            let rig = rig();
+            let alice = user("alice");
+            let guest = principal(Some("t2"), "g-1", PrincipalKind::Guest, &["user"]);
+            rig.send(single(
+                http_ctx(&alice, "k"),
+                op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v"),
+            ))
+            .await
+            .unwrap();
+            rig.send(batch(
+                http_ctx(&guest, "o"),
+                vec![op(Kind::OrAdd, "o", Some("7"), ORIGIN_B, "v")],
+            ))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                rig.svc.op_marks_seen(),
+                vec![
+                    Some((
+                        None,
+                        "alice".to_string(),
+                        PrincipalKind::User,
+                        origin(ORIGIN_A),
+                        5
+                    )),
+                    Some((
+                        Some("t2".to_string()),
+                        "g-1".to_string(),
+                        PrincipalKind::Guest,
+                        origin(ORIGIN_B),
+                        7
+                    )),
+                ],
+                "each token carries its op's tenant, principal id, kind, origin and id"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_op_without_identity_or_scope_is_seen_with_no_mark() {
+            let rig = rig();
+            let (handle, _rx) = rig.registry.register(
+                ConnectionKind::Client,
+                &crate::network::config::ConnectionConfig::default(),
+            );
+            let alice = user("alice");
+            let mut no_origin = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            no_origin.op_origin = None;
+            let not_decimal = op(Kind::LwwPut, "k", Some("abc"), ORIGIN_A, "v");
+            let with_identity = op(Kind::LwwPut, "k", Some("6"), ORIGIN_A, "v");
+            let routed = |mut ctx: OperationContext| {
+                ctx.partition_id = Some(hash_to_partition("k"));
+                ctx
+            };
+            let mut anonymous = make_ctx();
+            anonymous.caller_origin = CallerOrigin::Anonymous;
+            let mut trusted = make_ctx();
+            trusted.caller_origin = CallerOrigin::Forwarded;
+            trusted.principal = Some(alice.clone());
+            let cases = [
+                ("no opOrigin", http_ctx(&alice, "k"), no_origin),
+                ("a non-decimal id", http_ctx(&alice, "k"), not_decimal),
+                (
+                    "an anonymous HTTP op",
+                    routed(anonymous),
+                    with_identity.clone(),
+                ),
+                (
+                    "a NO_AUTH WebSocket op",
+                    routed(make_ctx_with_conn(handle.id)),
+                    with_identity.clone(),
+                ),
+                ("a trusted-origin op", routed(trusted), with_identity),
+            ];
+            for (case, ctx, the_op) in cases {
+                let before = rig.svc.op_marks_seen().len();
+                rig.send(single(ctx, the_op)).await.unwrap();
+                assert_eq!(
+                    rig.svc.op_marks_seen()[before..],
+                    [None],
+                    "{case}: applied once, its token carries no mark"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_replay_never_reaches_the_mark() {
+            let rig = rig();
+            let alice = user("alice");
+            let the_op = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+            for _ in 0..2 {
+                rig.send(single(http_ctx(&alice, "k"), the_op.clone()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                rig.svc.op_marks_seen(),
+                vec![Some((
+                    None,
+                    "alice".to_string(),
+                    PrincipalKind::User,
+                    origin(ORIGIN_A),
+                    5
+                ))],
+                "the first copy is seen with its mark, the replay is not seen"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_prune_takes_no_client_op_token() {
+            let rig = rig();
+            let alice = user("alice");
+            let key = "pruned";
+            for kind in [Kind::OrAdd, Kind::OrRemove] {
+                rig.send(single(
+                    http_ctx(&alice, key),
+                    op(kind, key, None, ORIGIN_A, "v"),
+                ))
+                .await
+                .unwrap();
+            }
+            let before = rig.svc.op_marks_seen().len();
+
+            rig.prune_epoch_one(&alice).await;
+
+            let store = rig.factory.get_or_create(MAP_OR, hash_to_partition(key));
+            let tombstones = match store.get(key, false).await.unwrap().map(|r| r.value) {
+                Some(RecordValue::OrMap { tombstones, .. }) => tombstones,
+                other => panic!("expected an OR record, got {other:?}"),
+            };
+            assert!(tombstones.is_empty(), "precondition: the prune ran");
+            assert_eq!(
+                rig.svc.op_marks_seen()[before..],
+                [None, None],
+                "only the recipe's two client ops are seen, the prune adds nothing"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_push_diff_takes_no_client_op_token() {
+            use crate::service::domain::sync::SyncService;
+            use crate::storage::merkle_sync::MerkleSyncManager;
+            use topgun_core::messages::{ORMapEntry, ORMapPushDiff, ORMapPushDiffPayload};
+
+            let rig = rig();
+            let sync = Arc::new(SyncService::new(
+                Arc::new(MerkleSyncManager::default()),
+                Arc::clone(&rig.factory),
+                Arc::clone(&rig.registry),
+                Arc::new(QueryRegistry::new()),
+            ));
+            let key = "pushed";
+            sync.oneshot(Operation::ORMapPushDiff {
+                ctx: make_ctx_sync(),
+                payload: ORMapPushDiff {
+                    payload: ORMapPushDiffPayload {
+                        map_name: MAP_OR.to_string(),
+                        entries: vec![ORMapEntry {
+                            key: key.to_string(),
+                            records: vec![topgun_core::ORMapRecord {
+                                value: rmpv::Value::String("v".into()),
+                                timestamp: make_timestamp(),
+                                tag: tag_of(key),
+                                ttl_ms: None,
+                            }],
+                            tombstones: Vec::new(),
+                        }],
+                    },
+                },
+            })
+            .await
+            .unwrap();
+
+            let store = rig.factory.get_or_create(MAP_OR, hash_to_partition(key));
+            assert!(
+                matches!(
+                    store.get(key, false).await.unwrap().map(|r| r.value),
+                    Some(RecordValue::OrMap { ref records, .. }) if records.len() == 1
+                ),
+                "precondition: the diff was merged"
+            );
+            assert_eq!(rig.svc.op_marks_seen(), Vec::new(), "nothing is seen");
         }
     }
 }
