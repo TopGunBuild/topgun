@@ -5108,6 +5108,8 @@ weaker than a test.
   - Fairness between connections inside the admission bound and the scan-permit queue; DAG
     fragments a peer runs for a coordinator take no scan permit.
   - `topgun_operations_total` and its duration histogram measure a `QUERY_SUB`'s prefix only.
+  - A test of the `QUERY_FAILED(internal)` the outer subscribe task sends when a valid answer
+    cannot be encoded: no reachable input makes that encode fail, so the branch is read, not shown.
 - **Maintaining code:** `service/domain/query.rs` — `subscribe_prefix`, `spawn_subscribe_task`,
   `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
   `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
