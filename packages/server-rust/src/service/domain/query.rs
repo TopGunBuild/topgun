@@ -112,7 +112,9 @@ fn default_scan_permits() -> usize {
 
 /// Describes the subscribe-task and scan-permit series and registers every
 /// one at zero, `topgun_query_sub_failures_total` with each error kind, so the
-/// first scrape shows them.
+/// first scrape shows them. The gauges are process-wide and set to zero by
+/// every `QueryService::new`: a process runs one query service; one that
+/// builds several (tests) reads them per recorder.
 fn register_query_sub_metrics() {
     metrics::describe_gauge!(SUBSCRIBE_TASKS, "QUERY_SUB tasks running on this node");
     metrics::describe_counter!(
@@ -1034,19 +1036,24 @@ pub(crate) enum TailEnd {
 }
 
 /// The frames of `response`, encoded as the transport encodes them.
-fn encode_response_frames(response: &OperationResponse) -> Vec<Vec<u8>> {
-    let encode = |message: &Message| match rmp_serde::to_vec_named(message) {
-        Ok(bytes) => Some(bytes),
-        Err(error) => {
-            tracing::warn!(%error, "a query subscribe frame could not be encoded");
-            None
-        }
-    };
+fn encode_response_frames(
+    response: &OperationResponse,
+) -> Result<Vec<Vec<u8>>, rmp_serde::encode::Error> {
     match response {
-        OperationResponse::Message(message) => encode(message.as_ref()).into_iter().collect(),
-        OperationResponse::Messages(messages) => messages.iter().filter_map(encode).collect(),
-        _ => Vec::new(),
+        OperationResponse::Message(message) => Ok(vec![rmp_serde::to_vec_named(message.as_ref())?]),
+        OperationResponse::Messages(messages) => {
+            messages.iter().map(rmp_serde::to_vec_named).collect()
+        }
+        _ => Ok(Vec::new()),
     }
+}
+
+/// The counted `QUERY_FAILED` answer of `query_id` for `error`, encoded.
+fn failure_frames(query_id: &str, error: &OperationError) -> Vec<Vec<u8>> {
+    count_query_sub_failure(error);
+    rmp_serde::to_vec_named(&query_sub_failed_frame(query_id, error))
+        .into_iter()
+        .collect()
 }
 
 /// Folds the writes captured during a subscribe's scan into its snapshot
@@ -1873,13 +1880,15 @@ impl QueryService {
                 Some(Ok(TailOutcome::ReservationLost)) => TailEnd::ReservationLost,
                 Some(Ok(TailOutcome::Done(result))) => {
                     let frames = match &result {
-                        Ok(response) => encode_response_frames(response),
-                        Err(error) if answer_failure() => {
-                            count_query_sub_failure(error);
-                            encode_response_frames(&OperationResponse::Message(Box::new(
-                                query_sub_failed_frame(&query_id, error),
-                            )))
-                        }
+                        // An answer that cannot be encoded would leave the
+                        // client waiting for it: it gets the failure instead.
+                        Ok(response) => encode_response_frames(response).unwrap_or_else(|e| {
+                            failure_frames(
+                                &query_id,
+                                &OperationError::Internal(anyhow::anyhow!("{e}")),
+                            )
+                        }),
+                        Err(error) if answer_failure() => failure_frames(&query_id, error),
                         Err(_) => Vec::new(),
                     };
                     svc.send_to_connection(connection_id, &cancel, frames).await;
@@ -1912,10 +1921,7 @@ impl QueryService {
                         let error = OperationError::Internal(anyhow::anyhow!(
                             "the query subscribe task panicked"
                         ));
-                        count_query_sub_failure(&error);
-                        let frames = encode_response_frames(&OperationResponse::Message(Box::new(
-                            query_sub_failed_frame(&query_id, &error),
-                        )));
+                        let frames = failure_frames(&query_id, &error);
                         svc.send_to_connection(connection_id, &cancel, frames).await;
                     }
                     TailEnd::Panicked
@@ -3706,7 +3712,7 @@ mod tests {
     /// the correct lexicographic multi-field order (group asc, then rank asc).
     ///
     /// This exercises the production path `Operation::QuerySubscribe` →
-    /// `handle_query_subscribe` → `run_dag_local` with NO coordinator (single-node
+    /// `subscribe_tail` → `run_dag_local` with NO coordinator (single-node
     /// default) — unlike the sim test, which calls the coordinator directly. It is
     /// the capability Phase 1 adds to the WS single-node path: multi-field sort,
     /// which the linear predicate engine cannot do.
@@ -4431,7 +4437,7 @@ mod tests {
     /// AC7: QUERY_RESP with results exceeding `max_query_records` returns
     /// exactly `max_query_records` entries with `has_more: true`.
     ///
-    /// Mirrors the exact clamping-then-projection order in `handle_query_subscribe()`:
+    /// Mirrors the exact clamping-then-projection order in `scan` and `snapshot_page`:
     /// 1. `execute_query` returns all matches
     /// 2. Truncate to `max_query_records` → `has_more: true`
     /// 3. Apply field projection on the clamped set
@@ -4463,7 +4469,7 @@ mod tests {
         let mut results = execute_query(entries, &query);
         assert_eq!(results.len(), 15);
 
-        // Step 1: Clamp (same as handle_query_subscribe)
+        // Step 1: Clamp (same as scan)
         let max = 10_usize;
         let has_more = if results.len() > max {
             results.truncate(max);

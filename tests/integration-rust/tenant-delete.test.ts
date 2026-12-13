@@ -350,6 +350,11 @@ describe('Integration: tenant deletion (DELETE /api/admin/tenants/{tenant})', ()
     expect(answers[0].payload.results ?? []).toEqual([]);
     // A fixed text naming the error's kind: neither the tenant nor the map.
     expect(answers[0].payload.error).toBe('the query could not be served: forbidden');
+    // Nothing of the refused subscription follows its answer.
+    await waitForSync(300);
+    expect(b.messages.slice(from).filter((m) => JSON.stringify(m).includes('b-sub'))).toHaveLength(
+      1,
+    );
 
     const maps = await admin(port, 'GET', '/api/admin/maps');
     expect(maps.status).toBe(200);

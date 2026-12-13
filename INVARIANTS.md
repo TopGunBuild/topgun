@@ -4250,7 +4250,7 @@ weaker than a test.
   consumer, the fence); `service/domain/query.rs` — `QueryRegistry::admit_fanout`,
   `admit_fanout_many`, `enqueue_fanout`, `fence_lanes`, `holds_subscription`, `subscribers`,
   `register`, `unregister`, `remove_if_same`, `unregister_by_connection`, and the fence in
-  `handle_query_subscribe`; `query/sub_index.rs` (`MapIndex`: the count, the connection set, the
+  `subscribe_tail`; `query/sub_index.rs` (`MapIndex`: the count, the connection set, the
   candidates, the removals);
   `service/domain/crdt.rs` — `apply_op_under_writer` and `handle_expire_record`;
   `storage/key_writer.rs` — `stripe_of`.
@@ -4898,7 +4898,7 @@ weaker than a test.
   `service/domain/crdt.rs` — `broadcast_server_event` (its LWW route); `network/handlers/websocket.rs` — `outbound_task`,
   `interleaving_writer`, `Interleave::take`, `send_releasing`; `service/domain/query.rs` —
   `deliver_mutation`, `deliver_live_snapshot`, `resnapshot`, `start_resnapshot`, `resnapshot_drain`,
-  `handle_query_unsubscribe`, `handle_query_subscribe`. Citations are line-number-free.
+  `handle_query_unsubscribe`, `subscribe_prefix`, `subscribe_tail`. Citations are line-number-free.
 - **Enforcing test:** `the_fold_table_is_total`,
   `folded_delivery_leaves_the_client_at_the_unfolded_rows`,
   `a_short_stream_is_not_queued_behind_a_long_one`,
@@ -5143,7 +5143,7 @@ weaker than a test.
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
-- **Scope:** a query served by one node through `QueryService::handle_query_subscribe` and
+- **Scope:** a query served by one node through `QueryService::subscribe_tail` and
   `run_dag_local`: one-shot and live snapshot, sorted and unsorted, and one-shot GROUP BY.
 - **Statement:** with no limit, all `N` matching rows when `N <= max_query_records`, with
   `has_more` absent; else `max_query_records` of them with `has_more: true`. With a sort and
@@ -5164,7 +5164,7 @@ weaker than a test.
     skipped or repeated.
   - A cursor past its TTL (`CURSOR_TTL_MS`): the next page is empty with `cursor_status` Expired.
 - **Maintaining code:** `dag/executor.rs` (`VecDequeInbox`, `VecDequeOutbox`, `route_items`),
-  `dag/types.rs` (`Outbox`), `service/domain/query.rs` (`handle_query_subscribe`: the limit
+  `dag/types.rs` (`Outbox`), `service/domain/query.rs` (`subscribe_tail` and `scan`: the limit
   sentinel and the `max_query_records` clamp). Citations are line-number-free.
 - **Enforcing test:** `tg_qry_001_every_row_at_4096`, `tg_qry_001_every_row_at_4097`,
   `tg_qry_001_every_row_at_10000`, `tg_qry_001_a_group_by_returns_every_group`,

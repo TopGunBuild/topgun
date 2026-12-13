@@ -4919,9 +4919,15 @@ mod tests {
         _writer_rx: mpsc::Receiver<OutboundMessage>,
     }
 
+    /// Two scan permits: one held scan leaves one.
+    fn two_scans(svc: QueryService) -> QueryService {
+        svc.with_scan_permits(2)
+    }
+
+    /// `tune` sets the query service's bounds.
     fn subscribe_fixture(
         server_config: ServerConfig,
-        scan_permits: usize,
+        tune: impl FnOnce(QueryService) -> QueryService,
         evaluator: Option<&Arc<PolicyEvaluator>>,
     ) -> SubscribeFixture {
         let server_config = Arc::new(server_config);
@@ -4932,18 +4938,15 @@ mod tests {
         ));
         let connections = Arc::new(ConnectionRegistry::new());
         let query_registry = Arc::new(QueryRegistry::new());
-        let svc = Arc::new(
-            QueryService::new(
-                Arc::clone(&query_registry),
-                Arc::clone(&factory),
-                Arc::clone(&connections),
-                10_000,
-                None,
-                #[cfg(feature = "datafusion")]
-                None,
-            )
-            .with_scan_permits(scan_permits),
-        );
+        let svc = Arc::new(tune(QueryService::new(
+            Arc::clone(&query_registry),
+            Arc::clone(&factory),
+            Arc::clone(&connections),
+            10_000,
+            None,
+            #[cfg(feature = "datafusion")]
+            None,
+        )));
         let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
             "subscribe-test-node".to_string(),
             Box::new(SystemClock),
@@ -5092,7 +5095,7 @@ mod tests {
     /// the same dispatcher, are answered while it is held.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_subscribe_does_not_hold_the_global_worker() {
-        let mut fx = subscribe_fixture(ServerConfig::default(), 2, None);
+        let mut fx = subscribe_fixture(ServerConfig::default(), two_scans, None);
         let mut hold = fx.svc.test_hold_after_scan("held");
         let live = {
             let classify_svc = OperationService::new(
@@ -5163,7 +5166,7 @@ mod tests {
                 default_operation_timeout_ms: 50,
                 ..ServerConfig::default()
             },
-            2,
+            two_scans,
             None,
         );
         let mut hold = fx.svc.test_hold_after_scan("slow");
@@ -5213,7 +5216,7 @@ mod tests {
                 .build()
                 .expect("runtime")
                 .block_on(async {
-                    let mut fx = subscribe_fixture(ServerConfig::default(), 2, None);
+                    let mut fx = subscribe_fixture(ServerConfig::default(), two_scans, None);
                     fx.send(query_sub("once", "m", true, Some("not-a-cursor")))
                         .await;
                     fx.send(query_sub("live", "m", false, Some("not-a-cursor")))
@@ -5241,6 +5244,101 @@ mod tests {
                 .lines()
                 .any(|line| line == "topgun_query_sub_failures_total{kind=\"internal\"} 2"),
             "{rendered}"
+        );
+    }
+
+    /// TG-LIVE-006: the transport counts each error answer to a `QUERY_SUB` by
+    /// kind — the empty snapshot and overflow of a live one and the
+    /// `QUERY_FAILED` of a one-shot one, ended by the operation timeout or shed.
+    #[test]
+    fn transport_answers_to_a_query_sub_are_counted_by_kind() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        let count = |kind: &str| {
+            let series = format!("topgun_query_sub_failures_total{{kind=\"{kind}\"}} ");
+            render
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix(series.as_str()).map(str::to_string))
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(live_and_one_shot_subscribe_frames(ServerConfig {
+                default_operation_timeout_ms: 50,
+                ..ServerConfig::default()
+            }));
+            assert_eq!(
+                count("timeout").as_deref(),
+                Some("2"),
+                "the two timed-out answers"
+            );
+            runtime.block_on(live_and_one_shot_subscribe_frames(ServerConfig {
+                max_concurrent_operations: 0,
+                ..ServerConfig::default()
+            }));
+            assert_eq!(
+                count("overloaded").as_deref(),
+                Some("2"),
+                "the two shed answers"
+            );
+        });
+    }
+
+    /// TG-LIVE-006: past the bound of admitted subscribe tasks, a live
+    /// `QUERY_SUB` is answered with the empty snapshot and the overflow and a
+    /// one-shot one with `QUERY_FAILED`, nothing of either is reserved, and once
+    /// the held task ends the next subscribe is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subscribes_past_the_task_bound_are_answered_at_the_transport() {
+        let mut fx = subscribe_fixture(
+            ServerConfig::default(),
+            |svc| svc.with_scan_permits(2).with_subscribe_tasks_max(1),
+            None,
+        );
+        let mut hold = fx.svc.test_hold_after_scan("held");
+        let held_end = fx.svc.test_tail_end(fx.conn.id, "held");
+        fx.send(query_sub("held", "m", false, None)).await;
+        hold.wait_reached().await;
+
+        fx.send(query_sub("live", "m", false, None)).await;
+        fx.send(query_sub("once", "m", true, None)).await;
+        let frames = fx.queued();
+        assert!(
+            frames.len() == 3
+                && starts_with_live_empty_snapshot_then_overflow(&frames)
+                && is_query_failed(&frames[2], "once"),
+            "[empty, overflow] for the live one, QUERY_FAILED for the one-shot: {frames:?}"
+        );
+        assert_eq!(
+            frames_error(&frames[2]),
+            "the query could not be served: overloaded"
+        );
+        let conn = fx.conn.id;
+        assert!(!fx.query_registry.is_reserved("m", conn, "live"));
+        assert!(fx
+            .query_registry
+            .get_subscription("m", conn, "live")
+            .is_none());
+
+        hold.release();
+        // Its admission is given back before its end is signalled.
+        assert!(matches!(held_end.ended().await, TailEnd::Completed(Ok(_))));
+        let first = fx.next_frame(Duration::from_secs(2)).await;
+        assert!(
+            matches!(&first, Some(TopGunMessage::QueryResp(r)) if r.payload.query_id == "held"),
+            "{first:?}"
+        );
+        let end = fx.svc.test_tail_end(conn, "next");
+        fx.send(query_sub("next", "m", false, None)).await;
+        assert!(matches!(end.ended().await, TailEnd::Completed(Ok(_))));
+        let next = fx.next_frame(Duration::from_secs(2)).await;
+        assert!(
+            matches!(&next, Some(TopGunMessage::QueryResp(r))
+                if r.payload.query_id == "next" && r.payload.code.is_none()),
+            "{next:?}"
         );
     }
 
@@ -5280,7 +5378,8 @@ mod tests {
                     let evaluator = Arc::new(PolicyEvaluator::new(
                         Arc::clone(&policy_store) as Arc<dyn PolicyStore>
                     ));
-                    let mut fx = subscribe_fixture(ServerConfig::default(), 2, Some(&evaluator));
+                    let mut fx =
+                        subscribe_fixture(ServerConfig::default(), two_scans, Some(&evaluator));
                     let conn = fx.conn.id;
 
                     // Live.
