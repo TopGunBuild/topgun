@@ -19522,6 +19522,7 @@ mod tests {
                 BatchOp, KeyRange, KvCapabilities, KvEngine, KvError, KvResult, KvSnapshot,
                 MemKvEngine, WriteBatch, WriteOptions,
             };
+            use crate::storage::datastores::rocks_engine::{OpenMode, RocksConfig, RocksKvEngine};
             use crate::storage::datastores::{
                 WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
             };
@@ -20285,7 +20286,7 @@ mod tests {
             /// marked or not, with the mix of the replay index's cap
             /// measurement: one principal, 1000 origins in rotation.
             fn write_cost_frames(
-                engine: &Arc<SwitchEngine>,
+                engine: &Arc<RocksKvEngine>,
                 wal_dir: &Path,
                 marked: bool,
             ) -> usize {
@@ -20358,7 +20359,7 @@ mod tests {
             /// rebuilt `marks` marks, then builds a service over it, which
             /// seeds them; prints both times.
             fn recover_and_seed(
-                engine: &Arc<SwitchEngine>,
+                engine: &Arc<RocksKvEngine>,
                 wal_dir: &Path,
                 label: &str,
                 marks: usize,
@@ -20420,6 +20421,20 @@ mod tests {
                 drop(svc);
             }
 
+            /// The production engine, in `dir`: the memory engine copies its
+            /// whole map at every snapshot, which a recovery of 2^20 frames
+            /// takes once per frame.
+            fn cost_engine(dir: &tempfile::TempDir) -> Arc<RocksKvEngine> {
+                Arc::new(
+                    RocksKvEngine::open(
+                        &dir.path().join("engine.rocksdb"),
+                        OpenMode::CreateNew,
+                        &RocksConfig::production(256 * 1024 * 1024, -1),
+                    )
+                    .unwrap(),
+                )
+            }
+
             /// Cost of recovering and seeding 1 048 770 marked frames, 3870
             /// in every WAL partition, so the cap drops none. Run alone in its
             /// own process, under `/usr/bin/time -l`, against its unmarked
@@ -20428,10 +20443,10 @@ mod tests {
             #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
             fn cost_of_recovering_and_seeding_marked_frames() {
                 let dir = tempfile::tempdir().unwrap();
-                let engine = SwitchEngine::new();
-                let written = write_cost_frames(&engine, dir.path(), true);
+                let engine = cost_engine(&dir);
+                let written = write_cost_frames(&engine, &dir.path().join("wal"), true);
                 assert_eq!(written, 1_048_770);
-                recover_and_seed(&engine, dir.path(), "marked", 1_048_770);
+                recover_and_seed(&engine, &dir.path().join("wal"), "marked", 1_048_770);
             }
 
             /// The unmarked twin of the measurement above.
@@ -20439,10 +20454,10 @@ mod tests {
             #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
             fn cost_of_recovering_unmarked_frames() {
                 let dir = tempfile::tempdir().unwrap();
-                let engine = SwitchEngine::new();
-                let written = write_cost_frames(&engine, dir.path(), false);
+                let engine = cost_engine(&dir);
+                let written = write_cost_frames(&engine, &dir.path().join("wal"), false);
                 assert_eq!(written, 1_048_770);
-                recover_and_seed(&engine, dir.path(), "unmarked", 0);
+                recover_and_seed(&engine, &dir.path().join("wal"), "unmarked", 0);
             }
         }
     }
