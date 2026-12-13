@@ -95,18 +95,26 @@ function expectRefused(reply: { type: string; payload?: any }): void {
   expect(reply.payload?.code).toBe(403);
 }
 
-/** A snapshot query; the rows it returns, or `null` when no answer came before a PONG. */
-async function query(client: TestClient, mapName: string): Promise<any[] | null> {
+/** A query; the payload of its `QUERY_RESP`, waited for. */
+async function query(client: TestClient, mapName: string): Promise<any> {
   const queryId = `q-${mapName}-${Math.random().toString(36).slice(2)}`;
+  const from = client.messages.length;
   client.send({ type: 'QUERY_SUB', payload: { queryId, mapName, query: {} } });
-  const pingFrom = client.messages.length;
-  await waitForSync(SETTLE_MS);
-  client.send({ type: 'PING', timestamp: Date.now() });
-  await waitUntil(() => client.messages.some((m, i) => i >= pingFrom && m.type === 'PONG'), 5000);
-  const resp = client.messages.find(
-    (m) => m.type === 'QUERY_RESP' && m.payload?.queryId === queryId,
-  );
-  return resp ? (resp.payload.results as any[]) : null;
+  let resp: any;
+  await waitUntil(() => {
+    resp = client.messages
+      .slice(from)
+      .find((m) => m.type === 'QUERY_RESP' && m.payload?.queryId === queryId);
+    return resp !== undefined;
+  }, 5000);
+  return resp.payload;
+}
+
+/** A refused query's answer: `QUERY_FAILED`, no rows, and a fixed text naming no map. */
+function expectQueryRefused(answer: any): void {
+  expect(answer.code).toBe('QUERY_FAILED');
+  expect(answer.results ?? []).toEqual([]);
+  expect(answer.error).toBe('the query could not be served: forbidden');
 }
 
 function topicMessages(client: TestClient, topic: string): any[] {
@@ -191,11 +199,13 @@ describe('Integration: policy templates (placeholders, keyPattern)', () => {
     expectRefused(await write(acmeV1, 'acme.visitor.v2.cart', 'item', { n: 4 }));
 
     const own = await query(acmeV1, 'acme.visitor.v1.cart');
-    expect(own?.map((r) => r.key)).toEqual(['item']);
-    expect(await query(acmeV1, 'acme.visitor.v2.cart')).toBeNull();
-    expect(await query(acmeV1, 'globex.visitor.v1.cart')).toBeNull();
+    expect(own.code ?? null).toBeNull();
+    expect(own.results.map((r: any) => r.key)).toEqual(['item']);
+    expectQueryRefused(await query(acmeV1, 'acme.visitor.v2.cart'));
+    expectQueryRefused(await query(acmeV1, 'globex.visitor.v1.cart'));
     const theirs = await query(globexV1, 'globex.visitor.v1.cart');
-    expect(theirs?.map((r) => r.key)).toEqual(['item']);
+    expect(theirs.code ?? null).toBeNull();
+    expect(theirs.results.map((r: any) => r.key)).toEqual(['item']);
   });
 
   test("a templated topic admits only the principal's own topic", async () => {

@@ -85,6 +85,8 @@ function serverBinary(): string {
 interface Silence {
   /** Types of every frame received within the silence window. */
   frames: string[];
+  /** The payloads of those frames, in the same order. */
+  payloads: any[];
   /** Type of the answer to the same request for a storable name, sent afterwards on the same socket; `null` when none came. */
   control: string | null;
 }
@@ -205,10 +207,11 @@ describe.each(BACKENDS)(
           client.send(message);
           await sleep(SILENCE_MS);
           const frames = client.messages.map((m) => m.type);
+          const payloads = client.messages.map((m) => m.payload);
           client.messages.length = 0;
           client.send(control.message);
           const answer = await firstFrame(client, [control.answer], FRAME_WAIT_MS);
-          return { frames, control: answer ? answer.type : null };
+          return { frames, payloads, control: answer ? answer.type : null };
         } finally {
           client.close();
         }
@@ -429,15 +432,23 @@ describe.each(BACKENDS)(
       });
 
       test('a single write gets no frame of any type, and a write to a storable name on the same socket is then acknowledged', () => {
-        expect(o.clientOp).toEqual({ frames: [], control: 'OP_ACK' });
+        expect(o.clientOp).toEqual({ frames: [], payloads: [], control: 'OP_ACK' });
       });
 
-      test('a query subscription gets no frame of any type, and a query for a storable name on the same socket is then answered', () => {
-        expect(o.querySub).toEqual({ frames: [], control: 'QUERY_RESP' });
+      test('a query subscription gets one QUERY_FAILED with its query id that names no map, and a query for a storable name on the same socket is then answered', () => {
+        const querySub = seen(o.querySub);
+        expect(querySub.frames).toEqual(['QUERY_RESP']);
+        const answer = querySub.payloads[0];
+        expect(answer.queryId).toMatch(/^q-refused-/);
+        expect(answer.code).toBe('QUERY_FAILED');
+        expect(answer.results ?? []).toEqual([]);
+        // A fixed text naming the error's kind: no map name can be in it.
+        expect(answer.error).toBe('the query could not be served: invalid_map_name');
+        expect(querySub.control).toBe('QUERY_RESP');
       });
 
       test('a sync request gets no frame of any type, and a sync request for a storable name on the same socket is then answered', () => {
-        expect(o.syncInit).toEqual({ frames: [], control: 'SYNC_RESP_ROOT' });
+        expect(o.syncInit).toEqual({ frames: [], payloads: [], control: 'SYNC_RESP_ROOT' });
       });
 
       test('the server logs exactly one warning for the refusals, naming the violation', () => {
