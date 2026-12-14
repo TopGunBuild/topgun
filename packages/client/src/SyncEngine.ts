@@ -4705,14 +4705,14 @@ export class SyncEngine {
 }
 
 /** Registry key of one map's key; NUL cannot occur in a map name. */
+function inFlightPutSlot(mapName: string, key: string): string {
+  return `${mapName}\u0000${key}`;
+}
+
 /** Whether op-log row id `a` was issued after `b`; false when either is not a decimal row id. */
 function opIdAfter(a: string, b: string): boolean {
   const rowId = /^[0-9]+$/;
   return rowId.test(a) && rowId.test(b) && BigInt(a) > BigInt(b);
-}
-
-function inFlightPutSlot(mapName: string, key: string): string {
-  return `${mapName}\u0000${key}`;
 }
 
 /** An op-log LWW op of `mapName` the server has neither acknowledged nor refused. */
