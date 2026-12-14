@@ -315,10 +315,6 @@ pub(crate) static SUBSCRIBE_SLOT_WAITERS: std::sync::LazyLock<Arc<Waiters>> =
 /// Waits for one of a connection's subscribe slots, as a metered waiter
 /// (TG-LIVE-006). `None` means the connection's token was cancelled: a
 /// cancelled wait admits nothing.
-#[expect(
-    dead_code,
-    reason = "the WebSocket read loop waits on it once its dispatch takes slots"
-)]
 pub(crate) async fn acquire_subscribe_slot(
     slots: &Arc<Semaphore>,
     cancel: &CancellationToken,

@@ -25,7 +25,7 @@ use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::StreamExt;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data as OpData, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -61,10 +61,13 @@ use crate::network::{ConnectionKind, OutboundMessage};
 use crate::query::delta_buffer::QUERY_SNAPSHOT_OVERFLOW;
 use crate::service::classify::OperationService;
 use crate::service::dispatch::PartitionDispatcher;
-use crate::service::domain::query::{count_query_sub_failure, query_sub_failed_frame};
+use crate::service::domain::query::{
+    acquire_subscribe_slot, count_query_sub_failure, query_sub_failed_frame,
+    SUBSCRIBE_SLOTS_PER_CONNECTION,
+};
 use crate::service::operation::{
     CallerOrigin, ClassifyError, ErrorDisposition, OpOutcome, OpVerdict, Operation, OperationError,
-    OperationResponse, ALL_ERROR_KINDS,
+    OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
 };
 use topgun_core::types::PrincipalKind;
 use topgun_core::Principal;
@@ -292,7 +295,13 @@ async fn handle_socket(
 
     // Semaphore limits in-flight dispatch tasks to MAX_IN_FLIGHT.
     // Closed on shutdown to unblock any pending acquire.
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+    let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+
+    // The connection's subscribe slots, apart from the dispatch permits above:
+    // a `QUERY_SUB` holds one until its subscribe task ends, so one connection
+    // waits for its own subscribes instead of taking the node's subscribe-task
+    // bound for itself (TG-LIVE-006).
+    let subscribe_slots = Arc::new(Semaphore::new(SUBSCRIBE_SLOTS_PER_CONNECTION));
 
     // Cancellation signal for forced teardown by the reaper. Cloned (cheap —
     // Arc inside) so both read phases can select on it without borrowing the
@@ -524,14 +533,7 @@ async fn handle_socket(
                 break;
             }
             () = &mut expiry, if deadline.is_some() => {
-                debug!("connection {:?} closed: its token expired", conn_id);
-                refuse_and_close(
-                    &handle,
-                    Some(AUTH_FAIL_TOKEN_EXPIRED),
-                    "token expired".to_string(),
-                    "token expired",
-                );
-                metrics::counter!(TOKEN_EXPIRY_CLOSES_TOTAL).increment(1);
+                close_expired(&handle, conn_id);
                 break;
             }
             msg = receiver.next() => msg,
@@ -693,16 +695,58 @@ async fn handle_socket(
                     break; // Semaphore closed — exit reader loop
                 };
 
+                // No later frame is read until every `QUERY_SUB` of this one
+                // holds a subscribe slot and is handed to the dispatcher, so a
+                // later frame (a `QUERY_UNSUB` above all) cannot overtake a
+                // subscribe that waits for a slot (TG-LIVE-006).
+                let query_subs = frame.query_subs();
+                let (subscribes, admitted) = if query_subs == 0 {
+                    (None, None)
+                } else {
+                    let (done, admitted) = oneshot::channel();
+                    let subscribes = FrameSubscribes {
+                        slots: subscribe_slots.clone(),
+                        cancel: cancel.clone(),
+                        remaining: query_subs,
+                        done: Some(done),
+                    };
+                    (Some(subscribes), Some(admitted))
+                };
+
                 let tx = handle.tx.clone();
                 let op_service = state.operation_service.clone();
                 let dispatcher = state.dispatcher.clone();
                 let principal_clone = principal.clone();
 
                 tokio::spawn(async move {
-                    dispatch_message(frame, conn_id, principal_clone, op_service, dispatcher, tx)
-                        .await;
+                    dispatch_message(
+                        frame,
+                        conn_id,
+                        principal_clone,
+                        op_service,
+                        dispatcher,
+                        tx,
+                        subscribes,
+                    )
+                    .await;
                     drop(permit); // Release after dispatch completes
                 });
+
+                // A sent value and a dropped sender both end the wait.
+                if let Some(admitted) = admitted {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            debug!("connection {:?} reaped (idle/half-open)", conn_id);
+                            break;
+                        }
+                        () = &mut expiry, if deadline.is_some() => {
+                            close_expired(&handle, conn_id);
+                            break;
+                        }
+                        _ = admitted => {}
+                    }
+                }
             }
             Some(Ok(Message::Close(_))) | None => {
                 debug!("close frame received from connection {:?}", conn_id);
@@ -831,6 +875,18 @@ async fn refresh_principal(
             "the token names another principal than the connection's".to_string(),
         ))
     }
+}
+
+/// Closes a connection whose token has expired (`TG-AUTH-001`).
+fn close_expired(handle: &ConnectionHandle, conn_id: ConnectionId) {
+    debug!("connection {:?} closed: its token expired", conn_id);
+    refuse_and_close(
+        handle,
+        Some(AUTH_FAIL_TOKEN_EXPIRED),
+        "token expired".to_string(),
+        "token expired",
+    );
+    metrics::counter!(TOKEN_EXPIRY_CLOSES_TOTAL).increment(1);
 }
 
 /// Queues `AUTH_FAIL` and then a Close frame without waiting, as the reaper
@@ -1230,6 +1286,45 @@ impl InboundFrame {
             Self::Message(msg) => message_cost(msg),
         }
     }
+
+    /// The `QUERY_SUB`s the frame carries, each of which takes a subscribe
+    /// slot when dispatched. An over-long envelope dispatches nothing.
+    fn query_subs(&self) -> usize {
+        let is_sub = |msg: &TopGunMessage| matches!(msg, TopGunMessage::QuerySub(_));
+        match self {
+            Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => {
+                messages.iter().filter(|msg| is_sub(msg)).count()
+            }
+            Self::Envelope(UnpackedEnvelope::OverCap { .. }) => 0,
+            Self::Message(msg) => usize::from(is_sub(msg)),
+        }
+    }
+}
+
+/// The subscribe admission of one frame that carries a `QUERY_SUB`: each of its
+/// `QUERY_SUB`s takes one of the connection's subscribe slots, and the read
+/// loop, waiting on `done`, reads the next frame once the last of them is
+/// handed to the dispatcher (TG-LIVE-006).
+struct FrameSubscribes {
+    /// The connection's subscribe slots.
+    slots: Arc<Semaphore>,
+    /// The connection's token: a slot wait ends when it is cancelled.
+    cancel: CancellationToken,
+    /// The frame's `QUERY_SUB`s not yet handed to the dispatcher.
+    remaining: usize,
+    /// Dropped once `remaining` reaches zero, which wakes the read loop.
+    /// `None` signals no one.
+    done: Option<oneshot::Sender<()>>,
+}
+
+impl FrameSubscribes {
+    /// Counts one of the frame's `QUERY_SUB`s as handed on.
+    fn handed_on(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0 {
+            self.done = None;
+        }
+    }
 }
 
 /// Dispatches one deserialized frame through the operation pipeline.
@@ -1248,6 +1343,7 @@ async fn dispatch_message(
     operation_service: Option<Arc<OperationService>>,
     dispatcher: Option<Arc<PartitionDispatcher>>,
     tx: mpsc::Sender<OutboundMessage>,
+    mut subscribes: Option<FrameSubscribes>,
 ) {
     let (Some(classify_svc), Some(dispatcher)) = (operation_service, dispatcher) else {
         debug!(
@@ -1266,11 +1362,21 @@ async fn dispatch_message(
                 &classify_svc,
                 &dispatcher,
                 &tx,
+                subscribes.as_mut(),
             )
             .await;
         }
         InboundFrame::Message(tg_msg) => {
-            dispatch_one_message(tg_msg, conn_id, principal, &classify_svc, &dispatcher, &tx).await;
+            dispatch_one_message(
+                tg_msg,
+                conn_id,
+                principal,
+                &classify_svc,
+                &dispatcher,
+                &tx,
+                subscribes.as_mut(),
+            )
+            .await;
         }
     }
 }
@@ -1281,6 +1387,15 @@ async fn dispatch_message(
 /// dispatched as a single operation. Everything a message can be answered with
 /// is decided here, so that a caller holding a message has one place to hand it
 /// to and the answer cannot depend on which caller that was.
+///
+/// With `subscribes`, a `QUERY_SUB` first waits for one of its connection's
+/// subscribe slots; without, it is admitted against the node's bound alone.
+/// Returns `true` only when that wait ended because the connection's token was
+/// cancelled: the message was then neither dispatched nor answered.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every answer a message can get is decided in this one place"
+)]
 async fn dispatch_one_message(
     tg_msg: TopGunMessage,
     conn_id: ConnectionId,
@@ -1288,14 +1403,28 @@ async fn dispatch_one_message(
     classify_svc: &OperationService,
     dispatcher: &Arc<PartitionDispatcher>,
     tx: &mpsc::Sender<OutboundMessage>,
-) {
+    mut subscribes: Option<&mut FrameSubscribes>,
+) -> bool {
     // Intercept OpBatch messages before generic classify/dispatch.
     // Split by partition so each sub-batch runs on a dedicated partition worker
     // rather than serializing all ops on the single global worker.
     if let TopGunMessage::OpBatch(ref batch_msg) = tg_msg {
         dispatch_op_batch(batch_msg, conn_id, principal, classify_svc, dispatcher, tx).await;
-        return;
+        return false;
     }
+
+    // A live or one-shot subscribe holds a slot of its connection until its
+    // subscribe task ends, or until its dispatch returns when the prefix
+    // started no task (TG-LIVE-006).
+    let slot = match (&tg_msg, subscribes.as_deref_mut()) {
+        (TopGunMessage::QuerySub(_), Some(frame)) => {
+            match acquire_subscribe_slot(&frame.slots, &frame.cancel).await {
+                Some(permit) => Some(SubscribeSlot::new(permit)),
+                None => return true,
+            }
+        }
+        _ => None,
+    };
 
     // A live subscribe sends its snapshot from its own task, which its prefix
     // starts. One shed, or ended by the operation timeout, before the prefix
@@ -1316,7 +1445,16 @@ async fn dispatch_one_message(
     };
 
     // Classify the message into a typed Operation
-    match classify_svc.classify(tg_msg, None, CallerOrigin::Client) {
+    let classified = classify_svc.classify(tg_msg, None, CallerOrigin::Client);
+
+    // The read loop is woken only now, right before the dispatch, so a frame it
+    // reads next reaches the global worker after this subscribe as rarely as
+    // possible. A subscribe that fails classification is counted too.
+    if let (Some(frame), Some(_)) = (subscribes, &slot) {
+        frame.handed_on();
+    }
+
+    match classified {
         Ok(mut op) => {
             // Set connection_id for domain services (subscription tracking, heartbeat).
             // Set principal so the authorization middleware can evaluate RBAC without
@@ -1325,9 +1463,16 @@ async fn dispatch_one_message(
             if let Some(p) = principal.clone() {
                 op.set_principal(p);
             }
+            if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+                ctx.subscribe_slot.clone_from(&slot);
+            }
 
             // Route through the partition dispatcher (MPSC channel per worker)
-            match dispatcher.dispatch(op).await {
+            let result = dispatcher.dispatch(op).await;
+            // A slot the prefix did not take goes back before any answer is
+            // sent, so a client that reads its answer finds the slot free.
+            drop(slot.as_ref().and_then(SubscribeSlot::take));
+            match result {
                 Ok(resp) => {
                     send_operation_response(resp, tx).await;
                 }
@@ -1415,6 +1560,7 @@ async fn dispatch_one_message(
             );
         }
     }
+    false
 }
 
 /// Which transport a verdict was produced on.
@@ -2169,6 +2315,7 @@ async fn dispatch_envelope(
     classify_svc: &OperationService,
     dispatcher: &Arc<PartitionDispatcher>,
     tx: &mpsc::Sender<OutboundMessage>,
+    mut subscribes: Option<&mut FrameSubscribes>,
 ) {
     let messages = match envelope {
         // Drop the WHOLE frame if it packs more inner items than the cap. This
@@ -2201,15 +2348,21 @@ async fn dispatch_envelope(
         // One inner message at a time, awaited: that is what keeps the answers
         // in envelope order. Handing it to the entry a top-level message takes
         // is what makes the answer the same on both paths (TG-DISP-001).
-        dispatch_one_message(
+        let cancelled = dispatch_one_message(
             inner_msg,
             conn_id,
             principal.clone(),
             classify_svc,
             dispatcher,
             tx,
+            subscribes.as_deref_mut(),
         )
         .await;
+        // A cancelled slot wait admits nothing, not even a later subscribe of
+        // the envelope that could take a slot freed meanwhile (TG-LIVE-006).
+        if cancelled {
+            break;
+        }
     }
 }
 
@@ -4917,6 +5070,7 @@ mod tests {
             &fx.classify_svc,
             &fx.dispatcher,
             &tx,
+            None,
         )
         .await;
         queued_frames(tx, rx).await
@@ -4951,6 +5105,7 @@ mod tests {
             &fx.classify_svc,
             &fx.dispatcher,
             &tx,
+            None,
         )
         .await;
         queued_frames(tx, rx).await
@@ -5045,6 +5200,7 @@ mod tests {
                 &classify_svc,
                 &dispatcher,
                 &tx,
+                None,
             )
             .await;
         }
@@ -5170,6 +5326,8 @@ mod tests {
         dispatcher: Arc<PartitionDispatcher>,
         classify_svc: OperationService,
         conn: Arc<ConnectionHandle>,
+        /// `conn`'s subscribe slots, as its read loop would hold them.
+        slots: Arc<Semaphore>,
         rx: mpsc::Receiver<OutboundMessage>,
         writer: ConnectionId,
         _writer_rx: mpsc::Receiver<OutboundMessage>,
@@ -5238,6 +5396,7 @@ mod tests {
             dispatcher,
             classify_svc: OperationService::new(hlc, server_config),
             conn,
+            slots: Arc::new(Semaphore::new(SUBSCRIBE_SLOTS_PER_CONNECTION)),
             rx,
             writer: writer.id,
             _writer_rx: writer_rx,
@@ -5277,7 +5436,8 @@ mod tests {
     }
 
     impl SubscribeFixture {
-        /// Hands `msg` to `dispatch_one_message` as the subscriber.
+        /// Hands `msg` to `dispatch_one_message` as the subscriber, a
+        /// `QUERY_SUB` taking one of its slots.
         async fn send(&self, msg: TopGunMessage) {
             dispatch_one_message(
                 msg,
@@ -5286,6 +5446,12 @@ mod tests {
                 &self.classify_svc,
                 &self.dispatcher,
                 &self.conn.tx,
+                Some(&mut FrameSubscribes {
+                    slots: self.slots.clone(),
+                    cancel: self.conn.cancel.clone(),
+                    remaining: 1,
+                    done: None,
+                }),
             )
             .await;
         }
@@ -5371,6 +5537,7 @@ mod tests {
                     &classify_svc,
                     &dispatcher,
                     &tx,
+                    None,
                 )
                 .await;
             })
@@ -6260,6 +6427,7 @@ mod tests {
             &fx.classify_svc,
             &fx.dispatcher,
             &tx,
+            None,
         )
         .await;
         queued_frames(tx, rx).await
