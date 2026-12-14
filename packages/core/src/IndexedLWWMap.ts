@@ -660,6 +660,17 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
   }
 
   /**
+   * Adopt the server's record for a key (with index updates): the adopted
+   * record replaces the key's entry in every index; a tombstone removes it,
+   * and a re-stamp with an equal value leaves the indexes as they were.
+   */
+  public adopt(key: K, record: LWWRecord<V>): void {
+    void key;
+    void record;
+    throw new Error('IndexedLWWMap.adopt is not implemented');
+  }
+
+  /**
    * Clear all data (and indexes).
    */
   public clear(): void {

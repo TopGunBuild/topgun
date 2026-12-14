@@ -186,6 +186,28 @@ export class LWWMap<K, V> {
   }
 
   /**
+   * Sets the server's record for a key unconditionally, whatever its
+   * timestamp relative to the local one.
+   *
+   * The server orders writes to a key by its own clock, so a device whose
+   * clock runs ahead holds local stamps that {@link merge} would let beat a
+   * later server winner. The caller decides when the server's record is
+   * authoritative for the key (no local write to it is pending) and hands it
+   * here instead of to {@link merge}.
+   *
+   * Contract: the record replaces the key's record (a tombstone included),
+   * its Merkle leaf is updated, the clock is advanced past the record's
+   * timestamp, and listeners are notified only when the visible entry changed
+   * (presence or value), so re-stamping an unchanged value does not re-render
+   * subscribers.
+   */
+  public adopt(key: K, record: LWWRecord<V>): void {
+    void key;
+    void record;
+    throw new Error('LWWMap.adopt is not implemented');
+  }
+
+  /**
    * Reconciles the server's authoritative re-stamp of one of this client's own
    * optimistic writes.
    *
