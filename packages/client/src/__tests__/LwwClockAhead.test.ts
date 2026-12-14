@@ -438,6 +438,25 @@ describe('LWW client against server stamps, whatever its clock', () => {
     await expectEnd('E');
   });
 
+  it('a write committed while the op log is read, and read with it, stays its latest local op', async () => {
+    let read!: (ops: OpLogEntry[]) => void;
+    await setUp(HOUR, new Promise<OpLogEntry[]>((resolve) => (read = resolve)));
+    storage.nextId = 2;
+    await put('Y');
+    const mine = map.getRecord(KEY) as LWWRecord<string>;
+    // The read began after the write's commit, so its row is among the ops read.
+    read([
+      earlierPut(1, 'X', mine.timestamp.millis - 1),
+      { ...earlierPut(2, 'Y', 0), record: mine, timestamp: mine.timestamp },
+    ]);
+    await settle();
+    send('1', '2');
+    await removeEvent();
+    ack('2', [stamp('1', T + 10), stamp('2', T + 20)]);
+    await expectEnd('Y');
+    expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 20);
+  });
+
   it("an earlier session's op of a map not opened is stored under the server's stamp at its ack", async () => {
     const offset = HOUR;
     const mine: LWWRecord<string> = {
