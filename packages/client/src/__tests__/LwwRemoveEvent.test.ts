@@ -533,7 +533,7 @@ describe('LWW REMOVE server event (TopGunClient map)', () => {
     expect(sameStamp(map.getRecord('k')?.timestamp, stored.timestamp)).toBe(true);
   });
 
-  it('the restore merges by stamp when memory holds a record other than the pending PUT', async () => {
+  it('the restore merges by stamp when a server record for the pending PUT is held', async () => {
     const stored = serverRecord('stored', Date.now() - 1_000);
     stored.timestamp.nodeId = 'earlier-session';
     storage.kv.set(`${MAP}:k`, stored);
@@ -562,7 +562,9 @@ describe('LWW REMOVE server event (TopGunClient map)', () => {
       'k',
       serverRecord('server', stored.timestamp.millis - 1_000),
     );
-    expect(map.get('k')).toBe('server');
+    // The key is pending, so the server record is held and memory is untouched
+    // (TG-LWW-002); the restore still brings the earlier session's PUT back.
+    expect(map.get('k')).toBeUndefined();
     storage.releaseGet();
     await ended;
 
