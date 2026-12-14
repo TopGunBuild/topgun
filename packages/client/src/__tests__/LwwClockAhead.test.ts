@@ -3,6 +3,7 @@ import type { LWWRecord } from '@topgunbuild/core';
 import { SyncEngine } from '../SyncEngine';
 import type { IStorageAdapter, OpLogEntry, StorageMutation } from '../IStorageAdapter';
 import { NullConnectionProvider } from '../connection/NullConnectionProvider';
+import { setClockOffset } from './helpers/participantClock';
 
 /**
  * The server orders LWW writes by arrival: it re-stamps each client PUT with
@@ -51,7 +52,10 @@ class MemoryStorage implements IStorageAdapter {
   }
   async markOpsSynced(): Promise<void> {}
   async deleteOp(): Promise<void> {}
+  /** Awaited inside `commitWrite`; a rejection fails the commit. */
+  commitHook?: () => Promise<void>;
   async commitWrite(mutations: StorageMutation[]): Promise<number> {
+    if (this.commitHook) await this.commitHook();
     for (const m of mutations) {
       if (m.store !== 'kv') continue;
       if (m.type === 'remove') this.kv.delete(m.key);
@@ -170,5 +174,247 @@ describe('LWW write from a device whose clock is ahead of the server', () => {
     // And the key is not reported as synced while holding the losing value.
     const state = engine.getRecordSyncStateTracker().get(MAP, KEY);
     expect({ state, value: map.get(KEY) }).not.toEqual({ state: 'synced', value: 'A' });
+  });
+});
+
+/**
+ * The client against a scripted server, whose stamps are the only order
+ * (TG-KEY-001): frames are recorded as sent, acks are the server's normal
+ * aggregated shape (`lastId`, `stamps`, no `results`), events carry the
+ * server's stamp. Each arm ends on the value the scripted server holds, in
+ * memory and in storage (TG-LWW-002).
+ */
+describe('LWW client against server stamps, whatever its clock', () => {
+  let engine: SyncEngine;
+  let storage: MemoryStorage;
+  let map: LWWMap<string, string>;
+  let T: number;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the test drives the engine's private message handlers
+  const priv = () => engine as any;
+
+  const setUp = async (offsetMs: number) => {
+    storage = new MemoryStorage();
+    engine = new SyncEngine({
+      nodeId: 'device',
+      connectionProvider: new NullConnectionProvider(),
+      storageAdapter: storage,
+      heartbeat: { enabled: false },
+    });
+    setClockOffset(engine, offsetMs);
+    await settle();
+    map = new LWWMap<string, string>(engine.getHLC());
+    engine.registerMap(MAP, map);
+    T = Date.now();
+  };
+
+  afterEach(() => {
+    engine.close();
+  });
+
+  const put = (value: string) => {
+    const record = map.set(KEY, value);
+    return engine.recordOperation(MAP, 'PUT', KEY, { record, timestamp: record.timestamp }, [
+      { store: 'kv', type: 'put', key: `${MAP}:${KEY}`, value: record },
+    ]);
+  };
+  const remove = () => {
+    const record = map.remove(KEY);
+    return engine.recordOperation(MAP, 'REMOVE', KEY, { record, timestamp: record.timestamp }, [
+      { store: 'kv', type: 'put', key: `${MAP}:${KEY}`, value: record },
+    ]);
+  };
+  /** A frame carrying these ops left on the current connection. */
+  const send = (...ids: string[]) => priv().recordSentBatch(ids);
+  const stamp = (opId: string, millis: number) => ({ opId, millis, counter: 0, nodeId: 'server' });
+  const ack = (lastId: string, stamps: ReturnType<typeof stamp>[] = []) =>
+    priv().handleOpAck({
+      type: 'OP_ACK',
+      payload: { lastId, achievedLevel: 'APPLIED', ...(stamps.length > 0 ? { stamps } : {}) },
+    });
+  const serverRecord = (value: string, millis: number): LWWRecord<string> => ({
+    value,
+    timestamp: { millis, counter: 0, nodeId: 'server' },
+  });
+  const event = (value: string, millis: number) =>
+    priv().handleServerEvent({
+      type: 'SERVER_EVENT',
+      payload: { mapName: MAP, eventType: 'PUT', key: KEY, record: serverRecord(value, millis) },
+    });
+  const removeEvent = () =>
+    priv().handleServerEvent({
+      type: 'SERVER_EVENT',
+      payload: { mapName: MAP, eventType: 'REMOVE', key: KEY },
+    });
+  const reject = (opId: string) =>
+    priv().handleOpRejected({
+      type: 'OP_REJECTED',
+      payload: { opId, reason: 'refused', permanent: true },
+    });
+
+  /** Memory and storage hold the server's value (`undefined`: removed). */
+  const expectEnd = async (value: string | undefined) => {
+    await settle();
+    expect(map.get(KEY)).toBe(value);
+    const stored = storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string> | undefined;
+    expect(stored?.value ?? undefined).toBe(value);
+    const state = engine.getRecordSyncStateTracker().get(MAP, KEY);
+    if (state === 'synced') expect(map.get(KEY)).toBe(value);
+  };
+
+  it('−1 h: pending write not overwritten by an older event', async () => {
+    await setUp(-HOUR);
+    const x = await put('X');
+    send(x);
+    // The server applied E before X: E's stamp is below X's server stamp but
+    // above the device's own (an hour behind).
+    await event('E', T);
+    await settle();
+    expect(map.get(KEY)).toBe('X');
+    expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).value).toBe('X');
+
+    ack(x, [stamp(x, T + 10)]);
+    await expectEnd('X');
+    expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 10);
+  });
+
+  it('+1 h: event of a write applied after the pending op wins at its ack', async () => {
+    await setUp(HOUR);
+    const x = await put('X');
+    send(x);
+    await event('E', T + 20);
+    ack(x, [stamp(x, T + 10)]);
+    await expectEnd('E');
+  });
+
+  it.each([
+    ['+1 h', HOUR],
+    ['−1 h', -HOUR],
+  ])('%s: older event after the ack does not win', async (_label, offset) => {
+    await setUp(offset);
+    const x = await put('X');
+    send(x);
+    ack(x, [stamp(x, T + 10)]);
+    // E was applied before X; its event reaches the device after X's ack.
+    await event('E', T);
+    await expectEnd('X');
+    // The writer's leaf equals the server's: same record under the same stamp.
+    const server = new LWWMap<string, string>(engine.getHLC());
+    server.merge(KEY, serverRecord('X', T + 10));
+    expect(map.getMerkleTree().getRootHash()).toBe(server.getMerkleTree().getRootHash());
+  });
+
+  it('two ops on one key applied by the server in reverse order', async () => {
+    await setUp(HOUR);
+    const x1 = await put('X1');
+    send(x1);
+    const x2 = await put('X2');
+    send(x2);
+    // The server applied X2 first, then X1: X1 is its winner.
+    ack(x2, [stamp(x2, T + 10)]);
+    ack(x1, [stamp(x1, T + 20)]);
+    await expectEnd('X1');
+  });
+
+  it("pending REMOVE, server applies X, E, R, both events before X's results-less ack → client ends removed", async () => {
+    await setUp(0);
+    const x = await remove();
+    send(x);
+    await event('E', T + 20);
+    await removeEvent();
+    ack(x, [stamp(x, T + 10)]);
+    await expectEnd(undefined);
+  });
+
+  it('X1 PUT acked, X2 REMOVE pending, foreign R applied, X2 permanently refused → client ends removed', async () => {
+    await setUp(0);
+    const x1 = await put('X1');
+    send(x1);
+    const x2 = await remove();
+    send(x2);
+    ack(x1, [stamp(x1, T + 10)]);
+    await removeEvent();
+    reject(x2);
+    await expectEnd(undefined);
+  });
+
+  it.each([
+    ['before', true],
+    ['after', false],
+  ])(
+    "server applies X2, X1, R, acks X1 then X2, R's event %s X1's ack → ends on X2's tombstone",
+    async (_label, removeFirst) => {
+      await setUp(HOUR);
+      const x1 = await put('X1');
+      send(x1);
+      const x2 = await remove();
+      send(x2);
+      if (removeFirst) await removeEvent();
+      ack(x1, [stamp(x1, T + 20)]);
+      if (!removeFirst) await removeEvent();
+      ack(x2, [stamp(x2, T + 10)]);
+      await expectEnd(undefined);
+    },
+  );
+
+  it('held winner during a `recordOperation` whose commit fails is adopted', async () => {
+    await setUp(HOUR);
+    let failCommit!: (err: Error) => void;
+    storage.commitHook = () =>
+      new Promise<void>((_resolve, rejectCommit) => {
+        failCommit = rejectCommit;
+      });
+    const written = put('X').catch(() => undefined);
+    await settle();
+    await event('E', T + 10);
+    expect(map.get(KEY)).toBe('X');
+    failCommit(new Error('commit failed'));
+    await written;
+    await expectEnd('E');
+  });
+
+  it('refused PUT ends on the held winner', async () => {
+    await setUp(HOUR);
+    const x = await put('X');
+    send(x);
+    await event('E', T + 10);
+    reject(x);
+    await expectEnd('E');
+  });
+
+  it('old-connection held record not adopted at a replayed ack', async () => {
+    await setUp(-HOUR);
+    const x = await put('X');
+    send(x);
+    // Held on the old connection; the server applies X after E there, and
+    // the ack is lost with the connection.
+    await event('E', T + 5);
+    priv().handleConnectionLost();
+    send(x);
+    // The resend is a replay (TG-SYNC-005): acknowledged with no stamp.
+    ack(x);
+    await expectEnd('X');
+  });
+
+  it("replayed copy's stampless ack before the original's stamped ack", async () => {
+    await setUp(-HOUR);
+    const x = await put('X');
+    send(x);
+    await event('E', T + 5);
+    send(x); // the resend, in a second frame on the same connection
+    ack(x); // the resend's answer: a replay, no stamp
+    ack(x, [stamp(x, T + 10)]); // the original's answer, late
+    await expectEnd('X');
+  });
+
+  it('NO_AUTH double apply with an interleaved foreign write', async () => {
+    await setUp(-HOUR);
+    const x = await put('X');
+    send(x);
+    send(x);
+    ack(x, [stamp(x, T + 10)]);
+    await event('W', T + 20);
+    ack(x, [stamp(x, T + 30)]); // the second apply of the resend, late
+    await expectEnd('X');
   });
 });
