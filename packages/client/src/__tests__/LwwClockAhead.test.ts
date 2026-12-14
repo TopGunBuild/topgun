@@ -24,6 +24,8 @@ const HOUR = 60 * 60 * 1000;
 
 class MemoryStorage implements IStorageAdapter {
   kv = new Map<string, unknown>();
+  /** The op log an earlier session left. */
+  pendingOps: OpLogEntry[] = [];
   private nextId = 1;
   async initialize(): Promise<void> {}
   async close(): Promise<void> {}
@@ -48,7 +50,7 @@ class MemoryStorage implements IStorageAdapter {
     return this.nextId++;
   }
   async getPendingOps(): Promise<OpLogEntry[]> {
-    return [];
+    return this.pendingOps;
   }
   async markOpsSynced(): Promise<void> {}
   async deleteOp(): Promise<void> {}
@@ -193,8 +195,9 @@ describe('LWW client against server stamps, whatever its clock', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the test drives the engine's private message handlers
   const priv = () => engine as any;
 
-  const setUp = async (offsetMs: number) => {
+  const setUp = async (offsetMs: number, earlierOps: OpLogEntry[] = []) => {
     storage = new MemoryStorage();
+    storage.pendingOps = earlierOps;
     engine = new SyncEngine({
       nodeId: 'device',
       connectionProvider: new NullConnectionProvider(),
@@ -245,6 +248,12 @@ describe('LWW client against server stamps, whatever its clock', () => {
     priv().handleServerEvent({
       type: 'SERVER_EVENT',
       payload: { mapName: MAP, eventType: 'REMOVE', key: KEY },
+    });
+  /** A Merkle walk answers the key's bucket with the server's record. */
+  const leaf = (value: string, millis: number) =>
+    priv().merkleSyncHandler.handleSyncRespLeaf({
+      mapName: MAP,
+      records: [{ key: KEY, record: serverRecord(value, millis) }],
     });
   const reject = (opId: string) =>
     priv().handleOpRejected({
@@ -302,6 +311,57 @@ describe('LWW client against server stamps, whatever its clock', () => {
     const server = new LWWMap<string, string>(engine.getHLC());
     server.merge(KEY, serverRecord('X', T + 10));
     expect(map.getMerkleTree().getRootHash()).toBe(server.getMerkleTree().getRootHash());
+  });
+
+  it('−1 h: walk leaf of a write applied after the pending op is held, then wins at its ack', async () => {
+    await setUp(-HOUR);
+    const x = await put('X');
+    send(x);
+    await leaf('E', T + 20);
+    await settle();
+    expect(map.get(KEY)).toBe('X');
+    expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).value).toBe('X');
+
+    ack(x, [stamp(x, T + 10)]);
+    await expectEnd('E');
+  });
+
+  it('+1 h: walk leaf below the device clock is adopted for a key acked with no stamp', async () => {
+    await setUp(HOUR);
+    const x = await put('X');
+    send(x);
+    ack(x);
+    await settle();
+    await leaf('E', T);
+    await expectEnd('E');
+  });
+
+  it("an earlier session's op is the key's latest local op after a REMOVE event", async () => {
+    const offset = HOUR;
+    const mine: LWWRecord<string> = {
+      value: 'X',
+      timestamp: { millis: Date.now() + offset, counter: 0, nodeId: 'device' },
+    };
+    await setUp(offset, [
+      {
+        id: 1,
+        mapName: MAP,
+        opType: 'PUT',
+        key: KEY,
+        record: mine,
+        timestamp: mine.timestamp,
+        synced: 0,
+      } as unknown as OpLogEntry,
+    ]);
+    storage.kv.set(`${MAP}:${KEY}`, mine);
+    map.merge(KEY, mine);
+    send('1');
+    // The server applied R, then X: R's event arrives while X is pending.
+    await removeEvent();
+    ack('1', [stamp('1', T + 10)]);
+    await expectEnd('X');
+    expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 10);
+    expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).timestamp.millis).toBe(T + 10);
   });
 
   it('two ops on one key applied by the server in reverse order', async () => {
