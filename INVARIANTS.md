@@ -6797,7 +6797,9 @@ weaker than a test.
   5. *Refusal.* A permanent `OP_REJECTED` that ends the key's pending state adopts the highest held
      record; with nothing held the local value stays (TODO-919). A retryable refusal settles
      nothing. A `recordOperation` that releases the key without reaching the op log settles it the
-     same way.
+     same way. An op dropped by back-pressure (`drop-oldest`) that ends the key's pending state settles
+     it like a stampless acknowledgement: the highest held record, else *unconfirmed* — the server may
+     or may not have the op.
   6. *Connection.* Held records, kept acknowledged records and *remove-seen* marks are dropped when
      the connection generation changes; *unconfirmed* marks are kept.
   7. *Late entries.* An acknowledged LWW op with another sent frame still unanswered keeps its
@@ -6847,12 +6849,23 @@ weaker than a test.
       concurrently).
   12. A late stamp entry whose op is no longer kept (its unanswered sends reached zero, or the
       connection generation changed) is ignored.
+  13. The writer's own REMOVE: its acknowledgement settles the key on a tombstone under the server's
+      stamp, while the server keeps no record of a removed key, so the writer's root differs from the
+      server's as it did before this invariant (`TG-LWW-001` Not claimed 1, TODO-736 (1)).
+  14. Storage order under a storage adapter whose `put` awaits before it writes
+      (`EncryptedStorageAdapter` encrypts first): a server record decided for a key that is not
+      pending can reach storage after a local write of the key committed meanwhile, so storage holds
+      the older server record while memory and the op log hold the local write, as before this
+      invariant; the op is still sent and its acknowledgement settles the key. The IndexedDB adapter
+      issues (or, before it is open, queues) the `put` in the step of the decision, and runs write
+      transactions in the order they were created.
 - **Maintaining code:** `packages/core/src/LWWMap.ts` `adopt`; `packages/core/src/IndexedLWWMap.ts`
   `adopt`; `packages/client/src/SyncEngine.ts` (`applyServerLwwRecord`, `placeServerLwwRecord`,
   `applyOpAck`, `settleAckedLww`, `settleLwwKey`, `holdOwnLwwRecord`, the held / unconfirmed /
-  remove-seen state, the unanswered-send counts and kept acknowledged records, the refusal and
-  `recordOperation` release paths, the connection-generation reset);
+  remove-seen state, the unanswered-send counts and kept acknowledged records, the refusal,
+  `recordOperation` and back-pressure drop release paths, the connection-generation reset);
   `packages/client/src/sync/MerkleSyncHandler.ts` (walk leaves through the engine);
+  `packages/client/src/sync/BackpressureController.ts` (`onOpDropped` gets the dropped entry);
   `packages/server-rust/src/network/handlers/websocket.rs` (`ack_stamps`).
 - **Enforcing test:**
   `the_aggregated_ack_names_the_stamp_each_lww_write_was_broadcast_with` and
