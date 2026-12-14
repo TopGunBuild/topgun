@@ -1157,6 +1157,9 @@ export class SyncEngine {
     const MAX_REPORTED_SHED_NAMES = 10;
     let droppedInvalidName = 0;
     const shedMapNames: string[] = [];
+    // A key's last restored op is its latest local op (TG-LWW-002), unless a
+    // write committed while the ops were read already marked a newer one.
+    const markedBeforeLoad = new Set(this.lwwLatestOp.keys());
     for (const op of pendingOps) {
       const restored = {
         ...op,
@@ -1173,6 +1176,10 @@ export class SyncEngine {
         continue;
       }
       this.opLog.push(restored);
+      const slot = inFlightPutSlot(restored.mapName, restored.key);
+      if (isPendingLww(restored, restored.mapName) && !markedBeforeLoad.has(slot)) {
+        this.lwwLatestOp.set(slot, restored.id);
+      }
       // Surface restored pending ops to the per-record sync-state tracker so
       // they project to 'pending' or 'local-only' immediately on engine boot.
       this.recordSyncStateTracker.onAppend(restored);
