@@ -5145,7 +5145,7 @@ weaker than a test.
 | `a_close_ends_the_capturing` (`query.rs`) | the close ends the capturing, also with nothing captured. Shown red on the tree that ends it only after a fold | CI (`cargo test`) |
 | `a_window_is_the_oracle_over_any_sequence` (`window.rs`, proptest, 4 000 cases) | the window's deltas, keys and ranks are those of the algorithm that sorted every row per write. Shown red on four trees: the old place searched with the new value's key; no ENTER for the row a removal lets in; an unlimited window's ranks in arbitrary order; a trimmed row kept in the membership set | CI (`cargo test`) |
 
-### TG-LIVE-006: A QUERY_SUB holds the global worker only for its registration, its scan is bounded by its connection's lifetime and by the node's scan permits, and every QUERY_SUB that fails is answered with a frame carrying its query id
+### TG-LIVE-006: A QUERY_SUB holds the global worker only for its registration, its scan is bounded by its connection's lifetime and by the node's scan permits, every QUERY_SUB that fails is answered with a frame carrying its query id, and one connection's subscribes are bounded by its own slots
 
 - **Scope:** a `QUERY_SUB` (live or one-shot) a WebSocket client sends to one node, from
   `dispatch_one_message` through the global worker to its answer; and the re-snapshots of
@@ -5174,6 +5174,18 @@ weaker than a test.
   registration to its seed, a re-snapshot from after its frame slot to its seed; neither holds one
   across a fence, a close or a send. Waiting is a FIFO queue with no timeout, metered by
   `topgun_query_scan_waiters` and `topgun_query_scan_oldest_wait_seconds` (at most 1 s stale).
+  A connection holds at most 32 subscribe slots. A `QUERY_SUB`, live or one-shot, holds one from
+  before its classification until its subscribe task ends, or, when no task is admitted, until its
+  dispatch returns. A `QUERY_SUB` that finds no free slot waits, with no timeout, until a slot
+  frees or its connection's token is cancelled; a cancelled wait admits and sends nothing, and no
+  later inner message of its envelope is dispatched. The connection's read loop reads no frame
+  after one that carries a `QUERY_SUB` until every `QUERY_SUB` of that frame holds a slot and has
+  been handed to the dispatcher (or failed its classification). So a burst of one connection
+  waits and is never refused by the node bound unless other connections hold more than 224
+  subscribe tasks. Re-snapshots take no slot. The waiting `QUERY_SUB`s are metered by depth
+  (`topgun_query_subscribe_slot_waiters`) and by the age of the oldest
+  (`topgun_query_subscribe_slot_oldest_wait_seconds`, refreshed at least every second while one
+  waits).
   (d) **Answer.** A `QUERY_SUB` that fails gets a frame carrying its query id: at the transport, a
   live subscribe shed or timed out before its registration gets the empty snapshot and
   `QUERY_SNAPSHOT_OVERFLOW` of `TG-LIVE-001`(c), and every other error one
@@ -5183,8 +5195,8 @@ weaker than a test.
   `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
   message. A panic in the task is counted in `topgun_operation_panics_total` and logged once at
   `ERROR` without the query id (`TG-DISP-002`).
-  (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks`, the two waiter gauges,
-  `topgun_query_sub_failures_total{kind}` with every error kind (every error answer sent).
+  (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks`, the two scan waiter gauges,
+  the two subscribe slot gauges, `topgun_query_sub_failures_total{kind}` with every error kind (every error answer sent).
   **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
   `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
   (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
@@ -5199,7 +5211,24 @@ weaker than a test.
   - A frame for the other single-message request kinds that fail (TODO-1089); `SEARCH_SUB`,
     `HYBRID_SEARCH_SUB` and the sync requests still run on the global worker.
   - Fairness between connections inside the admission bound and the scan-permit queue; DAG
-    fragments a peer runs for a coordinator take no scan permit.
+    fragments a peer runs for a coordinator take no scan permit. A shed at the node bound is
+    answered as in (d); a retryable code for it is TODO-1110.
+  - Frames behind a waiting `QUERY_SUB` wait with it, heartbeats included. A connection whose 32
+    subscribe tasks all outlast the reaper's idle bound can be reaped.
+  - After an envelope that carries a `QUERY_SUB`, the read loop also waits until every inner
+    message before the envelope's last `QUERY_SUB` has finished dispatching (envelope dispatch is
+    sequential), for example an `OP_BATCH` under `per_op` fsync. Only raw clients are affected:
+    the TypeScript SDK sends no `BATCH`.
+  - A `PING` behind a waiting `QUERY_SUB` gets no `PONG` until the `QUERY_SUB` holds a slot. The
+    SDK drops a socket whose heartbeat is unanswered for 15 s and resends every live query on the
+    next connection, so a reconnect burst whose subscribes, all but the last 32, need more than
+    15 s to be admitted can turn into a reconnect loop.
+  - What the read-loop wait costs per `QUERY_SUB` frame (one oneshot and one wake-up of the read
+    loop) is not measured: the load harness sends no `QUERY_SUB`.
+  - A socket closed by the client while its read loop waits is noticed only on the next read, a
+    failed write or the reaper.
+  - The order of a `QUERY_SUB` against a later frame of the same connection once the `QUERY_SUB`
+    holds its slot: frames run concurrently (TODO-478).
   - `topgun_operations_total` and its duration histogram measure a `QUERY_SUB`'s prefix only.
   - A test of the `QUERY_FAILED(internal)` the outer subscribe task sends when a valid answer
     cannot be encoded: no reachable input makes that encode fail, so the branch is read, not shown.
@@ -5207,14 +5236,22 @@ weaker than a test.
   `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
   `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
   `query_sub_failed_frame`, `QueryService::resnapshot` (its scan permit);
-  `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms) and
-  `handle_socket` (the cancel at read-loop exit). Lock order: as `TG-FAN-001` states it.
+  `acquire_subscribe_slot`, `SUBSCRIBE_SLOT_WAITERS`, `SUBSCRIBE_SLOTS_PER_CONNECTION`;
+  `service/operation.rs` — `SubscribeSlot`;
+  `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms, the slot
+  take and release), `dispatch_envelope` (the stop at a cancelled admission) and `handle_socket`
+  (the cancel at read-loop exit, the subscribe-slot wait). Lock order: as `TG-FAN-001` states it.
   Citations are line-number-free.
 - **Enforcing test:** `a_held_subscribe_does_not_hold_the_global_worker`,
   `a_subscribe_slower_than_the_operation_timeout_delivers_its_snapshot`,
   `a_closed_socket_ends_its_held_subscribe`,
   `a_failed_one_shot_and_live_subscribe_are_answered_query_failed`,
-  `a_policy_refused_subscribe_registers_nothing_and_is_answered` (`websocket.rs`);
+  `a_policy_refused_subscribe_registers_nothing_and_is_answered`,
+  `one_connection_burst_past_the_task_bound_gets_every_snapshot`,
+  `frames_behind_a_waiting_subscribe_wait_with_it`,
+  `subscribes_answered_without_a_task_give_back_their_slot`,
+  `a_subscribe_waiting_for_a_slot_is_dropped_when_its_connection_ends`,
+  `subscribes_past_the_task_bound_are_answered_at_the_transport` (`websocket.rs`);
   `a_cancelled_connection_ends_its_subscribe_task`,
   `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
   `an_unsubscribe_while_waiting_for_a_permit_leaves_nothing`,
@@ -5231,7 +5268,10 @@ weaker than a test.
 - **Violation consequence:** a heartbeat and every sync request of the node stall behind one slow
   scan; a query slower than the operation timeout can never be served; a client query waits for
   ever for an answer; a failure is routed to a newer subscription of the same id and ends it; a
-  subscribe waiting for a permit overflows its buffer and goes terminal after its resubscribes.
+  subscribe waiting for a permit overflows its buffer and goes terminal after its resubscribes;
+  one client's burst of more than 256 `QUERY_SUB`s, which the SDK sends on every reconnect of a
+  client with that many live queries, is partly refused: its live views go empty and resubscribe
+  up to three times, and its one-shot queries fail.
 - **Discovered by:** TODO-1102 (a reconnect scan of 2.4 s and 5.0 s on the global worker, and the
   `[empty, overflow]` loop of a scan longer than the operation timeout).
 - **Status:** decided, **enforced**.
