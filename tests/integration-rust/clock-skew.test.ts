@@ -278,6 +278,17 @@ describe('Integration: clients with skewed clocks converge on the server values'
       await expectConverged(MAP, 'k', { v: 'on-time' });
     });
 
+    // The 0-skew client writes before it has seen the +1 h write: its stamp may
+    // fall in the millisecond of the server's, and it still ends on its own
+    // later write, because it settles on the server's stamps.
+    test('the +1 h write acked first, a 0-skew write unaware of it: every client ends on the later write', async () => {
+      const MAP = 'skew_s1_ahead_first_unseen';
+      await subscribeAll(MAP);
+      await put(ahead, MAP, 'k', 'ahead');
+      await put(onTime, MAP, 'k', 'on-time');
+      await expectConverged(MAP, 'k', { v: 'on-time' });
+    });
+
     const orders: Array<[number, string, string, string]> = [
       [1, '+1 h', '-1 h', '0'],
       [2, '+1 h', '0', '-1 h'],
@@ -422,7 +433,8 @@ describe('Integration: clients with skewed clocks converge on the server values'
     const lastWriter: Record<string, Participant> = { a: onTime, b: ahead, c: behind };
 
     // The server sends a live query's deltas to every subscriber except the
-    // writing connection, so a live query shows the keys another client wrote
+    // writing connection, and a client's own writes do not reach its live
+    // queries (TODO-1117), so a live query shows the keys another client wrote
     // last; those must carry the server's value on every client.
     const liveView = () =>
       Object.fromEntries(
