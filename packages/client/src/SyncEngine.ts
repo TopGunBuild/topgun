@@ -2963,6 +2963,23 @@ export class SyncEngine {
   }
 
   /**
+   * The one path by which a stamped server LWW record (a server event or a
+   * Merkle walk leaf) reaches a map and storage (TG-LWW-002).
+   * @returns true if the key's record in memory changed
+   */
+  private async applyServerLwwRecord(
+    mapName: string,
+    key: string,
+    record: LWWRecord<unknown>,
+  ): Promise<boolean> {
+    const localMap = this.maps.get(mapName);
+    if (!(localMap instanceof LWWMap)) return false;
+    if (!localMap.merge(key, record)) return false;
+    await this.storageAdapter.put(`${mapName}:${key}`, record);
+    return true;
+  }
+
+  /**
    * Helper method to apply a single server event to the local map.
    * Used by both SERVER_EVENT and SERVER_BATCH_EVENT handlers.
    */
@@ -2977,21 +2994,7 @@ export class SyncEngine {
     const localMap = this.maps.get(mapName);
     if (localMap) {
       if (localMap instanceof LWWMap && record) {
-        const accepted = localMap.merge(key, record);
-        if (accepted) {
-          // Server record won LWW: memory now holds it — persist so disk matches.
-          await this.storageAdapter.put(`${mapName}:${key}`, record);
-        } else if (localMap.adoptServerEcho(key, record)) {
-          // Echo of our own optimistic write that the server re-stamped with a
-          // timestamp our clock had briefly outrun. The value is unchanged, so
-          // adopt the server's authoritative timestamp to converge memory, the
-          // Merkle tree, and disk with the server instead of re-requesting
-          // buckets forever (the memory/disk HLC skew this used to create).
-          await this.storageAdapter.put(`${mapName}:${key}`, record);
-        }
-        // else: a strictly newer local write supersedes the echo. Keep memory
-        // and disk as-is (both carry the local write); do NOT persist the stale
-        // server record — that unconditional put was the F8 skew bug.
+        await this.applyServerLwwRecord(mapName, key, record);
       } else if (localMap instanceof LWWMap && eventType === 'REMOVE') {
         // The server keeps no record for a removed LWW key, so the client drops
         // its record and leaf too rather than writing a tombstone (TG-LWW-001).

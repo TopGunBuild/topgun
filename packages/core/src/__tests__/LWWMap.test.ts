@@ -151,82 +151,101 @@ describe('LWWMap (Last-Write-Wins CRDT)', () => {
   });
 });
 
-describe('LWWMap.adoptServerEcho (optimistic re-stamp reconciliation, F8)', () => {
-  // Same key + value under two timestamps: the client's optimistic HLC (which
-  // briefly outran the server) and the server's authoritative arrival-order HLC.
+describe('LWWMap.adopt', () => {
   const key = 'doc';
   const value = { title: 'hello', n: 1 };
+  // The device's clock runs ahead of the server: its own stamp is higher than
+  // the server's for the same write, so merge would keep the local record.
   const clientStamp = { millis: 2000, counter: 0, nodeId: 'client' };
   const serverStamp = { millis: 1000, counter: 0, nodeId: 'server' };
 
-  function clientMapWithOptimisticWrite() {
-    const map = new LWWMap<string, typeof value>(new HLC('client'));
-    // Optimistic local write carrying the (ahead-of-server) client timestamp.
+  function clientMap() {
+    const map = new LWWMap<string, unknown>(new HLC('client'));
     map.merge(key, { value, timestamp: clientStamp });
     return map;
   }
 
-  function serverMerkleRoot() {
-    const server = new LWWMap<string, typeof value>(new HLC('server'));
-    server.merge(key, { value, timestamp: serverStamp });
+  function serverRoot(record: { value: unknown; timestamp: typeof serverStamp }) {
+    const server = new LWWMap<string, unknown>(new HLC('server'));
+    server.merge(key, record);
     return server.getMerkleTree().getRootHash();
   }
 
-  test('rejected echo of our own write diverges the Merkle root (the F8 bug)', () => {
-    // Negative control: without adoption, the old unconditional-merge behavior
-    // leaves the client on the client timestamp while the server is on the
-    // server timestamp — the Merkle roots disagree even though the value is
-    // identical, which is exactly the perpetual bucket-re-request bug.
-    const client = clientMapWithOptimisticWrite();
-    const accepted = client.merge(key, { value, timestamp: serverStamp });
-    expect(accepted).toBe(false); // server ts < client ts → rejected
-    expect(client.getMerkleTree().getRootHash()).not.toBe(serverMerkleRoot());
+  test('re-stamp with an equal value does not notify and moves the root to the server', () => {
+    const client = clientMap();
+    const before = client.getMerkleTree().getRootHash();
+    const listener = jest.fn();
+    client.subscribe(listener);
+
+    // A structurally equal copy, as a value that went through msgpack.
+    client.adopt(key, { value: { n: 1, title: 'hello' }, timestamp: serverStamp });
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.getRecord(key)?.timestamp).toEqual(serverStamp);
+    expect(client.getMerkleTree().getRootHash()).not.toBe(before);
+    expect(client.getMerkleTree().getRootHash()).toBe(
+      serverRoot({ value, timestamp: serverStamp }),
+    );
   });
 
-  test('adopting the rejected echo converges the Merkle root with the server', () => {
-    const client = clientMapWithOptimisticWrite();
-    const accepted = client.merge(key, { value, timestamp: serverStamp });
-    expect(accepted).toBe(false);
+  test('a value change notifies once, even with an older stamp', () => {
+    const client = clientMap();
+    const listener = jest.fn();
+    client.subscribe(listener);
 
-    const adopted = client.adoptServerEcho(key, { value, timestamp: serverStamp });
-    expect(adopted).toBe(true);
+    const serverValue = { title: 'server', n: 2 };
+    client.adopt(key, { value: serverValue, timestamp: serverStamp });
 
-    // Memory now carries the server's authoritative timestamp...
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(client.get(key)).toEqual(serverValue);
     expect(client.getRecord(key)?.timestamp).toEqual(serverStamp);
-    // ...and the value is unchanged...
+  });
+
+  test('a new key notifies once', () => {
+    const client = new LWWMap<string, unknown>(new HLC('client'));
+    const listener = jest.fn();
+    client.subscribe(listener);
+
+    client.adopt(key, { value, timestamp: serverStamp });
+
+    expect(listener).toHaveBeenCalledTimes(1);
     expect(client.get(key)).toEqual(value);
-    // ...so the Merkle root matches the server's after a single round-trip.
-    expect(client.getMerkleTree().getRootHash()).toBe(serverMerkleRoot());
   });
 
-  test('does NOT adopt when a newer local write supersedes the echo (no data loss)', () => {
-    const client = clientMapWithOptimisticWrite();
-    // A second, newer local write changes the value before the first echo lands.
-    const newerValue = { title: 'hello', n: 2 };
-    const newerStamp = { millis: 3000, counter: 0, nodeId: 'client' };
-    client.merge(key, { value: newerValue, timestamp: newerStamp });
+  test('a tombstone replaces a live record and notifies once', () => {
+    const client = clientMap();
+    const listener = jest.fn();
+    client.subscribe(listener);
 
-    // The stale echo of the FIRST write arrives and is rejected by LWW...
-    expect(client.merge(key, { value, timestamp: serverStamp })).toBe(false);
-    // ...and must not be adopted, because its value differs from the live one.
-    expect(client.adoptServerEcho(key, { value, timestamp: serverStamp })).toBe(false);
+    client.adopt(key, { value: null, timestamp: serverStamp });
 
-    // The newer local write is preserved intact.
-    expect(client.get(key)).toEqual(newerValue);
-    expect(client.getRecord(key)?.timestamp).toEqual(newerStamp);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(client.get(key)).toBeUndefined();
+    expect(client.getRecord(key)).toEqual({ value: null, timestamp: serverStamp });
+    expect(client.getMerkleTree().getRootHash()).toBe(
+      serverRoot({ value: null, timestamp: serverStamp }),
+    );
   });
 
-  test('returns false when there is no local record for the key', () => {
-    const client = new LWWMap<string, typeof value>(new HLC('client'));
-    expect(client.adoptServerEcho(key, { value, timestamp: serverStamp })).toBe(false);
-  });
-
-  test('reconciles a rejected tombstone echo (REMOVE) by adopting the server ts', () => {
-    const client = new LWWMap<string, typeof value>(new HLC('client'));
-    // Local optimistic delete at an ahead-of-server timestamp.
+  test('a tombstone over a tombstone re-stamps without notifying', () => {
+    const client = new LWWMap<string, unknown>(new HLC('client'));
     client.merge(key, { value: null, timestamp: clientStamp });
-    expect(client.merge(key, { value: null, timestamp: serverStamp })).toBe(false);
-    expect(client.adoptServerEcho(key, { value: null, timestamp: serverStamp })).toBe(true);
+    const listener = jest.fn();
+    client.subscribe(listener);
+
+    client.adopt(key, { value: null, timestamp: serverStamp });
+
+    expect(listener).not.toHaveBeenCalled();
     expect(client.getRecord(key)?.timestamp).toEqual(serverStamp);
+  });
+
+  test('advances the clock past the record', () => {
+    const client = new LWWMap<string, unknown>(new HLC('client'));
+    const ahead = { millis: Date.now() + 60_000, counter: 7, nodeId: 'server' };
+
+    client.adopt(key, { value, timestamp: ahead });
+
+    const next = client.set('other', 1).timestamp;
+    expect(HLC.compare(next, ahead)).toBeGreaterThan(0);
   });
 });

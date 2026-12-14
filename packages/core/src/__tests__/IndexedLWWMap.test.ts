@@ -321,6 +321,27 @@ describe('IndexedLWWMap', () => {
 
       expect(results).toHaveLength(0);
     });
+
+    it('should replace the indexed entry on adopt, also with an older stamp', () => {
+      map.set('user1', { name: 'Alice', email: 'alice@example.com', age: 30, status: 'active' });
+      const local = map.getRecord('user1')!.timestamp;
+      // The server's stamp is below the local one: merge would reject it,
+      // adopt must still move the key's index entry to the server's value.
+      const older = { millis: local.millis - 1000, counter: 0, nodeId: 'server' };
+      const byOld: Query = { type: 'eq', attribute: 'email', value: 'alice@example.com' };
+      const byNew: Query = { type: 'eq', attribute: 'email', value: 'server@example.com' };
+
+      map.adopt('user1', {
+        value: { name: 'Alice', email: 'server@example.com', age: 30, status: 'active' },
+        timestamp: older,
+      });
+      expect(map.queryEntries(byNew).map(([k]) => k)).toEqual(['user1']);
+      expect(map.queryEntries(byOld)).toHaveLength(0);
+
+      map.adopt('user1', { value: null, timestamp: { ...older, counter: 1 } });
+      expect(map.queryEntries(byNew)).toHaveLength(0);
+      expect(map.queryEntries(byOld)).toHaveLength(0);
+    });
   });
 
   describe('live queries', () => {
