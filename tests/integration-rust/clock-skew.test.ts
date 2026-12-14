@@ -146,6 +146,21 @@ describe('Integration: clients with skewed clocks converge on the server values'
     );
   };
 
+  /**
+   * Lets the next writer see the previous write first, as a user writing
+   * after another device would. Without it, a client that compares its own
+   * stamp with the server's loses a write made in the same millisecond as the
+   * previous server stamp whatever its clock, and the arm would not isolate
+   * the skew. Does not throw: a client that never sees it fails the
+   * convergence check.
+   */
+  const sawWrite = (p: Participant, mapName: string, key: string, v: string) =>
+    settleOn(
+      () =>
+        JSON.stringify(valueOf(p.client.getMap<string, Value>(mapName).getRecord(key))) ===
+        JSON.stringify({ v }),
+    );
+
   /** What a fresh on-time client reads from the server. */
   const freshRead = async (mapName: string, key: string): Promise<unknown> => {
     const client = newClient(new MemoryStorageAdapter(), 0);
@@ -258,6 +273,7 @@ describe('Integration: clients with skewed clocks converge on the server values'
       const MAP = 'skew_s1_ahead_first';
       await subscribeAll(MAP);
       await put(ahead, MAP, 'k', 'ahead');
+      await sawWrite(onTime, MAP, 'k', 'ahead');
       await put(onTime, MAP, 'k', 'on-time');
       await expectConverged(MAP, 'k', { v: 'on-time' });
     });
@@ -275,8 +291,12 @@ describe('Integration: clients with skewed clocks converge on the server values'
       async (n, ...order) => {
         const MAP = `skew_s1_order_${n}`;
         await subscribeAll(MAP);
+        let previous: string | null = null;
         for (const name of order) {
-          await put(all.find((p) => p.name === name)!, MAP, 'k', `by ${name}`);
+          const writer = all.find((p) => p.name === name)!;
+          if (previous !== null) await sawWrite(writer, MAP, 'k', previous);
+          await put(writer, MAP, 'k', `by ${name}`);
+          previous = `by ${name}`;
         }
         await expectConverged(MAP, 'k', { v: `by ${order[2]}` });
       },
