@@ -36,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match them by `opId`. `OR_ADD` and `OR_REMOVE`, operations without an id, a `PUT` without a
   record and an operation answered as already applied (`TG-SYNC-005`) get no entry, while an
   explicit `REMOVE` is stamped whatever the map's kind; the field is absent when there is none, and
-  HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field; the client does not use it
-  yet.
+  HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field.
 
 - **Changed (server): a client operation applied before a crash is still known after the restart,
   while its write-ahead-log entry is (`TG-WAL-016`).** The WAL entry of a client operation with an
