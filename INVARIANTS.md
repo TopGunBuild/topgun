@@ -6886,7 +6886,11 @@ weaker than a test.
   in reverse row-id order: the later one's record wins after a REMOVE event", "two earlier-session
   ops of one key whose ids cannot be ordered: neither is placed after a REMOVE event", "a write
   committed while the op log is read stays the key's latest local op", "a write committed while the
-  op log is read, and read with it, stays its latest local op"); and the
+  op log is read, and read with it, stays its latest local op", "an earlier session's op of a map
+  not opened is stored under the server's stamp at its ack", and under "a pending op dropped by
+  back-pressure settles its key": "on the server record held while it was pending", "unconfirmed
+  with nothing held: the next server record is adopted", "not while a newer op of the key is still
+  pending: it ends on that op at its ack"); and the
   `adopt` tests of `packages/core/src/__tests__/LWWMap.test.ts` and `IndexedLWWMap.test.ts`.
 - **Integration tests:** `tests/integration-rust/clock-skew.test.ts` — three clients at +1 h,
   −1 h and 0: S1 LWW put conflict in every write order (red with the previous client on its arm
