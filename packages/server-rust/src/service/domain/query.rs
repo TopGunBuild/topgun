@@ -89,6 +89,13 @@ pub const QUERY_FAILED: &str = "QUERY_FAILED";
 /// (TG-LIVE-006).
 pub(crate) const SUBSCRIBE_TASKS_MAX: usize = 256;
 
+/// Subscribe slots of one connection: the `QUERY_SUB`s it may have admitted or
+/// waiting at once, so that one connection cannot take every node-wide subscribe
+/// task and have other connections' subscribes refused (TG-LIVE-006).
+pub(crate) const SUBSCRIBE_SLOTS_PER_CONNECTION: usize = 32;
+
+const _: () = assert!(SUBSCRIBE_SLOTS_PER_CONNECTION < SUBSCRIBE_TASKS_MAX);
+
 /// The most subscribe and re-snapshot scans a node runs at once, whatever its
 /// cores: each scan materialises up to `max_query_records` rows on the runtime
 /// threads the partition workers use.
@@ -988,6 +995,12 @@ enum SubscribeStart {
 struct AdmittedSubscribe {
     tail: SubscribeTail,
     task_permit: OwnedSemaphorePermit,
+    /// The connection's subscribe slot, if the operation carried one.
+    #[expect(
+        dead_code,
+        reason = "held until the subscribe task has answered, once the prefix takes the slot"
+    )]
+    connection_slot: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
 }
 
@@ -1828,6 +1841,7 @@ impl QueryService {
                 live,
             },
             task_permit,
+            connection_slot: None,
             cancel,
         })))
     }
@@ -1846,6 +1860,7 @@ impl QueryService {
         let AdmittedSubscribe {
             tail,
             task_permit,
+            connection_slot: _,
             cancel,
         } = admitted;
         #[cfg(test)]

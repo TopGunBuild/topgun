@@ -118,6 +118,7 @@ mod tests {
                 node_id: "test".to_string(),
             },
             call_timeout_ms: timeout_ms,
+            subscribe_slot: None,
         };
         Operation::GarbageCollect { ctx }
     }

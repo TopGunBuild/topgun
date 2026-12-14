@@ -3,6 +3,10 @@
 //! Defines the typed `Operation` enum (one variant per client-to-server message),
 //! `OperationContext` (per-operation metadata), and response/error types.
 
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::sync::OwnedSemaphorePermit;
 use topgun_core::messages;
 use topgun_core::Timestamp;
 
@@ -60,6 +64,34 @@ pub enum CallerOrigin {
 }
 
 // ---------------------------------------------------------------------------
+// SubscribeSlot
+// ---------------------------------------------------------------------------
+
+/// One of a connection's subscribe slots, carried by a `QUERY_SUB`'s context
+/// (TG-LIVE-006).
+///
+/// The permit must outlive the operation when the subscribe prefix admits a
+/// task, which then holds it until it has answered, and must be freed when the
+/// prefix does not. Clones of the context share one permit, and exactly one
+/// taker gets it; a slot nobody took is freed with the last clone.
+#[derive(Debug, Clone)]
+pub struct SubscribeSlot(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl SubscribeSlot {
+    /// Wraps a connection's subscribe-slot permit.
+    #[must_use]
+    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    /// Takes the permit; `None` once a clone has taken it.
+    #[must_use]
+    pub fn take(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.lock().take()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // OperationContext
 // ---------------------------------------------------------------------------
 
@@ -96,6 +128,9 @@ pub struct OperationContext {
     pub timestamp: Timestamp,
     /// Timeout for this operation in milliseconds.
     pub call_timeout_ms: u64,
+    /// The connection's subscribe slot, set only by the WebSocket dispatch for
+    /// a `QUERY_SUB` (TG-LIVE-006); `None` everywhere else.
+    pub subscribe_slot: Option<SubscribeSlot>,
 }
 
 impl OperationContext {
@@ -119,6 +154,7 @@ impl OperationContext {
             principal: None,
             timestamp,
             call_timeout_ms: default_timeout_ms,
+            subscribe_slot: None,
         }
     }
 }
