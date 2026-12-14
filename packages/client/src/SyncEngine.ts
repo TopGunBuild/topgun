@@ -688,7 +688,7 @@ export class SyncEngine {
     this.merkleSyncHandler = new MerkleSyncHandler({
       getMap: (name) => this.maps.get(name),
       sendMessage: (msg, key) => this.webSocketManager.sendMessage(msg, key),
-      storageAdapter: this.storageAdapter,
+      applyServerLwwRecord: (name, key, record) => this.applyServerLwwRecord(name, key, record),
       hlc: this.hlc,
       onTimestampUpdate: async (ts) => {
         this.hlc.update(ts);

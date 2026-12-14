@@ -25,6 +25,7 @@ import type { TopicHandle } from '../TopicHandle';
 import type {
   EntryProcessorDef,
   EntryProcessorResult,
+  LWWRecord,
   QueryRespPayload,
   QueryUpdatePayload,
 } from '@topgunbuild/core';
@@ -984,9 +985,16 @@ export interface MerkleSyncHandlerConfig {
   sendMessage: (message: any, key?: string) => boolean;
 
   /**
-   * Storage adapter for persistence.
+   * The engine's one path for a stamped server LWW record: a walk leaf goes
+   * through it, never straight into the map, so leaves, server events and ack
+   * stamps are decided alike (TG-LWW-002). It updates memory and storage.
+   * @returns true if the key's record in memory changed
    */
-  storageAdapter: IStorageAdapter;
+  applyServerLwwRecord: (
+    mapName: string,
+    key: string,
+    record: LWWRecord<unknown>,
+  ) => Promise<boolean>;
 
   /**
    * HLC instance for timestamp updates.

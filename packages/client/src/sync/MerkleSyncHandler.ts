@@ -104,11 +104,11 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
 
   /**
    * Handle SYNC_RESP_LEAF message from server.
-   * Merges leaf records into local map and persists to storage.
+   * Hands each leaf record to the engine's server-record path.
    */
   public async handleSyncRespLeaf(payload: {
     mapName: string;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWRecord value type is erased at the sync protocol layer; record is passed directly to map.merge() and storageAdapter.put() without inspection
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWRecord value type is erased at the sync protocol layer; record is handed to the engine's applyServerLwwRecord without inspection
     records: Array<{ key: string; record: any }>;
   }): Promise<void> {
     const { mapName, records } = payload;
@@ -116,12 +116,8 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
     if (map instanceof LWWMap) {
       let updateCount = 0;
       for (const { key, record } of records) {
-        // Merge into local map
-        const updated = map.merge(key, record);
-        if (updated) {
+        if (await this.config.applyServerLwwRecord(mapName, key, record)) {
           updateCount++;
-          // Persist to storage
-          await this.config.storageAdapter.put(`${mapName}:${key}`, record);
         }
       }
       if (updateCount > 0) {
