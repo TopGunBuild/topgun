@@ -6882,7 +6882,11 @@ weaker than a test.
   the original's stamped ack", "NO_AUTH double apply with an interleaved foreign write", "walk leaf
   of a write applied after the pending op is held, then wins at its ack", "walk leaf below the
   device clock is adopted for a key acked with no stamp", "an earlier session's op is the key's
-  latest local op after a REMOVE event"); and the
+  latest local op after a REMOVE event", "two earlier-session ops of one key, read in row-id order /
+  in reverse row-id order: the later one's record wins after a REMOVE event", "two earlier-session
+  ops of one key whose ids cannot be ordered: neither is placed after a REMOVE event", "a write
+  committed while the op log is read stays the key's latest local op", "a write committed while the
+  op log is read, and read with it, stays its latest local op"); and the
   `adopt` tests of `packages/core/src/__tests__/LWWMap.test.ts` and `IndexedLWWMap.test.ts`.
 - **Integration tests:** `tests/integration-rust/clock-skew.test.ts` — three clients at +1 h,
   −1 h and 0: S1 LWW put conflict in every write order (red with the previous client on its arm
