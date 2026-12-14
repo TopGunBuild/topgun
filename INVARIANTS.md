@@ -2827,8 +2827,11 @@ weaker than a test.
   rule that contains `|` or `#` (known gap, tracker TODO-737); routed-mode responses (paths with a
   3-digit partition prefix), which keep their per-partition shape; `ORMAP_DIFF_RESPONSE`, which is
   not session-served (tracker TODO-729). The LWW half claims comparable SHAPE only: a client holding
-  a locally removed LWW key, or a timestamp newer than the server's re-stamp, does not reach equal
-  roots (tracker TODO-736; no soundness effect, LWW responses carry no epoch).
+  a locally removed LWW key, or — for a write whose acknowledgement carried no server stamp (a
+  replayed operation, a server without `OP_ACK.stamps`, HTTP `/sync`) — a timestamp newer than the
+  server's re-stamp, does not reach equal roots (tracker TODO-736; no soundness effect, LWW
+  responses carry no epoch). A write acknowledged with its stamp is held under that stamp
+  (`TG-LWW-002`).
 - **Statement:** every root and bucket reported to a client is the root or bucket of ONE trie per
   (map, kind) over all keys of that kind — depth 3, path = lowercase 8-hex `fnv1a(key)`, node hash =
   `combine_hashes` of its children — the same construction the TS client builds; a server bucket map
@@ -6694,13 +6697,17 @@ weaker than a test.
      `OP_BATCH` is acked once, after every op in the batch is applied, and the client flushes all
      its pending ops in one batch, so it lasts as long as the server takes to apply B's batch.
   6. A pending PUT kept by this rule, or whose record the restore kept in memory instead of
-     merging the stored record, and later `OP_REJECTED`: the rejection path keeps local values by
-     design, so B holds a value the server never had, in memory and in storage, and the older
-     stored server record is gone locally until a walk (TODO-919).
-  7. Any timestamp comparison (`TG-KEY-001`). This includes a PUT of an earlier session still
-     pending while a server PUT of another client with a larger stamp reaches memory during the
-     restore: the restore merges by stamp and B shows the other value, while the server ends with
-     B's PUT (arrival order) and does not echo it back to B (TODO-736 (2)).
+     merging the stored record, and later permanently `OP_REJECTED` while no server record of the
+     key was held during it: the rejection path keeps local values, so B holds a value the server
+     never had, in memory and in storage, and the older stored server record is gone locally until
+     a walk (TODO-919). A server record held while the PUT was pending is adopted at the refusal
+     (`TG-LWW-002`).
+  7. Any timestamp comparison outside `TG-LWW-002` (`TG-KEY-001`). This includes a PUT of an
+     earlier session still pending while a server PUT of another client with a larger stamp reaches
+     memory during the restore: the restore merges by stamp and B shows the other value until that
+     PUT is acknowledged; the server ends with B's PUT (arrival order), and at the acknowledgement B
+     adopts it under the server's stamp (`TG-LWW-002`) — a stampless acknowledgement leaves the key
+     unconfirmed, and the next server record of the key is adopted.
   8. HTTP `/sync`: the Rust handler never fills `deltas` (`HttpSyncResponse` is built from
      `Default` and only acks and query results are added, `network/handlers/http_sync.rs`), so no
      REMOVE delta reaches a client over `/sync` from this server.
@@ -6757,6 +6764,145 @@ weaker than a test.
   `useMap`) and its leaf keeps their LWW root from ever matching the server's; or a client's own
   unsynced PUT disappears from its view while the server keeps it.
 - **Discovered by:** TODO-908 (TODO-906 research).
+- **Status:** decided, **enforced**.
+
+### TG-LWW-002: A single-server client holds, for every LWW key with no pending op, the record of the server's winner or a record the server applied after it, whatever the client's clock
+
+- **Scope:** the TS client (`SyncEngine`, `LWWMap` / `IndexedLWWMap`) connected over WebSocket to a
+  single (non-cluster) server whose `OP_ACK` carries `stamps` (`TG-KEY-001`: for one key the
+  server mints its stamps under the key's writer, so stamp order is the server's apply order);
+  every route by which a server LWW record reaches the client — `SERVER_EVENT` /
+  `SERVER_BATCH_EVENT` PUTs, Merkle walk leaves (`SYNC_RESP_LEAF`) and the stamp entries of the
+  client's own acknowledgements. Client clocks ahead of, behind or equal to the server's.
+- **Statement:** *pending* = an LWW op of the key (PUT or REMOVE) in the op log, neither
+  acknowledged nor refused, or a `recordOperation` of the key that has not reached the op log.
+  1. *Stamp.* The server acknowledges each accepted LWW PUT with a record and each REMOVE with the
+     stamp it minted for that apply (for a PUT the one it stored and broadcast); a replayed operation
+     (`TG-SYNC-005`) gets none.
+  2. *One path, pending keys hold.* Every stamped server record of a key goes through one decision
+     path. While the key is pending, memory and storage are not touched: the record is held, the
+     highest stamp kept, over server records and over the key's own acknowledged-op records
+     separately. A server REMOVE event for a pending key clears what is held and marks the key
+     *remove-seen*: until it settles, an own acknowledged-op record counts only for the key's latest
+     local op.
+  3. *Settle at the acknowledgement.* Every stamp entry of an acknowledgement yields its op's record
+     under the server stamp (a tombstone for a REMOVE), whatever record memory holds; the entries are
+     read before the batch match, so an acknowledgement that matches no sent batch still delivers
+     them. When a key stops being pending, the highest held or yielded record is adopted — in memory
+     with its Merkle leaf, without notifying listeners when only the stamp changes — and all records
+     adopted by one acknowledgement are written to storage in one `batchPut`. With nothing held or
+     yielded (every acknowledged op of the key was stampless) the key is marked *unconfirmed*.
+  4. *Not pending.* A stamped server record for an *unconfirmed* key is adopted whatever its stamp;
+     for any other key it is merged by stamp, and both sides are then server stamps.
+  5. *Refusal.* A permanent `OP_REJECTED` that ends the key's pending state adopts the highest held
+     record; with nothing held the local value stays (TODO-919). A retryable refusal settles
+     nothing. A `recordOperation` that releases the key without reaching the op log settles it the
+     same way. An op dropped by back-pressure (`drop-oldest`) that ends the key's pending state settles
+     it like a stampless acknowledgement: the highest held record, else *unconfirmed* — the server may
+     or may not have the op.
+  6. *Connection.* Held records, kept acknowledged records and *remove-seen* marks are dropped when
+     the connection generation changes; *unconfirmed* marks are kept.
+  7. *Late entries.* An acknowledged LWW op with another sent frame still unanswered keeps its
+     record in memory until that frame is answered or the connection generation changes; a late
+     stamp entry for it is placed like a server record (held if the key is pending again, else 4).
+
+  So a record reported `synced` holds the server's value for the key, and after an online write is
+  acknowledged the writer's LWW root for a puts-only map equals the server's (`TG-MRK-002`).
+- **Not claimed:**
+  1. Cluster mode: stamps minted by different nodes and forwarded (`Verbatim`) operations; the
+     entries carry a node id each, the behaviour is not claimed.
+  2. A server without `stamps` (an older release) with this client: acknowledged keys take the
+     stampless path (*unconfirmed*), and the race between an acknowledgement and the key's event lane
+     can then adopt an older event.
+  3. Records acknowledged before the upgrade keep their client stamp until the key's next write or
+     next server record; with a clock ahead and a different server value they stay until then. The
+     same holds for a key whose acknowledgement `batchPut` failed (memory holds the server stamp,
+     storage the client stamp), and for the restore race: `TopGunClient`'s map restore merges a
+     stored record by stamp, so a pre-upgrade record (client stamp, clock ahead) read before an
+     adopted server record was persisted can overwrite the adopted record in memory.
+  4. A reload between a stampless acknowledgement and the key's next server record: *unconfirmed*
+     is in memory only, so the record falls back to stamp comparison after the reload.
+  5. Server REMOVE events carry no stamp, so the client cannot place one against its own ops. Two
+     cases stay wrong until the key's next server record, each as wrong as before this invariant: a
+     pending PUT X whose ack arrives after a foreign PUT E and a REMOVE R that the server applied
+     after X (the client settles on X, the server removed the key); and an own op applied after the
+     REMOVE that is not the key's latest local op (X1 = PUT, X2 = REMOVE, applied X2, R, X1: the
+     client ends on X2's tombstone). The full fix is a stamped REMOVE event (TODO-918).
+  6. A refused op with no held record: the local value stays (TODO-919).
+  7. HTTP `/sync` acknowledgements carry no stamps.
+  8. Client-side TTL visibility under skew: the client decides expiry by its own clock, the server
+     by the server clock (`TG-TTL-001`). The writer's own TTL record now carries the server stamp, so
+     on a device ahead by more than the TTL it is hidden locally from the acknowledgement on, as
+     every TTL record from another device already was; and the client's prune before a root
+     comparison (`TG-TTL-002`) drops keys the server still holds for up to the skew, which costs
+     walks, not correctness.
+  9. Embedding write-back stamps (wall clock, synthetic node id; `TG-KEY-001` Not claimed): a
+     write-back after the acknowledgement changes the server's stamp without an event the writer
+     would order by the acknowledgement's stamp.
+  10. The test clock (`setClockOffset`) skews only a participant's HLC — stamps, tags and expiry —
+      not its timers, heartbeat or token checks.
+  11. Two ops on one key reordered by the server, the later-sent one replayed across a reconnect: X1
+      acknowledged with a stamp on the old connection, X2 applied there too but acknowledged only as
+      a replay on the new one. The held records are dropped at the reconnect (6), so the key settles
+      *unconfirmed* on the local X2; if the server holds X1, the client shows X2 until the key's next
+      server record, which it adopts whatever its stamp (TODO-478: frames of one connection run
+      concurrently).
+  12. A late stamp entry whose op is no longer kept (its unanswered sends reached zero, or the
+      connection generation changed) is ignored.
+  13. The writer's own REMOVE: its acknowledgement settles the key on a tombstone under the server's
+      stamp, while the server keeps no record of a removed key, so the writer's root differs from the
+      server's as it did before this invariant (`TG-LWW-001` Not claimed 1, TODO-736 (1)).
+  14. Storage order under a storage adapter whose `put` awaits before it writes
+      (`EncryptedStorageAdapter` encrypts first): a server record decided for a key that is not
+      pending can reach storage after a local write of the key committed meanwhile, so storage holds
+      the older server record while memory and the op log hold the local write, as before this
+      invariant; the op is still sent and its acknowledgement settles the key. The IndexedDB adapter
+      issues (or, before it is open, queues) the `put` in the step of the decision, and runs write
+      transactions in the order they were created.
+- **Maintaining code:** `packages/core/src/LWWMap.ts` `adopt`; `packages/core/src/IndexedLWWMap.ts`
+  `adopt`; `packages/client/src/SyncEngine.ts` (`applyServerLwwRecord`, `placeServerLwwRecord`,
+  `applyOpAck`, `settleAckedLww`, `settleLwwKey`, `holdOwnLwwRecord`, the held / unconfirmed /
+  remove-seen state, the unanswered-send counts and kept acknowledged records, the refusal,
+  `recordOperation` and back-pressure drop release paths, the connection-generation reset);
+  `packages/client/src/sync/MerkleSyncHandler.ts` (walk leaves through the engine);
+  `packages/client/src/sync/BackpressureController.ts` (`onOpDropped` gets the dropped entry);
+  `packages/server-rust/src/network/handlers/websocket.rs` (`ack_stamps`).
+- **Enforcing test:**
+  `the_aggregated_ack_names_the_stamp_each_lww_write_was_broadcast_with` and
+  `a_replayed_op_is_acked_with_no_stamp` (`network/handlers/websocket.rs`; item 1); on the client,
+  `packages/client/src/__tests__/LwwClockAhead.test.ts` (the device an hour ahead and its control,
+  and the arms at +1 h and −1 h: "pending write not overwritten by an older event", "event of a
+  write applied after the pending op wins at its ack", "older event after the ack does not win",
+  "two ops on one key applied by the server in reverse order", "pending REMOVE, server applies X,
+  E, R, both events before X's results-less ack → client ends removed", "X1 PUT acked, X2 REMOVE
+  pending, foreign R applied, X2 permanently refused → client ends removed", "server applies X2,
+  X1, R, acks X1 then X2, R's event before / after X1's ack → ends on X2's tombstone", "held winner
+  during a `recordOperation` whose commit fails is adopted", "refused PUT ends on the held winner",
+  "old-connection held record not adopted at a replayed ack", "replayed copy's stampless ack before
+  the original's stamped ack", "NO_AUTH double apply with an interleaved foreign write", "walk leaf
+  of a write applied after the pending op is held, then wins at its ack", "walk leaf below the
+  device clock is adopted for a key acked with no stamp", "an earlier session's op is the key's
+  latest local op after a REMOVE event", "two earlier-session ops of one key, read in row-id order /
+  in reverse row-id order: the later one's record wins after a REMOVE event", "two earlier-session
+  ops of one key whose ids cannot be ordered: neither is placed after a REMOVE event", "a write
+  committed while the op log is read stays the key's latest local op", "a write committed while the
+  op log is read, and read with it, stays its latest local op", "an earlier session's op of a map
+  not opened is stored under the server's stamp at its ack", and under "a pending op dropped by
+  back-pressure settles its key": "on the server record held while it was pending", "unconfirmed
+  with nothing held: the next server record is adopted", "not while a newer op of the key is still
+  pending: it ends on that op at its ack"); and the
+  `adopt` tests of `packages/core/src/__tests__/LWWMap.test.ts` and `IndexedLWWMap.test.ts`.
+- **Integration tests:** `tests/integration-rust/clock-skew.test.ts` — three clients at +1 h,
+  −1 h and 0: S1 LWW put conflict in every write order (red with the previous client on its arm
+  "the +1 h write acked first, a 0-skew write later", and with a 0-skew writer unaware of the +1 h
+  write), S2 remove, S3 OR-Map, S4 TTL, S5 live queries (the rows another client wrote last: a
+  client's own writes do not reach its live queries, TODO-1117), S6 reconnect with root parity and no `MERKLE_REQ_BUCKET` on the next sync, S7 HLC
+  floors; every scenario checks memory = storage = a fresh on-time client's read, and `synced`
+  only with that value.
+- **Violation consequence:** a device whose clock is ahead keeps a losing write and reports it
+  `synced`; its storage brings the loser back after a reload; its LWW root never matches the
+  server's, so every sync walks.
+- **Discovered by:** TODO-1111 / TODO-1112 (SPEC-450a, SPEC-450b).
 - **Status:** decided, **enforced**.
 
 ### TG-WS-001: An outbound message a client connection's writer dequeues reaches the client whole and, except as `TG-WS-004` allows on a chunk-capable connection, in queue order, whatever its size; no frame exceeds the connection's write buffer

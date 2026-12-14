@@ -29,7 +29,7 @@ import { logger } from '../utils/logger';
 export class BackpressureController implements IBackpressureController {
   private readonly config: BackpressureConfig;
   private readonly opLog: OpLogEntry[];
-  private readonly onOpDropped?: (opId: string) => void;
+  private readonly onOpDropped?: (op: OpLogEntry) => void;
 
   // Internal state
   private backpressurePaused: boolean = false;
@@ -262,7 +262,7 @@ export class BackpressureController implements IBackpressureController {
       // Also delete from durable storage so the dropped op cannot resurrect on reload
       // (otherwise memory and disk diverge — the op is gone from this session's sync queue
       // but still present in IndexedDB).
-      this.onOpDropped?.(dropped.id);
+      this.onOpDropped?.(dropped);
 
       logger.warn(
         { opId: dropped.id, mapName: dropped.mapName, key: dropped.key },

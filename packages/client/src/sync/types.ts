@@ -25,6 +25,7 @@ import type { TopicHandle } from '../TopicHandle';
 import type {
   EntryProcessorDef,
   EntryProcessorResult,
+  LWWRecord,
   QueryRespPayload,
   QueryUpdatePayload,
 } from '@topgunbuild/core';
@@ -241,10 +242,10 @@ export interface BackpressureControllerConfig {
   /**
    * Called when the `drop-oldest` strategy evicts an unsynced op from the in-memory opLog.
    * SyncEngine wires this to delete the op from storage too, so a dropped op cannot resurrect
-   * on the next reload. Receives the stringified op id; the callee coerces to the numeric
-   * storage id.
+   * on the next reload. Receives the dropped entry (its id is stringified; the callee coerces
+   * it to the numeric storage id).
    */
-  onOpDropped?: (opId: string) => void;
+  onOpDropped?: (op: OpLogEntry) => void;
 }
 
 // ============================================
@@ -984,9 +985,16 @@ export interface MerkleSyncHandlerConfig {
   sendMessage: (message: any, key?: string) => boolean;
 
   /**
-   * Storage adapter for persistence.
+   * The engine's one path for a stamped server LWW record: a walk leaf goes
+   * through it, never straight into the map, so leaves, server events and ack
+   * stamps are decided alike (TG-LWW-002). It updates memory and storage.
+   * @returns true if the key's record in memory changed
    */
-  storageAdapter: IStorageAdapter;
+  applyServerLwwRecord: (
+    mapName: string,
+    key: string,
+    record: LWWRecord<unknown>,
+  ) => Promise<boolean>;
 
   /**
    * HLC instance for timestamp updates.

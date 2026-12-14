@@ -77,6 +77,7 @@ export interface IStorageAdapter {
    * call leaving no row, and reports no op origin floor that such a row could be below.
    */
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
+  /** Returns the unsent ops in ascending row-id order. */
   getPendingOps(): Promise<OpLogEntry[]>;
   /**
    * Deletes every op with `id <= lastId`.

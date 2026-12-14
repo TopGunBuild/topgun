@@ -548,6 +548,51 @@ describe('LWW REMOVE server event (TopGunClient map)', () => {
         synced: 0,
       } as unknown as OpLogEntry,
     ];
+    // The op log loads only after the server record, so the key is not
+    // pending yet and the record is merged into memory.
+    const opsRead = deferred();
+    storage.getPendingOps.mockImplementationOnce(async () => {
+      await opsRead.promise;
+      return storage.pendingOps;
+    });
+    await build();
+    const engine = engineOf(client);
+    const held = holdGet('k');
+    const ended = restoreEnd();
+    const map = client.getMap<string, string>(MAP);
+    await held;
+
+    await engine.applyServerEvent(
+      MAP,
+      'PUT',
+      'k',
+      serverRecord('server', stored.timestamp.millis - 1_000),
+    );
+    expect(map.get('k')).toBe('server');
+    opsRead.resolve();
+    await until(() => engine.opLog.some((op: OpLogEntry) => op.key === 'k'), 'the op-log load');
+    storage.releaseGet();
+    await ended;
+
+    expect(map.get('k')).toBe('stored');
+    expect(sameStamp(map.getRecord('k')?.timestamp, stored.timestamp)).toBe(true);
+  });
+
+  it('the restore merges by stamp when a server record for the pending PUT is held', async () => {
+    const stored = serverRecord('stored', Date.now() - 1_000);
+    stored.timestamp.nodeId = 'earlier-session';
+    storage.kv.set(`${MAP}:k`, stored);
+    storage.pendingOps = [
+      {
+        id: 1,
+        mapName: MAP,
+        opType: 'PUT',
+        key: 'k',
+        record: stored,
+        timestamp: stored.timestamp,
+        synced: 0,
+      } as unknown as OpLogEntry,
+    ];
     await build();
     const engine = engineOf(client);
     const held = holdGet('k');
@@ -562,7 +607,9 @@ describe('LWW REMOVE server event (TopGunClient map)', () => {
       'k',
       serverRecord('server', stored.timestamp.millis - 1_000),
     );
-    expect(map.get('k')).toBe('server');
+    // The key is pending, so the server record is held and memory is untouched
+    // (TG-LWW-002); the restore still brings the earlier session's PUT back.
+    expect(map.get('k')).toBeUndefined();
     storage.releaseGet();
     await ended;
 

@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed (client): a device whose clock is ahead of or behind the server no longer keeps a losing
+  write as synced (`TG-LWW-002`).** The server keeps the last LWW write of a key to reach it, but a
+  device compared the server's records with the timestamp its own clock had put on its write: a
+  device an hour ahead kept its earlier write, reported it `synced` and stored it, while the server
+  and every other device held a later one. The client now places every server record of a key by
+  the server's timestamps: at the acknowledgement it takes the timestamp the server minted for its
+  write (`OP_ACK.stamps`), a server record that arrives while a write of the key is still pending
+  waits and is settled at its acknowledgement — or at its refusal, which now ends on the server's
+  record instead of the local value when one arrived meanwhile — and a key acknowledged without a
+  timestamp (a replayed write) takes the next server record whatever its timestamp. After an online
+  write the writer's LWW Merkle root equals the server's, so its next sync walks nothing. One
+  consequence for TTL records: the client still decides expiry by its own clock, and the writer's
+  own TTL record now carries the server's timestamp, so on a device whose clock is ahead by more
+  than the TTL the writer's own record is hidden locally from its acknowledgement on, as every TTL
+  record written by another device already was there; the server and devices with a correct clock
+  are unaffected. Not covered: a server without `OP_ACK.stamps`, cluster mode, HTTP `/sync`, and
+  records acknowledged before the upgrade, which keep their timestamp until the key changes again.
+
 - **Added (server): `OP_ACK` names the timestamp the server minted for each LWW write.** An
   acknowledgement over WebSocket now carries `stamps`, one `{ opId, millis, counter, nodeId }` per
   acknowledged LWW `PUT` with a record and per `REMOVE`: the timestamp the server minted for that
@@ -18,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match them by `opId`. `OR_ADD` and `OR_REMOVE`, operations without an id, a `PUT` without a
   record and an operation answered as already applied (`TG-SYNC-005`) get no entry, while an
   explicit `REMOVE` is stamped whatever the map's kind; the field is absent when there is none, and
-  HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field; the client does not use it
-  yet.
+  HTTP `/sync` acknowledgements do not carry it. Each entry carries its own node id. An older client ignores the field.
 
 - **Changed (server): a client operation applied before a crash is still known after the restart,
   while its write-ahead-log entry is (`TG-WAL-016`).** The WAL entry of a client operation with an

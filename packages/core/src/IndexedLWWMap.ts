@@ -14,7 +14,7 @@
  * @module IndexedLWWMap
  */
 
-import { LWWMap, LWWRecord } from './LWWMap';
+import { LWWMap, LWWRecord, valuesEqual } from './LWWMap';
 import { HLC } from './HLC';
 import { IndexRegistry, IndexRegistryStats } from './query/IndexRegistry';
 import { QueryOptimizer } from './query/QueryOptimizer';
@@ -657,6 +657,34 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
     }
 
     return merged;
+  }
+
+  /**
+   * Adopt the server's record for a key (with index updates): the adopted
+   * record replaces the key's entry in every index; a tombstone removes it,
+   * and a re-stamp with an equal value leaves the indexes as they were.
+   */
+  public adopt(key: K, record: LWWRecord<V>): void {
+    // Read the record, not `get`: an expired record is still indexed, so its
+    // value is what the indexes hold for the key.
+    const oldValue = this.getRecord(key)?.value ?? undefined;
+    super.adopt(key, record);
+    const newValue = record.value ?? undefined;
+
+    if (oldValue === undefined && newValue !== undefined) {
+      this.indexRegistry.onRecordAdded(key, newValue);
+      this.liveQueryManager.onRecordAdded(key, newValue);
+    } else if (oldValue !== undefined && newValue === undefined) {
+      this.indexRegistry.onRecordRemoved(key, oldValue);
+      this.liveQueryManager.onRecordRemoved(key, oldValue);
+    } else if (
+      oldValue !== undefined &&
+      newValue !== undefined &&
+      !valuesEqual(oldValue, newValue)
+    ) {
+      this.indexRegistry.onRecordUpdated(key, oldValue, newValue);
+      this.liveQueryManager.onRecordUpdated(key, oldValue, newValue);
+    }
   }
 
   /**

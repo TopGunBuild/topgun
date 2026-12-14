@@ -432,12 +432,45 @@ export class SyncEngine {
   // the map in memory (it is still loading, or is being reset).
   private readonly orMapKeyTombstonesHolds = new OrMapKeyTombstonesWriteHolds();
   /**
-   * Record stamps of LWW PUTs whose `recordOperation` has started but whose op
-   * is not in the op log yet, one entry per call, keyed by `inFlightPutSlot`.
-   * The local `set` has already written memory, so such a PUT is pending even
-   * though the op log does not show it.
+   * LWW PUTs and REMOVEs whose `recordOperation` has started but whose op is
+   * not in the op log yet, one entry per call (with the record stamp), keyed by
+   * `inFlightPutSlot`. The local write has already changed memory, so such an
+   * op is pending even though the op log does not show it.
    */
-  private readonly inFlightPuts: Map<string, Timestamp[]> = new Map();
+  private readonly inFlightLww: Map<string, Array<{ put: boolean; stamp: Timestamp }>> = new Map();
+  /**
+   * Server LWW records of keys with a pending op, keyed by `inFlightPutSlot`
+   * (TG-LWW-002). Memory and storage keep the local write while the key is
+   * pending; when it stops being pending the highest of `server` (events, walk
+   * leaves) and `own` (the server's records of the key's own acked ops) is
+   * adopted. `removeSeen`: a server REMOVE event reached the key while it was
+   * pending, and an own record counts only for the key's latest local op.
+   * In memory only; cleared on a new connection generation.
+   */
+  private readonly lwwHeld: Map<
+    string,
+    { server?: LWWRecord<unknown>; own?: LWWRecord<unknown>; removeSeen: boolean }
+  > = new Map();
+  /**
+   * Keys whose last pending op was acknowledged with no stamp (a replay,
+   * TG-SYNC-005, or a server that sends none) and no held record: the client
+   * does not know the server's stamp, so the next stamped server record of the
+   * key is adopted whatever its stamp. Kept across connections: the op was applied.
+   */
+  private readonly lwwUnconfirmed: Set<string> = new Set();
+  /** The id of the last LWW op that reached the op log for a key, until the key settles. */
+  private readonly lwwLatestOp: Map<string, string> = new Map();
+  /**
+   * Frames of the current connection that carried an op and have no answer
+   * yet, per op id. An op acknowledged while another of its frames is
+   * unanswered keeps its record in `lwwKeptAcked`, so that frame's late stamp
+   * entry can still be placed by its stamp.
+   */
+  private readonly unansweredSends: Map<string, number> = new Map();
+  private readonly lwwKeptAcked: Map<
+    string,
+    { mapName: string; key: string; opType: 'PUT' | 'REMOVE'; record?: LWWRecord<unknown> }
+  > = new Map();
   /**
    * Keys a server REMOVE forgot while the map's restore from storage runs; an
    * entry exists only for the duration of that restore (TG-LWW-001).
@@ -596,9 +629,19 @@ export class SyncEngine {
       opLog: this.opLog, // Pass reference, not copy
       // Durable drop: when drop-oldest evicts an unsynced op from the in-memory opLog, also
       // delete it from storage so it cannot resurrect on the next reload (memory/disk agree).
-      onOpDropped: (opId: string) => {
-        this.opOrigins.notAccepted(opId);
-        this.retireRows([opId]);
+      onOpDropped: (op: OpLogEntry) => {
+        this.opOrigins.notAccepted(op.id);
+        this.retireRows([op.id]);
+        // The server may or may not have the dropped op, so a key it leaves not
+        // pending settles like a stampless acknowledgement (TG-LWW-002).
+        if (
+          (op.opType === 'PUT' || op.opType === 'REMOVE') &&
+          !this.isLwwPending(op.mapName, op.key)
+        ) {
+          const writes = new Map<string, unknown>();
+          this.settleLwwKey(op.mapName, op.key, writes, true);
+          this.persistAdopted(writes);
+        }
       },
     });
 
@@ -688,7 +731,7 @@ export class SyncEngine {
     this.merkleSyncHandler = new MerkleSyncHandler({
       getMap: (name) => this.maps.get(name),
       sendMessage: (msg, key) => this.webSocketManager.sendMessage(msg, key),
-      storageAdapter: this.storageAdapter,
+      applyServerLwwRecord: (name, key, record) => this.applyServerLwwRecord(name, key, record),
       hlc: this.hlc,
       onTimestampUpdate: async (ts) => {
         this.hlc.update(ts);
@@ -869,6 +912,11 @@ export class SyncEngine {
     // A sync response still being handled must not be counted into, or send a
     // request ahead of, the Merkle walk the next connection opens.
     this.connectionGeneration += 1;
+    // A record held on the old connection may predate an apply of a pending op
+    // that is acknowledged on the new one only as a replay (TG-LWW-002).
+    this.lwwHeld.clear();
+    this.lwwKeptAcked.clear();
+    this.unansweredSends.clear();
     this.clearRefresh();
     this.handshakeAuth = 'none';
     this.authOptionalOwed = false;
@@ -1119,6 +1167,12 @@ export class SyncEngine {
     const MAX_REPORTED_SHED_NAMES = 10;
     let droppedInvalidName = 0;
     const shedMapNames: string[] = [];
+    // A key's restored op with the largest row id is its latest local op
+    // (TG-LWW-002), whatever order the adapter returns them in, unless a write
+    // committed while the ops were read already marked a newer one. Ids that
+    // cannot be ordered leave the key with no mark: none of its ops is latest.
+    const markedBeforeLoad = new Set(this.lwwLatestOp.keys());
+    const unordered = new Set<string>();
     for (const op of pendingOps) {
       const restored = {
         ...op,
@@ -1135,6 +1189,20 @@ export class SyncEngine {
         continue;
       }
       this.opLog.push(restored);
+      const slot = inFlightPutSlot(restored.mapName, restored.key);
+      if (
+        isPendingLww(restored, restored.mapName) &&
+        !markedBeforeLoad.has(slot) &&
+        !unordered.has(slot)
+      ) {
+        const marked = this.lwwLatestOp.get(slot);
+        if (marked === undefined || opIdAfter(restored.id, marked)) {
+          this.lwwLatestOp.set(slot, restored.id);
+        } else if (!opIdAfter(marked, restored.id)) {
+          this.lwwLatestOp.delete(slot);
+          unordered.add(slot);
+        }
+      }
       // Surface restored pending ops to the per-record sync-state tracker so
       // they project to 'pending' or 'local-only' immediately on engine boot.
       this.recordSyncStateTracker.onAppend(restored);
@@ -1494,14 +1562,18 @@ export class SyncEngine {
      */
     mutationsOrBuilder?: StorageMutation[] | (() => StorageMutation[]),
   ): Promise<string> {
-    // A PUT counts as pending from the synchronous step in which its `set`
-    // wrote memory, not only once its op reaches the op log; see `pendingPutKeys`.
-    const inFlightStamp = opType === 'PUT' ? (data.record?.timestamp ?? data.timestamp) : undefined;
+    // An LWW op counts as pending from the synchronous step in which its local
+    // write changed memory, not only once its op reaches the op log; see
+    // `pendingPutKeys` and `isLwwPending`.
+    const inFlight =
+      opType === 'PUT' || opType === 'REMOVE'
+        ? { put: opType === 'PUT', stamp: data.record?.timestamp ?? data.timestamp }
+        : undefined;
     const slot = inFlightPutSlot(mapName, key);
-    if (inFlightStamp) {
-      const stamps = this.inFlightPuts.get(slot);
-      if (stamps) stamps.push(inFlightStamp);
-      else this.inFlightPuts.set(slot, [inFlightStamp]);
+    if (inFlight) {
+      const entries = this.inFlightLww.get(slot);
+      if (entries) entries.push(inFlight);
+      else this.inFlightLww.set(slot, [inFlight]);
     }
     try {
       // Check backpressure before adding new operation (delegates to BackpressureController)
@@ -1574,6 +1646,7 @@ export class SyncEngine {
       }
 
       this.opLog.push(opLogEntry as OpLogEntry);
+      if (inFlight) this.lwwLatestOp.set(slot, opLogEntry.id);
       // Notify per-record sync-state tracker on fresh local write.
       this.recordSyncStateTracker.onAppend(opLogEntry as OpLogEntry);
 
@@ -1588,11 +1661,19 @@ export class SyncEngine {
     } finally {
       // Runs in the same synchronous step as the op-log push (nothing is awaited
       // after it), so the PUT is never in neither place.
-      if (inFlightStamp) {
-        const stamps = this.inFlightPuts.get(slot);
-        const at = stamps?.indexOf(inFlightStamp) ?? -1;
-        if (stamps && at >= 0) stamps.splice(at, 1);
-        if (stamps?.length === 0) this.inFlightPuts.delete(slot);
+      if (inFlight) {
+        const entries = this.inFlightLww.get(slot);
+        const at = entries?.indexOf(inFlight) ?? -1;
+        if (entries && at >= 0) entries.splice(at, 1);
+        if (entries?.length === 0) this.inFlightLww.delete(slot);
+        // The op never reached the op log (the commit failed or backpressure
+        // threw): the key may have stopped being pending, and is then settled
+        // as on a refusal, with whatever the server sent meanwhile.
+        if (!this.isLwwPending(mapName, key)) {
+          const writes = new Map<string, unknown>();
+          this.settleLwwKey(mapName, key, writes, false);
+          this.persistAdopted(writes);
+        }
       }
     }
   }
@@ -1813,6 +1894,7 @@ export class SyncEngine {
       const attempt =
         mark !== undefined && mark.generation === this.connectionGeneration ? mark.attempt + 1 : 0;
       this.onWireMarks.set(op, { generation: this.connectionGeneration, sentAt: now, attempt });
+      this.unansweredSends.set(id, (this.unansweredSends.get(id) ?? 0) + 1);
     }
 
     const lastId = opIds[opIds.length - 1];
@@ -2656,11 +2738,35 @@ export class SyncEngine {
   }
 
   private applyOpAck(message: OpAckMessage): void {
-    const { lastId, achievedLevel, results } = message.payload;
+    const { lastId, achievedLevel, results, stamps } = message.payload;
     logger.info({ lastId, achievedLevel, hasResults: !!results }, 'Received ACK for ops');
 
     // The ids of the ops this ack flips to synced: exactly the rows it deletes.
     const acceptedIds: string[] = [];
+    // Storage writes of the records this ack adopts, issued as one batch.
+    const adopted = new Map<string, unknown>();
+
+    // Stamp entries are read before the batch match: a late ack (its batch
+    // already answered) returns there, and its entries must still be placed
+    // (TG-LWW-002). An entry names an op by id and only reaches an op of the op
+    // log or a kept acknowledged record, so a stray ack cannot misuse it.
+    const candidates: Array<{ op: OpLogEntry; record: LWWRecord<unknown> }> = [];
+    for (const stamp of stamps ?? []) {
+      const timestamp = { millis: stamp.millis, counter: stamp.counter, nodeId: stamp.nodeId };
+      const op = this.opLog.find((o) => o.id === stamp.opId);
+      if (op) {
+        const record = lwwRecordUnderStamp(op.opType, op.record, timestamp);
+        if (record && op.rejected !== true) candidates.push({ op, record });
+        continue;
+      }
+      const kept = this.lwwKeptAcked.get(stamp.opId);
+      const record = kept && lwwRecordUnderStamp(kept.opType, kept.record, timestamp);
+      if (kept && record) {
+        this.placeServerLwwRecord(kept.mapName, kept.key, record, stamp.opId, adopted);
+      } else {
+        logger.debug({ opId: stamp.opId }, 'OP_ACK stamp names no op this client holds — ignored');
+      }
+    }
 
     // Per-op acceptance set. When the server sends `results` it is naming exactly
     // the ops it accepted, so the set is the authoritative coverage of the
@@ -2673,6 +2779,7 @@ export class SyncEngine {
     const acceptanceSet = Array.isArray(results) ? results : undefined;
     if (acceptanceSet) {
       for (const result of acceptanceSet) {
+        this.answeredSend(result.opId);
         const op = this.opLog.find((o) => o.id === result.opId);
         // Only an entry that positively reports success is an acceptance.
         // Anything else — an explicit failure, or a malformed entry from a
@@ -2741,9 +2848,11 @@ export class SyncEngine {
           { lastId, inFlight: this.inFlightBatches.size, transport, hasAchievedLevel },
           'OP_ACK without results does not answer a sent batch — ignored',
         );
+        this.settleAckedLww(candidates, [], adopted);
         return;
       }
 
+      for (const id of batch) this.answeredSend(id);
       for (const op of this.opLog) {
         // Sticky terminal state (TG-SYNC-002): a refused op is never
         // re-described as accepted.
@@ -2779,6 +2888,7 @@ export class SyncEngine {
     // restart), op-log compaction and the backpressure release, and none of that
     // is visible to a pending-count assertion, because a synced-but-unspliced op
     // already counts as zero pending.
+    this.settleAckedLww(candidates, acceptedIds, adopted);
     this.opOrigins.accepted(acceptedIds);
     this.retireRows(acceptedIds);
 
@@ -2799,6 +2909,118 @@ export class SyncEngine {
     // This ack may have retired the ops of other sent batches too (a newer batch
     // carries every op of an older one); their entries have nothing left to say.
     this.pruneInFlightBatches();
+  }
+
+  /** A frame that carried `opId` got its answer (an ack covering it, or a refusal). */
+  private answeredSend(opId: string): void {
+    const left = (this.unansweredSends.get(opId) ?? 0) - 1;
+    if (left > 0) {
+      this.unansweredSends.set(opId, left);
+      return;
+    }
+    this.unansweredSends.delete(opId);
+    this.lwwKeptAcked.delete(opId);
+  }
+
+  /**
+   * The LWW part of an ack, in the synchronous step that flips its ops
+   * (TG-LWW-002): every stamp entry of an op of the op log joins its key's held
+   * own records; an acknowledged op with another frame still unanswered keeps
+   * its record for that frame's late stamp entry; every key that stopped being
+   * pending is settled. The adopted records go to storage in one batch.
+   */
+  private settleAckedLww(
+    candidates: Array<{ op: OpLogEntry; record: LWWRecord<unknown> }>,
+    acceptedIds: string[],
+    adopted: Map<string, unknown>,
+  ): void {
+    for (const { op, record } of candidates) {
+      this.holdOwnLwwRecord(inFlightPutSlot(op.mapName, op.key), record, op.id);
+    }
+    const settling = new Map<string, OpLogEntry>();
+    if (acceptedIds.length > 0) {
+      const accepted = new Set(acceptedIds);
+      for (const op of this.opLog) {
+        if (!accepted.has(op.id)) continue;
+        if (op.opType !== 'PUT' && op.opType !== 'REMOVE') {
+          this.unansweredSends.delete(op.id);
+          continue;
+        }
+        if ((this.unansweredSends.get(op.id) ?? 0) > 0) {
+          this.lwwKeptAcked.set(op.id, {
+            mapName: op.mapName,
+            key: op.key,
+            opType: op.opType,
+            record: op.record,
+          });
+        } else {
+          this.unansweredSends.delete(op.id);
+        }
+        settling.set(inFlightPutSlot(op.mapName, op.key), op);
+      }
+    }
+    if (settling.size > 0) {
+      const pending = this.pendingLwwSlots();
+      for (const [slot, op] of settling) {
+        if (!pending.has(slot)) this.settleLwwKey(op.mapName, op.key, adopted, true);
+      }
+    }
+    this.persistAdopted(adopted);
+  }
+
+  /**
+   * Settles a key that stopped being pending (TG-LWW-002): the highest held
+   * server record is adopted whatever memory holds, since every held record
+   * carries a server stamp and memory only the client's optimistic one. With
+   * nothing held, an acknowledged key (or one whose op back-pressure dropped)
+   * is marked unconfirmed; a refused one is left as it is.
+   */
+  private settleLwwKey(
+    mapName: string,
+    key: string,
+    writes: Map<string, unknown>,
+    acknowledged: boolean,
+  ): void {
+    const slot = inFlightPutSlot(mapName, key);
+    const held = this.lwwHeld.get(slot);
+    this.lwwHeld.delete(slot);
+    this.lwwLatestOp.delete(slot);
+    const best = laterLwwRecord(held?.server, held?.own);
+    if (!best) {
+      if (acknowledged) this.lwwUnconfirmed.add(slot);
+      return;
+    }
+    // A map not opened this session still has its stored record replaced: an
+    // op restored from an earlier session settles with no map in memory.
+    const map = this.maps.get(mapName);
+    if (map !== undefined && !(map instanceof LWWMap)) return;
+    map?.adopt(key, best);
+    this.lwwUnconfirmed.delete(slot);
+    writes.set(`${mapName}:${key}`, best);
+  }
+
+  /** Holds the server's record of one of the key's own ops (TG-LWW-002). */
+  private holdOwnLwwRecord(slot: string, record: LWWRecord<unknown>, opId: string): void {
+    const held = this.lwwHeld.get(slot) ?? { removeSeen: false };
+    // After a server REMOVE event the client cannot tell whether an own op was
+    // applied before or after it; only the latest local op is placed.
+    if (held.removeSeen && !this.isLatestLwwOp(slot, opId)) return;
+    held.own = laterLwwRecord(held.own, record);
+    this.lwwHeld.set(slot, held);
+  }
+
+  private isLatestLwwOp(slot: string, opId: string): boolean {
+    return this.lwwLatestOp.get(slot) === opId && !this.inFlightLww.has(slot);
+  }
+
+  private persistAdopted(writes: Map<string, unknown>): void {
+    if (writes.size === 0) return;
+    this.storageAdapter.batchPut(writes).catch((err) => {
+      logger.warn(
+        { err, count: writes.size },
+        'Failed to persist server LWW records adopted in memory',
+      );
+    });
   }
 
   /**
@@ -2963,6 +3185,57 @@ export class SyncEngine {
   }
 
   /**
+   * The one path by which a stamped server LWW record (a server event or a
+   * Merkle walk leaf) reaches a map and storage (TG-LWW-002).
+   * @returns true if the key's record in memory changed
+   */
+  private async applyServerLwwRecord(
+    mapName: string,
+    key: string,
+    record: LWWRecord<unknown>,
+  ): Promise<boolean> {
+    const writes = new Map<string, unknown>();
+    if (!this.placeServerLwwRecord(mapName, key, record, undefined, writes)) return false;
+    for (const [storageKey, value] of writes) await this.storageAdapter.put(storageKey, value);
+    return true;
+  }
+
+  /**
+   * The decision for a stamped server LWW record (TG-LWW-002), taken in one
+   * synchronous step. A pending key keeps its local write and holds the
+   * record; an unconfirmed key adopts it whatever its stamp; any other key
+   * merges it by stamp, which compares two server stamps (TG-KEY-001).
+   * `ownOpId` names the own op whose server record this is (a late stamp
+   * entry). The record to persist is added to `writes`.
+   * @returns true if the key's record in memory changed
+   */
+  private placeServerLwwRecord(
+    mapName: string,
+    key: string,
+    record: LWWRecord<unknown>,
+    ownOpId: string | undefined,
+    writes: Map<string, unknown>,
+  ): boolean {
+    const localMap = this.maps.get(mapName);
+    if (!(localMap instanceof LWWMap)) return false;
+    const slot = inFlightPutSlot(mapName, key);
+    if (this.isLwwPending(mapName, key)) {
+      if (ownOpId !== undefined) {
+        this.holdOwnLwwRecord(slot, record, ownOpId);
+      } else {
+        const held = this.lwwHeld.get(slot) ?? { removeSeen: false };
+        held.server = laterLwwRecord(held.server, record);
+        this.lwwHeld.set(slot, held);
+      }
+      return false;
+    }
+    if (this.lwwUnconfirmed.delete(slot)) localMap.adopt(key, record);
+    else if (!localMap.merge(key, record)) return false;
+    writes.set(`${mapName}:${key}`, record);
+    return true;
+  }
+
+  /**
    * Helper method to apply a single server event to the local map.
    * Used by both SERVER_EVENT and SERVER_BATCH_EVENT handlers.
    */
@@ -2977,27 +3250,19 @@ export class SyncEngine {
     const localMap = this.maps.get(mapName);
     if (localMap) {
       if (localMap instanceof LWWMap && record) {
-        const accepted = localMap.merge(key, record);
-        if (accepted) {
-          // Server record won LWW: memory now holds it — persist so disk matches.
-          await this.storageAdapter.put(`${mapName}:${key}`, record);
-        } else if (localMap.adoptServerEcho(key, record)) {
-          // Echo of our own optimistic write that the server re-stamped with a
-          // timestamp our clock had briefly outrun. The value is unchanged, so
-          // adopt the server's authoritative timestamp to converge memory, the
-          // Merkle tree, and disk with the server instead of re-requesting
-          // buckets forever (the memory/disk HLC skew this used to create).
-          await this.storageAdapter.put(`${mapName}:${key}`, record);
-        }
-        // else: a strictly newer local write supersedes the echo. Keep memory
-        // and disk as-is (both carry the local write); do NOT persist the stale
-        // server record — that unconditional put was the F8 skew bug.
+        await this.applyServerLwwRecord(mapName, key, record);
       } else if (localMap instanceof LWWMap && eventType === 'REMOVE') {
         // The server keeps no record for a removed LWW key, so the client drops
         // its record and leaf too rather than writing a tombstone (TG-LWW-001).
         // A pending local PUT keeps the key: the server orders writes by
         // arrival and that PUT has not arrived yet. Nothing is awaited until the
         // storage removal is issued, so no local write can slip in between.
+        //
+        // The event has no stamp, so nothing held for a pending key can be
+        // ordered against it: every held record is dropped (TG-LWW-002).
+        if (this.isLwwPending(mapName, key)) {
+          this.lwwHeld.set(inFlightPutSlot(mapName, key), { removeSeen: true });
+        }
         if (this.pendingPutKeys(mapName).has(key)) return;
         localMap.forget(key);
         this.lwwRestoreForgotten.get(mapName)?.add(key);
@@ -3275,10 +3540,34 @@ export class SyncEngine {
       if (isPendingPut(op, mapName)) keys.add(op.key);
     }
     const prefix = inFlightPutSlot(mapName, '');
-    for (const slot of this.inFlightPuts.keys()) {
-      if (slot.startsWith(prefix)) keys.add(slot.slice(prefix.length));
+    for (const [slot, entries] of this.inFlightLww) {
+      if (slot.startsWith(prefix) && entries.some((e) => e.put)) {
+        keys.add(slot.slice(prefix.length));
+      }
     }
     return keys;
+  }
+
+  /**
+   * Whether `key` of `mapName` has an LWW op (PUT or REMOVE) the server has
+   * not taken yet: an op-log op neither acknowledged nor refused, or one whose
+   * `recordOperation` has not reached the op log. The one predicate every
+   * server LWW record and every settle reads (TG-LWW-002).
+   */
+  private isLwwPending(mapName: string, key: string): boolean {
+    return (
+      this.inFlightLww.has(inFlightPutSlot(mapName, key)) ||
+      this.opLog.some((op) => op.key === key && isPendingLww(op, mapName))
+    );
+  }
+
+  /** `isLwwPending` for every key at once, as `inFlightPutSlot` slots. */
+  private pendingLwwSlots(): Set<string> {
+    const slots = new Set(this.inFlightLww.keys());
+    for (const op of this.opLog) {
+      if (isPendingLww(op, op.mapName)) slots.add(inFlightPutSlot(op.mapName, op.key));
+    }
+    return slots;
   }
 
   /**
@@ -3311,7 +3600,8 @@ export class SyncEngine {
     const isHeld = (stamp: Timestamp | undefined) =>
       stamp !== undefined && HLC.compare(stamp, held) === 0;
     return (
-      (this.inFlightPuts.get(inFlightPutSlot(mapName, key))?.some(isHeld) ?? false) ||
+      (this.inFlightLww.get(inFlightPutSlot(mapName, key))?.some((e) => e.put && isHeld(e.stamp)) ??
+        false) ||
       this.opLog.some(
         (op) => op.key === key && isPendingPut(op, mapName) && isHeld(op.record?.timestamp),
       )
@@ -4213,12 +4503,23 @@ export class SyncEngine {
     // contract: read as retryable, which is this client's historical behaviour
     // and the safe direction (a retryable read of a terminal refusal wastes a
     // re-send; a terminal read of a transient one discards a good write).
+    this.answeredSend(opId);
     if (permanent !== true) {
       logger.warn({ opId, reason, code }, 'Operation rejected by server (retryable)');
       return;
     }
 
     this.retireRejectedOp(opId, reason, code);
+    // The server never had the op: the key ends on what the server sent
+    // meanwhile, if anything (TG-LWW-002).
+    const op = this.opLog.find((o) => o.id === opId);
+    if (op && (op.opType === 'PUT' || op.opType === 'REMOVE')) {
+      if (!this.isLwwPending(op.mapName, op.key)) {
+        const writes = new Map<string, unknown>();
+        this.settleLwwKey(op.mapName, op.key, writes, false);
+        this.persistAdopted(writes);
+      }
+    }
   }
 
   /**
@@ -4406,6 +4707,46 @@ export class SyncEngine {
 /** Registry key of one map's key; NUL cannot occur in a map name. */
 function inFlightPutSlot(mapName: string, key: string): string {
   return `${mapName}\u0000${key}`;
+}
+
+/** Whether op-log row id `a` was issued after `b`; false when either is not a decimal row id. */
+function opIdAfter(a: string, b: string): boolean {
+  const rowId = /^[0-9]+$/;
+  return rowId.test(a) && rowId.test(b) && BigInt(a) > BigInt(b);
+}
+
+/** An op-log LWW op of `mapName` the server has neither acknowledged nor refused. */
+function isPendingLww(op: OpLogEntry, mapName: string): boolean {
+  return (
+    op.mapName === mapName &&
+    (op.opType === 'PUT' || op.opType === 'REMOVE') &&
+    !op.synced &&
+    op.rejected !== true
+  );
+}
+
+/** The higher-stamped of two LWW records. */
+function laterLwwRecord(
+  a: LWWRecord<unknown> | undefined,
+  b: LWWRecord<unknown> | undefined,
+): LWWRecord<unknown> | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return HLC.compare(b.timestamp, a.timestamp) > 0 ? b : a;
+}
+
+/**
+ * The server's record of an own LWW op: its record (a tombstone for a REMOVE)
+ * under the stamp the server minted for it.
+ */
+function lwwRecordUnderStamp(
+  opType: OpLogEntry['opType'],
+  record: LWWRecord<unknown> | undefined,
+  timestamp: Timestamp,
+): LWWRecord<unknown> | undefined {
+  if (opType === 'REMOVE') return { value: null, timestamp };
+  if (opType === 'PUT' && record) return { ...record, timestamp };
+  return undefined;
 }
 
 /** An op-log PUT of `mapName` the server has neither acknowledged nor refused. */

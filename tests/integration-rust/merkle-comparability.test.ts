@@ -329,12 +329,13 @@ describe('Integration: OR-Map push scoping during a forced-divergence walk', () 
  * own, and no bucket request or push after it.
  *
  * "Holds what the server holds" is a state, not "every write was acknowledged".
- * The server stores a client's OR add under the client's own tag, but a client's
- * LWW put under a timestamp of its own, which the acknowledgement does not
- * carry; the writer learns it only from a sync walk. So the writing device is
- * staged through one reconciling reload before the reload that is asserted, and
- * a second device is staged by pulling everything through a walk. The OR map
- * diverges for that reload too: while the writing device is closed, another
+ * The server stores a client's OR add under the client's own tag, and a client's
+ * LWW put under a timestamp of its own, which the acknowledgement carries and
+ * the writer adopts (TG-LWW-002), so the writing device's LWW map is in sync on
+ * its next reload. The OR map is not: the writing device is staged through one
+ * reconciling reload before the reload that is asserted, and a second device is
+ * staged by pulling everything through a walk. The OR map diverges for the
+ * reconciling reload: while the writing device is closed, another
  * client adds a value to every OR key, the same value as the writing device's
  * first one on K1 and K2, so the reload walks the OR map over several leaves and
  * each of those removes names two tags, one per client.
@@ -353,20 +354,6 @@ describe('Integration: OR-Map push scoping during a forced-divergence walk', () 
  *     and stops at the first whose recorded write sequence is above that value,
  *     so the pinned remove's epoch, the lowest one, keeps the result at 0;
  *   - `TombstoneFrontier::is_protection_active` is `refreshed_watermark() > 0`.
- *
- * The seed is written with the client clock held five seconds behind, so every
- * server timestamp compares greater than the client's own and the reconciling
- * walk adopts it by construction. That relies on nothing advancing the client
- * clock on the seeding connection. `SyncEngine` calls `hlc.update` in three
- * places: the `onTimestampUpdate` callbacks of the two sync handlers, reached
- * only from a root response, which answers a sync init, and no sync init is
- * sent on a connection that authenticated with no map open (`registerMap` sends
- * none either); and the tail of `handleServerMessage`, for a frame with a
- * top-level HLC `timestamp`, which none of the frames such a connection
- * receives carries (the wire structs keep it inside `payload`). A map merge
- * also advances the clock, and the seeding client has no subscription to
- * deliver one. The staging checks the outcome as well: every seeded stamp must
- * not exceed the lagged clock reading.
  */
 describe('Integration: a converged client reconnects in sync', () => {
   // Underscores, not hyphens: the embedded store this describe runs on only
@@ -382,7 +369,6 @@ describe('Integration: a converged client reconnects in sync', () => {
   const K2 = 'k2';
   const OTHER_OR_KEYS = ['k3', 'k4', 'k5', 'k6'];
   const OR_KEYS = [K1, K2, ...OTHER_OR_KEYS];
-  const SEED_LAG_MS = 5_000;
   const STAGED = 'staged';
   const WALK_FRAME_TYPES = ['MERKLE_REQ_BUCKET', 'ORMAP_MERKLE_REQ_BUCKET', 'ORMAP_PUSH_DIFF'];
 
@@ -715,12 +701,6 @@ describe('Integration: a converged client reconnects in sync', () => {
       'precondition: the seeding client did not connect',
     );
 
-    const realNow = Date.now.bind(Date);
-    let laggedReading = 0;
-    const clock = jest.spyOn(Date, 'now').mockImplementation(() => {
-      laggedReading = realNow() - SEED_LAG_MS;
-      return laggedReading;
-    });
     const seededTags: string[] = [];
     // One write at a time, each acknowledged before the next. A write that is
     // still pending is sent again with the next one, and the server re-stamps an
@@ -728,27 +708,19 @@ describe('Integration: a converged client reconnects in sync', () => {
     // when the acknowledgements happened to arrive.
     const seed = async (write: () => { timestamp: HlcStamp; tag?: string }): Promise<void> => {
       const record = write();
-      need(
-        Number(record.timestamp.millis) <= laggedReading,
-        'precondition: a seeded stamp is ahead of the lagged clock, so the server stamp need not win',
-      );
       if (record.tag) seededTags.push(record.tag);
       await expectAllWritesAcked(first);
     };
-    try {
-      const lww = first.getMap<string, string>(LWW_MAP);
-      for (const key of LWW_KEYS) {
-        await seed(() => lww.set(key, `value-${key}`));
-      }
-      const or = first.getORMap<string, string>(OR_MAP);
-      await seed(() => or.add(K1, 'v'));
-      await seed(() => or.add(K2, 'v1'));
-      await seed(() => or.add(K2, 'v2'));
-      for (const key of OTHER_OR_KEYS) {
-        await seed(() => or.add(key, 'v'));
-      }
-    } finally {
-      clock.mockRestore();
+    const firstLww = first.getMap<string, string>(LWW_MAP);
+    for (const key of LWW_KEYS) {
+      await seed(() => firstLww.set(key, `value-${key}`));
+    }
+    const firstOr = first.getORMap<string, string>(OR_MAP);
+    await seed(() => firstOr.add(K1, 'v'));
+    await seed(() => firstOr.add(K2, 'v1'));
+    await seed(() => firstOr.add(K2, 'v2'));
+    for (const key of OTHER_OR_KEYS) {
+      await seed(() => firstOr.add(key, 'v'));
     }
     need(
       !sent.some(
@@ -785,21 +757,32 @@ describe('Integration: a converged client reconnects in sync', () => {
     );
     await other.close();
 
-    // --- The reconciling reload: one walk per map, and the push after the OR one. ---
+    // --- The reconciling reload: an OR walk and the push after it. ---
     const second = await reload('second', storage);
-    await expectServedLwwTimestamps(
-      'second',
-      storage,
-      'precondition: client kept its own LWW timestamp (TODO-736)',
+    // The acknowledgements carried the server's LWW stamps, so that map is in sync already.
+    const lwwRoot = await roots.first(
+      (root) => root.owner === 'second' && root.mapName === LWW_MAP,
+      SIGNAL_TIMEOUT_MS,
     );
-    // The OR walk delivers the other client's adds of K1 and K2.
+    need(lwwRoot, `precondition: no SYNC_RESP_ROOT for ${LWW_MAP} on the reconciling reload`);
+    need(
+      lwwRoot.rootHash !== 0 && lwwRoot.rootHash === lwwRoot.localRoot,
+      'precondition: the writer does not hold the LWW stamps its acknowledgements carried',
+    );
+    // The OR walk delivers the other client's add of every key, K1 and K2
+    // included. It ends with the map's epoch confirmation, which has to be sent
+    // before the removes: nothing else holds the removes back until it is.
     await leavesCovering(
       'second',
       OR_MAP,
-      [K1, K2],
-      `precondition: the reconciling walk did not deliver ${K1} and ${K2}`,
+      OR_KEYS,
+      `precondition: the reconciling walk did not deliver every ${OR_MAP} key`,
     );
-    await Promise.all(leavesOf('second', OR_MAP).map((leaf) => leaf.done));
+    await reach(
+      () =>
+        sent.some((frame) => frame.owner === 'second' && frame.msg?.type === 'CLIENT_APPLY_ACK'),
+      'precondition: the reconciling reload sent no CLIENT_APPLY_ACK',
+    );
     r1EndSeq = seq;
 
     // --- Removes, online. ---
