@@ -67,13 +67,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scan stalled them all, and a scan that needed longer was cut off every time, so its live query
   ended after three resubscribes. Now only the query's registration runs there; the scan runs in a
   task of its own that lasts as long as its connection, with at most `available_parallelism`
-  (1–16) scans running at once on a node, subscribes and re-snapshots together, and at most 256
-  queries admitted at once. A one-shot or live query that fails — refused by a policy, a tenant or
+  (1–16) scans running at once on a node, subscribes and re-snapshots together, at most 256
+  queries admitted at once on a node, and at most 32 at once from one connection, whose further
+  queries wait instead of being refused, so a client that resubscribes many live queries on
+  reconnect gets every snapshot. A heartbeat sent behind a query of the same connection that waits
+  for one of its 32 places waits with it. A one-shot or live query that fails — refused by a policy, a tenant or
   the map name rule, a cursor that does not decode, a server error — now gets a `QUERY_RESP` with
   its query id and `code: QUERY_FAILED` instead of no answer, and a one-shot query the node sheds
   gets it instead of an `ERROR 429` no query could be matched to. New metrics:
   `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
-  `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`.
+  `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`,
+  `topgun_query_subscribe_slot_waiters`, `topgun_query_subscribe_slot_oldest_wait_seconds`.
 
 - **Fixed (server): a connection whose socket writer stopped is closed (`TG-LIVE-003`).** When the
   task that writes a client connection's socket ended — a write error its read side did not see, or
