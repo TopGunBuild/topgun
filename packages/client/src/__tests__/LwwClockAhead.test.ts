@@ -24,9 +24,9 @@ const HOUR = 60 * 60 * 1000;
 
 class MemoryStorage implements IStorageAdapter {
   kv = new Map<string, unknown>();
-  /** The op log an earlier session left. */
-  pendingOps: OpLogEntry[] = [];
-  private nextId = 1;
+  /** The op log an earlier session left; a promise holds the load until it settles. */
+  pendingOps: OpLogEntry[] | Promise<OpLogEntry[]> = [];
+  nextId = 1;
   async initialize(): Promise<void> {}
   async close(): Promise<void> {}
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the adapter returns stored values of any shape
@@ -197,7 +197,7 @@ describe('LWW client against server stamps, whatever its clock', () => {
 
   const setUp = async (
     offsetMs: number,
-    earlierOps: OpLogEntry[] = [],
+    earlierOps: OpLogEntry[] | Promise<OpLogEntry[]> = [],
     backpressure?: { strategy: 'drop-oldest'; maxPendingOps: number },
   ) => {
     storage = new MemoryStorage();
@@ -367,6 +367,75 @@ describe('LWW client against server stamps, whatever its clock', () => {
     await expectEnd('X');
     expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 10);
     expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).timestamp.millis).toBe(T + 10);
+  });
+
+  /** A pending PUT of the key that an earlier session left in the op log. */
+  const earlierPut = (id: number | string, value: string, millis: number) =>
+    ({
+      id,
+      mapName: MAP,
+      opType: 'PUT',
+      key: KEY,
+      record: { value, timestamp: { millis, counter: 0, nodeId: 'device' } },
+      timestamp: { millis, counter: 0, nodeId: 'device' },
+      synced: 0,
+    }) as unknown as OpLogEntry;
+
+  it.each([
+    ['in row-id order', [0, 1]],
+    ['in reverse row-id order', [1, 0]],
+  ])(
+    "two earlier-session ops of one key, read %s: the later one's record wins after a REMOVE event",
+    async (_label, order) => {
+      const at = Date.now() + HOUR;
+      const ops = [earlierPut(1, 'X1', at), earlierPut(2, 'X2', at + 1)];
+      await setUp(
+        HOUR,
+        order.map((i) => ops[i]),
+      );
+      const mine = (ops[1] as unknown as { record: LWWRecord<string> }).record;
+      storage.kv.set(`${MAP}:${KEY}`, mine);
+      map.merge(KEY, mine);
+      send('1', '2');
+      // The server applied X1, R, X2: R's event arrives while both are pending.
+      await removeEvent();
+      ack('2', [stamp('1', T + 10), stamp('2', T + 20)]);
+      await expectEnd('X2');
+      expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 20);
+    },
+  );
+
+  it('two earlier-session ops of one key whose ids cannot be ordered: neither is placed after a REMOVE event', async () => {
+    const at = Date.now() + HOUR;
+    const ops = [earlierPut(1, 'X1', at), earlierPut('b', 'X2', at + 1)];
+    await setUp(HOUR, ops);
+    const mine = (ops[1] as unknown as { record: LWWRecord<string> }).record;
+    storage.kv.set(`${MAP}:${KEY}`, mine);
+    map.merge(KEY, mine);
+    send('1', 'b');
+    await removeEvent();
+    ack('b', [stamp('1', T + 10), stamp('b', T + 20)]);
+    await expectEnd('X2');
+    expect(map.getRecord(KEY)?.timestamp.nodeId).toBe('device');
+  });
+
+  it("a write committed while the op log is read stays the key's latest local op", async () => {
+    let read!: (ops: OpLogEntry[]) => void;
+    await setUp(HOUR, new Promise<OpLogEntry[]>((resolve) => (read = resolve)));
+    storage.nextId = 2;
+    await put('Y');
+    read([earlierPut(1, 'X', Date.now() + HOUR)]);
+    await settle();
+    send('1');
+    // Whether the server applied the restored op before or after R is unknown,
+    // and a newer write of the key is still in storage: nothing is adopted.
+    await removeEvent();
+    ack('1', [stamp('1', T + 10)]);
+    await expectEnd('Y');
+    expect(map.getRecord(KEY)?.timestamp.nodeId).toBe('device');
+    // Unconfirmed: a server record below the device's own stamp is adopted.
+    await leaf('E', T);
+    await expectEnd('E');
   });
 
   it("an earlier session's op of a map not opened is stored under the server's stamp at its ack", async () => {

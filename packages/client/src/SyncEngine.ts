@@ -1167,9 +1167,12 @@ export class SyncEngine {
     const MAX_REPORTED_SHED_NAMES = 10;
     let droppedInvalidName = 0;
     const shedMapNames: string[] = [];
-    // A key's last restored op is its latest local op (TG-LWW-002), unless a
-    // write committed while the ops were read already marked a newer one.
+    // A key's restored op with the largest row id is its latest local op
+    // (TG-LWW-002), whatever order the adapter returns them in, unless a write
+    // committed while the ops were read already marked a newer one. Ids that
+    // cannot be ordered leave the key with no mark: none of its ops is latest.
     const markedBeforeLoad = new Set(this.lwwLatestOp.keys());
+    const unordered = new Set<string>();
     for (const op of pendingOps) {
       const restored = {
         ...op,
@@ -1187,8 +1190,18 @@ export class SyncEngine {
       }
       this.opLog.push(restored);
       const slot = inFlightPutSlot(restored.mapName, restored.key);
-      if (isPendingLww(restored, restored.mapName) && !markedBeforeLoad.has(slot)) {
-        this.lwwLatestOp.set(slot, restored.id);
+      if (
+        isPendingLww(restored, restored.mapName) &&
+        !markedBeforeLoad.has(slot) &&
+        !unordered.has(slot)
+      ) {
+        const marked = this.lwwLatestOp.get(slot);
+        if (marked === undefined || opIdAfter(restored.id, marked)) {
+          this.lwwLatestOp.set(slot, restored.id);
+        } else if (!opIdAfter(marked, restored.id)) {
+          this.lwwLatestOp.delete(slot);
+          unordered.add(slot);
+        }
       }
       // Surface restored pending ops to the per-record sync-state tracker so
       // they project to 'pending' or 'local-only' immediately on engine boot.
@@ -4692,6 +4705,12 @@ export class SyncEngine {
 }
 
 /** Registry key of one map's key; NUL cannot occur in a map name. */
+/** Whether op-log row id `a` was issued after `b`; false when either is not a decimal row id. */
+function opIdAfter(a: string, b: string): boolean {
+  const rowId = /^[0-9]+$/;
+  return rowId.test(a) && rowId.test(b) && BigInt(a) > BigInt(b);
+}
+
 function inFlightPutSlot(mapName: string, key: string): string {
   return `${mapName}\u0000${key}`;
 }
