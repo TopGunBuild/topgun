@@ -509,6 +509,25 @@ describe('LWW client against server stamps, whatever its clock', () => {
       await leaf('E', T);
       await expectEnd('E');
     });
+
+    it('not while a newer op of the key is still pending: it ends on that op at its ack', async () => {
+      await setUp(-HOUR, [], { strategy: 'drop-oldest', maxPendingOps: 2 });
+      const x1 = await put('X1');
+      send(x1);
+      const x2 = await put('X2');
+      send(x2);
+      await event('E', T);
+      // Drops X1; X2 still holds the key.
+      await putOther();
+      await settle();
+      expect(map.get(KEY)).toBe('X2');
+      ack(x2, [stamp(x2, T + 10)]);
+      await expectEnd('X2');
+      expect(map.getRecord(KEY)?.timestamp.millis).toBe(T + 10);
+      expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).timestamp).toEqual(
+        serverRecord('X2', T + 10).timestamp,
+      );
+    });
   });
 
   it('two ops on one key applied by the server in reverse order', async () => {
