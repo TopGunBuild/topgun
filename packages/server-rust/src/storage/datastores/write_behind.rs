@@ -27,11 +27,12 @@ use crate::storage::map_data_store::{
     StoreWrite, WriteSource, CAPACITY_REFUSALS_COUNTER,
 };
 // The one routing function of WAL partitions; the version row key uses it too.
+use crate::storage::key_writer::OpMarkRef;
 use crate::storage::map_data_store::wal_partition as partition_for;
 use crate::storage::record::{structural_size, RecordValue};
 use crate::storage::wal::{
-    describe_wal_watermark_metrics, OrDelta, Wal, WalEntry, WalFsyncPolicy, WalOp, WalStorePayload,
-    WAL_WATERMARK_LAG_GAUGE,
+    describe_wal_watermark_metrics, OpMark, OrDelta, RecoveredOpMark, Wal, WalEntry,
+    WalFsyncPolicy, WalOp, WalStorePayload, WAL_WATERMARK_LAG_GAUGE,
 };
 
 /// Boot pending-map seeding seam (C12 re-introduction). Reused from the
@@ -1099,11 +1100,19 @@ pub(crate) struct DelayedEntry {
     /// not subsume its predecessor's must carry that predecessor's sequence
     /// forward and resolve both together.
     pub wal_sequences: BTreeSet<u64>,
+    /// Whether some frame whose WAL sequence this entry carries has an op
+    /// mark (TG-WAL-016). Such a frame must stay above the applied watermark
+    /// until this entry, which carries its effect, is stored: recovery reads
+    /// marks only from frames above it.
+    pub holds_mark: bool,
 }
 
 impl DelayedEntry {
     /// The entry of a first buffered write of a key, carrying the one WAL
     /// sequence of its own frame.
+    // Every argument is a field of the entry; a parameter struct would only
+    // restate them.
+    #[allow(clippy::too_many_arguments)]
     fn fresh(
         map: &str,
         key: &str,
@@ -1112,6 +1121,7 @@ impl DelayedEntry {
         store_time: i64,
         sequence: u64,
         wal_seq: u64,
+        holds_mark: bool,
     ) -> Self {
         Self {
             map: map.to_string(),
@@ -1122,6 +1132,7 @@ impl DelayedEntry {
             buffered_at: tokio::time::Instant::now(),
             sequence,
             wal_sequences: BTreeSet::from([wal_seq]),
+            holds_mark,
         }
     }
 
@@ -1298,6 +1309,7 @@ impl PartitionQueue {
         survivor
             .wal_sequences
             .extend(retired.wal_sequences.iter().copied());
+        survivor.holds_mark |= retired.holds_mark;
         survivor.store_time = survivor.store_time.min(retired.store_time);
         survivor.buffered_at = survivor.buffered_at.min(retired.buffered_at);
         true
@@ -3995,11 +4007,23 @@ impl WriteBehindDataStore {
             let mut coalesced = entry;
             // A coalesce keeps the original store_time and buffered time.
             coalesced.inherit_from(&existing);
-            let subsumed = Self::coalesce_wal_sequences(
-                survivor_subsumes,
-                &mut coalesced,
-                existing.wal_sequences,
-            );
+            let mut retired_wal = existing.wal_sequences;
+            // A retired entry that holds a mark keeps its lowest sequence
+            // pending through the survivor, even when the survivor subsumes
+            // it: the applied watermark is a prefix (TG-WAL-005), so while
+            // that one is pending every marked frame of the partition above
+            // it stays above the watermark, and recovery can rebuild its
+            // mark (TG-WAL-016). Only the lowest, so a hot key's survivor
+            // carries at most one extra sequence.
+            let pinned = if survivor_subsumes && existing.holds_mark {
+                retired_wal.pop_first()
+            } else {
+                None
+            };
+            let subsumed =
+                Self::coalesce_wal_sequences(survivor_subsumes, &mut coalesced, retired_wal);
+            coalesced.wal_sequences.extend(pinned);
+            coalesced.holds_mark |= existing.holds_mark;
             let _ = queue.value_mut().insert(coalesced);
             // No pending_count change on coalesce; the bytes move by the
             // difference between the two values.
@@ -5453,6 +5477,20 @@ impl MapDataStore for WriteBehindDataStore {
         now: i64,
         witness: Option<&OrDelta>,
     ) -> anyhow::Result<()> {
+        self.add_marked(map, key, src, now, witness, None).await
+    }
+
+    /// The one body of every buffered write: `add_with_witness` is this with
+    /// no mark. A mark is written into the write's frame (TG-WAL-016).
+    async fn add_marked(
+        &self,
+        map: &str,
+        key: &str,
+        src: WriteSource<'_>,
+        now: i64,
+        witness: Option<&OrDelta>,
+        mark: Option<OpMarkRef<'_>>,
+    ) -> anyhow::Result<()> {
         self.refuse_unless_running(map, key)?;
         // Before the WAL sequence is assigned, and held until the queue
         // insert is done, so a tenant drop waits for this write (`TG-TEN-002`).
@@ -5532,13 +5570,15 @@ impl MapDataStore for WriteBehindDataStore {
                 value: WalStorePayload::Record(src.to_value()),
             },
         };
-        let wal_entry = WalEntry::new(
+        let mut wal_entry = WalEntry::new(
             map.to_string(),
             key.to_string(),
             wal_op,
             wal_timestamp,
             wal_seq,
         );
+        wal_entry.op_mark = mark.map(OpMark::from);
+        let holds_mark = wal_entry.op_mark.is_some();
         // Whether THIS write, as the survivor of a coalesce, makes a predecessor's
         // frame redundant. Read off the SURVIVOR, never the retired entry: a
         // survivor carrying complete state subsumes any predecessor, while a
@@ -5560,7 +5600,9 @@ impl MapDataStore for WriteBehindDataStore {
             gate.pass().await;
         }
         let (operation, staged) = queued_and_staged(src);
-        let entry = DelayedEntry::fresh(map, key, operation, charge, now, entry_seq, wal_seq);
+        let entry = DelayedEntry::fresh(
+            map, key, operation, charge, now, entry_seq, wal_seq, holds_mark,
+        );
 
         let staging_key = (map.to_string(), key.to_string());
         // Staged before the entry is queued: a flush pass can take the entry the
@@ -5595,6 +5637,12 @@ impl MapDataStore for WriteBehindDataStore {
         Ok(())
     }
 
+    fn take_recovered_op_marks(&self) -> Vec<RecoveredOpMark> {
+        self.wal
+            .as_ref()
+            .map_or_else(Vec::new, |tracking| tracking.wal.take_recovered_op_marks())
+    }
+
     async fn add_backup(
         &self,
         map: &str,
@@ -5612,6 +5660,18 @@ impl MapDataStore for WriteBehindDataStore {
     }
 
     async fn remove(&self, map: &str, key: &str, now: i64) -> anyhow::Result<()> {
+        self.remove_marked(map, key, now, None).await
+    }
+
+    /// The one body of every buffered remove: `remove` is this with no mark.
+    /// A mark is written into the remove's frame (TG-WAL-016).
+    async fn remove_marked(
+        &self,
+        map: &str,
+        key: &str,
+        now: i64,
+        mark: Option<OpMarkRef<'_>>,
+    ) -> anyhow::Result<()> {
         // Reject once graceful drain begins or the store has failed — same
         // reasoning as `add`.
         match self.lifecycle.load(Ordering::Acquire) {
@@ -5643,13 +5703,15 @@ impl MapDataStore for WriteBehindDataStore {
         // deletes unconditionally, exactly as this live path does, and at or below
         // it the version gate discards the frame, so no stamp is needed (see
         // `WalRecovery::prepare_entry`, TG-WAL-015).
-        let wal_entry = WalEntry::new(
+        let mut wal_entry = WalEntry::new(
             map.to_string(),
             key.to_string(),
             WalOp::Remove,
             None,
             wal_seq,
         );
+        wal_entry.op_mark = mark.map(OpMark::from);
+        let holds_mark = wal_entry.op_mark.is_some();
         // Evaluated on the SURVIVOR — this write — never on what it displaces.
         let survivor_subsumes = self.survivor_subsumes(&wal_entry.op);
         // A failed append leaves a tracked sequence no frame bears — drop it.
@@ -5661,7 +5723,16 @@ impl MapDataStore for WriteBehindDataStore {
         // Assign and track the durability sequence atomically before queuing.
         let entry_seq = self.assign_tracked_sequence();
         // A remove holds no value: charged 0.
-        let entry = DelayedEntry::fresh(map, key, DelayedOp::Remove, 0, now, entry_seq, wal_seq);
+        let entry = DelayedEntry::fresh(
+            map,
+            key,
+            DelayedOp::Remove,
+            0,
+            now,
+            entry_seq,
+            wal_seq,
+            holds_mark,
+        );
 
         let staging_key = (map.to_string(), key.to_string());
         // The pending delete is staged before the entry is queued: a flush pass
@@ -5834,8 +5905,16 @@ impl MapDataStore for WriteBehindDataStore {
 
             // Assign and track the durability sequence atomically before queuing.
             let entry_seq = self.assign_tracked_sequence();
-            let entry =
-                DelayedEntry::fresh(map, key, DelayedOp::Remove, 0, now, entry_seq, wal_seq);
+            let entry = DelayedEntry::fresh(
+                map,
+                key,
+                DelayedOp::Remove,
+                0,
+                now,
+                entry_seq,
+                wal_seq,
+                false,
+            );
 
             let staging_key = (map.to_string(), key.clone());
             // The pending delete is staged before the entry is queued: a flush pass
@@ -9759,6 +9838,7 @@ mod tests {
             buffered_at: tokio::time::Instant::now(),
             sequence: 1,
             wal_sequences: BTreeSet::new(),
+            holds_mark: false,
         };
 
         let read = || {
@@ -15165,6 +15245,315 @@ mod tests {
             "(a hold began, new key / growing rewrite / in-place write during it, both \
              counters at 0 once the store accepts)"
         );
+    }
+
+    /// The op mark of a client op's write in its frame, and the coalesce rule
+    /// that keeps a marked frame above the applied watermark (TG-WAL-016).
+    mod op_marks {
+        use topgun_core::messages::base::OpOrigin;
+        use topgun_core::types::PrincipalKind;
+
+        use super::*;
+        use crate::storage::datastores::NullDataStore;
+        use crate::storage::key_writer::OpMarkRef;
+        use crate::storage::map_data_store::WatermarkKeeping;
+        use crate::storage::record::OrMapEntry;
+        use crate::storage::wal::{OpMark, RecoveredOpMark, WalFsyncPolicy, WalWriter};
+
+        const ORIGIN: &str = "00112233445566778899aabbccddeeff";
+
+        fn mark_ref(id: u64) -> OpMarkRef<'static> {
+            OpMarkRef {
+                tenant: Some("t1"),
+                principal_id: "p-1",
+                kind: PrincipalKind::User,
+                origin: OpOrigin::from_hex(ORIGIN).unwrap(),
+                id,
+            }
+        }
+
+        fn value(text: &str) -> RecordValue {
+            RecordValue::Lww {
+                value: Value::String(text.to_string()),
+                timestamp: Timestamp {
+                    millis: 1,
+                    counter: 0,
+                    node_id: String::new(),
+                },
+                ttl_ms: None,
+            }
+        }
+
+        fn or_entry() -> OrMapEntry {
+            OrMapEntry {
+                value: Value::String("x".to_string()),
+                tag: "t".to_string(),
+                timestamp: Timestamp {
+                    millis: 1,
+                    counter: 0,
+                    node_id: String::new(),
+                },
+                ttl_ms: None,
+            }
+        }
+
+        fn config(or_delta_wal: bool) -> WriteBehindConfig {
+            WriteBehindConfig {
+                // Long delays so nothing drains behind the assertions.
+                write_delay_ms: 60_000,
+                flush_interval_ms: 60_000,
+                or_delta_wal,
+                ..WriteBehindConfig::default()
+            }
+        }
+
+        fn store_over(
+            inner: Arc<dyn MapDataStore>,
+            wal: &Arc<InMemoryTestWal>,
+            or_delta_wal: bool,
+        ) -> Arc<WriteBehindDataStore> {
+            WriteBehindDataStore::new_with_wal(
+                inner,
+                config(or_delta_wal),
+                Some(WalBootstrap {
+                    wal: Arc::clone(wal) as Arc<dyn Wal>,
+                    sequence_start: 1,
+                }),
+            )
+        }
+
+        /// A store whose every flush commit is stored.
+        fn storing(wal: &Arc<InMemoryTestWal>) -> Arc<WriteBehindDataStore> {
+            store_over(Arc::new(WatermarkKeeping::new(NullDataStore)), wal, false)
+        }
+
+        /// A store whose every flush commit is refused: the spy keeps no
+        /// applied watermark, and a commit of a WAL-backed store carries one.
+        fn refusing(wal: &Arc<InMemoryTestWal>) -> Arc<WriteBehindDataStore> {
+            store_over(Arc::new(SpyDataStore::new()), wal, false)
+        }
+
+        async fn frame_marks(wal: &InMemoryTestWal) -> Vec<(String, Option<OpMark>)> {
+            wal.appended
+                .lock()
+                .await
+                .iter()
+                .map(|(_, entry)| (entry.key.clone(), entry.op_mark.clone()))
+                .collect()
+        }
+
+        fn pending(store: &WriteBehindDataStore, key: &str) -> Vec<u64> {
+            store
+                .test_pending_wal_sequences(partition_for("m", key))
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect()
+        }
+
+        /// A marked write frames its mark; every unmarked write frames none.
+        #[tokio::test]
+        async fn a_marked_write_frames_its_mark_and_no_other_write_frames_one() {
+            let wal = InMemoryTestWal::new();
+            let store = refusing(&wal);
+            let v = value("v");
+            store
+                .add_marked("m", "a", WriteSource::Value(&v), 1, None, Some(mark_ref(1)))
+                .await
+                .unwrap();
+            store
+                .remove_marked("m", "b", 1, Some(mark_ref(2)))
+                .await
+                .unwrap();
+            store.add("m", "c", &v, 1).await.unwrap();
+            store
+                .add_with_witness("m", "d", WriteSource::Value(&v), 1, None)
+                .await
+                .unwrap();
+            store.remove("m", "e", 1).await.unwrap();
+            store
+                .remove_all("m", &["f".to_string(), "g".to_string()])
+                .await
+                .unwrap();
+            let marked = |id| Some(OpMark::from(mark_ref(id)));
+            assert_eq!(
+                frame_marks(&wal).await,
+                vec![
+                    ("a".to_string(), marked(1)),
+                    ("b".to_string(), marked(2)),
+                    ("c".to_string(), None),
+                    ("d".to_string(), None),
+                    ("e".to_string(), None),
+                    ("f".to_string(), None),
+                    ("g".to_string(), None),
+                ]
+            );
+        }
+
+        /// An OR write's frame carries its mark whether it is framed as a
+        /// delta or as the whole record.
+        #[tokio::test]
+        async fn an_or_write_frames_its_mark_with_delta_framing_on_and_off() {
+            for or_delta_wal in [true, false] {
+                let wal = InMemoryTestWal::new();
+                let store = store_over(Arc::new(SpyDataStore::new()), &wal, or_delta_wal);
+                let slot = RecordValue::OrMap {
+                    records: vec![or_entry()],
+                    tombstones: Vec::new(),
+                };
+                let delta = OrDelta::Add { entry: or_entry() };
+                store
+                    .add_marked(
+                        "m",
+                        "o",
+                        WriteSource::Value(&slot),
+                        1,
+                        Some(&delta),
+                        Some(mark_ref(7)),
+                    )
+                    .await
+                    .unwrap();
+                let appended = wal.appended.lock().await;
+                let (_, frame) = appended.last().unwrap();
+                assert_eq!(
+                    matches!(frame.op, WalOp::OrDelta { .. }),
+                    or_delta_wal,
+                    "the framing follows the switch"
+                );
+                assert_eq!(
+                    frame.op_mark,
+                    Some(OpMark::from(mark_ref(7))),
+                    "delta framing {or_delta_wal}"
+                );
+            }
+        }
+
+        /// (a) A marked write rewritten by a subsuming one keeps its frame
+        /// pending until the survivor is stored, then both resolve.
+        #[tokio::test]
+        async fn a_marked_frame_stays_pending_until_its_subsuming_survivor_is_stored() {
+            let wal = InMemoryTestWal::new();
+            let store = storing(&wal);
+            let (a, b) = (value("a"), value("b"));
+            store
+                .add_marked("m", "k", WriteSource::Value(&a), 1, None, Some(mark_ref(1)))
+                .await
+                .unwrap();
+            store.add("m", "k", &b, 1).await.unwrap();
+            assert_eq!(pending(&store, "k"), vec![1, 2]);
+            store.hard_flush().await.unwrap();
+            assert_eq!(pending(&store, "k"), Vec::<u64>::new());
+        }
+
+        /// (b) An unmarked write rewritten by a subsuming one resolves at once.
+        #[tokio::test]
+        async fn an_unmarked_frame_resolves_at_its_subsuming_coalesce() {
+            let wal = InMemoryTestWal::new();
+            let store = storing(&wal);
+            let (a, b) = (value("a"), value("b"));
+            store.add("m", "k", &a, 1).await.unwrap();
+            store.add("m", "k", &b, 1).await.unwrap();
+            assert_eq!(pending(&store, "k"), vec![2]);
+        }
+
+        /// (c) A hot marked key whose store refuses carries at most two WAL
+        /// sequences, however often it is rewritten.
+        #[tokio::test]
+        async fn a_rewritten_marked_key_carries_at_most_two_wal_sequences() {
+            let wal = InMemoryTestWal::new();
+            let store = refusing(&wal);
+            for id in 1..=1000 {
+                let v = value(&id.to_string());
+                store
+                    .add_marked(
+                        "m",
+                        "k",
+                        WriteSource::Value(&v),
+                        1,
+                        None,
+                        Some(mark_ref(id)),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let queue = store.queues.get(&partition_for("m", "k")).unwrap();
+            let entry = &queue.entries[&("m".to_string(), "k".to_string())];
+            assert!(entry.holds_mark);
+            assert_eq!(entry.wal_sequences, BTreeSet::from([1, 1000]));
+            assert_eq!(pending(&store, "k"), vec![1, 1000]);
+        }
+
+        fn entry(seq: u64, wal_seq: u64, holds_mark: bool) -> DelayedEntry {
+            DelayedEntry::fresh("m", "k", DelayedOp::Remove, 0, 1, seq, wal_seq, holds_mark)
+        }
+
+        /// (d) A marked retry entry retired into an unmarked queued survivor
+        /// hands it the mark, so a later subsuming coalesce still keeps the
+        /// retry entry's lowest sequence.
+        #[tokio::test]
+        async fn a_retry_entry_retired_into_the_queue_hands_its_mark_on() {
+            let wal = InMemoryTestWal::new();
+            let store = refusing(&wal);
+            let p = partition_for("m", "k");
+            let _ = store.enqueue(p, entry(2, 12, false), true);
+            assert!(store
+                .queues
+                .get_mut(&p)
+                .unwrap()
+                .retire_into_queued(&entry(1, 10, true)));
+            let (_, early) = store.enqueue(p, entry(3, 13, false), true);
+            assert_eq!(early, Some(BTreeSet::from([12])));
+            let queue = store.queues.get(&p).unwrap();
+            let survivor = &queue.entries[&("m".to_string(), "k".to_string())];
+            assert_eq!(survivor.wal_sequences, BTreeSet::from([10, 13]));
+            assert!(survivor.holds_mark);
+        }
+
+        /// (e) A marked entry carried by a non-subsuming survivor, which a
+        /// subsuming one then retires: the lowest of the two is kept, the
+        /// other resolves.
+        #[tokio::test]
+        async fn a_subsuming_coalesce_keeps_the_lowest_of_the_carried_sequences() {
+            let wal = InMemoryTestWal::new();
+            let store = refusing(&wal);
+            let p = partition_for("m", "k");
+            let _ = store.enqueue(p, entry(1, 10, true), true);
+            let (_, early) = store.enqueue(p, entry(2, 11, false), false);
+            assert_eq!(early, None, "a non-subsuming survivor carries everything");
+            let (_, early) = store.enqueue(p, entry(3, 12, false), true);
+            assert_eq!(early, Some(BTreeSet::from([11])));
+            let queue = store.queues.get(&p).unwrap();
+            let survivor = &queue.entries[&("m".to_string(), "k".to_string())];
+            assert_eq!(survivor.wal_sequences, BTreeSet::from([10, 12]));
+        }
+
+        /// The marks a recovery deposited in the WAL are handed out once.
+        #[tokio::test]
+        async fn the_recovered_marks_are_taken_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let inner: Arc<dyn MapDataStore> = Arc::new(WatermarkKeeping::new(NullDataStore));
+            let writer = WalWriter::open_over_store(
+                dir.path().to_path_buf(),
+                WalFsyncPolicy::None,
+                Arc::clone(&inner),
+            )
+            .unwrap();
+            let marks = vec![RecoveredOpMark {
+                map: "m".to_string(),
+                key: "k".to_string(),
+                mark: OpMark::from(mark_ref(3)),
+            }];
+            writer.deposit_recovered_op_marks(marks.clone());
+            let store = WriteBehindDataStore::new_with_wal(
+                inner,
+                config(false),
+                Some(WalBootstrap {
+                    wal: Arc::clone(&writer) as Arc<dyn Wal>,
+                    sequence_start: 1,
+                }),
+            );
+            assert_eq!(store.take_recovered_op_marks(), marks);
+            assert_eq!(store.take_recovered_op_marks(), Vec::new());
+        }
     }
 }
 

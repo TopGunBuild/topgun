@@ -74,6 +74,7 @@ Each stored value grows by 47 bytes. From then on every write-ahead-log segment 
 - **Values written before encryption was turned on.** They can remain in freed space inside the store file (the embedded store does not erase freed pages), in the `.pre-migration` file an upgrade kept, in write-ahead-log segments written before (until they are collected), and in older backups.
 - **Values that were unencrypted at any time after their write.** Turning encryption off writes every value unencrypted, and that copy can remain in freed space after encryption is turned on again.
 - **Record keys, map names, sizes, how often records are written, file names, and the store's metadata.**
+- **Who wrote what, in write-ahead-log segments written while encryption was off.** The entry of each client write that carries an operation id and `opOrigin` also holds the writer's tenant, user id, origin and operation id, so the server can tell after a crash that the operation was already applied. Under encryption these are sealed with the entry; in an unencrypted segment they stay readable until the segment is collected.
 - **Anyone who can change the files.** Deleting, truncating, rolling back or planting rows, files or segments, including an unencrypted value, or putting back an older sealed value of the same record.
 - **The memory of a running server, and the client side.**
 

@@ -865,6 +865,7 @@ fn print_background_metrics(observability: &ObservabilityHandle) -> String {
         l.starts_with("topgun_expiry_")
             || l.starts_with("topgun_reclamation_")
             || l.starts_with("topgun_op_replay_")
+            || l.starts_with("topgun_write_behind_capacity_refusals_total")
     }) {
         println!("{line}");
     }

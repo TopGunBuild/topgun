@@ -35,7 +35,7 @@ use crate::service::registry::{ManagedService, ServiceContext};
 use crate::service::security::WriteAdmission;
 use crate::storage::expiry::{expired_or_tags, lww_is_live, ExpiryExpectation};
 use crate::storage::record::{OrMapEntry, RecordValue};
-use crate::storage::wal::OrDelta;
+use crate::storage::wal::{OrDelta, RecoveredOpMark};
 use crate::storage::{CallerProvenance, MutateOutcome, RecordStore, RecordStoreFactory};
 use crate::tombstone_frontier::{Epoch, PruneEpochRecord, PruneExit, PrunePassRecord};
 use crate::tombstone_frontier_impl::{TombstoneFrontier, TombstoneRef};
@@ -199,6 +199,36 @@ pub struct CrdtService {
     op_marks_seen: std::sync::Mutex<Vec<Option<SeenOpMark>>>,
 }
 
+/// Marks every op whose mark recovery rebuilt from the WAL (TG-WAL-016), so
+/// a re-send of it after the restart is acknowledged and not applied again.
+///
+/// Each mark is keyed exactly as the live apply keys it, through
+/// `replay_key` on the op it names, so the fingerprint and the partition
+/// (the key's, never the frame's WAL partition) cannot drift from the live
+/// ones; seeded marks count against the index's bounds like any other. The
+/// marks are in WAL-partition and sequence order, so within a partition the
+/// newest are marked last and evicted last. Two frames of one op (applied
+/// twice before the crash) give one mark: marking is idempotent.
+fn seed_recovered_op_marks(applied_ops: &AppliedOps, marks: Vec<RecoveredOpMark>) {
+    for RecoveredOpMark { map, key, mark } in marks {
+        let op = ClientOp {
+            map_name: map,
+            key,
+            id: Some(mark.id.to_string()),
+            op_origin: Some(mark.origin),
+            ..ClientOp::default()
+        };
+        let scope = ReplayScope {
+            tenant: mark.tenant.as_deref(),
+            principal_id: &mark.principal_id,
+            kind: mark.kind,
+        };
+        if let Some(replay) = applied_ops.replay_key(scope, &op) {
+            applied_ops.mark(&replay);
+        }
+    }
+}
+
 impl CrdtService {
     /// Creates a new `CrdtService` with its required dependencies.
     #[must_use]
@@ -209,6 +239,11 @@ impl CrdtService {
         query_registry: Arc<QueryRegistry>,
         schema_provider: Arc<dyn SchemaProvider>,
     ) -> Self {
+        let applied_ops = AppliedOps::new();
+        seed_recovered_op_marks(
+            &applied_ops,
+            record_store_factory.data_store().take_recovered_op_marks(),
+        );
         Self {
             record_store_factory,
             connection_registry,
@@ -218,7 +253,7 @@ impl CrdtService {
             journal: None,
             key_writer: Arc::new(KeyWriterRegistry::new()),
             frontier: None,
-            applied_ops: AppliedOps::new(),
+            applied_ops,
             #[cfg(test)]
             before_acquire_park: BeforeAcquirePark::default(),
             #[cfg(test)]
@@ -19464,6 +19499,966 @@ mod tests {
                 "precondition: the diff was merged"
             );
             assert_eq!(rig.svc.op_marks_seen(), Vec::new(), "nothing is seen");
+        }
+
+        /// A client op's replay mark survives a crash through its own WAL
+        /// frame (TG-WAL-016): recovery rebuilds the marks of the frames it
+        /// replays and the next service seeds them, so a re-send of such an
+        /// op after the restart is acknowledged and not applied again.
+        ///
+        /// Each life of a node runs on its own current-thread runtime over one
+        /// memory engine that outlives it. A crash drops the life's tasks
+        /// without a drain while the engine refuses, so nothing more is
+        /// stored; the next life reopens the WAL directory and recovers.
+        mod restart {
+            use std::path::Path;
+            use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+            use metrics_exporter_prometheus::PrometheusRecorder;
+
+            use super::*;
+            use crate::storage::datastores::engine_store::EngineMapDataStore;
+            use crate::storage::datastores::kv_engine::{
+                BatchOp, KeyRange, KvCapabilities, KvEngine, KvError, KvResult, KvSnapshot,
+                MemKvEngine, WriteBatch, WriteOptions,
+            };
+            use crate::storage::datastores::rocks_engine::{OpenMode, RocksConfig, RocksKvEngine};
+            use crate::storage::datastores::{
+                WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
+            };
+            use crate::storage::map_data_store::wal_partition;
+            use crate::storage::wal::{
+                OpMark, RecoveredOpMark, Wal, WalEntry, WalFsyncPolicy, WalOp, WalRecovery,
+                WalWriter,
+            };
+
+            const ACCEPT: u8 = 0;
+            const REFUSE_ALL: u8 = 1;
+            const REFUSE_KEY: u8 = 2;
+
+            /// The memory engine behind a switch: it accepts every write,
+            /// refuses every write, or refuses the writes that hold a row of
+            /// one key, with an error that says nothing of its health.
+            struct SwitchEngine {
+                inner: MemKvEngine,
+                mode: AtomicU8,
+                key: Mutex<Vec<u8>>,
+            }
+
+            impl SwitchEngine {
+                fn new() -> Arc<Self> {
+                    Arc::new(Self {
+                        inner: MemKvEngine::new(),
+                        mode: AtomicU8::new(ACCEPT),
+                        key: Mutex::new(Vec::new()),
+                    })
+                }
+
+                fn accept(&self) {
+                    self.mode.store(ACCEPT, AtomicOrdering::SeqCst);
+                }
+
+                fn refuse_all(&self) {
+                    self.mode.store(REFUSE_ALL, AtomicOrdering::SeqCst);
+                }
+
+                /// Refuses every write holding a row whose engine key ends
+                /// with `key`: its record row and its version row.
+                fn refuse_key(&self, key: &str) {
+                    *self.key.lock() = key.as_bytes().to_vec();
+                    self.mode.store(REFUSE_KEY, AtomicOrdering::SeqCst);
+                }
+            }
+
+            impl KvEngine for SwitchEngine {
+                fn capabilities(&self) -> KvCapabilities {
+                    self.inner.capabilities()
+                }
+
+                fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
+                    self.inner.get(key)
+                }
+
+                fn write(&self, batch: WriteBatch, opts: WriteOptions) -> KvResult<()> {
+                    let refuse = match self.mode.load(AtomicOrdering::SeqCst) {
+                        REFUSE_ALL => true,
+                        REFUSE_KEY => {
+                            let key = self.key.lock();
+                            batch.ops().iter().any(|op| match op {
+                                BatchOp::Put { key: k, .. } | BatchOp::Delete { key: k } => {
+                                    k.ends_with(&key)
+                                }
+                                BatchOp::DeleteRange { .. } => false,
+                            })
+                        }
+                        _ => false,
+                    };
+                    if refuse {
+                        return Err(KvError::Other(anyhow::anyhow!("the engine refuses writes")));
+                    }
+                    self.inner.write(batch, opts)
+                }
+
+                fn delete(&self, key: &[u8], opts: WriteOptions) -> KvResult<()> {
+                    self.inner.delete(key, opts)
+                }
+
+                fn delete_range(
+                    &self,
+                    start: &[u8],
+                    end: &[u8],
+                    opts: WriteOptions,
+                ) -> KvResult<()> {
+                    self.inner.delete_range(start, end, opts)
+                }
+
+                fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
+                    self.inner.snapshot()
+                }
+
+                fn ingest(
+                    &self,
+                    range: KeyRange,
+                    sorted: Vec<(Vec<u8>, Vec<u8>)>,
+                    opts: WriteOptions,
+                ) -> KvResult<()> {
+                    self.inner.ingest(range, sorted, opts)
+                }
+
+                fn sync(&self) -> KvResult<()> {
+                    self.inner.sync()
+                }
+
+                fn shutdown(&self) -> KvResult<()> {
+                    self.inner.shutdown()
+                }
+            }
+
+            const SKIPPED_MARK: &str = r#"topgun_op_replay_skipped_total{evidence="mark"}"#;
+
+            /// One life of a node.
+            struct Life {
+                rt: tokio::runtime::Runtime,
+                recorder: PrometheusRecorder,
+                svc: Arc<CrdtService>,
+                factory: Arc<RecordStoreFactory>,
+                journal: Arc<JournalStore>,
+                store: Arc<WriteBehindDataStore>,
+                inner: Arc<EngineMapDataStore<SwitchEngine>>,
+                wal: Weak<WalWriter>,
+            }
+
+            /// Starts a life as the server does: the store over the engine,
+            /// the WAL recovered into it, the write-behind store above the
+            /// highest sequence seen, the service over that.
+            fn start(engine: &Arc<SwitchEngine>, wal_dir: &Path) -> Life {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let recorder = PrometheusBuilder::new().build_recorder();
+                let journal = Arc::new(JournalStore::new(100_000));
+                let (svc, factory, store, inner, wal) =
+                    metrics::with_local_recorder(&recorder, || {
+                        rt.block_on(async {
+                            let inner =
+                                Arc::new(EngineMapDataStore::open(Arc::clone(engine)).unwrap());
+                            let dyn_inner: Arc<dyn MapDataStore> = inner.clone();
+                            let writer = WalWriter::open_over_store(
+                                wal_dir.to_path_buf(),
+                                WalFsyncPolicy::PerOp,
+                                Arc::clone(&dyn_inner),
+                            )
+                            .unwrap();
+                            WalRecovery::new(Arc::clone(&writer), Vec::new())
+                                .run(Arc::clone(&dyn_inner))
+                                .await
+                                .unwrap();
+                            let sequence_start = writer.max_observed_sequence().await.unwrap() + 1;
+                            let wal = Arc::downgrade(&writer);
+                            let store = WriteBehindDataStore::new_with_wal(
+                                dyn_inner,
+                                WriteBehindConfig::default(),
+                                Some(WalBootstrap {
+                                    wal: writer as Arc<dyn Wal>,
+                                    sequence_start,
+                                }),
+                            );
+                            let factory = Arc::new(RecordStoreFactory::new(
+                                StorageConfig::default(),
+                                Arc::clone(&store) as Arc<dyn MapDataStore>,
+                                Vec::new(),
+                            ));
+                            let svc = Arc::new(
+                                CrdtService::new(
+                                    Arc::clone(&factory),
+                                    Arc::new(ConnectionRegistry::new()),
+                                    make_validator(),
+                                    Arc::new(QueryRegistry::new()),
+                                    Arc::new(SchemaService::new()),
+                                )
+                                .with_journal(Arc::clone(&journal)),
+                            );
+                            (svc, factory, store, inner, wal)
+                        })
+                    });
+                Life {
+                    rt,
+                    recorder,
+                    svc,
+                    factory,
+                    journal,
+                    store,
+                    inner,
+                    wal,
+                }
+            }
+
+            impl Life {
+                fn send(&self, op: Operation) -> OperationResponse {
+                    self.rt.block_on(Arc::clone(&self.svc).oneshot(op)).unwrap()
+                }
+
+                /// Sends `op` as `who`.
+                fn apply(&self, who: &Principal, op: ClientOp) {
+                    let key = op.key.clone();
+                    self.send(single(http_ctx(who, &key), op));
+                }
+
+                fn journaled(&self) -> usize {
+                    self.journal.read(0, 100_000, None, None).0.len()
+                }
+
+                /// The replays skipped by a mark; the series is registered
+                /// at zero, so `Some(0.0)` until one is.
+                fn skipped_by_mark(&self) -> Option<f64> {
+                    series(&self.recorder, SKIPPED_MARK)
+                }
+
+                /// Stores everything buffered; the engine must accept.
+                fn flush(&self) {
+                    self.rt.block_on(async {
+                        self.store.soft_flush().await.unwrap();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while !self.store.test_is_idle() {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "the flush never left the buffer idle"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    });
+                }
+
+                fn lww_value(&self, key: &str) -> Option<Value> {
+                    let store = self.factory.get_or_create(MAP_LWW, hash_to_partition(key));
+                    match self
+                        .rt
+                        .block_on(store.get(key, false))
+                        .unwrap()
+                        .map(|r| r.value)
+                    {
+                        Some(RecordValue::Lww { value, .. }) => Some(value),
+                        _ => None,
+                    }
+                }
+
+                fn or_tags(&self, key: &str) -> (Vec<String>, Vec<String>) {
+                    self.rt.block_on(read_or_map(&self.factory, MAP_OR, key))
+                }
+
+                fn stored(&self, map: &str, key: &str) -> bool {
+                    self.rt
+                        .block_on(self.inner.load(map, key))
+                        .unwrap()
+                        .is_some()
+                }
+
+                fn stored_watermark(&self, partition: u32) -> u64 {
+                    self.inner
+                        .applied_watermarks()
+                        .unwrap()
+                        .unwrap()
+                        .by_partition[partition as usize]
+                }
+
+                /// A `kill -9` while the engine refuses: every task of the
+                /// life is dropped on this thread without a drain, and no
+                /// handle of its stores survives. Returns once its WAL
+                /// writer is gone, so the next life can reopen the directory.
+                fn crash(self) {
+                    let Self {
+                        rt,
+                        svc,
+                        factory,
+                        store,
+                        inner,
+                        wal,
+                        ..
+                    } = self;
+                    let store_weak = Arc::downgrade(&store);
+                    drop((svc, factory, store, inner));
+                    rt.shutdown_background();
+                    assert!(
+                        store_weak.upgrade().is_none(),
+                        "no task of the crashed life holds its write-behind store"
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while wal.upgrade().is_some() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the WAL writer was never released"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
+
+            /// Registers the maps with one stored write each, so no write of
+            /// the test waits on a map registration the engine refuses.
+            fn register(life: &Life) {
+                let alice = user("alice");
+                life.apply(&alice, op(Kind::LwwPut, "registered", None, ORIGIN_A, "r"));
+                life.apply(&alice, op(Kind::OrAdd, "registered", None, ORIGIN_A, "r"));
+                life.flush();
+            }
+
+            /// Puts `key` into the state an op of `kind` acts on, stored.
+            fn seed(life: &Life, kind: Kind, key: &str) {
+                let alice = user("alice");
+                match kind {
+                    Kind::LwwPut | Kind::OrAdd => {}
+                    Kind::LwwRemove => {
+                        life.apply(&alice, op(Kind::LwwPut, key, None, ORIGIN_A, "seed"));
+                    }
+                    Kind::OrRemove => {
+                        life.apply(&alice, op(Kind::OrAdd, key, None, ORIGIN_A, "seed"));
+                    }
+                }
+                life.flush();
+            }
+
+            /// Bob's write of `key` after the restart, newer than alice's op
+            /// of `kind`, and what it leaves.
+            fn bobs_write(kind: Kind, key: &str) -> ClientOp {
+                match kind {
+                    Kind::LwwPut | Kind::LwwRemove => {
+                        op(Kind::LwwPut, key, Some("1"), ORIGIN_B, "v2")
+                    }
+                    Kind::OrAdd | Kind::OrRemove => {
+                        let mut add = op(Kind::OrAdd, key, Some("1"), ORIGIN_B, "v2");
+                        if let Some(Some(record)) = add.or_record.as_mut() {
+                            record.tag = "tag-bob".to_string();
+                        }
+                        add
+                    }
+                }
+            }
+
+            /// Bob's write is still what the key holds.
+            fn assert_bobs_write_stays(life: &Life, kind: Kind, key: &str) {
+                match kind {
+                    Kind::LwwPut | Kind::LwwRemove => assert_eq!(
+                        life.lww_value(key),
+                        Some(Value::String("v2".into())),
+                        "{kind:?}: the resend must not undo bob's newer write"
+                    ),
+                    Kind::OrAdd | Kind::OrRemove => assert!(
+                        life.or_tags(key).0.contains(&"tag-bob".to_string()),
+                        "{kind:?}: bob's entry stays"
+                    ),
+                }
+            }
+
+            fn newest_segment(wal_dir: &Path) -> std::path::PathBuf {
+                let mut segments: Vec<_> = std::fs::read_dir(wal_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| {
+                        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                        name.starts_with("stream-") && p.extension().is_some_and(|ext| ext == "log")
+                    })
+                    .collect();
+                segments.sort();
+                segments.pop().expect("a stream segment")
+            }
+
+            /// Case 1: a resend after a crash of an op whose frame was above
+            /// the watermark is not applied again; bob's newer write stays
+            /// and the journal holds no entry for the resend.
+            #[test]
+            fn a_resend_after_a_crash_of_an_op_whose_frame_was_above_the_watermark_is_not_applied_again(
+            ) {
+                for kind in KINDS {
+                    let engine = SwitchEngine::new();
+                    let dir = tempfile::tempdir().unwrap();
+                    let (alice, bob) = (user("alice"), user("bob"));
+                    let life = start(&engine, dir.path());
+                    register(&life);
+                    seed(&life, kind, "k");
+                    engine.refuse_all();
+                    let a = op(kind, "k", Some("5"), ORIGIN_A, "v1");
+                    life.apply(&alice, a.clone());
+                    life.crash();
+
+                    engine.accept();
+                    let life = start(&engine, dir.path());
+                    life.apply(&bob, bobs_write(kind, "k"));
+                    let before = life.journaled();
+                    life.apply(&alice, a);
+                    assert_eq!(
+                        life.skipped_by_mark(),
+                        Some(1.0),
+                        "{kind:?}: skipped by its mark"
+                    );
+                    assert_eq!(
+                        life.journaled(),
+                        before,
+                        "{kind:?}: the resend is not journaled"
+                    );
+                    assert_bobs_write_stays(&life, kind, "k");
+                    life.crash();
+                }
+            }
+
+            /// A key of `map` in `key`'s WAL partition other than `key`.
+            fn partition_mate(map: &str, key: &str, prefix: &str) -> String {
+                let p = wal_partition(map, key);
+                (0..u32::MAX)
+                    .map(|i| format!("{prefix}{i}"))
+                    .find(|k| k != key && wal_partition(map, k) == p)
+                    .unwrap()
+            }
+
+            /// Case 1, the gate's variant: a frame whose key a later write
+            /// stored before the crash is discarded by the version gate at
+            /// the next recovery, and its op is still marked. The later
+            /// write is stored by a recovery that refuses the earlier frame
+            /// of another key of the partition, which keeps the watermark
+            /// below the marked frame.
+            #[test]
+            fn a_resend_of_an_op_whose_frame_the_gate_discards_is_not_applied_again() {
+                let engine = SwitchEngine::new();
+                let dir = tempfile::tempdir().unwrap();
+                let (alice, bob) = (user("alice"), user("bob"));
+                let holder = partition_mate(MAP_LWW, "k", "holder-");
+
+                let life = start(&engine, dir.path());
+                register(&life);
+                engine.refuse_all();
+                life.apply(&bob, op(Kind::LwwPut, &holder, None, ORIGIN_B, "h"));
+                let a = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v1");
+                life.apply(&alice, a.clone());
+                life.apply(&bob, op(Kind::LwwPut, "k", Some("1"), ORIGIN_B, "v2"));
+                life.crash();
+
+                // The second life's recovery stores alice's and bob's frames
+                // of `k` and refuses the holder's, below them.
+                engine.refuse_key(&holder);
+                let life = start(&engine, dir.path());
+                assert!(life.stored(MAP_LWW, "k"), "precondition: `k` is stored");
+                assert!(!life.stored(MAP_LWW, &holder));
+                life.crash();
+
+                engine.accept();
+                let life = start(&engine, dir.path());
+                let before = life.journaled();
+                life.apply(&alice, a);
+                assert_eq!(life.skipped_by_mark(), Some(1.0), "skipped by its mark");
+                assert_eq!(life.journaled(), before);
+                assert_eq!(life.lww_value("k"), Some(Value::String("v2".into())));
+                life.crash();
+            }
+
+            /// Case 2: alice's op A and bob's subsuming B on one key are
+            /// coalesced; a flush of other keys commits while B stays
+            /// queued; after a crash before B is stored, a resend of A is
+            /// skipped and the key keeps B's value.
+            #[test]
+            fn a_coalesced_earlier_op_survives_a_crash() {
+                const KEY: &str = "the-key-under-test";
+                for kind in [Kind::LwwPut, Kind::LwwRemove] {
+                    let engine = SwitchEngine::new();
+                    let dir = tempfile::tempdir().unwrap();
+                    let (alice, bob) = (user("alice"), user("bob"));
+                    let p = wal_partition(MAP_LWW, KEY);
+
+                    let life = start(&engine, dir.path());
+                    register(&life);
+                    seed(&life, kind, KEY);
+                    engine.refuse_all();
+                    let mate = partition_mate(MAP_LWW, KEY, "o-mate-");
+                    let mut others = vec![mate];
+                    others.extend((0..999).map(|i| format!("o-{i}")));
+                    for other in &others {
+                        let mut unmarked = op(Kind::LwwPut, other, None, ORIGIN_B, "o");
+                        unmarked.op_origin = None;
+                        life.apply(&bob, unmarked);
+                    }
+                    let a = op(kind, KEY, Some("5"), ORIGIN_A, "v1");
+                    life.apply(&alice, a.clone());
+                    let a_seq = life.store.test_max_assigned_wal_sequence(p);
+                    let pending: Vec<u64> = life
+                        .store
+                        .test_pending_wal_sequences(p)
+                        .into_iter()
+                        .map(|(seq, _)| seq)
+                        .collect();
+                    assert!(
+                        pending.contains(&a_seq)
+                            && !life.store.test_in_flight_wal_sequences(p).contains(&a_seq),
+                        "{kind:?}: A is queued, not held by a flush pass"
+                    );
+                    let mut b = op(Kind::LwwPut, KEY, None, ORIGIN_B, "v2");
+                    b.op_origin = None;
+                    life.apply(&bob, b);
+
+                    engine.refuse_key(KEY);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    life.rt.block_on(async {
+                        loop {
+                            let mut all = true;
+                            for other in &others {
+                                if life.inner.load(MAP_LWW, other).await.unwrap().is_none() {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            if all {
+                                break;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "{kind:?}: the pass of the other keys was never accepted"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    });
+                    let stored = life
+                        .rt
+                        .block_on(life.inner.load(MAP_LWW, KEY))
+                        .unwrap()
+                        .and_then(|v| match v {
+                            RecordValue::Lww { value, .. } => Some(value),
+                            _ => None,
+                        });
+                    assert_eq!(
+                        stored,
+                        (kind == Kind::LwwRemove).then(|| Value::String("seed".into())),
+                        "{kind:?}: neither A nor B of the key under test is stored"
+                    );
+                    let watermark = life.stored_watermark(p);
+                    assert!(
+                        watermark < a_seq,
+                        "{kind:?}: the stored watermark {watermark} of A's partition stays \
+                         below A's sequence {a_seq}"
+                    );
+                    life.crash();
+
+                    engine.accept();
+                    let life = start(&engine, dir.path());
+                    let before = life.journaled();
+                    life.apply(&alice, a);
+                    assert_eq!(
+                        life.skipped_by_mark(),
+                        Some(1.0),
+                        "{kind:?}: skipped by its mark"
+                    );
+                    assert_eq!(life.journaled(), before);
+                    assert_eq!(
+                        life.lww_value(KEY),
+                        Some(Value::String("v2".into())),
+                        "{kind:?}: the key keeps B's value"
+                    );
+                    life.crash();
+                }
+            }
+
+            /// Case 3: an op flushed before the crash has its frame at or
+            /// below the watermark, so its resend is applied again.
+            #[test]
+            fn a_resend_of_an_op_flushed_before_the_crash_is_applied_again() {
+                for kind in KINDS {
+                    let engine = SwitchEngine::new();
+                    let dir = tempfile::tempdir().unwrap();
+                    let alice = user("alice");
+                    let life = start(&engine, dir.path());
+                    register(&life);
+                    seed(&life, kind, "k");
+                    let a = op(kind, "k", Some("5"), ORIGIN_A, "v1");
+                    life.apply(&alice, a.clone());
+                    life.flush();
+                    engine.refuse_all();
+                    life.crash();
+
+                    engine.accept();
+                    let life = start(&engine, dir.path());
+                    let before = life.journaled();
+                    life.apply(&alice, a);
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
+                    assert_eq!(
+                        life.journaled() - before,
+                        reapplied_entries(kind),
+                        "{kind:?}: applied again"
+                    );
+                    life.crash();
+                }
+            }
+
+            /// Case 4: an op whose frame was cut is applied once when resent.
+            #[test]
+            fn a_resend_of_an_op_whose_frame_was_cut_is_applied_once() {
+                for kind in KINDS {
+                    let engine = SwitchEngine::new();
+                    let dir = tempfile::tempdir().unwrap();
+                    let alice = user("alice");
+                    let life = start(&engine, dir.path());
+                    register(&life);
+                    seed(&life, kind, "k");
+                    engine.refuse_all();
+                    let segment = newest_segment(dir.path());
+                    let intact = std::fs::metadata(&segment).unwrap().len();
+                    let a = op(kind, "k", Some("5"), ORIGIN_A, "v1");
+                    life.apply(&alice, a.clone());
+                    life.crash();
+                    assert!(std::fs::metadata(&segment).unwrap().len() > intact);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&segment)
+                        .unwrap()
+                        .set_len(intact)
+                        .unwrap();
+
+                    engine.accept();
+                    let life = start(&engine, dir.path());
+                    let before = life.journaled();
+                    life.apply(&alice, a);
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
+                    assert_eq!(life.journaled() - before, 1, "{kind:?}: applied once");
+                    life.crash();
+                }
+            }
+
+            /// Case 5: an op whose frame recovery could not store is applied
+            /// when resent: no mark without the effect.
+            #[test]
+            fn a_resend_of_an_op_whose_frame_recovery_could_not_apply_is_applied() {
+                const KEY: &str = "the-key-under-test";
+                for kind in KINDS {
+                    let engine = SwitchEngine::new();
+                    let dir = tempfile::tempdir().unwrap();
+                    let alice = user("alice");
+                    let life = start(&engine, dir.path());
+                    register(&life);
+                    seed(&life, kind, KEY);
+                    engine.refuse_all();
+                    let a = op(kind, KEY, Some("5"), ORIGIN_A, "v1");
+                    life.apply(&alice, a.clone());
+                    life.crash();
+
+                    engine.refuse_key(KEY);
+                    let life = start(&engine, dir.path());
+                    engine.accept();
+                    let before = life.journaled();
+                    life.apply(&alice, a);
+                    assert_eq!(life.skipped_by_mark(), Some(0.0), "{kind:?}");
+                    assert_eq!(life.journaled() - before, 1, "{kind:?}: applied");
+                    life.crash();
+                }
+            }
+
+            /// A store whose WAL recovery left `marks` to hand out, with a
+            /// service over it.
+            fn seeded(
+                wal_dir: &Path,
+                marks: Vec<RecoveredOpMark>,
+            ) -> (
+                tokio::runtime::Runtime,
+                PrometheusRecorder,
+                Arc<CrdtService>,
+                Arc<JournalStore>,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let recorder = PrometheusBuilder::new().build_recorder();
+                let journal = Arc::new(JournalStore::new(1000));
+                let svc = metrics::with_local_recorder(&recorder, || {
+                    rt.block_on(async {
+                        let inner: Arc<dyn MapDataStore> = Arc::new(
+                            crate::storage::map_data_store::WatermarkKeeping::new(NullDataStore),
+                        );
+                        let writer = WalWriter::open_over_store(
+                            wal_dir.to_path_buf(),
+                            WalFsyncPolicy::None,
+                            Arc::clone(&inner),
+                        )
+                        .unwrap();
+                        writer.deposit_recovered_op_marks(marks);
+                        let store = WriteBehindDataStore::new_with_wal(
+                            inner,
+                            WriteBehindConfig::default(),
+                            Some(WalBootstrap {
+                                wal: writer as Arc<dyn Wal>,
+                                sequence_start: 1,
+                            }),
+                        );
+                        let factory = Arc::new(RecordStoreFactory::new(
+                            StorageConfig::default(),
+                            store as Arc<dyn MapDataStore>,
+                            Vec::new(),
+                        ));
+                        Arc::new(
+                            CrdtService::new(
+                                factory,
+                                Arc::new(ConnectionRegistry::new()),
+                                make_validator(),
+                                Arc::new(QueryRegistry::new()),
+                                Arc::new(SchemaService::new()),
+                            )
+                            .with_journal(Arc::clone(&journal)),
+                        )
+                    })
+                });
+                (rt, recorder, svc, journal)
+            }
+
+            fn recovered(key: &str, id: u64) -> RecoveredOpMark {
+                RecoveredOpMark {
+                    map: MAP_LWW.to_string(),
+                    key: key.to_string(),
+                    mark: OpMark {
+                        tenant: None,
+                        principal_id: "alice".to_string(),
+                        kind: PrincipalKind::User,
+                        origin: OpOrigin::from_hex(ORIGIN_A).unwrap(),
+                        id,
+                    },
+                }
+            }
+
+            /// The service seeds the marks its store's recovery rebuilt:
+            /// a resend of a seeded op is a replay by its mark, found in the
+            /// key's own partition, not the frame's WAL partition. Two
+            /// frames of one op (applied twice before the crash) give one
+            /// mark.
+            #[test]
+            fn the_service_seeds_the_recovered_marks_into_the_keys_partition() {
+                let key = (0..u32::MAX)
+                    .map(|i| format!("s{i}"))
+                    .find(|k| wal_partition(MAP_LWW, k) != hash_to_partition(k))
+                    .unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let (rt, recorder, svc, journal) =
+                    seeded(dir.path(), vec![recovered(&key, 5), recovered(&key, 5)]);
+                assert_eq!(
+                    series(&recorder, MARKS),
+                    Some(1.0),
+                    "one mark for two frames"
+                );
+                let resp = rt
+                    .block_on(Arc::clone(&svc).oneshot(single(
+                        http_ctx(&user("alice"), &key),
+                        op(Kind::LwwPut, &key, Some("5"), ORIGIN_A, "v"),
+                    )))
+                    .unwrap();
+                assert_eq!(ack_of(&resp).last_id, "5", "the replay is acked");
+                assert_eq!(series(&recorder, SKIPPED_MARK), Some(1.0));
+                assert_eq!(journal.read(0, 1000, None, None).0.len(), 0);
+                let resp = rt
+                    .block_on(Arc::clone(&svc).oneshot(single(
+                        http_ctx(&user("alice"), &key),
+                        op(Kind::LwwPut, &key, Some("6"), ORIGIN_A, "v"),
+                    )))
+                    .unwrap();
+                assert_eq!(ack_of(&resp).last_id, "6");
+                assert_eq!(
+                    journal.read(0, 1000, None, None).0.len(),
+                    1,
+                    "an op with no mark is applied"
+                );
+            }
+
+            /// Writes, through a WAL, one frame per WAL partition and
+            /// sequence: 3870 LWW puts of distinct keys in every partition,
+            /// marked or not, with the mix of the replay index's cap
+            /// measurement: one principal, 1000 origins in rotation.
+            fn write_cost_frames(
+                engine: &Arc<RocksKvEngine>,
+                wal_dir: &Path,
+                marked: bool,
+            ) -> usize {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let inner: Arc<dyn MapDataStore> =
+                        Arc::new(EngineMapDataStore::open(Arc::clone(engine)).unwrap());
+                    let writer = WalWriter::open_over_store(
+                        wal_dir.to_path_buf(),
+                        WalFsyncPolicy::None,
+                        Arc::clone(&inner),
+                    )
+                    .unwrap();
+                    let per_partition = crate::storage::wal::MAX_RECOVERED_OP_MARKS_PER_PARTITION;
+                    let origins: Vec<OpOrigin> = (0..1000u32)
+                        .map(|i| OpOrigin::from_hex(&format!("{i:032x}")).unwrap())
+                        .collect();
+                    let mut counts = vec![0usize; topgun_core::PARTITION_COUNT as usize];
+                    let mut written = 0usize;
+                    let mut next_id = vec![1u64; origins.len()];
+                    let total = per_partition * counts.len();
+                    let mut counter = 0u64;
+                    while written < total {
+                        let key = format!("k-{counter}");
+                        counter += 1;
+                        let p = wal_partition(MAP_LWW, &key);
+                        if counts[p as usize] == per_partition {
+                            continue;
+                        }
+                        counts[p as usize] += 1;
+                        let mut entry = WalEntry::new(
+                            MAP_LWW.to_string(),
+                            key,
+                            WalOp::Store {
+                                value: crate::storage::wal::WalStorePayload::Record(
+                                    RecordValue::Lww {
+                                        value: Value::String("8bytes!!".into()),
+                                        timestamp: make_timestamp(),
+                                        ttl_ms: None,
+                                    },
+                                ),
+                            },
+                            Some(make_timestamp()),
+                            counts[p as usize] as u64,
+                        );
+                        if marked {
+                            let o = written % origins.len();
+                            entry.op_mark = Some(OpMark {
+                                tenant: None,
+                                principal_id: "user-0123456789".to_string(),
+                                kind: PrincipalKind::User,
+                                origin: origins[o],
+                                id: next_id[o],
+                            });
+                            next_id[o] += 1;
+                        }
+                        writer.append(p, &entry).await.unwrap();
+                        written += 1;
+                    }
+                    writer.sync().await.unwrap();
+                    writer.finish(false).await.unwrap();
+                    written
+                })
+            }
+
+            /// Recovers `wal_dir` into an empty store, checks that it
+            /// rebuilt `marks` marks, then builds a service over it, which
+            /// seeds them; prints both times.
+            fn recover_and_seed(
+                engine: &Arc<RocksKvEngine>,
+                wal_dir: &Path,
+                label: &str,
+                marks: usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (recovery_time, store) = rt.block_on(async {
+                    let inner: Arc<dyn MapDataStore> =
+                        Arc::new(EngineMapDataStore::open(Arc::clone(engine)).unwrap());
+                    let writer = WalWriter::open_over_store(
+                        wal_dir.to_path_buf(),
+                        WalFsyncPolicy::None,
+                        Arc::clone(&inner),
+                    )
+                    .unwrap();
+                    let started = std::time::Instant::now();
+                    WalRecovery::new(Arc::clone(&writer), Vec::new())
+                        .run(Arc::clone(&inner))
+                        .await
+                        .unwrap();
+                    let recovery_time = started.elapsed();
+                    // Taken and put back, a move: the cap dropped none.
+                    let rebuilt = writer.take_recovered_op_marks();
+                    assert_eq!(rebuilt.len(), marks, "{label}: no mark dropped");
+                    writer.deposit_recovered_op_marks(rebuilt);
+                    let store = WriteBehindDataStore::new_with_wal(
+                        inner,
+                        WriteBehindConfig::default(),
+                        Some(WalBootstrap {
+                            wal: writer as Arc<dyn Wal>,
+                            sequence_start: 1 << 40,
+                        }),
+                    );
+                    (recovery_time, store)
+                });
+                let factory = Arc::new(RecordStoreFactory::new(
+                    StorageConfig::default(),
+                    store as Arc<dyn MapDataStore>,
+                    Vec::new(),
+                ));
+                let started = std::time::Instant::now();
+                let svc = rt.block_on(async {
+                    CrdtService::new(
+                        factory,
+                        Arc::new(ConnectionRegistry::new()),
+                        make_validator(),
+                        Arc::new(QueryRegistry::new()),
+                        Arc::new(SchemaService::new()),
+                    )
+                });
+                let new_time = started.elapsed();
+                println!(
+                    "{label}: recovery {:.3} s, CrdtService::new {:.3} s",
+                    recovery_time.as_secs_f64(),
+                    new_time.as_secs_f64()
+                );
+                drop(svc);
+            }
+
+            /// The production engine, in `dir`: the memory engine copies its
+            /// whole map at every snapshot, which a recovery of 2^20 frames
+            /// takes once per frame.
+            fn cost_engine(dir: &tempfile::TempDir) -> Arc<RocksKvEngine> {
+                Arc::new(
+                    RocksKvEngine::open(
+                        &dir.path().join("engine.rocksdb"),
+                        OpenMode::CreateNew,
+                        &RocksConfig::production(256 * 1024 * 1024, -1),
+                    )
+                    .unwrap(),
+                )
+            }
+
+            /// Cost of recovering and seeding 1 048 770 marked frames, 3870
+            /// in every WAL partition, so the cap drops none. Run alone in its
+            /// own process, under `/usr/bin/time -l`, against its unmarked
+            /// twin.
+            #[test]
+            #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
+            fn cost_of_recovering_and_seeding_marked_frames() {
+                let dir = tempfile::tempdir().unwrap();
+                let engine = cost_engine(&dir);
+                let written = write_cost_frames(&engine, &dir.path().join("wal"), true);
+                assert_eq!(written, 1_048_770);
+                recover_and_seed(&engine, &dir.path().join("wal"), "marked", 1_048_770);
+            }
+
+            /// The unmarked twin of the measurement above.
+            #[test]
+            #[ignore = "a measurement, run by hand under /usr/bin/time -l"]
+            fn cost_of_recovering_unmarked_frames() {
+                let dir = tempfile::tempdir().unwrap();
+                let engine = cost_engine(&dir);
+                let written = write_cost_frames(&engine, &dir.path().join("wal"), false);
+                assert_eq!(written, 1_048_770);
+                recover_and_seed(&engine, &dir.path().join("wal"), "unmarked", 0);
+            }
         }
     }
 }
