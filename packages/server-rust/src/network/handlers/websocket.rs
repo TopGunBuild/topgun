@@ -3235,6 +3235,7 @@ mod tests {
     use crate::service::domain::journal::{JournalStore, JournalSubscription};
     use crate::service::domain::query::{
         QueryRegistry, QueryService, QuerySubscription, TailEnd, QUERY_FAILED,
+        QUERY_LIVE_AGGREGATE_UNSUPPORTED,
     };
     use crate::service::domain::search::{
         HybridSearchSubscription, SearchSubscription, SubscriptionRegistry,
@@ -5745,6 +5746,21 @@ mod tests {
             .query_registry
             .get_subscription("m", conn, "live")
             .is_none());
+        // `held` keeps its slot and a refused subscribe gives its own back, so
+        // more refusals than the connection has slots are each answered.
+        for _ in 0..40 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fx.send(query_sub("live", "m", false, None)),
+            )
+            .await
+            .expect("a refused subscribe is dispatched within 2 s");
+            let frames = fx.queued();
+            assert!(
+                frames.len() == 2 && starts_with_live_empty_snapshot_then_overflow(&frames),
+                "[empty, overflow]: {frames:?}"
+            );
+        }
 
         hold.release();
         // Its admission is given back before its end is signalled.
@@ -5857,27 +5873,37 @@ mod tests {
         }
     }
 
-    /// TG-LIVE-006: a client that closes its socket while its subscribe is held
-    /// ends the subscribe's task: the connection is torn down and the task gauge
-    /// is back to 0, without the hold being released.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn a_closed_socket_ends_its_held_subscribe() {
+    /// A WebSocket client of a [`SocketServer`].
+    type SocketClient = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// A query service behind the real pipeline and the real `/ws` handler on
+    /// a loopback socket, with one client connected as `conn`, whose metrics
+    /// `render` reads.
+    struct SocketServer {
+        svc: Arc<QueryService>,
+        registry: Arc<ConnectionRegistry>,
+        query_registry: Arc<QueryRegistry>,
+        conn: ConnectionId,
+        client: SocketClient,
+        render: metrics_exporter_prometheus::PrometheusHandle,
+    }
+
+    /// Runs `test` against a [`SocketServer`] whose query service `tune` sets,
+    /// on a current-thread runtime under a local recorder. `PING` is answered
+    /// at once. The global worker's inbox (64) is above a connection's 32
+    /// dispatches in flight, so it never sheds here.
+    fn on_socket_server<T, F: std::future::Future<Output = T>>(
+        tune: impl FnOnce(QueryService) -> QueryService,
+        test: impl FnOnce(SocketServer) -> F,
+    ) -> T {
         let recorder = PrometheusBuilder::new().build_recorder();
         let render = recorder.handle();
-        let tasks = || {
-            render
-                .render()
-                .lines()
-                .find_map(|line| line.strip_prefix("topgun_query_subscribe_tasks "))
-                .map(str::to_string)
-        };
         metrics::with_local_recorder(&recorder, || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("runtime")
-                .block_on(async {
+                .block_on(async move {
                     let server_config = Arc::new(ServerConfig::default());
                     let factory = Arc::new(RecordStoreFactory::new(
                         StorageConfig::default(),
@@ -5886,7 +5912,7 @@ mod tests {
                     ));
                     let registry = Arc::new(ConnectionRegistry::new());
                     let query_registry = Arc::new(QueryRegistry::new());
-                    let svc = Arc::new(QueryService::new(
+                    let svc = Arc::new(tune(QueryService::new(
                         Arc::clone(&query_registry),
                         factory,
                         Arc::clone(&registry),
@@ -5894,7 +5920,7 @@ mod tests {
                         None,
                         #[cfg(feature = "datafusion")]
                         None,
-                    ));
+                    )));
                     let dispatcher = Arc::new(PartitionDispatcher::new(
                         &DispatchConfig {
                             worker_count: 1,
@@ -5903,6 +5929,7 @@ mod tests {
                         || {
                             let mut router = OperationRouter::new();
                             router.register(service_names::QUERY, Arc::clone(&svc));
+                            router.register(service_names::COORDINATION, AnswersAtOnce);
                             build_operation_pipeline(router, &server_config, None)
                         },
                     ));
@@ -5930,10 +5957,9 @@ mod tests {
                     tokio::spawn(async move {
                         let _ = axum::serve(listener, app).await;
                     });
-                    let (mut client, _) =
-                        tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-                            .await
-                            .expect("connect");
+                    let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                        .await
+                        .expect("connect");
                     let conn = tokio::time::timeout(Duration::from_secs(1), async {
                         loop {
                             if let Some(handle) = registry.connections().into_iter().next() {
@@ -5944,39 +5970,549 @@ mod tests {
                     })
                     .await
                     .expect("the connection registers");
+                    test(SocketServer {
+                        svc,
+                        registry,
+                        query_registry,
+                        conn,
+                        client,
+                        render,
+                    })
+                    .await
+                })
+        })
+    }
 
-                    let mut hold = svc.test_hold_after_scan("held");
-                    let end = svc.test_tail_end(conn, "held");
-                    let frame = rmp_serde::to_vec_named(&query_sub("held", "m", false, None))
-                        .expect("encodes");
-                    client
-                        .send(tokio_tungstenite::tungstenite::Message::Binary(
-                            frame.into(),
-                        ))
-                        .await
-                        .expect("send");
-                    hold.wait_reached().await;
-                    assert_eq!(tasks().as_deref(), Some("1"));
-                    client.close(None).await.expect("close");
+    /// Splits `client`: from now on a task of its own decodes and collects
+    /// every frame the server sends, so the server's outbound channel never
+    /// fills while a test is still sending.
+    fn read_frames(
+        client: SocketClient,
+    ) -> (
+        futures_util::stream::SplitSink<SocketClient, Message>,
+        mpsc::UnboundedReceiver<TopGunMessage>,
+    ) {
+        let (sink, mut stream) = client.split();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = stream.next().await {
+                if let Message::Binary(bytes) = frame {
+                    if let Ok(msg) = rmp_serde::from_slice(&bytes) {
+                        let _ = tx.send(msg);
+                    }
+                }
+            }
+        });
+        (sink, rx)
+    }
 
-                    // Ended by the read loop's exit, well before the writer's
-                    // 2 s join timeout would cancel the connection.
-                    let ended = tokio::time::timeout(Duration::from_secs(1), end.ended())
-                        .await
-                        .expect("the subscribe task ends within 1 s of the close");
-                    assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
-                    assert_eq!(tasks().as_deref(), Some("0"));
-                    let torn_down = tokio::time::timeout(Duration::from_secs(3), async {
-                        while registry.get(conn).is_some() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
+    /// Sends `msg` as one binary frame, within 2 s.
+    async fn send_frame<S>(sink: &mut S, msg: &TopGunMessage)
+    where
+        S: Sink<Message> + Unpin,
+        S::Error: std::fmt::Debug,
+    {
+        let frame = rmp_serde::to_vec_named(msg).expect("encodes");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.send(Message::Binary(frame.into())),
+        )
+        .await
+        .expect("the frame is sent within 2 s")
+        .expect("send");
+    }
+
+    /// Moves frames from `rx` into `seen` until `done(seen)` holds or `within`
+    /// passes; whether it held.
+    async fn collect_until(
+        rx: &mut mpsc::UnboundedReceiver<TopGunMessage>,
+        seen: &mut Vec<TopGunMessage>,
+        within: Duration,
+        done: impl Fn(&[TopGunMessage]) -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while !done(seen) {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(frame)) => seen.push(frame),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Checks `holds` every 10 ms until it holds or `within` passes; whether
+    /// it held.
+    async fn eventually(within: Duration, mut holds: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(within, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    const SLOT_WAITERS: &str = "topgun_query_subscribe_slot_waiters";
+    const SLOT_OLDEST_WAIT: &str = "topgun_query_subscribe_slot_oldest_wait_seconds";
+    const SUBSCRIBE_TASKS: &str = "topgun_query_subscribe_tasks";
+    const OVERLOADED: &str = "topgun_query_sub_failures_total{kind=\"overloaded\"}";
+
+    /// The value `series` renders, if it renders.
+    fn rendered(
+        render: &metrics_exporter_prometheus::PrometheusHandle,
+        series: &str,
+    ) -> Option<f64> {
+        render
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+    }
+
+    /// The subscribe series `render` renders, for a failure message.
+    fn subscribe_series(render: &metrics_exporter_prometheus::PrometheusHandle) -> String {
+        render
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("topgun_query_sub"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The `QUERY_RESP`s among `frames` of a query id starting with `prefix`,
+    /// answered with `code`.
+    fn answers(frames: &[TopGunMessage], prefix: &str, code: Option<&str>) -> usize {
+        frames
+            .iter()
+            .filter(|frame| {
+                matches!(frame, TopGunMessage::QueryResp(resp)
+                if resp.payload.query_id.starts_with(prefix)
+                    && resp.payload.code.as_deref() == code)
+            })
+            .count()
+    }
+
+    /// The subscribe-slot waiters are counted process-wide, so a `QUERY_SUB`
+    /// waiting for a slot in one test would be counted in another's render.
+    /// The tests that can make one wait, or that read the slot gauges, take
+    /// this lock for their whole run.
+    static SLOT_GAUGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn slot_gauge_lock() -> std::sync::MutexGuard<'static, ()> {
+        SLOT_GAUGE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// TG-LIVE-006: a client that closes its socket while its subscribe is held
+    /// ends the subscribe's task: the connection is torn down and the task gauge
+    /// is back to 0, without the hold being released.
+    #[test]
+    fn a_closed_socket_ends_its_held_subscribe() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    registry,
+                    query_registry,
+                    conn,
+                    mut client,
+                    render,
+                } = server;
+                let mut hold = svc.test_hold_after_scan("held");
+                let end = svc.test_tail_end(conn, "held");
+                send_frame(&mut client, &query_sub("held", "m", false, None)).await;
+                hold.wait_reached().await;
+                assert_eq!(rendered(&render, SUBSCRIBE_TASKS), Some(1.0));
+                client.close(None).await.expect("close");
+
+                // Ended by the read loop's exit, well before the writer's
+                // 2 s join timeout would cancel the connection.
+                let ended = tokio::time::timeout(Duration::from_secs(1), end.ended())
+                    .await
+                    .expect("the subscribe task ends within 1 s of the close");
+                assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+                assert_eq!(rendered(&render, SUBSCRIBE_TASKS), Some(0.0));
+                let torn_down = tokio::time::timeout(Duration::from_secs(3), async {
+                    while registry.get(conn).is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(torn_down.is_ok(), "the connection is torn down within 3 s");
+                assert_eq!(query_registry.subscription_count(), 0);
+                drop(hold);
+            },
+        );
+    }
+
+    /// The `QUERY_SUB`s of [`one_connection_burst_past_the_task_bound_gets_every_snapshot`].
+    const BURST: usize = 300;
+
+    /// TG-LIVE-006: one connection's burst of 300 `QUERY_SUB`s, past the node's
+    /// bound of 256 subscribe tasks while the only scan permit is held, is
+    /// served in full: past the connection's 32 slots its subscribes wait
+    /// instead of being refused. Run with every `QUERY_SUB` live, and with `q0`
+    /// live and the rest one-shot (the scan hold passes only for a live query).
+    #[test]
+    fn one_connection_burst_past_the_task_bound_gets_every_snapshot() {
+        let _serial = slot_gauge_lock();
+        let failures: Vec<String> = [false, true]
+            .into_iter()
+            .filter_map(|one_shot| burst_past_the_task_bound(one_shot).err())
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    /// One arm of [`one_connection_burst_past_the_task_bound_gets_every_snapshot`],
+    /// with what went wrong as the error.
+    fn burst_past_the_task_bound(one_shot: bool) -> Result<(), String> {
+        let arm = if one_shot { "one-shot arm" } else { "live arm" };
+        on_socket_server(
+            |svc| svc.with_scan_permits(1),
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    client,
+                    render,
+                    ..
+                } = server;
+                let (mut sink, mut rx) = read_frames(client);
+                let mut hold = svc.test_hold_after_scan("q0");
+                send_frame(&mut sink, &query_sub("q0", "m", false, None)).await;
+                hold.wait_reached().await;
+                let sender = tokio::spawn(async move {
+                    for i in 1..BURST {
+                        let msg = query_sub(&format!("q{i}"), "m", one_shot, None);
+                        send_frame(&mut sink, &msg).await;
+                    }
+                    sink
+                });
+
+                // Released only once the server can make no further progress:
+                // a `QUERY_SUB` waits for a slot and the read loop has stopped
+                // reading, or every `QUERY_SUB` was admitted or refused.
+                let stalled = eventually(Duration::from_secs(10), || {
+                    let decided = rendered(&render, SUBSCRIBE_TASKS).unwrap_or(0.0)
+                        + rendered(&render, OVERLOADED).unwrap_or(0.0);
+                    rendered(&render, SLOT_WAITERS) == Some(1.0) || (decided - 300.0).abs() < 0.5
+                })
+                .await;
+                if !stalled {
+                    return Err(format!(
+                        "{arm}: the release condition did not hold within 10 s:\n{}",
+                        subscribe_series(&render)
+                    ));
+                }
+                hold.release();
+
+                let mut seen = Vec::new();
+                let ids = |seen: &[TopGunMessage]| {
+                    seen.iter()
+                        .filter_map(|frame| match frame {
+                            TopGunMessage::QueryResp(resp) => Some(resp.payload.query_id.clone()),
+                            _ => None,
+                        })
+                        .collect::<BTreeSet<_>>()
+                };
+                let all_answered =
+                    collect_until(&mut rx, &mut seen, Duration::from_secs(20), |seen| {
+                        ids(seen).len() == BURST
                     })
                     .await;
-                    assert!(torn_down.is_ok(), "the connection is torn down within 3 s");
-                    assert_eq!(query_registry.subscription_count(), 0);
-                    drop(hold);
-                });
-        });
+                // A refused live subscribe's overflow follows its empty snapshot.
+                collect_until(&mut rx, &mut seen, Duration::from_millis(200), |_| false).await;
+                let sent = tokio::time::timeout(Duration::from_secs(2), sender).await;
+                let resps = seen
+                    .iter()
+                    .filter(|frame| matches!(frame, TopGunMessage::QueryResp(_)))
+                    .count();
+                let coded: Vec<String> = seen
+                    .iter()
+                    .filter_map(|frame| match frame {
+                        TopGunMessage::QueryResp(resp)
+                            if resp.payload.code.is_some() || resp.payload.error.is_some() =>
+                        {
+                            Some(format!("{} {:?}", resp.payload.query_id, resp.payload.code))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let overloaded = rendered(&render, OVERLOADED);
+                if !all_answered
+                    || !matches!(sent, Ok(Ok(_)))
+                    || resps != BURST
+                    || !coded.is_empty()
+                    || overloaded.is_some_and(|n| n > 0.0)
+                {
+                    return Err(format!(
+                        "{arm}: {resps} QUERY_RESP frames for {} of {BURST} ids (sender finished: \
+                         {}); overloaded = {overloaded:?}; {} answered with a code or an error: \
+                         {coded:?}",
+                        ids(&seen).len(),
+                        matches!(sent, Ok(Ok(_))),
+                        coded.len()
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// TG-LIVE-006: a frame read after one whose `QUERY_SUB` waits for a slot
+    /// waits with it, a `PING` included, and is served once the `QUERY_SUB`
+    /// holds its slot; for a top-level `QUERY_SUB` and for one inside a
+    /// `BATCH` envelope.
+    #[test]
+    fn frames_behind_a_waiting_subscribe_wait_with_it() {
+        let _serial = slot_gauge_lock();
+        for enveloped in [false, true] {
+            frames_behind_a_waiting_subscribe(enveloped);
+        }
+    }
+
+    fn frames_behind_a_waiting_subscribe(enveloped: bool) {
+        let arm = if enveloped {
+            "envelope arm"
+        } else {
+            "top-level arm"
+        };
+        on_socket_server(
+            |svc| svc.with_scan_permits(1),
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    client,
+                    render,
+                    ..
+                } = server;
+                let (mut sink, mut rx) = read_frames(client);
+                let mut hold = svc.test_hold_after_scan("q0");
+                send_frame(&mut sink, &query_sub("q0", "m", false, None)).await;
+                hold.wait_reached().await;
+                // `q0` holds the first of the 32 slots; the 33rd waits.
+                let last = if enveloped {
+                    let bodies: Vec<Vec<u8>> = (1..=32)
+                        .map(|i| inner_body(&query_sub(&format!("q{i}"), "m", false, None)))
+                        .collect();
+                    let envelope = TopGunMessage::Batch(envelope_declaring(32, &bodies));
+                    send_frame(&mut sink, &envelope).await;
+                    "q32"
+                } else {
+                    for i in 1..32 {
+                        send_frame(&mut sink, &query_sub(&format!("q{i}"), "m", false, None)).await;
+                    }
+                    send_frame(&mut sink, &query_sub("late", "m", false, None)).await;
+                    "late"
+                };
+                send_frame(&mut sink, &ping()).await;
+
+                let waits = eventually(Duration::from_secs(2), || {
+                    rendered(&render, SLOT_WAITERS) == Some(1.0)
+                })
+                .await;
+                assert!(
+                    waits,
+                    "{arm}: `{last}` waits for a slot:\n{}",
+                    subscribe_series(&render)
+                );
+                let mut seen = Vec::new();
+                let pong = |seen: &[TopGunMessage]| {
+                    seen.iter()
+                        .any(|frame| matches!(frame, TopGunMessage::Pong(_)))
+                };
+                assert!(
+                    !collect_until(&mut rx, &mut seen, Duration::from_millis(300), pong).await,
+                    "{arm}: the PING is answered while `{last}` waits for a slot"
+                );
+                hold.release();
+                assert!(
+                    collect_until(&mut rx, &mut seen, Duration::from_secs(2), pong).await,
+                    "{arm}: the PING is answered once `{last}` holds a slot"
+                );
+                assert!(
+                    collect_until(&mut rx, &mut seen, Duration::from_secs(2), |seen| {
+                        answers(seen, last, None) == 1
+                    })
+                    .await,
+                    "{arm}: `{last}` gets its snapshot"
+                );
+            },
+        );
+    }
+
+    /// TG-LIVE-006: a `QUERY_SUB` answered without a subscribe task — a live
+    /// aggregate, an undecodable cursor, a refusal at the node's bound — gives
+    /// its slot back, so a connection that sends more of them than it has
+    /// slots is answered for each and then served.
+    #[test]
+    fn subscribes_answered_without_a_task_give_back_their_slot() {
+        const GROUP: usize = 40;
+        let _serial = slot_gauge_lock();
+        on_socket_server(
+            |svc| svc.with_scan_permits(1).with_subscribe_tasks_max(1),
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    conn,
+                    client,
+                    render,
+                    ..
+                } = server;
+                let (mut sink, mut rx) = read_frames(client);
+                let mut seen = Vec::new();
+                // A valid live subscribe is served, and its task has ended, so
+                // the node's one task is free again.
+                macro_rules! served {
+                    ($id:expr) => {{
+                        let end = svc.test_tail_end(conn, $id);
+                        send_frame(&mut sink, &query_sub($id, "m", false, None)).await;
+                        let ended = tokio::time::timeout(Duration::from_secs(2), end.ended()).await;
+                        assert!(
+                            matches!(ended, Ok(TailEnd::Completed(Ok(_)))),
+                            "`{}` is served: {ended:?}",
+                            $id
+                        );
+                        assert!(
+                            collect_until(&mut rx, &mut seen, Duration::from_secs(2), |seen| {
+                                answers(seen, $id, None) == 1
+                            })
+                            .await,
+                            "`{}` gets its snapshot",
+                            $id
+                        );
+                    }};
+                }
+                macro_rules! answered {
+                    ($prefix:expr, $code:expr, $what:expr) => {{
+                        let all =
+                            collect_until(&mut rx, &mut seen, Duration::from_secs(2), |seen| {
+                                answers(seen, $prefix, Some($code)) == GROUP
+                            })
+                            .await;
+                        assert!(
+                            all,
+                            "{GROUP} {} are answered {}: {} are:\n{}",
+                            $what,
+                            $code,
+                            answers(&seen, $prefix, Some($code)),
+                            subscribe_series(&render)
+                        );
+                    }};
+                }
+
+                for i in 0..GROUP {
+                    let TopGunMessage::QuerySub(mut sub) =
+                        query_sub(&format!("agg{i}"), "m", false, None)
+                    else {
+                        unreachable!()
+                    };
+                    sub.payload.query.group_by = Some(vec!["category".to_string()]);
+                    send_frame(&mut sink, &TopGunMessage::QuerySub(sub)).await;
+                }
+                answered!("agg", QUERY_LIVE_AGGREGATE_UNSUPPORTED, "live aggregates");
+                served!("v1");
+
+                for i in 0..GROUP {
+                    let msg = query_sub(&format!("cur{i}"), "m", false, Some("not-a-cursor"));
+                    send_frame(&mut sink, &msg).await;
+                }
+                answered!("cur", QUERY_FAILED, "undecodable cursors");
+                served!("v2");
+
+                let mut hold = svc.test_hold_after_scan("q0");
+                let q0_end = svc.test_tail_end(conn, "q0");
+                send_frame(&mut sink, &query_sub("q0", "m", false, None)).await;
+                hold.wait_reached().await;
+                for i in 0..GROUP {
+                    send_frame(&mut sink, &query_sub(&format!("over{i}"), "m", false, None)).await;
+                }
+                answered!(
+                    "over",
+                    QUERY_SNAPSHOT_OVERFLOW,
+                    "refusals at the node bound"
+                );
+                hold.release();
+                let ended = tokio::time::timeout(Duration::from_secs(2), q0_end.ended()).await;
+                assert!(matches!(ended, Ok(TailEnd::Completed(Ok(_)))), "{ended:?}");
+                served!("v3");
+            },
+        );
+    }
+
+    /// TG-LIVE-006: a `QUERY_SUB` waiting for a slot when its connection ends
+    /// is dropped without being admitted, and the slot gauges and the task
+    /// gauge are back to 0; while it waited, its wait's age was published.
+    #[test]
+    fn a_subscribe_waiting_for_a_slot_is_dropped_when_its_connection_ends() {
+        let _serial = slot_gauge_lock();
+        on_socket_server(
+            |svc| svc.with_scan_permits(1),
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    registry,
+                    query_registry,
+                    conn,
+                    client,
+                    render,
+                } = server;
+                let (mut sink, _frames) = read_frames(client);
+                let mut hold = svc.test_hold_after_scan("q0");
+                send_frame(&mut sink, &query_sub("q0", "m", false, None)).await;
+                hold.wait_reached().await;
+                for i in 1..32 {
+                    send_frame(&mut sink, &query_sub(&format!("q{i}"), "m", false, None)).await;
+                }
+                let mut late_end = svc.test_tail_end(conn, "late");
+                send_frame(&mut sink, &query_sub("late", "m", false, None)).await;
+                let waits = eventually(Duration::from_secs(2), || {
+                    rendered(&render, SLOT_WAITERS) == Some(1.0)
+                })
+                .await;
+                assert!(
+                    waits,
+                    "`late` waits for a slot:\n{}",
+                    subscribe_series(&render)
+                );
+                let aged = eventually(Duration::from_millis(2500), || {
+                    rendered(&render, SLOT_OLDEST_WAIT).is_some_and(|age| age >= 1.0)
+                })
+                .await;
+                assert!(
+                    aged,
+                    "the oldest slot wait is published at 1 s or more:\n{}",
+                    subscribe_series(&render)
+                );
+
+                registry
+                    .get(conn)
+                    .expect("the connection is registered")
+                    .cancel
+                    .cancel();
+                // The teardown waits up to 2 s for the writer, whose channel
+                // the registered handle keeps open until it is removed.
+                assert!(
+                    eventually(Duration::from_secs(3), || registry.get(conn).is_none()).await,
+                    "the connection leaves the registry within 3 s"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(!late_end.is_ended(), "`late` was admitted");
+                assert!(!query_registry.is_reserved("m", conn, "late"));
+                let back = eventually(Duration::from_secs(2), || {
+                    rendered(&render, SLOT_WAITERS) == Some(0.0)
+                        && rendered(&render, SLOT_OLDEST_WAIT) == Some(0.0)
+                        && rendered(&render, SUBSCRIBE_TASKS) == Some(0.0)
+                })
+                .await;
+                assert!(
+                    back,
+                    "the slot and task gauges are back to 0:\n{}",
+                    subscribe_series(&render)
+                );
+                drop(hold);
+            },
+        );
     }
 
     /// An `OP_BATCH` inside an envelope reaches the domain service labelled
