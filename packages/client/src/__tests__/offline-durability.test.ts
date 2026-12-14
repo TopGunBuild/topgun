@@ -386,9 +386,9 @@ describe('Offline durability (SPEC-321 — F3/F4/F5/F6)', () => {
       const ctrl = new BackpressureController({
         config: { ...DEFAULT_BACKPRESSURE_CONFIG, strategy: 'drop-oldest', maxPendingOps: 2 },
         opLog,
-        onOpDropped: (opId: string) => {
-          dropped.push(opId);
-          const n = parseInt(opId, 10);
+        onOpDropped: (op: OpLogEntry) => {
+          dropped.push(op.id);
+          const n = parseInt(op.id, 10);
           if (!isNaN(n)) void storage.deleteOp(n);
         },
       });

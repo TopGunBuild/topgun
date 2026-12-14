@@ -242,10 +242,10 @@ export interface BackpressureControllerConfig {
   /**
    * Called when the `drop-oldest` strategy evicts an unsynced op from the in-memory opLog.
    * SyncEngine wires this to delete the op from storage too, so a dropped op cannot resurrect
-   * on the next reload. Receives the stringified op id; the callee coerces to the numeric
-   * storage id.
+   * on the next reload. Receives the dropped entry (its id is stringified; the callee coerces
+   * it to the numeric storage id).
    */
-  onOpDropped?: (opId: string) => void;
+  onOpDropped?: (op: OpLogEntry) => void;
 }
 
 // ============================================

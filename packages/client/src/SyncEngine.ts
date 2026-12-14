@@ -629,9 +629,19 @@ export class SyncEngine {
       opLog: this.opLog, // Pass reference, not copy
       // Durable drop: when drop-oldest evicts an unsynced op from the in-memory opLog, also
       // delete it from storage so it cannot resurrect on the next reload (memory/disk agree).
-      onOpDropped: (opId: string) => {
-        this.opOrigins.notAccepted(opId);
-        this.retireRows([opId]);
+      onOpDropped: (op: OpLogEntry) => {
+        this.opOrigins.notAccepted(op.id);
+        this.retireRows([op.id]);
+        // The server may or may not have the dropped op, so a key it leaves not
+        // pending settles like a stampless acknowledgement (TG-LWW-002).
+        if (
+          (op.opType === 'PUT' || op.opType === 'REMOVE') &&
+          !this.isLwwPending(op.mapName, op.key)
+        ) {
+          const writes = new Map<string, unknown>();
+          this.settleLwwKey(op.mapName, op.key, writes, true);
+          this.persistAdopted(writes);
+        }
       },
     });
 
@@ -2949,8 +2959,8 @@ export class SyncEngine {
    * Settles a key that stopped being pending (TG-LWW-002): the highest held
    * server record is adopted whatever memory holds, since every held record
    * carries a server stamp and memory only the client's optimistic one. With
-   * nothing held, an acknowledged key is marked unconfirmed; a refused one is
-   * left as it is.
+   * nothing held, an acknowledged key (or one whose op back-pressure dropped)
+   * is marked unconfirmed; a refused one is left as it is.
    */
   private settleLwwKey(
     mapName: string,

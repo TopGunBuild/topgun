@@ -195,7 +195,11 @@ describe('LWW client against server stamps, whatever its clock', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the test drives the engine's private message handlers
   const priv = () => engine as any;
 
-  const setUp = async (offsetMs: number, earlierOps: OpLogEntry[] = []) => {
+  const setUp = async (
+    offsetMs: number,
+    earlierOps: OpLogEntry[] = [],
+    backpressure?: { strategy: 'drop-oldest'; maxPendingOps: number },
+  ) => {
     storage = new MemoryStorage();
     storage.pendingOps = earlierOps;
     engine = new SyncEngine({
@@ -203,6 +207,7 @@ describe('LWW client against server stamps, whatever its clock', () => {
       connectionProvider: new NullConnectionProvider(),
       storageAdapter: storage,
       heartbeat: { enabled: false },
+      ...(backpressure ? { backpressure } : {}),
     });
     setClockOffset(engine, offsetMs);
     await settle();
@@ -386,6 +391,36 @@ describe('LWW client against server stamps, whatever its clock', () => {
     ack('1', [stamp('1', T + 10)]);
     await settle();
     expect(storage.kv.get(`other:${KEY}`)).toEqual(serverRecord('X', T + 10));
+  });
+
+  describe('a pending op dropped by back-pressure settles its key', () => {
+    /** A write of another key, which drops the oldest pending op. */
+    const putOther = () => {
+      const record = map.set('j', 'J');
+      return engine.recordOperation(MAP, 'PUT', 'j', { record, timestamp: record.timestamp }, [
+        { store: 'kv', type: 'put', key: `${MAP}:j`, value: record },
+      ]);
+    };
+
+    it('on the server record held while it was pending', async () => {
+      await setUp(HOUR, [], { strategy: 'drop-oldest', maxPendingOps: 1 });
+      const x = await put('X');
+      send(x);
+      await event('E', T);
+      await putOther();
+      await expectEnd('E');
+      // Only the other key's op is still in the op log.
+      expect(priv().lwwLatestOp.size).toBe(1);
+    });
+
+    it('unconfirmed with nothing held: the next server record is adopted', async () => {
+      await setUp(HOUR, [], { strategy: 'drop-oldest', maxPendingOps: 1 });
+      const x = await put('X');
+      send(x);
+      await putOther();
+      await leaf('E', T);
+      await expectEnd('E');
+    });
   });
 
   it('two ops on one key applied by the server in reverse order', async () => {
