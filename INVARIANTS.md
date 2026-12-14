@@ -4401,9 +4401,11 @@ weaker than a test.
   (b) for every key, the subscriber ends on the last write of the key whose fan-out ran: the last
   frame of that registration the connection is sent that concerns the key reflects it, except a
   write of the subscriber's own connection after the snapshot, which is not sent;
-  (c) an overflow (more than 4096 distinct keys of any event kind captured, or no free slot for
-  the snapshot) answers with the snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, sent by the
-  subscribe's task, and that registration is removed; a live subscribe that is shed, or that the
+  (c) an overflow (more than 4096 distinct keys of any event kind captured) answers with the
+  snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, sent by the subscribe's task, and that registration
+  is removed; a full outbound queue is no overflow: a live subscribe waits, with no timeout, for a
+  slot on its connection's outbound queue before it waits for its scan permit, and sends its
+  snapshot through that slot (`TG-LIVE-006`); a live subscribe that is shed, or that the
   operation timeout ends, before its registration (in its prefix on the global worker, or refused
   admission, `TG-LIVE-006`) is answered with an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW`,
   so the client resubscribes instead of waiting for a snapshot that will not come (an overflow
@@ -4505,7 +4507,7 @@ weaker than a test.
   Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
-  `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow`,
+  `a_live_subscribe_waits_for_a_full_outbound_queue`,
   `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow`,
   `a_shed_live_subscribe_is_answered_with_an_overflow` (`websocket.rs`),
   `a_disconnect_during_the_scan_frees_the_buffer`,
@@ -4562,7 +4564,7 @@ weaker than a test.
 |----------|----------------|---------------|
 | `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it` | (a), (b): a write made during the scan is in the snapshot, the snapshot is enqueued on the connection and no update of the query precedes it. Shown red on five trees: the write not routed into the buffer; captured but not folded; a wall-clock fence instead of the capture; only a strictly newer stamp folded; the snapshot returned on the response path instead of enqueued | CI (`cargo test`) |
 | `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription` | (c), the buffer bound: 4097 distinct keys written during the scan answer with the snapshot followed by `QUERY_SNAPSHOT_OVERFLOW`, drop that registration and keep the same id on another map; a resubscribe holds every row of the map (4101 rows). Shown red on the tree that keeps the registration on overflow, on the one that sends the overflow before the snapshot, and on the one that unregisters the id on every map | CI (`cargo test`) |
-| `a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow` | (c), the channel: a connection with no free slot gets the snapshot and the overflow on the response path. Shown red on the tree that sends the snapshot without reserving a slot | CI (`cargo test`) |
+| `a_live_subscribe_waits_for_a_full_outbound_queue` | (c), the queue: a live subscribe whose connection's outbound queue is full sends nothing, answers no overflow, holds its connection slot and no scan permit, and stays reserved; once one frame is drained its snapshot follows with no `QUERY_SNAPSHOT_OVERFLOW` and it gives its slot back. Shown red on the tree that answers a full queue with the snapshot and the overflow (`try_reserve`) | CI (`cargo test`) |
 | `a_live_subscribe_ended_by_the_operation_timeout_is_answered_with_an_overflow`, `a_shed_live_subscribe_is_answered_with_an_overflow` (`websocket.rs`) | (c), the timeout and shed answer: a live subscribe that the operation timeout ends, or that the load shedder refuses, gets exactly an empty snapshot and then `QUERY_SNAPSHOT_OVERFLOW`; a one-shot query gets nothing on a timeout and `ERROR` 429 when shed. Shown red on the tree that answers nothing, on the one that sends the overflow alone, and (shed) on the one whose answer leaves out `Overloaded` | CI (`cargo test`) |
 | `a_subscribe_whose_snapshot_cannot_be_encoded_leaves_no_registration` | (d), an error before the close: the registration is removed by the guard. Shown red on the tree that disarms the guard after every close | CI (`cargo test`) |
 | `a_cancelled_subscribe_leaves_no_registration` | (d), cancellation: a subscribe aborted during its scan leaves no registration and its buffer is freed. Shown red on the tree without the subscribe guard | CI (`cargo test`) |
@@ -5161,11 +5163,13 @@ weaker than a test.
   authorization layer refuses, or that the operation timeout ends while the policy gate is pending,
   runs no part of the prefix.
   (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
-  operation timeout: it waits for a scan permit, then, for a live subscribe, turns its reservation
+  operation timeout: a live subscribe first waits, with no timeout, for a slot on its
+  connection's outbound queue, which its snapshot is later sent through (`TG-LIVE-001`(c)); then
+  it waits for a scan permit, then, for a live subscribe, turns its reservation
   into the capturing registration — the buffer switched on before `register` — only if the
   reservation is still its own (else it ends and sends nothing), and then scans, seeds, gives the
-  permit back, fences and closes as `TG-LIVE-001` states. A subscribe waiting for a scan permit
-  captures nothing. The read loop of a connection cancels the connection's token when it ends,
+  permit back, fences and closes as `TG-LIVE-001` states. A subscribe waiting for a queue slot or
+  a scan permit captures nothing, and one waiting for a queue slot holds no scan permit. The read loop of a connection cancels the connection's token when it ends,
   before it waits for its in-flight requests; a task whose token is cancelled ends and sends
   nothing.
   (c) **Bounds.** A node admits at most 256 subscribe tasks; one past it is refused before anything
@@ -5260,7 +5264,9 @@ weaker than a test.
   `a_tail_that_cannot_encode_is_answered_query_failed`,
   `a_panicking_subscribe_task_is_answered_and_counted`, `subscribe_metrics_render_from_zero`,
   `scans_wait_for_a_scan_permit_and_the_wait_is_metered`,
-  `a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow` (`query.rs`);
+  `a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow`,
+  `a_live_subscribe_waits_for_a_full_outbound_queue`,
+  `a_live_subscribe_waiting_for_its_queue_ends_with_its_connection` (`query.rs`);
   `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
   at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `map-name-refusal.test.ts`,
   `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
@@ -5271,7 +5277,9 @@ weaker than a test.
   subscribe waiting for a permit overflows its buffer and goes terminal after its resubscribes;
   one client's burst of more than 256 `QUERY_SUB`s, which the SDK sends on every reconnect of a
   client with that many live queries, is partly refused: its live views go empty and resubscribe
-  up to three times, and its one-shot queries fail.
+  up to three times, and its one-shot queries fail; a live subscribe that meets its connection's
+  full outbound queue is answered with `QUERY_SNAPSHOT_OVERFLOW` and resubscribes into the same
+  queue, or holds a scan permit while it waits for the queue.
 - **Discovered by:** TODO-1102 (a reconnect scan of 2.4 s and 5.0 s on the global worker, and the
   `[empty, overflow]` loop of a scan longer than the operation timeout).
 - **Status:** decided, **enforced**.
