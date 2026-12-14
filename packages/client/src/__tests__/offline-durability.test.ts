@@ -1,5 +1,5 @@
 /**
- * Offline-durability regression suite (SPEC-321 — Client SDK depth-audit F3/F4/F5/F6).
+ * Offline-durability regression suite (Client SDK depth-audit findings F3/F4/F5/F6).
  *
  * These are the permanent, INVERTED counterparts of the audit reproduction harness
  * (`client_sdk_repro.test.ts.txt`): each test asserts the FIXED behavior, and carries a
