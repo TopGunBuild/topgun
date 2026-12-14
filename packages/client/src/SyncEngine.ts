@@ -2967,9 +2967,11 @@ export class SyncEngine {
       if (acknowledged) this.lwwUnconfirmed.add(slot);
       return;
     }
+    // A map not opened this session still has its stored record replaced: an
+    // op restored from an earlier session settles with no map in memory.
     const map = this.maps.get(mapName);
-    if (!(map instanceof LWWMap)) return;
-    map.adopt(key, best);
+    if (map !== undefined && !(map instanceof LWWMap)) return;
+    map?.adopt(key, best);
     this.lwwUnconfirmed.delete(slot);
     writes.set(`${mapName}:${key}`, best);
   }

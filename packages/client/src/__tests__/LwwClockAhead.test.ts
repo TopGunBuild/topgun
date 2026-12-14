@@ -364,6 +364,30 @@ describe('LWW client against server stamps, whatever its clock', () => {
     expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).timestamp.millis).toBe(T + 10);
   });
 
+  it("an earlier session's op of a map not opened is stored under the server's stamp at its ack", async () => {
+    const offset = HOUR;
+    const mine: LWWRecord<string> = {
+      value: 'X',
+      timestamp: { millis: Date.now() + offset, counter: 0, nodeId: 'device' },
+    };
+    await setUp(offset, [
+      {
+        id: 1,
+        mapName: 'other',
+        opType: 'PUT',
+        key: KEY,
+        record: mine,
+        timestamp: mine.timestamp,
+        synced: 0,
+      } as unknown as OpLogEntry,
+    ]);
+    storage.kv.set(`other:${KEY}`, mine);
+    send('1');
+    ack('1', [stamp('1', T + 10)]);
+    await settle();
+    expect(storage.kv.get(`other:${KEY}`)).toEqual(serverRecord('X', T + 10));
+  });
+
   it('two ops on one key applied by the server in reverse order', async () => {
     await setUp(HOUR);
     const x1 = await put('X1');
