@@ -6866,12 +6866,16 @@ weaker than a test.
   X1, R, acks X1 then X2, R's event before / after X1's ack → ends on X2's tombstone", "held winner
   during a `recordOperation` whose commit fails is adopted", "refused PUT ends on the held winner",
   "old-connection held record not adopted at a replayed ack", "replayed copy's stampless ack before
-  the original's stamped ack", "NO_AUTH double apply with an interleaved foreign write"); and the
+  the original's stamped ack", "NO_AUTH double apply with an interleaved foreign write", "walk leaf
+  of a write applied after the pending op is held, then wins at its ack", "walk leaf below the
+  device clock is adopted for a key acked with no stamp", "an earlier session's op is the key's
+  latest local op after a REMOVE event"); and the
   `adopt` tests of `packages/core/src/__tests__/LWWMap.test.ts` and `IndexedLWWMap.test.ts`.
 - **Integration tests:** `tests/integration-rust/clock-skew.test.ts` — three clients at +1 h,
   −1 h and 0: S1 LWW put conflict in every write order (red with the previous client on its arm
-  "the +1 h write acked first, a 0-skew write later"), S2 remove, S3 OR-Map, S4 TTL, S5 live
-  queries, S6 reconnect with root parity and no `MERKLE_REQ_BUCKET` on the next sync, S7 HLC
+  "the +1 h write acked first, a 0-skew write later", and with a 0-skew writer unaware of the +1 h
+  write), S2 remove, S3 OR-Map, S4 TTL, S5 live queries (the rows another client wrote last: a
+  client's own writes do not reach its live queries, TODO-1117), S6 reconnect with root parity and no `MERKLE_REQ_BUCKET` on the next sync, S7 HLC
   floors; every scenario checks memory = storage = a fresh on-time client's read, and `synced`
   only with that value.
 - **Violation consequence:** a device whose clock is ahead keeps a losing write and reports it
