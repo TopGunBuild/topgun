@@ -67,13 +67,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scan stalled them all, and a scan that needed longer was cut off every time, so its live query
   ended after three resubscribes. Now only the query's registration runs there; the scan runs in a
   task of its own that lasts as long as its connection, with at most `available_parallelism`
-  (1–16) scans running at once on a node, subscribes and re-snapshots together, and at most 256
-  queries admitted at once. A one-shot or live query that fails — refused by a policy, a tenant or
-  the map name rule, a cursor that does not decode, a server error — now gets a `QUERY_RESP` with
-  its query id and `code: QUERY_FAILED` instead of no answer, and a one-shot query the node sheds
-  gets it instead of an `ERROR 429` no query could be matched to. New metrics:
-  `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
-  `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`.
+  (1–16) scans running at once on a node, subscribes and re-snapshots together, at most 256
+  queries at work at once on a node, and at most 32 at once from one connection, whose further
+  queries wait instead of being refused, so a client that resubscribes many live queries on
+  reconnect gets every snapshot. A heartbeat sent behind a query of the same connection that waits
+  for one of its 32 places waits with it. A live query whose connection's outbound queue is full
+  waits for a place in it instead of getting `QUERY_SNAPSHOT_OVERFLOW`, so a slow client's
+  resubscribes no longer meet the same full queue; the `reason="channel"` series of
+  `topgun_query_snapshot_overflow_total` is removed. A query that waits for room in its client's
+  outbound queue does not count against the node's 256, so a client that stops reading its
+  socket cannot keep other clients' queries refused. A one-shot or live query that fails —
+  refused by a policy, a tenant or the map name rule, a cursor that does not decode, a server
+  error — now gets a `QUERY_RESP` with its query id and `code: QUERY_FAILED` instead of no answer,
+  and a one-shot query the node sheds gets it instead of an `ERROR 429` no query could be matched
+  to. New metrics: `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
+  `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`,
+  `topgun_query_subscribe_slot_waiters`, `topgun_query_subscribe_slot_oldest_wait_seconds`,
+  `topgun_query_subscribe_task_waiters`, `topgun_query_subscribe_task_oldest_wait_seconds`.
 
 - **Fixed (server): a connection whose socket writer stopped is closed (`TG-LIVE-003`).** When the
   task that writes a client connection's socket ended — a write error its read side did not see, or
@@ -609,14 +619,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     included, and no change of the query reaches the client before its snapshot. A value that
     expired before the snapshot was sent is left out of it.
   - `QUERY_SNAPSHOT_OVERFLOW` is now sent: when more than 4096 distinct keys of the map are written
-    while one snapshot is built (a key written several times, by any kind of write, counts once),
-    or when the connection's outbound queue has no room for the snapshot. It follows the snapshot,
-    the server drops that subscription, and the client's resubscribe brings the rows back. Shown
+    while one snapshot is built (a key written several times, by any kind of write, counts once).
+    It follows the snapshot, the server drops that subscription, and the client's resubscribe
+    brings the rows back. Shown
     on a real server by `query-snapshot-overflow.test.ts`: after 4097 new keys written while one
     snapshot was built, the client received the snapshot, then the overflow, resubscribed once and
     ended with every key of the map, without losing a row it showed and without a reconnect.
-  - New counter `topgun_query_snapshot_overflow_total{reason}`, `reason` = `buffer` or `channel`;
-    it appears with the first overflow.
+  - New counter `topgun_query_snapshot_overflow_total{reason}`, `reason` = `buffer`; it appears
+    with the first overflow.
   - Read from source, not tested: a client older than this release applies the overflow frame as
     an empty result, so it shows no rows and gets no changes until it subscribes again.
   - Performance, measured on a Mac (M1 Max) with the in-process load harness, fire-and-wait,

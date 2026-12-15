@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use topgun_core::LWWRecord;
@@ -63,7 +62,7 @@ use crate::service::domain::predicate::{
     EvalContext,
 };
 use crate::service::operation::{
-    service_names, Operation, OperationError, OperationResponse, ALL_ERROR_KINDS,
+    service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
 };
 use crate::service::registry::{ManagedService, ServiceContext};
 use crate::storage::expiry::lww_is_live;
@@ -89,6 +88,13 @@ pub const QUERY_FAILED: &str = "QUERY_FAILED";
 /// (TG-LIVE-006).
 pub(crate) const SUBSCRIBE_TASKS_MAX: usize = 256;
 
+/// Subscribe slots of one connection: the `QUERY_SUB`s it may have admitted or
+/// waiting at once, so that one connection cannot take every node-wide subscribe
+/// task and have other connections' subscribes refused (TG-LIVE-006).
+pub(crate) const SUBSCRIBE_SLOTS_PER_CONNECTION: usize = 32;
+
+const _: () = assert!(SUBSCRIBE_SLOTS_PER_CONNECTION < SUBSCRIBE_TASKS_MAX);
+
 /// The most subscribe and re-snapshot scans a node runs at once, whatever its
 /// cores: each scan materialises up to `max_query_records` rows on the runtime
 /// threads the partition workers use.
@@ -102,6 +108,17 @@ const QUERY_SUB_FAILURES_TOTAL: &str = "topgun_query_sub_failures_total";
 const SCAN_WAITERS: &str = "topgun_query_scan_waiters";
 /// Gauge of how long the oldest waiting scan has waited, in seconds.
 const SCAN_OLDEST_WAIT_SECONDS: &str = "topgun_query_scan_oldest_wait_seconds";
+/// Gauge of the node's `QUERY_SUB`s, summed over its connections, waiting for
+/// a subscribe slot of their own connection.
+const SUBSCRIBE_SLOT_WAITERS_GAUGE: &str = "topgun_query_subscribe_slot_waiters";
+/// Gauge of how long the node's oldest `QUERY_SUB` waiting for a subscribe slot
+/// of its connection has waited, in seconds.
+const SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS: &str = "topgun_query_subscribe_slot_oldest_wait_seconds";
+/// Gauge of the subscribe tasks waiting for a node permit again after their
+/// client's outbound queue freed a slot.
+const SUBSCRIBE_TASK_WAITERS: &str = "topgun_query_subscribe_task_waiters";
+/// Gauge of how long the oldest of them has waited, in seconds.
+const SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS: &str = "topgun_query_subscribe_task_oldest_wait_seconds";
 
 /// Scan permits of a node: its cores, between 1 and [`SCAN_PERMITS_MAX`].
 fn default_scan_permits() -> usize {
@@ -110,8 +127,8 @@ fn default_scan_permits() -> usize {
         .clamp(1, SCAN_PERMITS_MAX)
 }
 
-/// Describes the subscribe-task and scan-permit series and registers every
-/// one at zero, `topgun_query_sub_failures_total` with each error kind, so the
+/// Describes the subscribe-task, scan-permit and subscribe-slot series and
+/// registers every one at zero, `topgun_query_sub_failures_total` with each error kind, so the
 /// first scrape shows them. The gauges are process-wide and set to zero by
 /// every `QueryService::new`: a process runs one query service; one that
 /// builds several (tests) reads them per recorder.
@@ -126,9 +143,29 @@ fn register_query_sub_metrics() {
         SCAN_OLDEST_WAIT_SECONDS,
         "How long the oldest query scan waiting for a scan permit has waited"
     );
+    metrics::describe_gauge!(
+        SUBSCRIBE_SLOT_WAITERS_GAUGE,
+        "QUERY_SUBs of the node, summed over its connections, waiting for a subscribe slot of their own connection"
+    );
+    metrics::describe_gauge!(
+        SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS,
+        "How long the oldest QUERY_SUB of the node waiting for a subscribe slot of its connection has waited"
+    );
+    metrics::describe_gauge!(
+        SUBSCRIBE_TASK_WAITERS,
+        "QUERY_SUB tasks waiting for a node permit again after their client's outbound queue freed a slot"
+    );
+    metrics::describe_gauge!(
+        SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS,
+        "How long the oldest QUERY_SUB task waiting for a node permit again has waited"
+    );
     metrics::gauge!(SUBSCRIBE_TASKS).set(0.0);
     metrics::gauge!(SCAN_WAITERS).set(0.0);
     metrics::gauge!(SCAN_OLDEST_WAIT_SECONDS).set(0.0);
+    metrics::gauge!(SUBSCRIBE_SLOT_WAITERS_GAUGE).set(0.0);
+    metrics::gauge!(SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS).set(0.0);
+    metrics::gauge!(SUBSCRIBE_TASK_WAITERS).set(0.0);
+    metrics::gauge!(SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS).set(0.0);
     for kind in ALL_ERROR_KINDS {
         metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => kind).increment(0);
     }
@@ -174,54 +211,131 @@ impl Drop for SubscribeTaskCount {
     }
 }
 
-/// The scans waiting for a scan permit, by arrival, with when each began to
-/// wait; published as the waiter count and the oldest wait.
-#[derive(Default)]
-struct ScanWaiters(parking_lot::Mutex<(u64, BTreeMap<u64, Instant>)>);
+/// The waiters of one permit queue (scans, `QUERY_SUB`s waiting for a
+/// subscribe slot, or subscribe tasks waiting for a node permit again), by
+/// arrival, with when each began to wait; published as
+/// the waiter count and the oldest wait under the queue's two gauges, so the
+/// queue's depth and head age are both visible (TG-LIVE-006).
+pub(crate) struct Waiters {
+    depth_gauge: &'static str,
+    oldest_gauge: &'static str,
+    waiting: parking_lot::Mutex<(u64, BTreeMap<u64, Instant>)>,
+}
 
-impl ScanWaiters {
+impl Waiters {
+    fn new(depth_gauge: &'static str, oldest_gauge: &'static str) -> Self {
+        Self {
+            depth_gauge,
+            oldest_gauge,
+            waiting: parking_lot::Mutex::default(),
+        }
+    }
+
+    /// Waits for a permit of `permits` as a metered waiter (TG-LIVE-006).
+    /// `None` if `cancel` is or becomes cancelled, or if the permits were
+    /// closed, which nothing does.
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        permits: &Arc<Semaphore>,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<OwnedSemaphorePermit> {
+        // Checked before the fast path: a dead connection is admitted nothing,
+        // also not by a free permit.
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        // A free permit means nobody waits: the semaphore hands a released
+        // permit to its first waiter.
+        if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+            return Some(permit);
+        }
+        let _waiter = self.enter();
+        // One acquire for the whole wait: a new one per tick would give up the
+        // waiter's place in the semaphore's queue every second.
+        let acquire = Arc::clone(permits).acquire_owned();
+        tokio::pin!(acquire);
+        let cancelled = async {
+            match cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let period = Duration::from_secs(1);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut cancelled => return None,
+                permit = &mut acquire => return permit.ok(),
+                _ = tick.tick() => self.refresh(),
+            }
+        }
+    }
+
     /// Enters a waiter, left when the returned entry drops.
-    fn enter(self: &Arc<Self>) -> ScanWaiter {
-        let mut waiters = self.0.lock();
-        waiters.0 += 1;
-        let seq = waiters.0;
-        waiters.1.insert(seq, Instant::now());
-        Self::publish(&waiters.1);
-        ScanWaiter {
+    fn enter(self: &Arc<Self>) -> Waiter {
+        let mut waiting = self.waiting.lock();
+        waiting.0 += 1;
+        let seq = waiting.0;
+        waiting.1.insert(seq, Instant::now());
+        self.publish(&waiting.1);
+        Waiter {
             waiters: Arc::clone(self),
             seq,
         }
     }
 
     fn refresh(&self) {
-        Self::publish(&self.0.lock().1);
+        self.publish(&self.waiting.lock().1);
     }
 
     /// Sets both gauges; the first entry is the oldest, its key the smallest.
     #[allow(clippy::cast_precision_loss)]
-    fn publish(waiting: &BTreeMap<u64, Instant>) {
-        metrics::gauge!(SCAN_WAITERS).set(waiting.len() as f64);
+    fn publish(&self, waiting: &BTreeMap<u64, Instant>) {
+        metrics::gauge!(self.depth_gauge).set(waiting.len() as f64);
         let oldest = waiting
             .values()
             .next()
             .map_or(0.0, |since| since.elapsed().as_secs_f64());
-        metrics::gauge!(SCAN_OLDEST_WAIT_SECONDS).set(oldest);
+        metrics::gauge!(self.oldest_gauge).set(oldest);
     }
 }
 
-/// One scan waiting for a scan permit; it leaves on drop, also when its task
-/// is aborted.
-struct ScanWaiter {
-    waiters: Arc<ScanWaiters>,
+/// One waiter of a permit queue; it leaves on drop, also when its task is
+/// aborted.
+struct Waiter {
+    waiters: Arc<Waiters>,
     seq: u64,
 }
 
-impl Drop for ScanWaiter {
+impl Drop for Waiter {
     fn drop(&mut self) {
-        let mut waiters = self.waiters.0.lock();
-        waiters.1.remove(&self.seq);
-        ScanWaiters::publish(&waiters.1);
+        let mut waiting = self.waiters.waiting.lock();
+        waiting.1.remove(&self.seq);
+        self.waiters.publish(&waiting.1);
     }
+}
+
+/// The `QUERY_SUB`s waiting for a subscribe slot of their connection. It is
+/// process-wide because the WebSocket transport, which waits on it, has no
+/// handle on the query service; its gauges are process-wide anyway.
+pub(crate) static SUBSCRIBE_SLOT_WAITERS: std::sync::LazyLock<Arc<Waiters>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(Waiters::new(
+            SUBSCRIBE_SLOT_WAITERS_GAUGE,
+            SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS,
+        ))
+    });
+
+/// Waits for one of a connection's subscribe slots, as a metered waiter
+/// (TG-LIVE-006). `None` means the connection's token was cancelled: a
+/// cancelled wait admits nothing.
+pub(crate) async fn acquire_subscribe_slot(
+    slots: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> Option<OwnedSemaphorePermit> {
+    SUBSCRIBE_SLOT_WAITERS.acquire(slots, Some(cancel)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -604,15 +718,17 @@ impl QueryRegistry {
         true
     }
 
-    /// Drops the reservation of `key` if it is still `reservation`.
-    fn release_reservation(&self, key: &ReservationKey, reservation: &Arc<Reservation>) {
+    /// Drops the reservation of `key` if it is still `reservation`; returns
+    /// whether it was.
+    fn release_reservation(&self, key: &ReservationKey, reservation: &Arc<Reservation>) -> bool {
         let mut reservations = self.reservations.lock();
-        if reservations
+        let own = reservations
             .get(key)
-            .is_some_and(|held| Arc::ptr_eq(held, reservation))
-        {
+            .is_some_and(|held| Arc::ptr_eq(held, reservation));
+        if own {
             reservations.remove(key);
         }
+        own
     }
 
     /// Whether `connection_id`'s `query_id` is reserved on `map_name`.
@@ -988,6 +1104,9 @@ enum SubscribeStart {
 struct AdmittedSubscribe {
     tail: SubscribeTail,
     task_permit: OwnedSemaphorePermit,
+    /// The connection's subscribe slot, if the operation carried one; held
+    /// until the subscribe task has answered or been cancelled.
+    connection_slot: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
 }
 
@@ -1117,8 +1236,6 @@ fn fold_captured(
 enum OverflowReason {
     /// More distinct keys were written during the scan than the buffer holds.
     Buffer,
-    /// The connection's outbound queue had no free slot for the snapshot.
-    Channel,
 }
 
 impl OverflowReason {
@@ -1126,7 +1243,6 @@ impl OverflowReason {
     fn label(self) -> &'static str {
         match self {
             Self::Buffer => "buffer",
-            Self::Channel => "channel",
         }
     }
 
@@ -1135,10 +1251,6 @@ impl OverflowReason {
         match self {
             Self::Buffer => {
                 "Too many concurrent writes during snapshot; \
-                 please resubscribe to get a fresh snapshot."
-            }
-            Self::Channel => {
-                "The connection's outbound queue was full; \
                  please resubscribe to get a fresh snapshot."
             }
         }
@@ -1208,8 +1320,11 @@ impl PageCursor {
 
 /// Which close [`QueryService::deliver_live_snapshot`] runs.
 enum CloseBy<'a> {
-    /// A live subscribe's.
-    Subscribe,
+    /// A live subscribe's, with the slot it waited for and its connection.
+    Subscribe {
+        permit: tokio::sync::mpsc::Permit<'a, OutboundMessage>,
+        handle: &'a Arc<ConnectionHandle>,
+    },
     /// A re-snapshot's, with the slot it reserved first and its connection.
     Resnapshot {
         permit: tokio::sync::mpsc::Permit<'a, OutboundMessage>,
@@ -1378,10 +1493,12 @@ pub struct QueryService {
     /// The subscribe tasks admitted and not yet ended, at most
     /// [`SUBSCRIBE_TASKS_MAX`] (TG-LIVE-006).
     subscribe_tasks: Arc<Semaphore>,
+    /// The subscribe tasks waiting for one of `subscribe_tasks` again.
+    subscribe_task_waiters: Arc<Waiters>,
     /// The subscribe and re-snapshot scans that may run at once (TG-LIVE-006).
     scan_permits: Arc<Semaphore>,
     /// The scans waiting for one of `scan_permits`.
-    scan_waiters: Arc<ScanWaiters>,
+    scan_waiters: Arc<Waiters>,
     /// The tail-end signal a test armed, per `(connection, query id)`.
     #[cfg(test)]
     tail_ends:
@@ -1554,8 +1671,12 @@ impl QueryService {
             linear_engine_for_tests: false,
             resnapshot_drain: std::sync::OnceLock::new(),
             subscribe_tasks: Arc::new(Semaphore::new(SUBSCRIBE_TASKS_MAX)),
+            subscribe_task_waiters: Arc::new(Waiters::new(
+                SUBSCRIBE_TASK_WAITERS,
+                SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS,
+            )),
             scan_permits: Arc::new(Semaphore::new(default_scan_permits())),
-            scan_waiters: Arc::default(),
+            scan_waiters: Arc::new(Waiters::new(SCAN_WAITERS, SCAN_OLDEST_WAIT_SECONDS)),
             #[cfg(test)]
             tail_ends: parking_lot::Mutex::default(),
             #[cfg(test)]
@@ -1784,6 +1905,9 @@ impl QueryService {
         let task_permit = Arc::clone(&self.subscribe_tasks)
             .try_acquire_owned()
             .map_err(|_| OperationError::Overloaded)?;
+        // The slot is taken only once the subscribe is admitted: every earlier
+        // return leaves it in the context, and the dispatch releases it there.
+        let connection_slot = ctx.subscribe_slot.as_ref().and_then(SubscribeSlot::take);
 
         // A one-shot request needs no window, buffer or registration: nothing is
         // registered for it, so no live update can follow its snapshot, and a
@@ -1828,6 +1952,7 @@ impl QueryService {
                 live,
             },
             task_permit,
+            connection_slot,
             cancel,
         })))
     }
@@ -1836,7 +1961,9 @@ impl QueryService {
     /// connection's lifetime, not by the operation timeout (TG-LIVE-006). An
     /// outer task runs the tail as an inner task and waits for it or for the
     /// connection's cancel token: on cancel it aborts the tail and sends
-    /// nothing. Otherwise it sends what the tail answered through the
+    /// nothing. The node permit goes with the tail and is gone once the tail
+    /// is joined, so no send below waits on the client while holding it.
+    /// Otherwise it sends what the tail answered through the
     /// connection — its response's frames, or `QUERY_FAILED` for an error or a
     /// panic, unless the failed live registration was no longer its own — and
     /// counts a panic as the dispatcher does (TG-DISP-002).
@@ -1846,6 +1973,7 @@ impl QueryService {
         let AdmittedSubscribe {
             tail,
             task_permit,
+            connection_slot,
             cancel,
         } = admitted;
         #[cfg(test)]
@@ -1858,8 +1986,11 @@ impl QueryService {
             let query_id = tail.query_id.clone();
             let live = tail.live.is_some();
             let owned_at_end = Arc::new(AtomicBool::new(false));
-            let mut inner =
-                tokio::spawn(Arc::clone(&svc).subscribe_tail(tail, Arc::clone(&owned_at_end)));
+            let mut inner = tokio::spawn(Arc::clone(&svc).subscribe_tail(
+                tail,
+                task_permit,
+                Arc::clone(&owned_at_end),
+            ));
             let joined = tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -1929,7 +2060,7 @@ impl QueryService {
                 // Aborted from outside, by the runtime's shutdown.
                 Some(Err(_)) => TailEnd::Cancelled,
             };
-            drop(task_permit);
+            drop(connection_slot);
             drop(count);
             #[cfg(test)]
             if let Some(tail_end) = tail_end {
@@ -1974,7 +2105,10 @@ impl QueryService {
 
     /// The tail of an admitted subscribe, in its own task (TG-LIVE-001,
     /// TG-LIVE-006):
-    /// 1. Waits for a scan permit.
+    /// 1. For a live subscribe, waits for a slot on its connection's outbound
+    ///    queue, holding no node permit while it waits, then, for every
+    ///    subscribe, for a scan permit. The node permit is dropped with the
+    ///    tail, before any answer is sent.
     /// 2. For a live subscribe, registers its reservation with the buffer
     ///    switched on, if the reservation is still its own, so every fan-out
     ///    that finds the registration finds a capturing buffer; else ends
@@ -1985,18 +2119,20 @@ impl QueryService {
     /// 4. Seeds the window from the snapshot rows, projects them, gives the
     ///    scan permit back; a one-shot returns its `QUERY_RESP` here.
     /// 5. Waits for the fan-out fence, then closes the buffer under its lock:
-    ///    checks that this registration is still the registered one, reserves
-    ///    a slot on the connection, folds the captured writes into the
-    ///    snapshot and sends it through the slot. A write routed meanwhile
-    ///    waits on the lock and is sent live after the snapshot. Returns
-    ///    `Empty`: the snapshot is already enqueued.
-    /// 6. On a buffer overflow or a full channel, seals the buffer, removes this
-    ///    registration and returns `[scan snapshot, QUERY_SNAPSHOT_OVERFLOW]`;
-    ///    on a closed connection, or a registration that is gone, sends
-    ///    nothing.
+    ///    checks that this registration is still the registered one, folds the
+    ///    captured writes into the snapshot and sends it through the slot of
+    ///    step 1. A write routed meanwhile waits on the lock and is sent live
+    ///    after the snapshot. Returns `Empty`: the snapshot is already
+    ///    enqueued.
+    /// 6. On a buffer overflow, seals the buffer, removes this registration and
+    ///    returns `[scan snapshot, QUERY_SNAPSHOT_OVERFLOW]`; on a connection
+    ///    that is gone or a closed channel, or a registration that is gone,
+    ///    sends nothing; on closed subscribe-task permits, fails.
+    #[expect(clippy::too_many_lines)]
     async fn subscribe_tail(
         self: Arc<Self>,
         tail: SubscribeTail,
+        task_permit: OwnedSemaphorePermit,
         owned_at_end: Arc<AtomicBool>,
     ) -> TailOutcome {
         let SubscribeTail {
@@ -2009,16 +2145,83 @@ impl QueryService {
             live,
         } = tail;
 
+        // A live subscribe waits for its snapshot's frame slot, with no
+        // timeout, as a re-snapshot does: a slow reader's queue drains, so a
+        // full one is no reason to refuse the query, and refusing it would
+        // send the client into resubscribes that meet the same queue
+        // (TG-LIVE-001). The wait holds only this task and one of its own
+        // connection's subscribe slots (TG-LIVE-006). It ends when the
+        // connection's token is cancelled, because the subscribe task then
+        // aborts this tail, which also drops the handle held here, so the
+        // handle never keeps the channel open past the teardown. It comes
+        // before the scan permit, so a slow reader never holds one, and before
+        // the registration, so nothing is captured while it waits: the scan
+        // reads what is written meanwhile.
+        let connection = if live.is_some() {
+            self.connection_registry.get(connection_id)
+        } else {
+            None
+        };
+        let (live, _task_permit) = match live {
+            None => (None, task_permit),
+            Some(mut reservation) => {
+                // A connection that is gone, or whose channel closed, gets
+                // nothing; the reservation's guard removes the reservation.
+                let Some(handle) = connection.as_ref() else {
+                    return TailOutcome::Done(Ok(OperationResponse::Empty));
+                };
+                // The node permit bounds a subscribe's work, not its wait on
+                // the client: a stalled reader must not hold it, or a few such
+                // connections would refuse every other one's subscribes for as
+                // long as they stay (TG-LIVE-006). So it is given back for the
+                // wait and waited for again after it; an admitted subscribe is
+                // never refused. A free slot keeps it, so a burst does not
+                // churn it.
+                let (permit, task_permit) = if let Ok(permit) = handle.tx.try_reserve() {
+                    (permit, task_permit)
+                } else {
+                    drop(task_permit);
+                    let Ok(permit) = handle.tx.reserve().await else {
+                        return TailOutcome::Done(Ok(OperationResponse::Empty));
+                    };
+                    let Some(again) = self
+                        .subscribe_task_waiters
+                        .acquire(&self.subscribe_tasks, None)
+                        .await
+                    else {
+                        // Only closed permits end this wait, and nothing closes
+                        // them; an admitted subscribe must still be answered
+                        // rather than left to its client's timeout, so it fails,
+                        // answered while its reservation is still its own.
+                        reservation.guard.armed = false;
+                        let own = self
+                            .query_registry
+                            .release_reservation(&reservation.guard.key, &reservation.reservation);
+                        owned_at_end.store(own, AtomicOrdering::Release);
+                        return TailOutcome::Done(Err(OperationError::Internal(anyhow::anyhow!(
+                            "the subscribe-task permits were closed"
+                        ))));
+                    };
+                    (permit, again)
+                };
+                (Some((reservation, handle, permit)), task_permit)
+            }
+        };
+
         let scan_permit = self.acquire_scan_permit().await;
 
         let live = match live {
             None => None,
-            Some(LiveReservation {
-                window,
-                buffer,
-                reservation,
-                mut guard,
-            }) => {
+            Some((
+                LiveReservation {
+                    window,
+                    buffer,
+                    reservation,
+                    mut guard,
+                },
+                handle,
+                permit,
+            )) => {
                 let registered = self.query_registry.register_reserved(
                     &reservation,
                     QuerySubscription {
@@ -2046,7 +2249,7 @@ impl QueryService {
                 };
                 #[cfg(test)]
                 self.register_hold.pass(&query_id).await;
-                Some((window, buffer, subscribe_guard))
+                Some((window, buffer, subscribe_guard, handle, permit))
             }
         };
 
@@ -2068,12 +2271,12 @@ impl QueryService {
             fields.as_deref(),
             input_cursor.as_ref(),
             scanned,
-            live.as_ref().map(|(window, _, _)| window.as_ref()),
+            live.as_ref().map(|(window, ..)| window.as_ref()),
         );
         // Never held across the fence, the close or a send.
         drop(scan_permit);
 
-        let Some((_, delta_buffer, mut guard)) = live else {
+        let Some((_, delta_buffer, mut guard, handle, permit)) = live else {
             return TailOutcome::Done(Ok(OperationResponse::Message(Box::new(
                 Message::QueryResp(QueryRespMessage { payload: snapshot }),
             ))));
@@ -2093,7 +2296,7 @@ impl QueryService {
             &page_cursor,
             &delta_buffer,
             (&map_name, connection_id, &query_id),
-            CloseBy::Subscribe,
+            CloseBy::Subscribe { permit, handle },
         );
         // A close that did not run leaves the registration to the guard, which
         // removes it by identity; after a close that ran, that is a no-op.
@@ -2104,24 +2307,7 @@ impl QueryService {
     /// Waits for a scan permit, as a metered waiter (TG-LIVE-006). `None` only
     /// if the permits were closed, which nothing does.
     async fn acquire_scan_permit(&self) -> Option<OwnedSemaphorePermit> {
-        // A free permit means nobody waits: the semaphore hands a released
-        // permit to its first waiter.
-        if let Ok(permit) = Arc::clone(&self.scan_permits).try_acquire_owned() {
-            return Some(permit);
-        }
-        let _waiter = self.scan_waiters.enter();
-        // One acquire for the whole wait: a new one per tick would give up the
-        // waiter's place in the semaphore's queue every second.
-        let acquire = Arc::clone(&self.scan_permits).acquire_owned();
-        tokio::pin!(acquire);
-        let period = Duration::from_secs(1);
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        loop {
-            tokio::select! {
-                permit = &mut acquire => return permit.ok(),
-                _ = tick.tick() => self.scan_waiters.refresh(),
-            }
-        }
+        self.scan_waiters.acquire(&self.scan_permits, None).await
     }
 
     /// Delivers a live subscribe's or a re-snapshot's snapshot (TG-LIVE-001,
@@ -2129,10 +2315,10 @@ impl QueryService {
     /// the snapshot with the captured writes folded in, or refuses the
     /// registration.
     ///
-    /// A subscribe reserves its slot here and answers an overflow on the
-    /// response path; its delivery installs the registration's stream. A
-    /// re-snapshot sends through the slot it reserved first: a buffer overflow
-    /// as one coded `QUERY_SNAPSHOT_OVERFLOW`, its snapshot as a
+    /// Both send through the slot they waited for before their scan. A
+    /// subscribe answers a buffer overflow on the response path; its delivery
+    /// installs the registration's stream. A re-snapshot sends a buffer
+    /// overflow as one coded `QUERY_SNAPSHOT_OVERFLOW`, its snapshot as a
     /// [`OutboundMessage::Resnapshot`], ending its stream's drop and holding
     /// the stream until the frame is written.
     #[allow(clippy::too_many_lines)]
@@ -2189,10 +2375,7 @@ impl QueryService {
                 },
             })
         };
-        let (mut reserved, given) = match by {
-            CloseBy::Subscribe => (None, None),
-            CloseBy::Resnapshot { permit, handle } => (Some(permit), Some(handle)),
-        };
+        let (CloseBy::Subscribe { permit, handle } | CloseBy::Resnapshot { permit, handle }) = by;
 
         // Nothing below awaits: every writer of this map waits on the buffer lock.
         delta_buffer.close(|captured| {
@@ -2209,7 +2392,7 @@ impl QueryService {
                 Captured::Overflowed => {
                     remove();
                     overflow_reason = Some(OverflowReason::Buffer);
-                    if let (Some(permit), Some(handle)) = (reserved.take(), given) {
+                    if resnapshot {
                         handle.stage.discard_registration(&sub);
                         match rmp_serde::to_vec_named(&overflow_frame(OverflowReason::Buffer)) {
                             Ok(bytes) => permit.send(OutboundMessage::Binary(bytes)),
@@ -2228,34 +2411,6 @@ impl QueryService {
                     return Closing::Sealed;
                 }
                 Captured::Entries(entries) => entries,
-            };
-            let Some(handle) = given
-                .map(Arc::clone)
-                .or_else(|| self.connection_registry.get(connection_id))
-            else {
-                remove();
-                return Closing::Sealed;
-            };
-            // Reserved before the fold, so a full or closed channel skips a fold
-            // whose output would be discarded.
-            let permit = match reserved.take() {
-                Some(permit) => permit,
-                None => match handle.tx.try_reserve() {
-                    Ok(permit) => permit,
-                    Err(TrySendError::Full(())) => {
-                        remove();
-                        overflow_reason = Some(OverflowReason::Channel);
-                        closed.response = Ok(OperationResponse::Messages(vec![
-                            Message::QueryResp(QueryRespMessage { payload: snapshot }),
-                            overflow_frame(OverflowReason::Channel),
-                        ]));
-                        return Closing::Sealed;
-                    }
-                    Err(TrySendError::Closed(())) => {
-                        remove();
-                        return Closing::Sealed;
-                    }
-                },
             };
             let bytes = if entries.is_empty() {
                 scan_bytes
@@ -7067,37 +7222,320 @@ mod tests {
             .expect("an integer")
     }
 
-    /// A full outbound channel answers with the snapshot and the overflow and
-    /// removes the registration; the task sends them once the channel has room.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_outbound_channel_answers_with_the_snapshot_and_the_overflow() {
-        let mut fx = live_over(make_factory(), 2);
-        let handle = fx.conns.get(fx.s).expect("s");
+    /// A live subscribe of `LIVE_ID` from S that holds one of the
+    /// connection's subscribe slots, taken from `slots`.
+    fn subscribe_holding_a_slot(fx: &Live, slots: &Arc<tokio::sync::Semaphore>) -> Operation {
+        let mut op = fx.subscribe_op(LIVE_ID, LIVE_MAP, None);
+        if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+            let permit = Arc::clone(slots).try_acquire_owned().expect("a free slot");
+            ctx.subscribe_slot = Some(SubscribeSlot::new(permit));
+        }
+        op
+    }
+
+    /// TG-LIVE-001, TG-LIVE-006: a live subscribe whose connection's outbound
+    /// queue is full waits for a slot, holding its connection slot and no scan
+    /// permit, and sends nothing meanwhile; once the writer drains one frame
+    /// its snapshot follows, with no `QUERY_SNAPSHOT_OVERFLOW`.
+    #[test]
+    fn a_live_subscribe_waits_for_a_full_outbound_queue() {
+        with_recorder(|render| async move {
+            let mut fx = live_over(make_factory(), 2);
+            let handle = fx.conns.get(fx.s).expect("s");
+            assert!(handle.try_send(OutboundMessage::Binary(vec![1])));
+            assert!(handle.try_send(OutboundMessage::Binary(vec![2])));
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let mut end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            let answered = fx.prefix(subscribe_holding_a_slot(&fx, &slots)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let rendered = render.render();
+            assert!(
+                !rendered.contains("topgun_query_snapshot_overflow_total"),
+                "a full queue answered an overflow:\n{rendered}"
+            );
+            assert!(!end.is_ended(), "the subscribe ended on a full queue");
+            assert_eq!(slots.available_permits(), 0, "the connection slot is held");
+            assert_eq!(
+                fx.svc.scan_permits.available_permits(),
+                default_scan_permits(),
+                "a subscribe waiting for its queue holds no scan permit"
+            );
+            assert!(fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+            assert!(fx
+                .registry
+                .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                .is_none());
+
+            assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
+                .await
+                .expect("the subscribe ends within 2 s of the drained frame");
+            assert!(
+                matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
+                "the snapshot goes to the connection: {ended:?}"
+            );
+            assert_eq!(slots.available_permits(), 1, "the slot is given back");
+            assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
+                "exactly the snapshot follows: {frames:?}"
+            );
+            assert_eq!(fx.registry.subscription_count(), 1);
+            assert!(!handle.cancel.is_cancelled());
+            let rendered = render.render();
+            assert!(
+                !rendered.contains("topgun_query_snapshot_overflow_total"),
+                "{rendered}"
+            );
+        });
+    }
+
+    /// TG-LIVE-006: a live subscribe waiting for a slot on its connection's
+    /// full outbound queue ends when the connection's token is cancelled: it
+    /// sends nothing, leaves nothing registered or reserved and gives back its
+    /// connection slot.
+    #[test]
+    fn a_live_subscribe_waiting_for_its_queue_ends_with_its_connection() {
+        with_recorder(|_render| async move {
+            let mut fx = live_over(make_factory(), 2);
+            let handle = fx.conns.get(fx.s).expect("s");
+            assert!(handle.try_send(OutboundMessage::Binary(vec![1])));
+            assert!(handle.try_send(OutboundMessage::Binary(vec![2])));
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let mut end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            let answered = fx.prefix(subscribe_holding_a_slot(&fx, &slots)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            eventually(
+                "the subscribe waiting for its queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == SUBSCRIBE_TASKS_MAX,
+            )
+            .await;
+            assert!(!end.is_ended(), "the subscribe ended on a full queue");
+            assert_eq!(slots.available_permits(), 0);
+
+            handle.cancel.cancel();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
+                .await
+                .expect("the subscribe ends within 2 s of the cancel");
+            assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+            assert_eq!(slots.available_permits(), 1, "the slot is given back");
+            assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+            assert!(fx
+                .registry
+                .get_subscription(LIVE_MAP, fx.s, LIVE_ID)
+                .is_none());
+            assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            assert!(matches!(fx.s_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
+            assert_eq!(
+                fx.svc.subscribe_tasks.available_permits(),
+                SUBSCRIBE_TASKS_MAX
+            );
+        });
+    }
+
+    /// A connection of `fx`'s with an outbound queue of 2 slots, both taken,
+    /// and its receiver: a client that stopped reading.
+    fn stalled_reader(fx: &Live) -> (ConnectionId, Rx) {
+        let config = ConnectionConfig {
+            outbound_channel_capacity: 2,
+            ..test_config()
+        };
+        let (handle, rx) = fx.conns.register(ConnectionKind::Client, &config);
         assert!(handle.try_send(OutboundMessage::Binary(vec![1])));
         assert!(handle.try_send(OutboundMessage::Binary(vec![2])));
-        let mut hold = fx.svc.test_hold_after_register(LIVE_ID);
-        let task = fx.spawn_subscribe(None);
-        hold.wait_reached().await;
-        hold.release();
-        // The close on the full channel removes the registration; only then is
-        // the channel given room for the answer.
-        while fx.registry.subscription_count() != 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        for _ in 0..2 {
-            assert!(fx.s_rx.try_recv().is_ok(), "a filler");
-        }
-        let returned = task.await.expect("join").expect("subscribe");
-        let OperationResponse::Messages(frames) = returned else {
-            panic!("expected [snapshot, overflow], got {returned:?}");
-        };
-        assert!(
-            matches!(&frames[..], [Message::QueryResp(s), Message::QueryResp(o)]
-            if s.payload.code.is_none()
-                && o.payload.code.as_deref() == Some(QUERY_SNAPSHOT_OVERFLOW)
-                && o.payload.error.as_ref().is_some_and(|e| e.starts_with("The connection's outbound queue was full")))
-        );
-        assert_eq!(fx.registry.subscription_count(), 0);
+        (handle.id, rx)
+    }
+
+    /// TG-LIVE-006: a subscribe of a stalled reader, parked on its full
+    /// outbound queue, holds no node permit, so another connection's live
+    /// subscribe is admitted at a node bound of 1 and gets its snapshot; once
+    /// the reader drains a frame, the parked subscribe waits for the node
+    /// permit again as a metered waiter, takes it once it frees and answers.
+    #[test]
+    fn a_stalled_reader_holds_no_node_permit() {
+        with_recorder(|render| async move {
+            let mut fx = live_bounded(default_scan_permits(), 1);
+            let (z, mut z_rx) = stalled_reader(&fx);
+            let mut parked = fx.svc.test_tail_end(z, "parked");
+            let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            eventually(
+                "the subscribe parked on its client's queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
+            assert!(!parked.is_ended(), "the subscribe ended on a full queue");
+
+            let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+            assert!(
+                matches!(answered, Ok(OperationResponse::Empty)),
+                "another connection's subscribe was refused: {answered:?}"
+            );
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
+                .await
+                .expect("the other subscribe ends within 2 s");
+            assert!(
+                matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
+                "{ended:?}"
+            );
+            let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
+                "the other connection gets its clean snapshot: {frames:?}"
+            );
+            assert_eq!(
+                fx.svc.subscribe_tasks.available_permits(),
+                1,
+                "a node permit is still held after the other subscribe ended"
+            );
+
+            // With the node permit held elsewhere, the drained subscribe waits
+            // for it again as a metered waiter, and answers once it is free.
+            let held = Arc::clone(&fx.svc.subscribe_tasks)
+                .try_acquire_owned()
+                .expect("the node permit is free");
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            let waiters =
+                || rendered_value(&render.render(), "topgun_query_subscribe_task_waiters");
+            eventually(
+                "the drained subscribe waits for the node permit as a metered waiter",
+                std::time::Duration::from_secs(2),
+                || waiters() == Some(1.0),
+            )
+            .await;
+            assert!(
+                !parked.is_ended(),
+                "the subscribe ended without a node permit"
+            );
+            drop(held);
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), parked.ended())
+                .await
+                .expect("the parked subscribe ends within 2 s of the freed node permit");
+            assert!(
+                matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
+                "{ended:?}"
+            );
+            assert_eq!(waiters(), Some(0.0), "the ended wait is still metered");
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            let frames = query_frames(&mut z_rx, "parked");
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
+                "the parked subscribe gets its clean snapshot: {frames:?}"
+            );
+            assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
+            assert_eq!(fx.registry.subscription_count(), 2);
+        });
+    }
+
+    /// TG-LIVE-006: a one-shot answer parked on a stalled reader's full
+    /// outbound queue holds no node permit, so another connection's live
+    /// subscribe is admitted at a node bound of 1; the parked answer follows
+    /// once the reader drains.
+    #[test]
+    fn a_one_shot_answer_parked_on_a_full_queue_holds_no_node_permit() {
+        with_recorder(|_render| async move {
+            let mut fx = live_bounded(default_scan_permits(), 1);
+            let (z, mut z_rx) = stalled_reader(&fx);
+            let mut once = fx.subscribe_from(z, "once", LIVE_MAP);
+            if let Operation::QuerySubscribe { payload, .. } = &mut once {
+                payload.payload.snapshot_only = true;
+            }
+            let mut parked = fx.svc.test_tail_end(z, "once");
+            let answered = fx.prefix(once).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            eventually(
+                "the one-shot gives its node permit back before its answer",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
+            assert!(!parked.is_ended(), "the answer was sent to a full queue");
+
+            let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+            let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
+            assert!(
+                matches!(answered, Ok(OperationResponse::Empty)),
+                "another connection's subscribe was refused: {answered:?}"
+            );
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
+                .await
+                .expect("the other subscribe ends within 2 s");
+            assert!(
+                matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
+                "{ended:?}"
+            );
+            let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
+                "the other connection gets its clean snapshot: {frames:?}"
+            );
+            assert_eq!(
+                fx.svc.subscribe_tasks.available_permits(),
+                1,
+                "a node permit is still held after the other subscribe ended"
+            );
+
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), parked.ended())
+                .await
+                .expect("the one-shot ends within 2 s of the drained queue");
+            assert!(matches!(ended, TailEnd::Completed(Ok(_))), "{ended:?}");
+            let frames = query_frames(&mut z_rx, "once");
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
+                "the one-shot gets its answer: {frames:?}"
+            );
+        });
+    }
+
+    /// TG-LIVE-006: a live subscribe parked on its client's full queue whose
+    /// node permits are closed meanwhile is answered `QUERY_FAILED` once a
+    /// slot frees, not left unanswered, and leaves nothing reserved.
+    #[test]
+    fn a_parked_subscribe_whose_node_permits_close_is_answered_query_failed() {
+        with_recorder(|_render| async move {
+            let fx = live_bounded(default_scan_permits(), 1);
+            let (z, mut z_rx) = stalled_reader(&fx);
+            let parked = fx.svc.test_tail_end(z, "parked");
+            let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            eventually(
+                "the subscribe parked on its client's queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
+            fx.svc.subscribe_tasks.close();
+
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), parked.ended())
+                .await
+                .expect("the parked subscribe ends within 2 s of the drained frame");
+            assert!(
+                matches!(ended, TailEnd::Completed(Err(OperationError::Internal(_)))),
+                "the parked subscribe did not fail on closed node permits: {ended:?}"
+            );
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            let frames = query_frames(&mut z_rx, "parked");
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)]
+                    if resp.payload.code.as_deref() == Some(QUERY_FAILED)),
+                "the parked subscribe was not answered QUERY_FAILED: {frames:?}"
+            );
+            assert!(
+                !fx.registry.is_reserved(LIVE_MAP, z, "parked"),
+                "the failed subscribe left its reservation"
+            );
+        });
     }
 
     /// A disconnect during the scan frees the buffer and leaves no registration.
@@ -10107,9 +10545,9 @@ mod tests {
         assert!(!log.contains(SECRET_ID), "the query id is logged: {log}");
     }
 
-    /// TG-LIVE-006: the subscribe-task and scan-permit series are on the first
-    /// render at zero, the failure counter with every error kind, and an error
-    /// answer moves its kind's series.
+    /// TG-LIVE-006: the subscribe-task, scan-permit and subscribe-slot series
+    /// are on the first render at zero, the failure counter with every error
+    /// kind, and an error answer moves its kind's series.
     #[test]
     fn subscribe_metrics_render_from_zero() {
         with_recorder(|render| async move {
@@ -10119,6 +10557,10 @@ mod tests {
                 "topgun_query_subscribe_tasks",
                 "topgun_query_scan_waiters",
                 "topgun_query_scan_oldest_wait_seconds",
+                "topgun_query_subscribe_slot_waiters",
+                "topgun_query_subscribe_slot_oldest_wait_seconds",
+                "topgun_query_subscribe_task_waiters",
+                "topgun_query_subscribe_task_oldest_wait_seconds",
             ] {
                 assert_eq!(rendered_value(&rendered, series), Some(0.0), "{series}");
             }
