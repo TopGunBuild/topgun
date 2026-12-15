@@ -82,7 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a one-shot query the node sheds gets it instead of an `ERROR 429` no query could be matched
   to. New metrics: `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
   `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`,
-  `topgun_query_subscribe_slot_waiters`, `topgun_query_subscribe_slot_oldest_wait_seconds`.
+  `topgun_query_subscribe_slot_waiters`, `topgun_query_subscribe_slot_oldest_wait_seconds`,
+  `topgun_query_subscribe_task_waiters`, `topgun_query_subscribe_task_oldest_wait_seconds`.
 
 - **Fixed (server): a connection whose socket writer stopped is closed (`TG-LIVE-003`).** When the
   task that writes a client connection's socket ended — a write error its read side did not see, or
