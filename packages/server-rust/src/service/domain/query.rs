@@ -2153,19 +2153,17 @@ impl QueryService {
                 // wait and waited for again after it; an admitted subscribe is
                 // never refused. A free slot keeps it, so a burst does not
                 // churn it.
-                let (permit, task_permit) = match handle.tx.try_reserve() {
-                    Ok(permit) => (permit, task_permit),
-                    Err(_) => {
-                        drop(task_permit);
-                        let Ok(permit) = handle.tx.reserve().await else {
-                            return TailOutcome::Done(Ok(OperationResponse::Empty));
-                        };
-                        let Ok(again) = Arc::clone(&self.subscribe_tasks).acquire_owned().await
-                        else {
-                            return TailOutcome::Done(Ok(OperationResponse::Empty));
-                        };
-                        (permit, again)
-                    }
+                let (permit, task_permit) = if let Ok(permit) = handle.tx.try_reserve() {
+                    (permit, task_permit)
+                } else {
+                    drop(task_permit);
+                    let Ok(permit) = handle.tx.reserve().await else {
+                        return TailOutcome::Done(Ok(OperationResponse::Empty));
+                    };
+                    let Ok(again) = Arc::clone(&self.subscribe_tasks).acquire_owned().await else {
+                        return TailOutcome::Done(Ok(OperationResponse::Empty));
+                    };
+                    (permit, again)
                 };
                 (Some((reservation, handle, permit)), task_permit)
             }
