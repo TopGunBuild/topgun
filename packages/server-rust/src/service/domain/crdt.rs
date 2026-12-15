@@ -5588,7 +5588,30 @@ mod tests {
         ctx.connection_id = Some(writer_handle.id);
         ctx.partition_id = Some(0);
         let op = make_lww_put_with_map_value(ctx, "users", "user-1", value);
-        let _ = svc.oneshot(op).await.unwrap();
+        let OperationResponse::Message(ack) = svc.oneshot(op).await.unwrap() else {
+            panic!("a client op answers with its OP_ACK");
+        };
+        let topgun_core::messages::Message::OpAck(ack) = *ack else {
+            panic!("an OP_ACK");
+        };
+        let acked = ack.payload.stamps.expect("a minted stamp").remove(0);
+        // The delta's stamp is the record's minted timestamp, the one the ack
+        // carries (TG-LWW-002).
+        let stamps = |frames: &[topgun_core::messages::Message]| -> Vec<_> {
+            frames
+                .iter()
+                .filter_map(|frame| match frame {
+                    topgun_core::messages::Message::QueryUpdate { payload } => Some(
+                        payload
+                            .stamp
+                            .as_ref()
+                            .map(|ts| (ts.millis, ts.counter, ts.node_id.clone())),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
+        let stamped = [Some((acked.millis, acked.counter, acked.node_id.clone()))];
 
         let enter = topgun_core::messages::base::ChangeEventType::ENTER;
         let writer_frames = drain_frames(&query_registry, &mut writer_rx).await;
@@ -5606,6 +5629,11 @@ mod tests {
             0,
             "the writer gets no SERVER_EVENT of its own write: {writer_frames:?}"
         );
+        assert_eq!(
+            stamps(&writer_frames),
+            stamped,
+            "the writer's delta is stamped"
+        );
 
         let sub_frames = drain_frames(&query_registry, &mut sub_rx).await;
         assert_eq!(
@@ -5621,6 +5649,11 @@ mod tests {
             server_events(&sub_frames),
             1,
             "the other subscriber gets the SERVER_EVENT: {sub_frames:?}"
+        );
+        assert_eq!(
+            stamps(&sub_frames),
+            stamped,
+            "the other subscriber's delta is stamped"
         );
     }
 

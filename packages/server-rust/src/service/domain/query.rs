@@ -887,6 +887,14 @@ impl QueryRegistry {
     /// the query (TG-LIVE-001). Only the `SERVER_EVENT` leaves the writer out.
     /// The candidates are collected before any buffer lock is taken, and no
     /// registry guard is held after.
+    ///
+    /// Every delta of the written key carries `new_record`'s timestamp when
+    /// there is a record, so a client can tell which of its writes the stream
+    /// has passed: for a server-minted stamp it is the value `OP_ACK.stamps`
+    /// carries for the op (TG-LWW-002). Deltas of other keys, and every delta
+    /// of a write without a record, carry none. The stamp is one `Arc` per
+    /// delivery, shared by every subscriber's staged entry instead of cloning
+    /// its node id per subscriber.
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
@@ -899,6 +907,7 @@ impl QueryRegistry {
             return;
         };
         let now = now();
+        let stamp = new_record.map(|r| Arc::new(r.timestamp.clone()));
         let new_value = new_record
             .filter(|r| lww_is_live(&r.timestamp, r.ttl_ms, now))
             .and_then(|r| r.value.as_ref());
@@ -948,7 +957,12 @@ impl QueryRegistry {
                 let Some(value) = value else {
                     break;
                 };
-                encoded.push((delta.key.as_str(), delta.event.clone(), value, None));
+                let delta_stamp = if delta.key == key {
+                    stamp.clone()
+                } else {
+                    None
+                };
+                encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
             }
             if encoded.len() == deltas.len() {
                 connections.push_query_updates(&handle, sub, encoded);
@@ -6253,6 +6267,40 @@ mod tests {
             self.registry.fence_lanes().await;
         }
 
+        /// Applies `op` as [`client`](Self::client) does, under op id `id`,
+        /// and returns the stamp its `OP_ACK` carries.
+        async fn client_acked(&self, conn: ConnectionId, mut op: ClientOp, id: &str) -> Timestamp {
+            op.id = Some(id.to_string());
+            let mut ctx = OperationContext::new(1, service_names::CRDT, make_timestamp(), 5000);
+            ctx.connection_id = Some(conn);
+            ctx.partition_id = Some(topgun_core::hash_to_partition(&op.key));
+            let answered = Arc::clone(&self.crdt)
+                .oneshot(Operation::ClientOp {
+                    ctx,
+                    payload: ClientOpMessage { payload: op },
+                })
+                .await
+                .expect("client op applies");
+            self.registry.fence_lanes().await;
+            let OperationResponse::Message(msg) = answered else {
+                panic!("a client op answers with its OP_ACK");
+            };
+            let Message::OpAck(ack) = *msg else {
+                panic!("an OP_ACK");
+            };
+            let [stamp] = ack
+                .payload
+                .stamps
+                .expect("a stamped ack")
+                .try_into()
+                .expect("one stamp");
+            Timestamp {
+                millis: stamp.millis,
+                counter: stamp.counter,
+                node_id: stamp.node_id,
+            }
+        }
+
         /// Applies `op` as [`client`](Self::client) does, without waiting for
         /// its delivery: with the lanes parked, it stays queued.
         async fn client_queued(&self, conn: ConnectionId, op: ClientOp) {
@@ -7855,6 +7903,85 @@ mod tests {
         let fresh = ow.fx.fresh_rows(by_v(3)).await;
         assert_eq!(ow.o_view, fresh, "O's view");
         assert_eq!(ow.w_view, fresh, "W's view");
+    }
+
+    /// `(change, key, stamp)` of each `QUERY_UPDATE` among `frames`.
+    fn stamped(frames: Vec<Message>) -> Vec<(ChangeEventType, String, Option<Timestamp>)> {
+        frames
+            .into_iter()
+            .map(|frame| match frame {
+                Message::QueryUpdate { payload } => {
+                    (payload.change_type, payload.key, payload.stamp)
+                }
+                other => panic!("only QUERY_UPDATEs follow the snapshot: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Every delta of the written key carries the stamp of the LWW put that
+    /// produced it, the one its `OP_ACK` carries (TG-LIVE-001, TG-LWW-002) —
+    /// a null-valued put's LEAVE included; a promotion, a displacement and an
+    /// LWW remove's LEAVE carry none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_written_keys_deltas_carry_the_write_stamp() {
+        let mut fx = live();
+        fx.client(fx.w, put("k1", v(10))).await;
+        fx.client(fx.w, put("k2", v(20))).await;
+        fx.spawn_subscribe_query(by_v(2))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = query_frames(&mut fx.s_rx, LIVE_ID);
+        let conn = fx.s;
+
+        let a = fx.client_acked(conn, put("k3", v(5)), "a").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(
+            frames.contains(&(ChangeEventType::ENTER, "k3".to_string(), Some(a.clone())))
+                && frames.contains(&(ChangeEventType::LEAVE, "k2".to_string(), None)),
+            "the ENTER is stamped, the displacement is not: {frames:?}"
+        );
+
+        let b = fx.client_acked(conn, put("k3", v(15)), "b").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            frames,
+            [(ChangeEventType::UPDATE, "k3".to_string(), Some(b))]
+        );
+
+        let c = fx.client_acked(conn, put("k3", v(40)), "c").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(
+            frames.contains(&(ChangeEventType::LEAVE, "k3".to_string(), Some(c.clone())))
+                && frames.contains(&(ChangeEventType::ENTER, "k2".to_string(), None)),
+            "the LEAVE is stamped, the promotion is not: {frames:?}"
+        );
+
+        let null_put = ClientOp {
+            record: Some(Some(LWWRecord {
+                value: None,
+                timestamp: make_timestamp(),
+                ttl_ms: None,
+            })),
+            ..put("k1", v(0))
+        };
+        let d = fx.client_acked(conn, null_put, "d").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(
+            frames.contains(&(ChangeEventType::LEAVE, "k1".to_string(), Some(d)))
+                && frames
+                    .iter()
+                    .all(|(_, key, stamp)| key == "k1" || stamp.is_none()),
+            "a null-valued put's LEAVE is stamped, nothing else is: {frames:?}"
+        );
+
+        fx.client(conn, remove("k2")).await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(
+            frames.contains(&(ChangeEventType::LEAVE, "k2".to_string(), None))
+                && frames.iter().all(|(_, _, stamp)| stamp.is_none()),
+            "an LWW remove carries no stamp: {frames:?}"
+        );
     }
 
     /// A write right after `register`, before the scan, is captured: no update
