@@ -46,6 +46,7 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use topgun_core::messages::base::ChangeEventType;
+use topgun_core::Timestamp;
 
 use super::connection::{
     encode_query_update, ConnectionHandle, ConnectionId, OutboundMessage, OwedLoss,
@@ -511,6 +512,9 @@ fn signed(n: u64) -> i64 {
 struct Entry {
     change_type: ChangeEventType,
     value: Bytes,
+    /// The stamp of the write that produced the delta (TG-LIVE-001), shared
+    /// by every subscriber of one delivery.
+    stamp: Option<Arc<Timestamp>>,
     /// When the key's entry was staged; a fold keeps it.
     at: Instant,
 }
@@ -582,6 +586,7 @@ impl Stream {
         key: &str,
         change_type: ChangeEventType,
         value: Bytes,
+        stamp: Option<Arc<Timestamp>>,
         change: &mut Change,
     ) {
         let slot = match self.front.get_mut(key) {
@@ -594,6 +599,7 @@ impl Stream {
                 if let Some(folded) = fold(&old.change_type, &change_type) {
                     old.change_type = folded;
                     old.value = value;
+                    old.stamp = old.stamp.take().max(stamp);
                     let after = charge_of(&old.value);
                     self.charge = self.charge - before + after;
                     change.query_bytes += signed(after) - signed(before);
@@ -614,6 +620,7 @@ impl Stream {
                 *slot = Some(Entry {
                     change_type,
                     value,
+                    stamp,
                     at: Instant::now(),
                 });
                 self.tombstones -= 1;
@@ -629,6 +636,7 @@ impl Stream {
                 Some(Entry {
                     change_type,
                     value,
+                    stamp,
                     at: Instant::now(),
                 }),
             );
@@ -875,7 +883,8 @@ impl DeltaStage {
         self.inner.lock().find(sub).is_some()
     }
 
-    /// Stages `deltas` of `sub` — `(key, change, value bytes)` — and pumps.
+    /// Stages `deltas` of `sub` — `(key, change, value bytes, stamp)` — and
+    /// pumps.
     /// Dropped when `sub` has no installed stream, when its stream is marked,
     /// or when the channel is closed. A push that takes the stage past a bound
     /// marks the stream with the most entries for re-snapshot.
@@ -883,7 +892,7 @@ impl DeltaStage {
         &self,
         tx: &mpsc::Sender<OutboundMessage>,
         sub: &Arc<QuerySubscription>,
-        deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes)>,
+        deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes, Option<Arc<Timestamp>>)>,
     ) {
         if tx.is_closed() {
             return;
@@ -902,8 +911,8 @@ impl DeltaStage {
             let Some(stream) = streams.get_mut(&id).filter(|s| !s.marked) else {
                 return;
             };
-            for (key, change_type, value) in deltas {
-                stream.fold_in(key, change_type, value, &mut change);
+            for (key, change_type, value, stamp) in deltas {
+                stream.fold_in(key, change_type, value, stamp, &mut change);
             }
             if stream.entries > 0 && !stream.ready && !stream.held {
                 stream.ready = true;
@@ -1477,6 +1486,7 @@ impl DeltaStage {
                             &key,
                             &entry.value,
                             &entry.change_type,
+                            entry.stamp.as_deref(),
                         )));
                     }
                     Turn::Map(id) => {
@@ -1691,7 +1701,7 @@ mod tests {
                     };
                     apply_to_client(&mut unfolded, key.clone(), &change, v)
                         .map_err(TestCaseError::fail)?;
-                    stage.push(&tx, &s, [(key.as_str(), change, bytes)]);
+                    stage.push(&tx, &s, [(key.as_str(), change, bytes, None)]);
                 }
                 for _ in 0..reads {
                     if let Ok(msg) = rx.try_recv() {
@@ -1723,10 +1733,15 @@ mod tests {
             stage.push(
                 &tx,
                 &a,
-                [(format!("k{i}").as_str(), ChangeEventType::ENTER, value(i))],
+                [(
+                    format!("k{i}").as_str(),
+                    ChangeEventType::ENTER,
+                    value(i),
+                    None,
+                )],
             );
         }
-        stage.push(&tx, &b, [("k", ChangeEventType::ENTER, value(0))]);
+        stage.push(&tx, &b, [("k", ChangeEventType::ENTER, value(0), None)]);
         assert_eq!(
             stage.entries(),
             1001,
@@ -1760,13 +1775,13 @@ mod tests {
         stage.discard(Some("m"), "q");
         let new = sub("q");
         stage.install(&new);
-        stage.push(&tx, &old, [("k", ChangeEventType::ENTER, value(1))]);
+        stage.push(&tx, &old, [("k", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(stage.entries(), 0);
         assert!(
             updates(&mut rx).is_empty(),
             "nothing of the old registration is sent"
         );
-        stage.push(&tx, &new, [("k", ChangeEventType::ENTER, value(2))]);
+        stage.push(&tx, &new, [("k", ChangeEventType::ENTER, value(2), None)]);
         assert_eq!(
             updates(&mut rx).len(),
             1,
@@ -1780,7 +1795,7 @@ mod tests {
         let (stage, tx, mut rx, _requests) = stage(8);
         let s = sub("q");
         stage.install(&s);
-        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1))]);
+        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(stage.entries(), 0);
         assert_eq!(
             updates(&mut rx),
@@ -1796,10 +1811,10 @@ mod tests {
         let s = sub("q");
         stage.install(&s);
         fill(&tx, 6);
-        stage.push(&tx, &s, [("k1", ChangeEventType::ENTER, value(1))]);
+        stage.push(&tx, &s, [("k1", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(stage.entries(), 1);
         while rx.try_recv().is_ok() {}
-        stage.push(&tx, &s, [("k2", ChangeEventType::ENTER, value(2))]);
+        stage.push(&tx, &s, [("k2", ChangeEventType::ENTER, value(2), None)]);
         assert_eq!(
             stage.entries(),
             0,
@@ -1833,7 +1848,7 @@ mod tests {
         let s = sub("q");
         stage.install(&s);
         let id = resnapshot_in_flight(&stage, &mut requests, &s, 10);
-        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1))]);
+        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(stage.entries(), 1, "held until the re-snapshot is written");
         assert!(updates(&mut rx).is_empty());
         stage.release(id);
@@ -1854,10 +1869,10 @@ mod tests {
         stage.install(&s);
         stage.mark(&s);
         assert!(requests.try_recv().is_ok());
-        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1))]);
+        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(stage.entries(), 0, "dropped while marked");
         let id = stage.end_drop(&s).expect("a stream");
-        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(2))]);
+        stage.push(&tx, &s, [("k", ChangeEventType::ENTER, value(2), None)]);
         assert_eq!(stage.entries(), 1, "kept after the close");
         stage.hold_until_written(id, 0);
         stage.release(id);
@@ -1911,12 +1926,17 @@ mod tests {
                 stage.push(
                     &tx,
                     &large,
-                    [(format!("k{i}").as_str(), ChangeEventType::ENTER, value(i))],
+                    [(
+                        format!("k{i}").as_str(),
+                        ChangeEventType::ENTER,
+                        value(i),
+                        None,
+                    )],
                 );
             }
-            stage.push(&tx, &small, [("a", ChangeEventType::ENTER, value(0))]);
+            stage.push(&tx, &small, [("a", ChangeEventType::ENTER, value(0), None)]);
             assert_eq!(stage.entries(), 6);
-            stage.push(&tx, &small, [("b", ChangeEventType::ENTER, value(0))]);
+            stage.push(&tx, &small, [("b", ChangeEventType::ENTER, value(0), None)]);
             assert!(
                 stage.is_marked(&large),
                 "held={held}: the large stream is the victim"
@@ -2011,11 +2031,15 @@ mod tests {
         let s = sub("q");
         handle.stage.install(&s);
         fill(&handle.tx, 3);
-        registry.push_query_updates(&handle, &s, [("k", ChangeEventType::ENTER, value(1))]);
+        registry.push_query_updates(&handle, &s, [("k", ChangeEventType::ENTER, value(1), None)]);
         assert_eq!(node.entries(), 1);
         assert!(node.bytes() > 0);
         drop(rx);
-        registry.push_query_updates(&handle, &s, [("k2", ChangeEventType::ENTER, value(1))]);
+        registry.push_query_updates(
+            &handle,
+            &s,
+            [("k2", ChangeEventType::ENTER, value(1), None)],
+        );
         assert_eq!(node.entries(), 1, "a closed channel refuses the push");
         registry.remove(handle.id);
         drop(handle);
@@ -2042,12 +2066,17 @@ mod tests {
             registry.push_query_updates(
                 &a,
                 &sa,
-                [(format!("k{i}").as_str(), ChangeEventType::ENTER, value(1))],
+                [(
+                    format!("k{i}").as_str(),
+                    ChangeEventType::ENTER,
+                    value(1),
+                    None,
+                )],
             );
         }
-        registry.push_query_updates(&b, &sb, [("k0", ChangeEventType::ENTER, value(1))]);
+        registry.push_query_updates(&b, &sb, [("k0", ChangeEventType::ENTER, value(1), None)]);
         assert!(!a.stage.is_marked(&sa));
-        registry.push_query_updates(&b, &sb, [("k1", ChangeEventType::ENTER, value(1))]);
+        registry.push_query_updates(&b, &sb, [("k1", ChangeEventType::ENTER, value(1), None)]);
         assert!(
             a.stage.is_marked(&sa),
             "the connection with the most bytes is shed"
@@ -2086,7 +2115,12 @@ mod tests {
                     registry.push_query_updates(
                         &handle,
                         &s,
-                        [(format!("k{i}").as_str(), ChangeEventType::ENTER, value(i))],
+                        [(
+                            format!("k{i}").as_str(),
+                            ChangeEventType::ENTER,
+                            value(i),
+                            None,
+                        )],
                     );
                 }
                 let _ = done_tx.send(());
@@ -2425,7 +2459,7 @@ mod tests {
         handle.stage.install(&s);
         fill(&handle.tx, 3);
         push_maps(&registry, &handle, "k", 4);
-        registry.push_query_updates(&handle, &s, [("a", ChangeEventType::ENTER, value(0))]);
+        registry.push_query_updates(&handle, &s, [("a", ChangeEventType::ENTER, value(0), None)]);
         push_maps(&registry, &handle, "x", 1);
         assert!(handle.stage.is_marked(&s), "the query stream is the victim");
         assert_eq!(handle.stage.map_entries(), 5, "the map events are kept");
@@ -2450,7 +2484,7 @@ mod tests {
                 registry.push_query_updates(
                     handle,
                     s,
-                    [(key.as_str(), ChangeEventType::ENTER, value(0))],
+                    [(key.as_str(), ChangeEventType::ENTER, value(0), None)],
                 );
                 i += 1;
             }
@@ -2675,7 +2709,7 @@ mod tests {
             stage.push_map_event(&tx, "m", "c", MapEventKind::Put, frame);
             let s = sub("q");
             stage.install(&s);
-            stage.push(&tx, &s, [("d", ChangeEventType::ENTER, value(1))]);
+            stage.push(&tx, &s, [("d", ChangeEventType::ENTER, value(1), None)]);
             assert_eq!(stage_dropped(&render, "after_loss"), 2);
         });
     }
@@ -2735,7 +2769,11 @@ mod tests {
             for i in 1..=6 {
                 let s = sub(&format!("q{i}"));
                 handle.stage.install(&s);
-                registry.push_query_updates(&handle, &s, [("a", ChangeEventType::ENTER, value(0))]);
+                registry.push_query_updates(
+                    &handle,
+                    &s,
+                    [("a", ChangeEventType::ENTER, value(0), None)],
+                );
                 assert!(handle.stage.is_marked(&s), "stream {i} is re-snapshotted");
             }
             assert!(
@@ -2772,7 +2810,12 @@ mod tests {
                 registry.push_query_updates(
                     &handle,
                     &s,
-                    [(format!("r{i}").as_str(), ChangeEventType::ENTER, value(0))],
+                    [(
+                        format!("r{i}").as_str(),
+                        ChangeEventType::ENTER,
+                        value(0),
+                        None,
+                    )],
                 );
             }
             assert!(node.over_budget() && !node.staged_over_budget());

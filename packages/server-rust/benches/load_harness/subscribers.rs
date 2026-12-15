@@ -1488,6 +1488,7 @@ fn update_frame(query_id: &str, key: &str, t: u64, change: ChangeEventType) -> V
                 (rmpv::Value::from("t"), rmpv::Value::from(t)),
             ]),
             change_type: change,
+            stamp: None,
         },
     })
     .expect("serialize QUERY_UPDATE")

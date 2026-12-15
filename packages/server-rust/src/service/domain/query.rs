@@ -948,7 +948,7 @@ impl QueryRegistry {
                 let Some(value) = value else {
                     break;
                 };
-                encoded.push((delta.key.as_str(), delta.event.clone(), value));
+                encoded.push((delta.key.as_str(), delta.event.clone(), value, None));
             }
             if encoded.len() == deltas.len() {
                 connections.push_query_updates(&handle, sub, encoded);

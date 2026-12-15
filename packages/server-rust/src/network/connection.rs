@@ -89,12 +89,16 @@ impl OutboundMessage {
 /// `value` must be `rmp_serde::to_vec_named` of the value, the serializer the
 /// whole message would use: `rmpv`'s own encoder writes some values (a string
 /// that is not UTF-8) differently.
+///
+/// `stamp` is the payload's `stamp` field, the timestamp of the LWW put that
+/// produced the delta (TG-LIVE-001); `None` omits the field.
 #[must_use]
 pub fn encode_query_update(
     query_id: &str,
     key: &str,
     value: &[u8],
     change_type: &ChangeEventType,
+    _stamp: Option<&Timestamp>,
 ) -> Vec<u8> {
     // The message is an internally tagged enum: `type` first, then the
     // payload's four fields in declaration order, every map of fixed arity.
@@ -848,15 +852,17 @@ impl ConnectionRegistry {
     }
 
     /// Stages `deltas` of `sub`, owned by `handle`'s connection, and pumps
-    /// (TG-LIVE-004). A push that takes the node's stages over the node budget
-    /// then sheds, with no stage lock held: the connection with the most
-    /// staged query bytes has every stream that holds entries marked for
-    /// re-snapshot, then the next one, until the node is within its budget.
+    /// (TG-LIVE-004). Each delta is `(key, change, value bytes, stamp)`; the
+    /// stamp is shared by every subscriber of one delivery. A push that takes
+    /// the node's stages over the node budget then sheds, with no stage lock
+    /// held: the connection with the most staged query bytes has every stream
+    /// that holds entries marked for re-snapshot, then the next one, until the
+    /// node is within its budget.
     pub fn push_query_updates<'a>(
         &self,
         handle: &ConnectionHandle,
         sub: &Arc<QuerySubscription>,
-        deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes)>,
+        deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes, Option<Arc<Timestamp>>)>,
     ) {
         handle.stage.push(&handle.tx, sub, deltas);
         if self.stage_budget.over_budget() {
@@ -2059,6 +2065,7 @@ mod tests {
                 key: key.to_string(),
                 value: value.clone(),
                 change_type: change_type.clone(),
+                stamp: None,
             },
         })
         .expect("encodes")
@@ -2071,7 +2078,7 @@ mod tests {
         change_type: &ChangeEventType,
     ) -> Vec<u8> {
         let value = rmp_serde::to_vec_named(value).expect("encodes");
-        encode_query_update(query_id, key, &value, change_type)
+        encode_query_update(query_id, key, &value, change_type, None)
     }
 
     /// The string and container lengths at which msgpack changes header.
