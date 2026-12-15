@@ -68,17 +68,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ended after three resubscribes. Now only the query's registration runs there; the scan runs in a
   task of its own that lasts as long as its connection, with at most `available_parallelism`
   (1–16) scans running at once on a node, subscribes and re-snapshots together, at most 256
-  queries admitted at once on a node, and at most 32 at once from one connection, whose further
+  queries at work at once on a node, and at most 32 at once from one connection, whose further
   queries wait instead of being refused, so a client that resubscribes many live queries on
   reconnect gets every snapshot. A heartbeat sent behind a query of the same connection that waits
   for one of its 32 places waits with it. A live query whose connection's outbound queue is full
   waits for a place in it instead of getting `QUERY_SNAPSHOT_OVERFLOW`, so a slow client's
   resubscribes no longer meet the same full queue; the `reason="channel"` series of
-  `topgun_query_snapshot_overflow_total` is removed. A one-shot or live query that fails — refused by a policy, a tenant or
-  the map name rule, a cursor that does not decode, a server error — now gets a `QUERY_RESP` with
-  its query id and `code: QUERY_FAILED` instead of no answer, and a one-shot query the node sheds
-  gets it instead of an `ERROR 429` no query could be matched to. New metrics:
-  `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
+  `topgun_query_snapshot_overflow_total` is removed. A query that waits for room in its client's
+  outbound queue does not count against the node's 256, so a client that stops reading its
+  socket cannot keep other clients' queries refused. A one-shot or live query that fails —
+  refused by a policy, a tenant or the map name rule, a cursor that does not decode, a server
+  error — now gets a `QUERY_RESP` with its query id and `code: QUERY_FAILED` instead of no answer,
+  and a one-shot query the node sheds gets it instead of an `ERROR 429` no query could be matched
+  to. New metrics: `topgun_query_subscribe_tasks`, `topgun_query_scan_waiters`,
   `topgun_query_scan_oldest_wait_seconds`, `topgun_query_sub_failures_total{kind}`,
   `topgun_query_subscribe_slot_waiters`, `topgun_query_subscribe_slot_oldest_wait_seconds`.
 
