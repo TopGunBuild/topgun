@@ -98,11 +98,13 @@ pub fn encode_query_update(
     key: &str,
     value: &[u8],
     change_type: &ChangeEventType,
-    _stamp: Option<&Timestamp>,
+    stamp: Option<&Timestamp>,
 ) -> Vec<u8> {
     // The message is an internally tagged enum: `type` first, then the
-    // payload's four fields in declaration order, every map of fixed arity.
-    const HEAD: &[u8] = b"\x82\xa4type\xacQUERY_UPDATE\xa7payload\x84\xa7queryId";
+    // payload's fields in declaration order, every map of fixed arity: four
+    // fields, five when the payload carries its `stamp`, which comes last.
+    const HEAD: &[u8] = b"\x82\xa4type\xacQUERY_UPDATE\xa7payload";
+    const QUERY_ID: &[u8] = b"\xa7queryId";
     // A `Vec` never refuses a write, and `rmp::encode::write_str` is the
     // function `rmp_serde` writes every string with, headers included.
     fn push_str(frame: &mut Vec<u8>, s: &str) {
@@ -113,10 +115,17 @@ pub fn encode_query_update(
         ChangeEventType::UPDATE => "UPDATE",
         ChangeEventType::LEAVE => "LEAVE",
     };
-    // 42: the other three field names (21 bytes), three string headers of at
-    // most 5 bytes and the longest change type (6).
-    let mut frame = Vec::with_capacity(HEAD.len() + query_id.len() + key.len() + value.len() + 42);
+    // 43: the payload's arity byte, the other three field names (21 bytes),
+    // three string headers of at most 5 bytes and the longest change type
+    // (6). A stamp adds its field name (6), its map header and three field
+    // names (24) and at most 9 + 5 + 5 bytes of numbers and string header.
+    let stamp_len = stamp.map_or(0, |stamp| 49 + stamp.node_id.len());
+    let mut frame = Vec::with_capacity(
+        HEAD.len() + QUERY_ID.len() + query_id.len() + key.len() + value.len() + 43 + stamp_len,
+    );
     frame.extend_from_slice(HEAD);
+    frame.push(if stamp.is_some() { 0x85 } else { 0x84 });
+    frame.extend_from_slice(QUERY_ID);
     push_str(&mut frame, query_id);
     frame.extend_from_slice(b"\xa3key");
     push_str(&mut frame, key);
@@ -124,6 +133,12 @@ pub fn encode_query_update(
     frame.extend_from_slice(value);
     frame.extend_from_slice(b"\xaachangeType");
     push_str(&mut frame, change_type);
+    if let Some(stamp) = stamp {
+        frame.extend_from_slice(b"\xa5stamp");
+        // The serializer the whole message would use, writing straight into
+        // the frame; a `Timestamp` into a `Vec` cannot fail to encode.
+        let _ = rmp_serde::encode::write_named(&mut frame, stamp);
+    }
     frame
 }
 
@@ -2058,6 +2073,7 @@ mod tests {
         key: &str,
         value: &rmpv::Value,
         change_type: &ChangeEventType,
+        stamp: Option<&Timestamp>,
     ) -> Vec<u8> {
         rmp_serde::to_vec_named(&topgun_core::messages::Message::QueryUpdate {
             payload: topgun_core::messages::client_events::QueryUpdatePayload {
@@ -2065,7 +2081,7 @@ mod tests {
                 key: key.to_string(),
                 value: value.clone(),
                 change_type: change_type.clone(),
-                stamp: None,
+                stamp: stamp.cloned(),
             },
         })
         .expect("encodes")
@@ -2076,9 +2092,30 @@ mod tests {
         key: &str,
         value: &rmpv::Value,
         change_type: &ChangeEventType,
+        stamp: Option<&Timestamp>,
     ) -> Vec<u8> {
         let value = rmp_serde::to_vec_named(value).expect("encodes");
-        encode_query_update(query_id, key, &value, change_type, None)
+        encode_query_update(query_id, key, &value, change_type, stamp)
+    }
+
+    /// No stamp, and stamps whose numbers and node id sit at msgpack's
+    /// header boundaries.
+    fn stamps() -> Vec<Option<Timestamp>> {
+        let stamp = |millis, counter, len| {
+            Some(Timestamp {
+                millis,
+                counter,
+                node_id: "n".repeat(len),
+            })
+        };
+        vec![
+            None,
+            stamp(0, 0, 0),
+            stamp(127, 127, 31),
+            stamp(128, 128, 32),
+            stamp(1_700_000_000_000, 65_536, 255),
+            stamp(u64::MAX, u32::MAX, 256),
+        ]
     }
 
     /// The string and container lengths at which msgpack changes header.
@@ -2109,11 +2146,14 @@ mod tests {
             for change_type in &change_types() {
                 for (query_id, key) in [(text.as_str(), "k"), ("q", text.as_str())] {
                     for value in &values {
-                        assert!(
-                            spliced_query_update(query_id, key, value, change_type)
-                                == named_query_update(query_id, key, value, change_type),
-                            "length {len}, {change_type:?}"
-                        );
+                        for stamp in &stamps() {
+                            let stamp = stamp.as_ref();
+                            assert!(
+                                spliced_query_update(query_id, key, value, change_type, stamp)
+                                    == named_query_update(query_id, key, value, change_type, stamp),
+                                "length {len}, {change_type:?}, {stamp:?}"
+                            );
+                        }
                     }
                 }
             }
@@ -2179,10 +2219,21 @@ mod tests {
             key in any_text(),
             value in any_value(),
             change_type in proptest::sample::select(change_types().to_vec()),
+            stamp in proptest::option::of((
+                proptest::prelude::any::<u64>(),
+                proptest::prelude::any::<u32>(),
+                any_text(),
+            )),
         ) {
+            let stamp = stamp.map(|(millis, counter, node_id)| Timestamp {
+                millis,
+                counter,
+                node_id,
+            });
+            let stamp = stamp.as_ref();
             proptest::prop_assert!(
-                spliced_query_update(&query_id, &key, &value, &change_type)
-                    == named_query_update(&query_id, &key, &value, &change_type)
+                spliced_query_update(&query_id, &key, &value, &change_type, stamp)
+                    == named_query_update(&query_id, &key, &value, &change_type, stamp)
             );
         }
     }

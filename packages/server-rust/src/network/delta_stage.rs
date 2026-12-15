@@ -6,7 +6,8 @@
 //! per installed live query registration, keyed by the query id and the
 //! registration's allocation. A stream holds at most one entry per row key: a
 //! delta for a key that still has an undelivered entry is folded into it in
-//! place ([`fold`]). Every LWW `SERVER_EVENT` (`PUT`, `REMOVE`) it is owed goes
+//! place, by whether the client held the key before the entry and holds it
+//! after ([`Entry::change_type`]). Every LWW `SERVER_EVENT` (`PUT`, `REMOVE`) it is owed goes
 //! into a map-event stream of its map, keyed by the record key, whose entry
 //! holds at most two encoded frames ([`MapEventKind`]); OR-Map events do not
 //! enter the stage. Entries stay structured until they are pumped into the
@@ -200,23 +201,6 @@ pub struct ResnapshotRequest {
     pub query_id: String,
     /// The registration itself.
     pub registration: Weak<QuerySubscription>,
-}
-
-/// The result of folding a delta `new` into a staged entry `old` of the same
-/// key: the change the client is sent instead of both, or `None` when the two
-/// cancel out (the client never saw the row).
-///
-/// It is total over the nine pairs. With a client that upserts on ENTER and
-/// UPDATE and removes on LEAVE, delivering the result leaves the same row as
-/// delivering both.
-#[must_use]
-pub fn fold(old: &ChangeEventType, new: &ChangeEventType) -> Option<ChangeEventType> {
-    match (old, new) {
-        (ChangeEventType::ENTER, ChangeEventType::LEAVE) => None,
-        (ChangeEventType::ENTER, _) => Some(ChangeEventType::ENTER),
-        (_, ChangeEventType::LEAVE) => Some(ChangeEventType::LEAVE),
-        _ => Some(ChangeEventType::UPDATE),
-    }
 }
 
 /// What an LWW `SERVER_EVENT` does to a client's record of its key, which is
@@ -508,15 +492,73 @@ fn signed(n: u64) -> i64 {
     n as i64
 }
 
-/// One undelivered delta of a key.
+/// One undelivered delta of a key, or the fold of several.
+///
+/// A fold keeps what the client's row looks like across the folded deltas —
+/// whether it held the key before the first and whether it holds it after
+/// the latest — and the latest value, so the pumped change follows from the
+/// two (TG-LIVE-004): delivering it leaves the client the row delivering
+/// every folded delta would, for a client that upserts on ENTER and UPDATE
+/// and removes on LEAVE.
 struct Entry {
-    change_type: ChangeEventType,
+    /// The client held the key before the entry's first delta: that delta was
+    /// an UPDATE or a LEAVE, not an ENTER.
+    held_before: bool,
+    /// The client holds the key after the entry's latest delta: it was an
+    /// ENTER or an UPDATE, not a LEAVE.
+    held_after: bool,
     value: Bytes,
-    /// The stamp of the write that produced the delta (TG-LIVE-001), shared
-    /// by every subscriber of one delivery.
+    /// The highest stamp of the deltas folded into the entry (TG-LIVE-001),
+    /// shared by every subscriber of one delivery. The highest, not the
+    /// latest: the entry shows the key at or after every write folded into
+    /// it, so a client waiting for any of their stamps may stop waiting.
     stamp: Option<Arc<Timestamp>>,
     /// When the key's entry was staged; a fold keeps it.
     at: Instant,
+}
+
+impl Entry {
+    fn new(change_type: &ChangeEventType, value: Bytes, stamp: Option<Arc<Timestamp>>) -> Self {
+        Self {
+            held_before: !matches!(change_type, ChangeEventType::ENTER),
+            held_after: !matches!(change_type, ChangeEventType::LEAVE),
+            value,
+            stamp,
+            at: Instant::now(),
+        }
+    }
+
+    /// The entry with `change_type` folded in; `None` when the client held
+    /// the key neither before the entry nor after it and no folded delta
+    /// carries a stamp, so sending nothing is exact.
+    ///
+    /// A stamped entry that ends where it began, absent, is kept and pumped
+    /// as a LEAVE of a key the client does not hold, a no-op for it: a write
+    /// whose stamp vanished from the stream could never be seen to have
+    /// passed by a client waiting for it. A later ENTER makes it an ENTER
+    /// again, never an UPDATE of a key the client does not hold; an UPDATE
+    /// cannot follow it, as a window sends none of a key it does not hold.
+    fn fold(
+        mut self,
+        change_type: &ChangeEventType,
+        value: Bytes,
+        stamp: Option<Arc<Timestamp>>,
+    ) -> Option<Self> {
+        self.held_after = !matches!(change_type, ChangeEventType::LEAVE);
+        self.value = value;
+        self.stamp = self.stamp.max(stamp);
+        (self.held_before || self.held_after || self.stamp.is_some()).then_some(self)
+    }
+
+    /// The change the client is sent for the entry.
+    fn change_type(&self) -> ChangeEventType {
+        match (self.held_before, self.held_after) {
+            (false, true) => ChangeEventType::ENTER,
+            (true, true) => ChangeEventType::UPDATE,
+            // Held neither before nor after only when stamped (`fold`).
+            (_, false) => ChangeEventType::LEAVE,
+        }
+    }
 }
 
 /// The staged deltas of one registration.
@@ -594,19 +636,16 @@ impl Stream {
             None => self.back.get_mut(key),
         };
         if let Some(slot) = slot {
-            if let Some(old) = slot.as_mut() {
+            if let Some(old) = slot.take() {
                 let before = charge_of(&old.value);
-                if let Some(folded) = fold(&old.change_type, &change_type) {
-                    old.change_type = folded;
-                    old.value = value;
-                    old.stamp = old.stamp.take().max(stamp);
-                    let after = charge_of(&old.value);
+                if let Some(folded) = old.fold(&change_type, value, stamp) {
+                    let after = charge_of(&folded.value);
+                    *slot = Some(folded);
                     self.charge = self.charge - before + after;
                     change.query_bytes += signed(after) - signed(before);
                     metrics::counter!(STAGE_FOLDS_COUNTER, "result" => "replaced").increment(1);
                 } else {
                     // The slot stays as a tombstone, so cancelling is O(1).
-                    *slot = None;
                     self.tombstones += 1;
                     self.entries -= 1;
                     self.charge -= before;
@@ -617,12 +656,7 @@ impl Stream {
             } else {
                 // A cancelled key's slot: the new delta takes it as it is.
                 let added = charge_of(&value);
-                *slot = Some(Entry {
-                    change_type,
-                    value,
-                    stamp,
-                    at: Instant::now(),
-                });
+                *slot = Some(Entry::new(&change_type, value, stamp));
                 self.tombstones -= 1;
                 self.entries += 1;
                 self.charge += added;
@@ -633,12 +667,7 @@ impl Stream {
             let added = charge_of(&value);
             self.back.insert(
                 key.to_string(),
-                Some(Entry {
-                    change_type,
-                    value,
-                    stamp,
-                    at: Instant::now(),
-                }),
+                Some(Entry::new(&change_type, value, stamp)),
             );
             self.entries += 1;
             self.charge += added;
@@ -1485,7 +1514,7 @@ impl DeltaStage {
                             &stream.query_id,
                             &key,
                             &entry.value,
-                            &entry.change_type,
+                            &entry.change_type(),
                             entry.stamp.as_deref(),
                         )));
                     }
@@ -1603,6 +1632,43 @@ mod tests {
         out
     }
 
+    fn ts(millis: u64) -> Timestamp {
+        Timestamp {
+            millis,
+            counter: 0,
+            node_id: "n".to_string(),
+        }
+    }
+
+    /// Pushes `deltas` of one key while the channel is past three quarters
+    /// full, so the stage folds them into one entry, then frees the channel
+    /// and pumps: the change and the stamp of each frame the entry gives.
+    fn folded(deltas: &[(ChangeEventType, Option<u64>)]) -> Vec<(ChangeEventType, Option<u64>)> {
+        let (stage, tx, mut rx, _requests) = stage(8);
+        let s = sub("q");
+        stage.install(&s);
+        fill(&tx, 6);
+        for (change, stamp) in deltas {
+            let stamp = stamp.map(|millis| Arc::new(ts(millis)));
+            stage.push(&tx, &s, [("k", change.clone(), value(1), stamp)]);
+        }
+        while rx.try_recv().is_ok() {}
+        stage.pump();
+        assert_eq!(stage.entries(), 0, "{deltas:?}");
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Some(Message::QueryUpdate { payload }) = msg
+                .payload()
+                .map(|b| rmp_serde::from_slice(b).expect("decodes"))
+            {
+                out.push((payload.change_type, payload.stamp.map(|t| t.millis)));
+            }
+        }
+        out
+    }
+
+    /// The nine pairs of unstamped deltas, folded by the stage: the change
+    /// the client is sent, or nothing when ENTER and LEAVE cancel out.
     #[test]
     fn the_fold_table_is_total() {
         use ChangeEventType::{ENTER, LEAVE, UPDATE};
@@ -1617,22 +1683,83 @@ mod tests {
             (LEAVE, UPDATE, Some(UPDATE)),
             (LEAVE, LEAVE, Some(LEAVE)),
         ];
-        for (old, new, folded) in table {
-            assert_eq!(fold(&old, &new), folded, "{old:?} + {new:?}");
+        for (old, new, result) in table {
+            let expected: Vec<_> = result.into_iter().map(|change| (change, None)).collect();
+            assert_eq!(
+                folded(&[(old.clone(), None), (new.clone(), None)]),
+                expected,
+                "{old:?} + {new:?}"
+            );
         }
     }
 
+    /// A folded entry carries the highest stamp folded into it, whichever
+    /// delta carried it.
+    #[test]
+    fn a_fold_keeps_the_highest_stamp() {
+        use ChangeEventType::{LEAVE, UPDATE};
+        assert_eq!(
+            folded(&[(UPDATE, Some(5)), (LEAVE, None)]),
+            [(LEAVE, Some(5))],
+            "an unstamped later delta keeps the earlier stamp"
+        );
+        assert_eq!(
+            folded(&[(UPDATE, Some(9)), (UPDATE, Some(5))]),
+            [(UPDATE, Some(9))],
+            "the higher stamp, pushed first"
+        );
+    }
+
+    /// A stamped ENTER and LEAVE of a key are not cancelled: the client is
+    /// sent a LEAVE carrying the highest stamp, and an ENTER carrying it when
+    /// the key enters again. Unstamped, the pair still cancels.
+    #[test]
+    fn a_stamped_pair_that_would_cancel_keeps_a_leave() {
+        use ChangeEventType::{ENTER, LEAVE};
+        assert_eq!(
+            folded(&[(ENTER, Some(1)), (LEAVE, Some(2))]),
+            [(LEAVE, Some(2))]
+        );
+        assert_eq!(
+            folded(&[(ENTER, Some(2)), (LEAVE, Some(1))]),
+            [(LEAVE, Some(2))]
+        );
+        assert_eq!(
+            folded(&[(ENTER, Some(1)), (LEAVE, None)]),
+            [(LEAVE, Some(1))]
+        );
+        assert_eq!(
+            folded(&[(ENTER, Some(1)), (LEAVE, None), (ENTER, None)]),
+            [(ENTER, Some(1))],
+            "one ENTER, not an UPDATE of a key the client does not hold"
+        );
+        assert_eq!(
+            folded(&[(ENTER, Some(1)), (LEAVE, Some(3)), (ENTER, Some(2))]),
+            [(ENTER, Some(3))]
+        );
+        assert_eq!(folded(&[(ENTER, None), (LEAVE, None)]), [], "cancelled");
+        assert_eq!(
+            folded(&[(ENTER, None), (LEAVE, None), (ENTER, Some(1))]),
+            [(ENTER, Some(1))],
+            "a cancelled slot is retaken by the next delta as it is"
+        );
+    }
+
     /// The client model: ENTER and UPDATE upsert, LEAVE removes; a delta the
-    /// client could not have been sent in that state is an error.
+    /// client could not have been sent in that state is an error. A LEAVE of
+    /// a key the client does not hold is a no-op it may be sent only when it
+    /// carries a stamp: the stage keeps a stamped ENTER and LEAVE as one.
     fn apply_to_client(
         client: &mut HashMap<String, rmpv::Value>,
         key: String,
         change: &ChangeEventType,
         value: rmpv::Value,
+        stamped: bool,
     ) -> Result<(), String> {
         let held = client.contains_key(&key);
         match change {
             ChangeEventType::ENTER if held => return Err(format!("ENTER of a held {key}")),
+            ChangeEventType::LEAVE if !held && stamped => {}
             ChangeEventType::UPDATE | ChangeEventType::LEAVE if !held => {
                 return Err(format!("{change:?} of an absent {key}"))
             }
@@ -1646,9 +1773,12 @@ mod tests {
         Ok(())
     }
 
+    /// Applies one frame to `client` and raises `stamps` to the frame's
+    /// stamp of its key.
     fn take_frame(
         msg: &OutboundMessage,
         client: &mut HashMap<String, rmpv::Value>,
+        stamps: &mut HashMap<String, u64>,
     ) -> Result<(), String> {
         let Some(bytes) = msg.payload() else {
             return Ok(());
@@ -1657,19 +1787,33 @@ mod tests {
         else {
             return Err("not a QUERY_UPDATE".to_string());
         };
-        apply_to_client(client, payload.key, &payload.change_type, payload.value)
+        if let Some(stamp) = &payload.stamp {
+            let highest = stamps.entry(payload.key.clone()).or_default();
+            *highest = (*highest).max(stamp.millis);
+        }
+        apply_to_client(
+            client,
+            payload.key,
+            &payload.change_type,
+            payload.value,
+            payload.stamp.is_some(),
+        )
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2_000))]
 
-        /// For any sequence of a window's deltas and any interleaving of
-        /// reads, the folded delivery leaves the client at the rows the
-        /// unfolded one does, and never sends a delta the client's state
-        /// could not have been sent.
+        /// For any sequence of a window's deltas, each stamped or not, and
+        /// any interleaving of reads, the folded delivery leaves the client
+        /// at the rows the unfolded one does, never sends a delta the
+        /// client's state could not have been sent, and delivers for every
+        /// key the highest stamp pushed for it.
         #[test]
         fn folded_delivery_leaves_the_client_at_the_unfolded_rows(
-            ops in proptest::collection::vec((0u8..4, any::<bool>(), 0usize..3), 1..200)
+            ops in proptest::collection::vec(
+                (0u8..4, any::<bool>(), any::<bool>(), 0usize..3),
+                1..200,
+            )
         ) {
             let (stage, tx, mut rx, _requests) = stage(4);
             let s = sub("q");
@@ -1677,8 +1821,11 @@ mod tests {
             let mut server: HashMap<String, i64> = HashMap::new();
             let mut unfolded: HashMap<String, rmpv::Value> = HashMap::new();
             let mut folded: HashMap<String, rmpv::Value> = HashMap::new();
-            for (n, (k, present, reads)) in ops.into_iter().enumerate() {
+            let mut pushed: HashMap<String, u64> = HashMap::new();
+            let mut delivered: HashMap<String, u64> = HashMap::new();
+            for (n, (k, present, stamped, reads)) in ops.into_iter().enumerate() {
                 let key = format!("k{k}");
+                let millis = u64::try_from(n).expect("fits") + 1;
                 let n = i64::try_from(n).expect("fits");
                 let change = match (server.contains_key(&key), present) {
                     (false, true) => Some(ChangeEventType::ENTER),
@@ -1699,13 +1846,19 @@ mod tests {
                     } else {
                         rmpv::Value::from(n)
                     };
-                    apply_to_client(&mut unfolded, key.clone(), &change, v)
+                    apply_to_client(&mut unfolded, key.clone(), &change, v, stamped)
                         .map_err(TestCaseError::fail)?;
-                    stage.push(&tx, &s, [(key.as_str(), change, bytes, None)]);
+                    // Stamps rise in push order, as a key's minted stamps do.
+                    let stamp = stamped.then(|| {
+                        pushed.insert(key.clone(), millis);
+                        Arc::new(ts(millis))
+                    });
+                    stage.push(&tx, &s, [(key.as_str(), change, bytes, stamp)]);
                 }
                 for _ in 0..reads {
                     if let Ok(msg) = rx.try_recv() {
-                        take_frame(&msg, &mut folded).map_err(TestCaseError::fail)?;
+                        take_frame(&msg, &mut folded, &mut delivered)
+                            .map_err(TestCaseError::fail)?;
                         stage.pump();
                     }
                 }
@@ -1713,10 +1866,11 @@ mod tests {
             loop {
                 stage.pump();
                 let Ok(msg) = rx.try_recv() else { break };
-                take_frame(&msg, &mut folded).map_err(TestCaseError::fail)?;
+                take_frame(&msg, &mut folded, &mut delivered).map_err(TestCaseError::fail)?;
             }
             prop_assert_eq!(stage.entries(), 0);
             prop_assert_eq!(folded, unfolded);
+            prop_assert_eq!(delivered, pushed);
         }
     }
 
