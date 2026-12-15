@@ -626,7 +626,7 @@ impl Stream {
     fn fold_in(
         &mut self,
         key: &str,
-        change_type: ChangeEventType,
+        change_type: &ChangeEventType,
         value: Bytes,
         stamp: Option<Arc<Timestamp>>,
         change: &mut Change,
@@ -638,7 +638,7 @@ impl Stream {
         if let Some(slot) = slot {
             if let Some(old) = slot.take() {
                 let before = charge_of(&old.value);
-                if let Some(folded) = old.fold(&change_type, value, stamp) {
+                if let Some(folded) = old.fold(change_type, value, stamp) {
                     let after = charge_of(&folded.value);
                     *slot = Some(folded);
                     self.charge = self.charge - before + after;
@@ -656,7 +656,7 @@ impl Stream {
             } else {
                 // A cancelled key's slot: the new delta takes it as it is.
                 let added = charge_of(&value);
-                *slot = Some(Entry::new(&change_type, value, stamp));
+                *slot = Some(Entry::new(change_type, value, stamp));
                 self.tombstones -= 1;
                 self.entries += 1;
                 self.charge += added;
@@ -665,10 +665,8 @@ impl Stream {
             }
         } else {
             let added = charge_of(&value);
-            self.back.insert(
-                key.to_string(),
-                Some(Entry::new(&change_type, value, stamp)),
-            );
+            self.back
+                .insert(key.to_string(), Some(Entry::new(change_type, value, stamp)));
             self.entries += 1;
             self.charge += added;
             change.entries += 1;
@@ -941,7 +939,7 @@ impl DeltaStage {
                 return;
             };
             for (key, change_type, value, stamp) in deltas {
-                stream.fold_in(key, change_type, value, stamp, &mut change);
+                stream.fold_in(key, &change_type, value, stamp, &mut change);
             }
             if stream.entries > 0 && !stream.ready && !stream.held {
                 stream.ready = true;
@@ -1698,15 +1696,15 @@ mod tests {
     #[test]
     fn a_fold_keeps_the_highest_stamp() {
         use ChangeEventType::{LEAVE, UPDATE};
+        // Both arms in one assertion, so a failure shows each of them.
         assert_eq!(
-            folded(&[(UPDATE, Some(5)), (LEAVE, None)]),
-            [(LEAVE, Some(5))],
-            "an unstamped later delta keeps the earlier stamp"
-        );
-        assert_eq!(
-            folded(&[(UPDATE, Some(9)), (UPDATE, Some(5))]),
-            [(UPDATE, Some(9))],
-            "the higher stamp, pushed first"
+            (
+                folded(&[(UPDATE, Some(5)), (LEAVE, None)]),
+                folded(&[(UPDATE, Some(9)), (UPDATE, Some(5))]),
+            ),
+            (vec![(LEAVE, Some(5))], vec![(UPDATE, Some(9))]),
+            "an unstamped later delta keeps the earlier stamp; the higher stamp, pushed first, \
+             is kept"
         );
     }
 
