@@ -376,7 +376,7 @@ impl Fixture {
             ttl_ms: None,
         };
         self.registry
-            .deliver_mutation(&self.connections, MAP, key, Some(&payload), None, || 0);
+            .deliver_mutation(&self.connections, MAP, key, Some(&payload), || 0);
     }
 
     /// Subscribes, or asks once; the keys of the answer, in its order.

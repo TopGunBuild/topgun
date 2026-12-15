@@ -872,24 +872,27 @@ impl QueryRegistry {
     /// applied them (TG-FAN-001).
     ///
     /// `new_record` is the write event's record: the stored record of an LWW
-    /// put, else `None` or a value-less record (an LWW remove, an expiry
-    /// remove, an OR add or remove), both a non-match. So is a record already
-    /// expired at `now()`, the store clock (TG-TTL-001), as the fold treats it;
-    /// the clock is read only when the map has a live subscription.
+    /// put, value-less for a null-valued put, and `None` for an LWW remove, an
+    /// expiry remove and an OR add or remove; a value-less record and `None`
+    /// are both a non-match. So is a record already expired at `now()`, the
+    /// store clock (TG-TTL-001), as the fold treats it; the clock is read only
+    /// when the map has a live subscription.
     ///
     /// Per candidate the write is first offered to its snapshot buffer: a
     /// subscription whose snapshot is still being built captures it, the
     /// writer's own included, and the snapshot carries it. Otherwise the
-    /// window's deltas are sent as `QUERY_UPDATE`s, except to `exclude`, the
-    /// writing connection. The candidates are collected before any buffer lock
-    /// is taken, and no registry guard is held after.
+    /// window applies it and its deltas are sent as `QUERY_UPDATE`s, to the
+    /// writing connection as to every other: the writer's window follows its
+    /// own writes and the writer learns from the stream that its write reached
+    /// the query (TG-LIVE-001). Only the `SERVER_EVENT` leaves the writer out.
+    /// The candidates are collected before any buffer lock is taken, and no
+    /// registry guard is held after.
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
         map_name: &str,
         key: &str,
         new_record: Option<&LWWRecord<rmpv::Value>>,
-        exclude: Option<ConnectionId>,
         now: impl FnOnce() -> u64,
     ) {
         let Some(index) = self.index(map_name).filter(|index| index.len() > 0) else {
@@ -911,9 +914,6 @@ impl QueryRegistry {
             }
             #[cfg(test)]
             self.pass_route_hold(key);
-            if exclude == Some(sub.connection_id) {
-                continue;
-            }
             let deltas = sub.apply_and_project([(key, new_value, matches)]);
             if deltas.is_empty() {
                 continue;
@@ -933,8 +933,8 @@ impl QueryRegistry {
             for delta in &deltas {
                 // Only the written key's ENTER or UPDATE carries the same value in
                 // every window (the write's, projected); a promoted row carries the
-                // value its own window retained, which can differ per window (the
-                // writer's own window skips its writes), so it is encoded here.
+                // value its own window retained, under its own projection, so it is
+                // encoded here, per window.
                 let value = if matches!(delta.event, ChangeEventType::LEAVE) {
                     Some(Bytes::from_static(ENCODED_NIL))
                 } else if delta.key == key {
@@ -4448,14 +4448,9 @@ mod tests {
             rmpv::Value::from("n"),
             rmpv::Value::from(1),
         )]));
-        writer.registry.deliver_mutation(
-            &writer.connections,
-            "users",
-            key,
-            Some(&record),
-            None,
-            || 0,
-        );
+        writer
+            .registry
+            .deliver_mutation(&writer.connections, "users", key, Some(&record), || 0);
     }
 
     fn update(query_id: &str, key: &str) -> Vec<(String, String)> {
@@ -4917,7 +4912,7 @@ mod tests {
             (rmpv::Value::from("price"), rmpv::Value::from(5)),
         ]));
         fx.registry
-            .deliver_mutation(&fx.conn_registry, "orders", "o4", Some(&record), None, || 0);
+            .deliver_mutation(&fx.conn_registry, "orders", "o4", Some(&record), || 0);
         assert!(fx.rx.try_recv().is_err(), "no frame for a refused query");
     }
 
@@ -6250,7 +6245,7 @@ mod tests {
 
     impl Live {
         /// Applies `op` as a client op of `conn` (its stamp is minted by the
-        /// server, and `conn` is the excluded writer), and waits until the
+        /// server, and `conn` is left out of the `SERVER_EVENT` only), and waits until the
         /// fan-out lanes have delivered it, so a receiver read next holds what
         /// it was sent.
         async fn client(&self, conn: ConnectionId, op: ClientOp) {
@@ -7069,11 +7064,13 @@ mod tests {
         let w = fx.conns.get(fx.w).expect("w registered");
         fill_queue(&w);
         fx.client(fx.w, put("k1", v(1))).await;
-        assert!(
-            !w.is_cancelled(),
-            "the writer is excluded from both fan-outs"
-        );
+        assert!(!w.is_cancelled(), "a full queue stages, it does not cut");
         assert!(!w.owed_closed());
+        assert_eq!(
+            (w.stage.entries(), w.stage.map_entries()),
+            (1, 0),
+            "the writer's own QUERY_UPDATE waits in its stage; it is excluded from the SERVER_EVENT"
+        );
         let frames = query_frames(&mut fx.s_rx, LIVE_ID);
         assert!(
             frames
@@ -7671,7 +7668,7 @@ mod tests {
     }
 
     /// The subscriber's own write during the scan is in the snapshot; its
-    /// later own write is not echoed live.
+    /// later own write is sent to it live, like any write (TG-LIVE-001).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_subscribers_own_write_during_the_scan_is_in_the_snapshot() {
         let mut fx = live();
@@ -7685,7 +7682,179 @@ mod tests {
         let (rows, _) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
         assert_eq!(rows.get("kc"), Some(&v(3)));
         fx.client(fx.s, put("kc", v(4))).await;
-        assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty(), "no echo");
+        let echo = query_frames(&mut fx.s_rx, LIVE_ID);
+        assert!(
+            matches!(
+                echo.as_slice(),
+                [Message::QueryUpdate { payload }]
+                    if payload.key == "kc"
+                        && payload.value == v(4)
+                        && payload.change_type == ChangeEventType::UPDATE
+            ),
+            "the own write is echoed live: {echo:?}"
+        );
+    }
+
+    /// A subscribed connection that writes is sent the `QUERY_UPDATE` of its
+    /// own write, under its projection (TG-LIVE-001).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_writer_gets_its_own_live_delta() {
+        let mut fx = live();
+        fx.spawn_subscribe(Some(vec!["v".to_string()]))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = query_frames(&mut fx.s_rx, LIVE_ID);
+        let written = rmpv::Value::Map(vec![
+            (rmpv::Value::from("v"), rmpv::Value::from(1)),
+            (rmpv::Value::from("w"), rmpv::Value::from(2)),
+        ]);
+        fx.client(fx.s, put("k", written)).await;
+        let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Message::QueryUpdate { payload }]
+                    if payload.key == "k"
+                        && payload.value == v(1)
+                        && payload.change_type == ChangeEventType::ENTER
+            ),
+            "the writer is sent its own projected ENTER: {frames:?}"
+        );
+    }
+
+    /// W (`fx.s`, `LIVE_ID`) and O (`"qo"`) subscribed to `v asc, limit 3` on
+    /// six rows `k1..k6` = 10..60, written by `fx.w` before either subscribes.
+    /// Both windows seed the first three rows; a row a later write pushes out
+    /// is retained for promotion. The tests only update these keys, and never
+    /// move a row out of a window that retains no row to promote in its place,
+    /// so no window needs a refill from the store (TODO-1005) and a fresh
+    /// one-shot query is the oracle of both views.
+    struct OwnWindow {
+        fx: Live,
+        o_rx: Rx,
+        w_view: BTreeMap<String, rmpv::Value>,
+        o_view: BTreeMap<String, rmpv::Value>,
+    }
+
+    async fn own_window() -> OwnWindow {
+        let mut fx = live();
+        for i in 1..=6 {
+            fx.client(fx.w, put(&format!("k{i}"), v(i * 10))).await;
+        }
+        let (o, mut o_rx) = fx.conns.register(ConnectionKind::Client, &test_config());
+        for (conn, query_id) in [(fx.s, LIVE_ID), (o.id, "qo")] {
+            let mut op = fx.subscribe_op(query_id, LIVE_MAP, None);
+            if let Operation::QuerySubscribe { ctx, payload } = &mut op {
+                ctx.connection_id = Some(conn);
+                payload.payload.query = by_v(3);
+            }
+            subscribe(&fx.svc, op).await.expect("subscribes");
+        }
+        let mut w_view = BTreeMap::new();
+        apply_frames(&mut w_view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        let mut o_view = BTreeMap::new();
+        apply_frames(&mut o_view, &query_frames(&mut o_rx, "qo"));
+        let seeded: BTreeMap<_, _> = [("k1", 10), ("k2", 20), ("k3", 30)]
+            .into_iter()
+            .map(|(k, n)| (k.to_string(), v(n)))
+            .collect();
+        assert_eq!((&w_view, &o_view), (&seeded, &seeded));
+        OwnWindow {
+            fx,
+            o_rx,
+            w_view,
+            o_view,
+        }
+    }
+
+    impl OwnWindow {
+        /// Applies `key = v(n)` as a client op of `conn` and returns the
+        /// `QUERY_UPDATE`s W and O were sent for it, applied to their views.
+        async fn write(
+            &mut self,
+            conn: ConnectionId,
+            key: &str,
+            n: i64,
+        ) -> (Vec<QueryUpdatePayload>, Vec<QueryUpdatePayload>) {
+            self.fx.client(conn, put(key, v(n))).await;
+            let w = query_frames(&mut self.fx.s_rx, LIVE_ID);
+            let o = query_frames(&mut self.o_rx, "qo");
+            apply_frames(&mut self.w_view, &w);
+            apply_frames(&mut self.o_view, &o);
+            let updates = |frames: Vec<Message>| -> Vec<QueryUpdatePayload> {
+                frames
+                    .into_iter()
+                    .map(|frame| match frame {
+                        Message::QueryUpdate { payload } => payload,
+                        other => panic!("only QUERY_UPDATEs follow the snapshot: {other:?}"),
+                    })
+                    .collect()
+            };
+            (updates(w), updates(o))
+        }
+    }
+
+    /// `(change, key, value)` of each update, the query id left out.
+    fn deltas(updates: &[QueryUpdatePayload]) -> Vec<(ChangeEventType, String, rmpv::Value)> {
+        updates
+            .iter()
+            .map(|u| (u.change_type.clone(), u.key.clone(), u.value.clone()))
+            .collect()
+    }
+
+    /// W's own write that enters its full window sends W the LEAVE of the row
+    /// it displaced: W's window follows its own writes (TG-LIVE-001).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_write_entering_a_full_window_sends_the_writer_the_displacement() {
+        let mut ow = own_window().await;
+        let w_conn = ow.fx.s;
+        let (w, o) = ow.write(w_conn, "k5", 15).await;
+        assert!(
+            deltas(&w).contains(&(ChangeEventType::LEAVE, "k3".to_string(), rmpv::Value::Nil)),
+            "W is sent the displacement of k3: {w:?}"
+        );
+        assert_eq!(deltas(&w), deltas(&o), "W is sent what O is sent");
+        assert_eq!(ow.w_view, ow.fx.fresh_rows(by_v(3)).await);
+    }
+
+    /// W's own write that leaves its window sends W the ENTER of the row
+    /// promoted in its place (TG-LIVE-001).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_write_leaving_the_window_sends_the_writer_the_promotion() {
+        let mut ow = own_window().await;
+        // A foreign write pushes k3 out of both windows, which retain it.
+        let foreign = ow.fx.w;
+        ow.write(foreign, "k5", 15).await;
+        let w_conn = ow.fx.s;
+        let (w, o) = ow.write(w_conn, "k1", 100).await;
+        assert!(
+            deltas(&w).contains(&(ChangeEventType::ENTER, "k3".to_string(), v(30))),
+            "W is sent the promotion of k3: {w:?}"
+        );
+        assert_eq!(deltas(&w), deltas(&o), "W is sent what O is sent");
+        assert_eq!(ow.w_view, ow.fx.fresh_rows(by_v(3)).await);
+    }
+
+    /// After W's own writes, a foreign write sends W the deltas a window
+    /// seeded from the same rows sends (O's), and both views end on what a
+    /// fresh one-shot query returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_write_after_own_writes_gives_the_writer_the_fresh_windows_deltas() {
+        let mut ow = own_window().await;
+        let w_conn = ow.fx.s;
+        // k5 enters and pushes k3 out; k2 then leaves and k3 is promoted back.
+        ow.write(w_conn, "k5", 15).await;
+        ow.write(w_conn, "k2", 35).await;
+        // k2 re-enters O's window and pushes k3 out; to a window that missed
+        // W's writes it would be an UPDATE of a row still in place.
+        let foreign = ow.fx.w;
+        let (w, o) = ow.write(foreign, "k2", 12).await;
+        assert!(!o.is_empty(), "the foreign write changes O's window");
+        assert_eq!(deltas(&w), deltas(&o), "W is sent what O is sent");
+        let fresh = ow.fx.fresh_rows(by_v(3)).await;
+        assert_eq!(ow.o_view, fresh, "O's view");
+        assert_eq!(ow.w_view, fresh, "W's view");
     }
 
     /// A write right after `register`, before the scan, is captured: no update
@@ -8613,7 +8782,7 @@ mod tests {
                 ttl_ms: None,
             };
             self.registry
-                .deliver_mutation(&self.conns, map, &key, Some(&record), None, || 0);
+                .deliver_mutation(&self.conns, map, &key, Some(&record), || 0);
             let ids = |rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>| {
                 let mut ids: Vec<String> = received_updates(rx)
                     .into_iter()
@@ -8899,7 +9068,7 @@ mod tests {
             let record = value.map(lww);
             let (conns, record) = (&self.conns, record.as_ref());
             self.registry
-                .deliver_mutation(conns, LIVE_MAP, key, record, None, || 0);
+                .deliver_mutation(conns, LIVE_MAP, key, record, || 0);
             self.index(LIVE_MAP).assert_consistent();
             query_frames(&mut self.a_rx, "qa")
                 .into_iter()
@@ -9057,7 +9226,7 @@ mod tests {
         }));
         let (registry, conns) = (Arc::clone(&t.registry), Arc::clone(&t.conns));
         let lane = std::thread::spawn(move || {
-            registry.deliver_mutation(&conns, LIVE_MAP, "k", Some(&lww(v(1))), None, || 0);
+            registry.deliver_mutation(&conns, LIVE_MAP, "k", Some(&lww(v(1))), || 0);
         });
         wait_collected.recv_timeout(HELD).expect("collected");
         assert!(t.registry.unregister(t.a, "qa"));
@@ -9360,7 +9529,7 @@ mod tests {
         let mut deliver = |registry: &QueryRegistry, key: &str, n: i64| {
             let record = record(n);
             let start = Instant::now();
-            registry.deliver_mutation(&conns, LIVE_MAP, key, Some(&record), None, || 0);
+            registry.deliver_mutation(&conns, LIVE_MAP, key, Some(&record), || 0);
             let took = start.elapsed();
             for (_, rx) in &mut readers {
                 while rx.try_recv().is_ok() {}
@@ -9436,17 +9605,10 @@ mod tests {
                 let record = record(1);
                 std::thread::spawn(move || {
                     for i in 0..20 {
-                        // `exclude` nobody, and no queue is drained: the sends of a
-                        // full queue fail, and the filters and windows still run.
+                        // No queue is drained: the sends of a full queue fail,
+                        // and the filters and windows still run.
                         let key = format!("t{t}-{i}");
-                        registry.deliver_mutation(
-                            &conns,
-                            LIVE_MAP,
-                            &key,
-                            Some(&record),
-                            None,
-                            || 0,
-                        );
+                        registry.deliver_mutation(&conns, LIVE_MAP, &key, Some(&record), || 0);
                     }
                 })
             })
@@ -9656,16 +9818,16 @@ mod tests {
         });
     }
 
-    /// Delivers a write of `key` in `m` (`None` removes it), excluding `exclude`.
+    /// Delivers a write of `key` in `m` (`None` removes it) to every subscriber,
+    /// the writing connection's included.
     fn write_m(
         registry: &QueryRegistry,
         connections: &ConnectionRegistry,
         key: &str,
         value: Option<rmpv::Value>,
-        exclude: Option<ConnectionId>,
     ) {
         let record = value.map(lww_record);
-        registry.deliver_mutation(connections, "m", key, record.as_ref(), exclude, || 0);
+        registry.deliver_mutation(connections, "m", key, record.as_ref(), || 0);
     }
 
     /// The `QUERY_UPDATE` payloads waiting on `rx`.
@@ -9702,7 +9864,7 @@ mod tests {
         }
 
         let before = value_encodes();
-        write_m(&registry, &connections, "k1", Some(ab()), None);
+        write_m(&registry, &connections, "k1", Some(ab()));
         assert_eq!(
             value_encodes() - before,
             1,
@@ -9726,7 +9888,7 @@ mod tests {
             Some(vec!["a".to_string()]),
         );
         let before = value_encodes();
-        write_m(&registry, &connections, "k2", Some(ab()), None);
+        write_m(&registry, &connections, "k2", Some(ab()));
         assert_eq!(value_encodes() - before, 2, "two projections");
         let projected = update_payloads(&mut projected_rx);
         assert_eq!(projected.len(), 1, "{projected:?}");
@@ -9736,7 +9898,7 @@ mod tests {
         );
 
         let before = value_encodes();
-        write_m(&registry, &connections, "k2", None, None);
+        write_m(&registry, &connections, "k2", None);
         assert_eq!(value_encodes() - before, 0, "a LEAVE is encoded nil");
         let leaves = update_payloads(&mut projected_rx);
         assert_eq!(leaves.len(), 1, "{leaves:?}");
@@ -9744,23 +9906,36 @@ mod tests {
         assert_eq!(leaves[0].change_type, ChangeEventType::LEAVE);
     }
 
-    /// The writer's window skips its own write, so a later promotion of that
-    /// key carries a different value in the writer's window than in another's.
+    /// A promoted row carries the value its own window retained, under its own
+    /// projection, so it is encoded per window: both windows hold the later
+    /// write of `k2`, and each sends it projected its own way.
     #[test]
     fn a_promoted_row_carries_the_value_its_own_window_holds() {
+        let vw = |n: i64| {
+            rmpv::Value::Map(vec![
+                (rmpv::Value::from("v"), rmpv::Value::from(n)),
+                (rmpv::Value::from("w"), rmpv::Value::from(n)),
+            ])
+        };
         let registry = QueryRegistry::new();
         let connections = ConnectionRegistry::new();
         let (writer, mut writer_rx) = connections.register(ConnectionKind::Client, &test_config());
         let (other, mut other_rx) = connections.register(ConnectionKind::Client, &test_config());
-        live_on_m(&registry, writer.id, "qw", by_v(1), None);
+        live_on_m(
+            &registry,
+            writer.id,
+            "qw",
+            by_v(1),
+            Some(vec!["v".to_string()]),
+        );
         live_on_m(&registry, other.id, "qo", by_v(1), None);
-        write_m(&registry, &connections, "k1", Some(v(1)), None);
-        write_m(&registry, &connections, "k2", Some(v(2)), None);
-        write_m(&registry, &connections, "k2", Some(v(5)), Some(writer.id));
+        write_m(&registry, &connections, "k1", Some(vw(1)));
+        write_m(&registry, &connections, "k2", Some(vw(2)));
+        write_m(&registry, &connections, "k2", Some(vw(5)));
         let _ = binary_frames(&mut writer_rx);
         let _ = binary_frames(&mut other_rx);
 
-        write_m(&registry, &connections, "k1", None, None);
+        write_m(&registry, &connections, "k1", None);
         let promoted = |rx: &mut Rx| -> Vec<rmpv::Value> {
             update_payloads(rx)
                 .into_iter()
@@ -9768,8 +9943,8 @@ mod tests {
                 .map(|p| p.value)
                 .collect()
         };
-        assert_eq!(promoted(&mut writer_rx), [v(2)], "the writer's window");
-        assert_eq!(promoted(&mut other_rx), [v(5)], "the other window");
+        assert_eq!(promoted(&mut writer_rx), [v(5)], "the projected window");
+        assert_eq!(promoted(&mut other_rx), [vw(5)], "the unprojected window");
     }
 
     /// A value that fails to encode on the lane marks every subscription
@@ -9848,7 +10023,7 @@ mod tests {
         })
         .expect("encodes");
         connections.send_owed_to_connections([conn.id], &event);
-        write_m(&registry, &connections, "k1", Some(ab()), None);
+        write_m(&registry, &connections, "k1", Some(ab()));
 
         let frames = query_frames(&mut rx, "q");
         assert!(
@@ -10073,8 +10248,8 @@ mod tests {
     }
 
     /// The subscriber's own write lands while its buffer is open, after its
-    /// scan: it is captured although the live path excludes it, so the
-    /// snapshot carries it.
+    /// scan: it is captured like any write during the scan, so the snapshot
+    /// carries it, and it is not sent again live.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_subscribers_own_write_is_captured_while_its_buffer_is_open() {
         let mut fx = live();
@@ -10132,8 +10307,8 @@ mod tests {
     /// A SERVER_EVENT that cannot be encoded disconnects its target, and the
     /// same entry's live-query delivery still runs: `w` watches the map and is
     /// the event's one target; S, whose buffer is open, writes its own `k`, is
-    /// excluded from the event, stays connected, and gets a snapshot carrying
-    /// `k`.
+    /// excluded from the `SERVER_EVENT`, stays connected, and gets a snapshot
+    /// carrying `k`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_event_that_cannot_be_encoded_still_runs_the_live_query_delivery() {
         let mut fx = live();
@@ -10156,7 +10331,10 @@ mod tests {
         let returned = release(hold, task).await;
         assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
         let s = fx.conns.get(fx.s).expect("s registered");
-        assert!(!s.owed_closed(), "S, the excluded writer, stays connected");
+        assert!(
+            !s.owed_closed(),
+            "S, excluded from the SERVER_EVENT, stays connected"
+        );
         assert!(!s.is_cancelled(), "S is not cancelled");
         let (snapshot, _) = snapshot_first(query_frames(&mut fx.s_rx, LIVE_ID));
         assert_eq!(

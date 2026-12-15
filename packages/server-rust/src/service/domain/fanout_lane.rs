@@ -727,7 +727,6 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
             &payload.map_name,
             &payload.key,
             payload.record.as_ref(),
-            entry.exclude,
             || entry.clock.now_ms(),
         );
     }));

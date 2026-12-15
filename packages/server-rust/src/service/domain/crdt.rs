@@ -5498,67 +5498,88 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Live-query delivery: writer exclusion and projection
+    // Live-query delivery: the writer's own echo and projection
     // ---------------------------------------------------------------------------
 
-    /// Helper: drain all QUERY_UPDATE messages from a connection receiver,
-    /// once the fan-out lanes have delivered every write applied before.
-    /// Returns (change_type, key, value) triples.
-    async fn drain_query_updates(
+    /// Helper: the decoded frames on a connection receiver, once the fan-out
+    /// lanes have delivered every write applied before.
+    async fn drain_frames(
         query_registry: &QueryRegistry,
         rx: &mut tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>,
+    ) -> Vec<topgun_core::messages::Message> {
+        query_registry.fence_lanes().await;
+        let mut frames = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Some(bytes) = msg.payload() {
+                frames.push(rmp_serde::from_slice(bytes).expect("a frame decodes"));
+            }
+        }
+        frames
+    }
+
+    /// The `(change_type, key, value)` of each `QUERY_UPDATE` among `frames`.
+    fn query_updates(
+        frames: &[topgun_core::messages::Message],
     ) -> Vec<(
         topgun_core::messages::base::ChangeEventType,
         String,
         rmpv::Value,
     )> {
-        query_registry.fence_lanes().await;
-        let mut updates = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            if let Some(bytes) = msg.payload() {
-                if let Ok(decoded) = rmp_serde::from_slice::<topgun_core::messages::Message>(bytes)
-                {
-                    if let topgun_core::messages::Message::QueryUpdate { payload } = decoded {
-                        updates.push((payload.change_type, payload.key, payload.value));
-                    }
-                }
-            }
-        }
-        updates
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                topgun_core::messages::Message::QueryUpdate { payload } => Some((
+                    payload.change_type.clone(),
+                    payload.key.clone(),
+                    payload.value.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// AC3: QUERY_UPDATE is NOT sent to the connection that originated the write.
-    /// This tests `QueryRegistry::deliver_mutation`'s writer exclusion + field projection.
+    fn server_events(frames: &[topgun_core::messages::Message]) -> usize {
+        frames
+            .iter()
+            .filter(|frame| matches!(frame, topgun_core::messages::Message::ServerEvent { .. }))
+            .count()
+    }
+
+    /// A subscribed writer is sent the `QUERY_UPDATE` of its own write, under
+    /// its own projection, and no `SERVER_EVENT` of it; another subscriber
+    /// gets both, under its projection (TG-LIVE-001).
     #[tokio::test]
-    async fn deliver_mutation_excludes_the_writer_and_projects() {
+    async fn deliver_mutation_echoes_the_writer_and_projects() {
         let (svc, conn_registry, query_registry) = make_broadcast_test_setup();
         let config = crate::network::config::ConnectionConfig::default();
 
-        // Register two client connections
         let (writer_handle, mut writer_rx) =
             conn_registry.register(ConnectionKind::Client, &config);
         let (sub_handle, mut sub_rx) = conn_registry.register(ConnectionKind::Client, &config);
 
-        // Subscribe sub_handle to "users" with field projection ["name"]
-        query_registry.register(QuerySubscription {
-            query_id: "q-proj".to_string(),
-            connection_id: sub_handle.id,
-            map_name: "users".to_string(),
-            query: Query {
-                predicate: None,
-                r#where: None,
-                sort: None,
-                limit: None,
-                cursor: None,
-                group_by: None,
-                aggregations: None,
-            },
-            live_window: Arc::new(crate::query::window::LiveWindow::new(vec![], None)),
-            fields: Some(vec!["name".to_string()]),
-            delta_buffer: Arc::new(DeltaBuffer::new(64)),
-        });
+        for (query_id, connection_id, field) in [
+            ("q-writer", writer_handle.id, "age"),
+            ("q-proj", sub_handle.id, "name"),
+        ] {
+            query_registry.register(QuerySubscription {
+                query_id: query_id.to_string(),
+                connection_id,
+                map_name: "users".to_string(),
+                query: Query {
+                    predicate: None,
+                    r#where: None,
+                    sort: None,
+                    limit: None,
+                    cursor: None,
+                    group_by: None,
+                    aggregations: None,
+                },
+                live_window: Arc::new(crate::query::window::LiveWindow::new(vec![], None)),
+                fields: Some(vec![field.to_string()]),
+                delta_buffer: Arc::new(DeltaBuffer::new(64)),
+            });
+        }
 
-        // Writer writes to "users"
         let value = make_rmpv_map(vec![
             ("name", rmpv::Value::String("Alice".into())),
             ("age", rmpv::Value::Integer(30.into())),
@@ -5569,36 +5590,38 @@ mod tests {
         let op = make_lww_put_with_map_value(ctx, "users", "user-1", value);
         let _ = svc.oneshot(op).await.unwrap();
 
-        // Drain ServerEvent messages first (both connections may get them)
-        // Then look specifically for QUERY_UPDATE messages
-
-        // Writer should NOT have received any QueryUpdate
-        let writer_updates = drain_query_updates(&query_registry, &mut writer_rx).await;
-        assert!(
-            writer_updates.is_empty(),
-            "writer should not receive QUERY_UPDATE, got {} updates",
-            writer_updates.len()
+        let enter = topgun_core::messages::base::ChangeEventType::ENTER;
+        let writer_frames = drain_frames(&query_registry, &mut writer_rx).await;
+        assert_eq!(
+            query_updates(&writer_frames),
+            [(
+                enter.clone(),
+                "user-1".to_string(),
+                make_rmpv_map(vec![("age", rmpv::Value::Integer(30.into()))]),
+            )],
+            "the writer gets its own projected QUERY_UPDATE: {writer_frames:?}"
+        );
+        assert_eq!(
+            server_events(&writer_frames),
+            0,
+            "the writer gets no SERVER_EVENT of its own write: {writer_frames:?}"
         );
 
-        // Subscriber should have received a QueryUpdate with projected fields
-        let sub_updates = drain_query_updates(&query_registry, &mut sub_rx).await;
+        let sub_frames = drain_frames(&query_registry, &mut sub_rx).await;
         assert_eq!(
-            sub_updates.len(),
+            query_updates(&sub_frames),
+            [(
+                enter,
+                "user-1".to_string(),
+                make_rmpv_map(vec![("name", rmpv::Value::String("Alice".into()))]),
+            )],
+            "the other subscriber gets its projected QUERY_UPDATE: {sub_frames:?}"
+        );
+        assert_eq!(
+            server_events(&sub_frames),
             1,
-            "subscriber should receive exactly 1 QUERY_UPDATE"
+            "the other subscriber gets the SERVER_EVENT: {sub_frames:?}"
         );
-        let (change_type, key, value) = &sub_updates[0];
-        assert_eq!(
-            *change_type,
-            topgun_core::messages::base::ChangeEventType::ENTER
-        );
-        assert_eq!(key, "user-1");
-
-        // The value should be projected to only include "name"
-        let map = value.as_map().expect("projected value should be a map");
-        assert_eq!(map.len(), 1, "projected value should have only 1 field");
-        assert_eq!(map[0].0.as_str().unwrap(), "name");
-        assert_eq!(map[0].1.as_str().unwrap(), "Alice");
     }
 
     // -- achieved_level reporting --
