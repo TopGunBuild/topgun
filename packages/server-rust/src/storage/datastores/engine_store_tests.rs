@@ -1,5 +1,6 @@
 //! Main tests of [`EngineMapDataStore`]: one suite, run unchanged over the
-//! in-memory reference engine and over a file-backed redb engine.
+//! in-memory reference engine, a file-backed redb engine and the RocksDB
+//! engine.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -72,6 +73,111 @@ impl EngineKind for Redb {
             engine: Arc::new(engine),
             _dir: Some(dir),
         }
+    }
+}
+
+/// RocksDB as production configures it; the 64 MiB budget gives 8 MiB
+/// memtables, so a case's rows stay in memtables unless the arm flushes.
+#[cfg(feature = "rocksdb")]
+pub(super) struct Rocks;
+
+#[cfg(feature = "rocksdb")]
+fn fresh_rocks() -> (tempfile::TempDir, Arc<super::rocks_engine::RocksKvEngine>) {
+    use super::rocks_engine::{OpenMode, RocksConfig, RocksKvEngine};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = RocksKvEngine::open(
+        &dir.path().join("engine.rocksdb"),
+        OpenMode::CreateNew,
+        &RocksConfig::production(64 * 1024 * 1024, -1),
+    )
+    .expect("open");
+    (dir, Arc::new(engine))
+}
+
+#[cfg(feature = "rocksdb")]
+impl EngineKind for Rocks {
+    type E = super::rocks_engine::RocksKvEngine;
+    fn fresh() -> Fresh<super::rocks_engine::RocksKvEngine> {
+        let (dir, engine) = fresh_rocks();
+        Fresh {
+            engine,
+            _dir: Some(dir),
+        }
+    }
+}
+
+/// RocksDB with every returned mutation flushed to an L0 table file, so the
+/// store reads every row and range tombstone through the SST, bloom-filter
+/// and partitioned-index path instead of a memtable.
+#[cfg(feature = "rocksdb")]
+pub(super) struct RocksFlushed;
+
+#[cfg(feature = "rocksdb")]
+impl EngineKind for RocksFlushed {
+    type E = FlushEveryWrite;
+    fn fresh() -> Fresh<FlushEveryWrite> {
+        let (dir, engine) = fresh_rocks();
+        Fresh {
+            engine: Arc::new(FlushEveryWrite(engine)),
+            _dir: Some(dir),
+        }
+    }
+}
+
+/// Forwards every call to the RocksDB engine and flushes its memtables after
+/// every successful `write`, `delete` and `delete_range`.
+#[cfg(feature = "rocksdb")]
+pub(super) struct FlushEveryWrite(Arc<super::rocks_engine::RocksKvEngine>);
+
+#[cfg(feature = "rocksdb")]
+impl FlushEveryWrite {
+    fn flushed(&self, result: KvResult<()>) -> KvResult<()> {
+        result?;
+        self.0.flush_memtables()
+    }
+}
+
+#[cfg(feature = "rocksdb")]
+impl KvEngine for FlushEveryWrite {
+    fn capabilities(&self) -> KvCapabilities {
+        self.0.capabilities()
+    }
+
+    fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+
+    fn write(&self, batch: WriteBatch, opts: WriteOptions) -> KvResult<()> {
+        self.flushed(self.0.write(batch, opts))
+    }
+
+    fn delete(&self, key: &[u8], opts: WriteOptions) -> KvResult<()> {
+        self.flushed(self.0.delete(key, opts))
+    }
+
+    fn delete_range(&self, start: &[u8], end: &[u8], opts: WriteOptions) -> KvResult<()> {
+        self.flushed(self.0.delete_range(start, end, opts))
+    }
+
+    fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
+        self.0.snapshot()
+    }
+
+    fn ingest(
+        &self,
+        range: KeyRange,
+        sorted: Vec<(Vec<u8>, Vec<u8>)>,
+        opts: WriteOptions,
+    ) -> KvResult<()> {
+        self.0.ingest(range, sorted, opts)
+    }
+
+    fn sync(&self) -> KvResult<()> {
+        self.0.sync()
+    }
+
+    fn shutdown(&self) -> KvResult<()> {
+        self.0.shutdown()
     }
 }
 
@@ -2266,6 +2372,10 @@ macro_rules! engine_store_suite {
 engine_store_suite!(mem, super::Mem);
 #[cfg(feature = "redb")]
 engine_store_suite!(redb, super::Redb);
+#[cfg(feature = "rocksdb")]
+engine_store_suite!(rocksdb, super::Rocks);
+#[cfg(feature = "rocksdb")]
+engine_store_suite!(rocksdb_flushed, super::RocksFlushed);
 
 mod mem_only {
     use super::*;
