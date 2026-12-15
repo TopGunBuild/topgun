@@ -5163,17 +5163,23 @@ weaker than a test.
   authorization layer refuses, or that the operation timeout ends while the policy gate is pending,
   runs no part of the prefix.
   (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
-  operation timeout: a live subscribe first waits, with no timeout, for a slot on its
-  connection's outbound queue, which its snapshot is later sent through (`TG-LIVE-001`(c)); then
-  it waits for a scan permit, then, for a live subscribe, turns its reservation
-  into the capturing registration — the buffer switched on before `register` — only if the
-  reservation is still its own (else it ends and sends nothing), and then scans, seeds, gives the
-  permit back, fences and closes as `TG-LIVE-001` states. A subscribe waiting for a queue slot or
-  a scan permit captures nothing, and one waiting for a queue slot holds no scan permit. The read loop of a connection cancels the connection's token when it ends,
-  before it waits for its in-flight requests; a task whose token is cancelled ends and sends
-  nothing.
-  (c) **Bounds.** A node admits at most 256 subscribe tasks; one past it is refused before anything
-  is reserved, with the transient `Overloaded`. Subscribe and re-snapshot scans hold one of the
+  operation timeout: a live subscribe first takes a slot on its connection's outbound queue,
+  which its snapshot is later sent through (`TG-LIVE-001`(c)); when none is free it gives its
+  node permit (c) back, waits for a slot with no timeout, and then waits for a node permit again,
+  so an admitted subscribe is never refused afterwards. Then it waits for a scan permit, then, for
+  a live subscribe, turns its reservation into the capturing registration — the buffer switched
+  on before `register` — only if the reservation is still its own (else it ends and sends
+  nothing), and then scans, seeds, gives the permit back, fences and closes as `TG-LIVE-001`
+  states. A subscribe waiting for a queue slot or a scan permit captures nothing, and one waiting
+  for a queue slot holds no node permit and no scan permit. The task gives its node permit back
+  before it sends a one-shot answer or a failure answer, so no subscribe task holds a node permit
+  while it waits for its connection's outbound queue. The order is: queue slot, node permit, scan
+  permit. The read loop of a connection cancels the connection's token when it ends, before it
+  waits for its in-flight requests; a task whose token is cancelled ends and sends nothing.
+  (c) **Bounds.** At most 256 subscribe tasks of a node hold a node permit at once; a subscribe
+  that finds none free at admission is refused before anything is reserved, with the transient
+  `Overloaded`. The node bound counts subscribes doing work: a subscribe waiting for its client
+  holds only its own connection's slot. Subscribe and re-snapshot scans hold one of the
   node's scan permits each, `available_parallelism` clamped to 1..16: a subscribe from before its
   registration to its seed, a re-snapshot from after its frame slot to its seed; neither holds one
   across a fence, a close or a send. Waiting is a FIFO queue with no timeout, metered by
@@ -5186,10 +5192,10 @@ weaker than a test.
   after one that carries a `QUERY_SUB` until every `QUERY_SUB` of that frame holds a slot and has
   been handed to the dispatcher (or failed its classification). So a burst of one connection
   waits and is never refused by the node bound unless other connections hold more than 224
-  subscribe tasks. Re-snapshots take no slot. The waiting `QUERY_SUB`s are metered by depth
-  (`topgun_query_subscribe_slot_waiters`) and by the age of the oldest
-  (`topgun_query_subscribe_slot_oldest_wait_seconds`, refreshed at least every second while one
-  waits).
+  node permits. Re-snapshots take no slot. The waiting `QUERY_SUB`s are metered node-wide, summed
+  over the connections, by depth (`topgun_query_subscribe_slot_waiters`) and by the age of the
+  oldest (`topgun_query_subscribe_slot_oldest_wait_seconds`, refreshed at least every second while
+  one waits).
   (d) **Answer.** A `QUERY_SUB` that fails gets a frame carrying its query id: at the transport, a
   live subscribe shed or timed out before its registration gets the empty snapshot and
   `QUERY_SNAPSHOT_OVERFLOW` of `TG-LIVE-001`(c), and every other error one
@@ -5199,8 +5205,10 @@ weaker than a test.
   `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
   message. A panic in the task is counted in `topgun_operation_panics_total` and logged once at
   `ERROR` without the query id (`TG-DISP-002`).
-  (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks`, the two scan waiter gauges,
-  the two subscribe slot gauges, `topgun_query_sub_failures_total{kind}` with every error kind (every error answer sent).
+  (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks` (running subscribe tasks,
+  those waiting for their client included, so it can pass 256), the two scan waiter gauges, the
+  two subscribe slot gauges, `topgun_query_sub_failures_total{kind}` with every error kind (every
+  error answer sent).
   **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
   `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
   (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
@@ -5233,6 +5241,16 @@ weaker than a test.
     failed write or the reaper.
   - The order of a `QUERY_SUB` against a later frame of the same connection once the `QUERY_SUB`
     holds its slot: frames run concurrently (TODO-478).
+  - Room for owed events: each live subscribe of a connection, at most 32, and each running
+    re-snapshot holds one reserved slot of the connection's outbound queue from its reserve to its
+    close, and an owed event that finds the queue full disconnects the connection (`TG-LIVE-003`).
+  - A subscribe slot frees only once its snapshot or answer is queued, so the read-loop wait of
+    (c) depends on the client reading its socket. A client that stops reading while staying
+    connected keeps its 32 slots, but no node permit.
+  - A `QUERY_UNSUB` does not end a subscribe waiting for its outbound slot: that ends when a slot
+    frees (then it sends nothing) or with the connection. While a `QUERY_SUB` of a connection waits
+    for one of its 32 slots, the read loop reads no further frame, so a `QUERY_UNSUB` sent after
+    it cannot free a held slot in-band.
   - `topgun_operations_total` and its duration histogram measure a `QUERY_SUB`'s prefix only.
   - A test of the `QUERY_FAILED(internal)` the outer subscribe task sends when a valid answer
     cannot be encoded: no reachable input makes that encode fail, so the branch is read, not shown.
@@ -5266,7 +5284,9 @@ weaker than a test.
   `scans_wait_for_a_scan_permit_and_the_wait_is_metered`,
   `a_subscribe_waiting_for_a_permit_on_a_hot_map_does_not_overflow`,
   `a_live_subscribe_waits_for_a_full_outbound_queue`,
-  `a_live_subscribe_waiting_for_its_queue_ends_with_its_connection` (`query.rs`);
+  `a_live_subscribe_waiting_for_its_queue_ends_with_its_connection`,
+  `a_stalled_reader_holds_no_node_permit`,
+  `a_one_shot_answer_parked_on_a_full_queue_holds_no_node_permit` (`query.rs`);
   `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
   at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `map-name-refusal.test.ts`,
   `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
@@ -5279,7 +5299,9 @@ weaker than a test.
   client with that many live queries, is partly refused: its live views go empty and resubscribe
   up to three times, and its one-shot queries fail; a live subscribe that meets its connection's
   full outbound queue is answered with `QUERY_SNAPSHOT_OVERFLOW` and resubscribes into the same
-  queue, or holds a scan permit while it waits for the queue.
+  queue, or holds a scan permit while it waits for the queue; a client that stops reading its
+  socket while staying connected holds node permits for as long as it stays, and eight such
+  clients refuse every other connection's subscribes.
 - **Discovered by:** TODO-1102 (a reconnect scan of 2.4 s and 5.0 s on the global worker, and the
   `[empty, overflow]` loop of a scan longer than the operation timeout).
 - **Status:** decided, **enforced**.
