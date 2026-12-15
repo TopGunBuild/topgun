@@ -114,6 +114,11 @@ const SUBSCRIBE_SLOT_WAITERS_GAUGE: &str = "topgun_query_subscribe_slot_waiters"
 /// Gauge of how long the node's oldest `QUERY_SUB` waiting for a subscribe slot
 /// of its connection has waited, in seconds.
 const SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS: &str = "topgun_query_subscribe_slot_oldest_wait_seconds";
+/// Gauge of the subscribe tasks waiting for a node permit again after their
+/// client's outbound queue freed a slot.
+const SUBSCRIBE_TASK_WAITERS: &str = "topgun_query_subscribe_task_waiters";
+/// Gauge of how long the oldest of them has waited, in seconds.
+const SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS: &str = "topgun_query_subscribe_task_oldest_wait_seconds";
 
 /// Scan permits of a node: its cores, between 1 and [`SCAN_PERMITS_MAX`].
 fn default_scan_permits() -> usize {
@@ -146,11 +151,21 @@ fn register_query_sub_metrics() {
         SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS,
         "How long the oldest QUERY_SUB of the node waiting for a subscribe slot of its connection has waited"
     );
+    metrics::describe_gauge!(
+        SUBSCRIBE_TASK_WAITERS,
+        "QUERY_SUB tasks waiting for a node permit again after their client's outbound queue freed a slot"
+    );
+    metrics::describe_gauge!(
+        SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS,
+        "How long the oldest QUERY_SUB task waiting for a node permit again has waited"
+    );
     metrics::gauge!(SUBSCRIBE_TASKS).set(0.0);
     metrics::gauge!(SCAN_WAITERS).set(0.0);
     metrics::gauge!(SCAN_OLDEST_WAIT_SECONDS).set(0.0);
     metrics::gauge!(SUBSCRIBE_SLOT_WAITERS_GAUGE).set(0.0);
     metrics::gauge!(SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS).set(0.0);
+    metrics::gauge!(SUBSCRIBE_TASK_WAITERS).set(0.0);
+    metrics::gauge!(SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS).set(0.0);
     for kind in ALL_ERROR_KINDS {
         metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => kind).increment(0);
     }
@@ -196,8 +211,9 @@ impl Drop for SubscribeTaskCount {
     }
 }
 
-/// The waiters of one permit queue (scans, or `QUERY_SUB`s waiting for a
-/// subscribe slot), by arrival, with when each began to wait; published as
+/// The waiters of one permit queue (scans, `QUERY_SUB`s waiting for a
+/// subscribe slot, or subscribe tasks waiting for a node permit again), by
+/// arrival, with when each began to wait; published as
 /// the waiter count and the oldest wait under the queue's two gauges, so the
 /// queue's depth and head age are both visible (TG-LIVE-006).
 pub(crate) struct Waiters {
@@ -702,15 +718,17 @@ impl QueryRegistry {
         true
     }
 
-    /// Drops the reservation of `key` if it is still `reservation`.
-    fn release_reservation(&self, key: &ReservationKey, reservation: &Arc<Reservation>) {
+    /// Drops the reservation of `key` if it is still `reservation`; returns
+    /// whether it was.
+    fn release_reservation(&self, key: &ReservationKey, reservation: &Arc<Reservation>) -> bool {
         let mut reservations = self.reservations.lock();
-        if reservations
+        let own = reservations
             .get(key)
-            .is_some_and(|held| Arc::ptr_eq(held, reservation))
-        {
+            .is_some_and(|held| Arc::ptr_eq(held, reservation));
+        if own {
             reservations.remove(key);
         }
+        own
     }
 
     /// Whether `connection_id`'s `query_id` is reserved on `map_name`.
@@ -1475,6 +1493,8 @@ pub struct QueryService {
     /// The subscribe tasks admitted and not yet ended, at most
     /// [`SUBSCRIBE_TASKS_MAX`] (TG-LIVE-006).
     subscribe_tasks: Arc<Semaphore>,
+    /// The subscribe tasks waiting for one of `subscribe_tasks` again.
+    subscribe_task_waiters: Arc<Waiters>,
     /// The subscribe and re-snapshot scans that may run at once (TG-LIVE-006).
     scan_permits: Arc<Semaphore>,
     /// The scans waiting for one of `scan_permits`.
@@ -1651,6 +1671,10 @@ impl QueryService {
             linear_engine_for_tests: false,
             resnapshot_drain: std::sync::OnceLock::new(),
             subscribe_tasks: Arc::new(Semaphore::new(SUBSCRIBE_TASKS_MAX)),
+            subscribe_task_waiters: Arc::new(Waiters::new(
+                SUBSCRIBE_TASK_WAITERS,
+                SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS,
+            )),
             scan_permits: Arc::new(Semaphore::new(default_scan_permits())),
             scan_waiters: Arc::new(Waiters::new(SCAN_WAITERS, SCAN_OLDEST_WAIT_SECONDS)),
             #[cfg(test)]
@@ -2103,7 +2127,7 @@ impl QueryService {
     /// 6. On a buffer overflow, seals the buffer, removes this registration and
     ///    returns `[scan snapshot, QUERY_SNAPSHOT_OVERFLOW]`; on a connection
     ///    that is gone or a closed channel, or a registration that is gone,
-    ///    sends nothing.
+    ///    sends nothing; on closed subscribe-task permits, fails.
     #[expect(clippy::too_many_lines)]
     async fn subscribe_tail(
         self: Arc<Self>,
@@ -2140,7 +2164,7 @@ impl QueryService {
         };
         let (live, _task_permit) = match live {
             None => (None, task_permit),
-            Some(reservation) => {
+            Some(mut reservation) => {
                 // A connection that is gone, or whose channel closed, gets
                 // nothing; the reservation's guard removes the reservation.
                 let Some(handle) = connection.as_ref() else {
@@ -2160,8 +2184,23 @@ impl QueryService {
                     let Ok(permit) = handle.tx.reserve().await else {
                         return TailOutcome::Done(Ok(OperationResponse::Empty));
                     };
-                    let Ok(again) = Arc::clone(&self.subscribe_tasks).acquire_owned().await else {
-                        return TailOutcome::Done(Ok(OperationResponse::Empty));
+                    let Some(again) = self
+                        .subscribe_task_waiters
+                        .acquire(&self.subscribe_tasks, None)
+                        .await
+                    else {
+                        // Only closed permits end this wait, and nothing closes
+                        // them; an admitted subscribe must still be answered
+                        // rather than left to its client's timeout, so it fails,
+                        // answered while its reservation is still its own.
+                        reservation.guard.armed = false;
+                        let own = self
+                            .query_registry
+                            .release_reservation(&reservation.guard.key, &reservation.reservation);
+                        owned_at_end.store(own, AtomicOrdering::Release);
+                        return TailOutcome::Done(Err(OperationError::Internal(anyhow::anyhow!(
+                            "the subscribe-task permits were closed"
+                        ))));
                     };
                     (permit, again)
                 };
@@ -7269,14 +7308,14 @@ mod tests {
             let mut end = fx.svc.test_tail_end(fx.s, LIVE_ID);
             let answered = fx.prefix(subscribe_holding_a_slot(&fx, &slots)).await;
             assert!(matches!(answered, Ok(OperationResponse::Empty)));
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            eventually(
+                "the subscribe waiting for its queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == SUBSCRIBE_TASKS_MAX,
+            )
+            .await;
             assert!(!end.is_ended(), "the subscribe ended on a full queue");
             assert_eq!(slots.available_permits(), 0);
-            assert_eq!(
-                fx.svc.subscribe_tasks.available_permits(),
-                SUBSCRIBE_TASKS_MAX,
-                "a subscribe waiting for its queue holds no node permit"
-            );
 
             handle.cancel.cancel();
             let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
@@ -7316,24 +7355,29 @@ mod tests {
     /// TG-LIVE-006: a subscribe of a stalled reader, parked on its full
     /// outbound queue, holds no node permit, so another connection's live
     /// subscribe is admitted at a node bound of 1 and gets its snapshot; once
-    /// the reader drains a frame, the parked subscribe takes the node permit
-    /// again and answers.
+    /// the reader drains a frame, the parked subscribe waits for the node
+    /// permit again as a metered waiter, takes it once it frees and answers.
     #[test]
     fn a_stalled_reader_holds_no_node_permit() {
-        with_recorder(|_render| async move {
+        with_recorder(|render| async move {
             let mut fx = live_bounded(default_scan_permits(), 1);
             let (z, mut z_rx) = stalled_reader(&fx);
             let mut parked = fx.svc.test_tail_end(z, "parked");
             let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
             assert!(matches!(answered, Ok(OperationResponse::Empty)));
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            eventually(
+                "the subscribe parked on its client's queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
             assert!(!parked.is_ended(), "the subscribe ended on a full queue");
 
             let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
             let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
             assert!(
                 matches!(answered, Ok(OperationResponse::Empty)),
-                "another connection's subscribe is refused: {answered:?}"
+                "another connection's subscribe was refused: {answered:?}"
             );
             let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
                 .await
@@ -7350,17 +7394,36 @@ mod tests {
             assert_eq!(
                 fx.svc.subscribe_tasks.available_permits(),
                 1,
-                "a subscribe parked on its client's queue holds the node permit"
+                "a node permit is still held after the other subscribe ended"
             );
 
+            // With the node permit held elsewhere, the drained subscribe waits
+            // for it again as a metered waiter, and answers once it is free.
+            let held = Arc::clone(&fx.svc.subscribe_tasks)
+                .try_acquire_owned()
+                .expect("the node permit is free");
             assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            let waiters =
+                || rendered_value(&render.render(), "topgun_query_subscribe_task_waiters");
+            eventually(
+                "the drained subscribe waits for the node permit as a metered waiter",
+                std::time::Duration::from_secs(2),
+                || waiters() == Some(1.0),
+            )
+            .await;
+            assert!(
+                !parked.is_ended(),
+                "the subscribe ended without a node permit"
+            );
+            drop(held);
             let ended = tokio::time::timeout(std::time::Duration::from_secs(2), parked.ended())
                 .await
-                .expect("the parked subscribe ends within 2 s of the drained frame");
+                .expect("the parked subscribe ends within 2 s of the freed node permit");
             assert!(
                 matches!(ended, TailEnd::Completed(Ok(OperationResponse::Empty))),
                 "{ended:?}"
             );
+            assert_eq!(waiters(), Some(0.0), "the ended wait is still metered");
             assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
             let frames = query_frames(&mut z_rx, "parked");
             assert!(
@@ -7388,14 +7451,19 @@ mod tests {
             let mut parked = fx.svc.test_tail_end(z, "once");
             let answered = fx.prefix(once).await;
             assert!(matches!(answered, Ok(OperationResponse::Empty)));
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            eventually(
+                "the one-shot gives its node permit back before its answer",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
             assert!(!parked.is_ended(), "the answer was sent to a full queue");
 
             let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
             let answered = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
             assert!(
                 matches!(answered, Ok(OperationResponse::Empty)),
-                "another connection's subscribe is refused: {answered:?}"
+                "another connection's subscribe was refused: {answered:?}"
             );
             let ended = tokio::time::timeout(std::time::Duration::from_secs(2), end.ended())
                 .await
@@ -7412,7 +7480,7 @@ mod tests {
             assert_eq!(
                 fx.svc.subscribe_tasks.available_permits(),
                 1,
-                "a one-shot answer parked on its client's queue holds the node permit"
+                "a node permit is still held after the other subscribe ended"
             );
 
             assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
@@ -7425,6 +7493,47 @@ mod tests {
             assert!(
                 matches!(&frames[..], [Message::QueryResp(resp)] if resp.payload.code.is_none()),
                 "the one-shot gets its answer: {frames:?}"
+            );
+        });
+    }
+
+    /// TG-LIVE-006: a live subscribe parked on its client's full queue whose
+    /// node permits are closed meanwhile is answered `QUERY_FAILED` once a
+    /// slot frees, not left unanswered, and leaves nothing reserved.
+    #[test]
+    fn a_parked_subscribe_whose_node_permits_close_is_answered_query_failed() {
+        with_recorder(|_render| async move {
+            let fx = live_bounded(default_scan_permits(), 1);
+            let (z, mut z_rx) = stalled_reader(&fx);
+            let parked = fx.svc.test_tail_end(z, "parked");
+            let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
+            assert!(matches!(answered, Ok(OperationResponse::Empty)));
+            eventually(
+                "the subscribe parked on its client's queue gives its node permit back",
+                std::time::Duration::from_secs(2),
+                || fx.svc.subscribe_tasks.available_permits() == 1,
+            )
+            .await;
+            fx.svc.subscribe_tasks.close();
+
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [1]));
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(2), parked.ended())
+                .await
+                .expect("the parked subscribe ends within 2 s of the drained frame");
+            assert!(
+                matches!(ended, TailEnd::Completed(Err(OperationError::Internal(_)))),
+                "the parked subscribe did not fail on closed node permits: {ended:?}"
+            );
+            assert!(matches!(z_rx.recv().await, Some(OutboundMessage::Binary(b)) if b == [2]));
+            let frames = query_frames(&mut z_rx, "parked");
+            assert!(
+                matches!(&frames[..], [Message::QueryResp(resp)]
+                    if resp.payload.code.as_deref() == Some(QUERY_FAILED)),
+                "the parked subscribe was not answered QUERY_FAILED: {frames:?}"
+            );
+            assert!(
+                !fx.registry.is_reserved(LIVE_MAP, z, "parked"),
+                "the failed subscribe left its reservation"
             );
         });
     }
@@ -10450,6 +10559,8 @@ mod tests {
                 "topgun_query_scan_oldest_wait_seconds",
                 "topgun_query_subscribe_slot_waiters",
                 "topgun_query_subscribe_slot_oldest_wait_seconds",
+                "topgun_query_subscribe_task_waiters",
+                "topgun_query_subscribe_task_oldest_wait_seconds",
             ] {
                 assert_eq!(rendered_value(&rendered, series), Some(0.0), "{series}");
             }
