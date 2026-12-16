@@ -635,7 +635,9 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   flush's version (the highest WAL sequence an entry resolves, `0` with no WAL);
   `storage/map_data_store.rs` — `StoreWrite::{Put, Remove}` `seq`, `KeyVersion`, `load_version`,
   `reclaim_record_versions`, `AppliedWatermarks::max_version`, `WatermarkKeeping`.
-- **Enforcing test:** the engine rows, `engine_store_tests.rs::record_versions` —
+- **Enforcing test:** the engine rows — v01 and v03–v12 in
+  `engine_store_tests.rs::record_versions::{mem,rocksdb}`, over the in-memory and RocksDB engines;
+  v02 in `engine_store_tests.rs::record_versions`, over the in-memory engine (crash image) —
   `v01_a_commit_stores_version_rows_in_the_r1_layout`,
   `v02_a_crash_shows_the_record_and_its_version_together_or_neither`,
   `v03_a_write_at_or_below_the_watermark_stores_no_row`, `v04_a_malformed_version_row_is_an_error`,
@@ -1424,8 +1426,9 @@ weaker than a test.
 ### TG-WB-008: A resumable value scan through the write-behind store over an inner store that declares its scan order emits a key in at most one batch
 
 - **Scope:** `scan_values` / `scan_values_batched` of `WriteBehindDataStore` for a primary scan
-  over an inner store that declares a scan order (`MapDataStore::scan_order`) — redb today,
-  declaring `PARTITION_THEN_KEY`.
+  over an inner store that declares a scan order (`MapDataStore::scan_order`) — the engine
+  store's `PARTITION_THEN_KEY` declaration, which the RocksDB store makes in production (and the
+  redb store until TODO-946).
 - **Preconditions:** the inner store upholds the four clauses of the declaration's contract,
   stated over the positions of its `ScanOrder`; the
   caller passes each returned cursor back unchanged, once, in order, with the same map; one
@@ -1468,7 +1471,8 @@ weaker than a test.
   `redb.rs::scan_values_returns_rows_in_the_declared_order_and_each_cursor_stands_for_the_last_key_of_its_batch`,
   `redb.rs::the_redb_store_declares_its_scan_order` (re-asserted for the data-directory store:
   it declares `PARTITION_THEN_KEY`),
-  `engine_store_tests.rs::s28_a_write_behind_scan_over_the_engine_store_emits_a_key_at_a_partition_boundary_once`,
+  `engine_store_tests.rs::s28_a_write_behind_scan_over_the_engine_store_emits_a_key_at_a_partition_boundary_once`
+  (on the `mem`, `redb` and `rocksdb` arms),
   `write_behind.rs::a_staged_key_at_a_batch_boundary_between_partitions_is_emitted_once`,
   `map_data_store.rs::key_bytes_order_positions_are_the_key_bytes_and_reject_a_cursor_that_is_not_utf8`,
   `processors.rs::a_bounded_scan_returns_a_staged_non_resident_key_once`,
@@ -3417,8 +3421,10 @@ weaker than a test.
   are kept line-number-free on purpose, per `TG-OR-004`.
 - **Enforcing test:** `table_names_keep_the_old_class_and_prefix_the_new_class` (the four ranges,
   their disjointness and the sharp cases of the legacy mapping),
-  `store_refused_names_reach_no_table_and_backups_stay_unlisted` and
-  `map_names_outside_the_identifier_class_round_trip` — in `redb.rs`'s test module;
+  `store_refused_names_reach_no_table_and_backups_stay_unlisted` — in `redb.rs`'s test module,
+  which stays redb-only as the migration source and leaves with TODO-946;
+  `s36_every_store_admitted_map_name_round_trips_through_the_registry_under_its_own_bytes` — in
+  `engine_store_tests.rs`, on every engine;
   `m02_a_legacy_file_is_migrated_byte_for_byte_and_kept_under_the_pre_migration_name`,
   `m03_list_maps_after_a_migration_equals_the_legacy_list_maps` and
   `m07_a_legacy_table_that_is_not_a_store_table_refuses_the_migration` — in
@@ -3935,7 +3941,7 @@ weaker than a test.
   `a_registration_raced_by_a_switch_is_taken_back_once` and
   `the_close_is_lifted_before_the_drop_slot_is_freed` (`write_behind.rs`, module
   `tenant_drop_tests`); the store-level drop under `TG-ENG-005`; the version rows,
-  `engine_store_tests.rs::record_versions::v10_a_tenant_drop_removes_the_version_rows_of_its_maps`.
+  `engine_store_tests.rs::record_versions::{mem,rocksdb}::v10_a_tenant_drop_removes_the_version_rows_of_its_maps`.
 - **Violation consequence:** a dropped tenant's map comes back — from a write that raced the drop,
   a buffered entry flushed after it, or a WAL frame replayed at the next start — or a drop that
   failed leaves a tenant refusing writes with nothing deleted, or lifts the permanent close of an
@@ -5885,7 +5891,8 @@ weaker than a test.
   `s28_a_write_behind_scan_over_the_engine_store_emits_a_key_at_a_partition_boundary_once`,
   `s31_a_cursor_of_another_map_or_keyspace_fails_the_scan`,
   `s32_partition_then_key_positions_agree_with_engine_key_order` — in
-  `storage/datastores/engine_store_tests.rs`, each over the in-memory and the redb engine.
+  `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
+  engines (`mem`, `redb`, `rocksdb` arms).
 - **Violation consequence:** a record would be read under the wrong partition or map, a scan
   would skip or repeat rows, or the write-behind overlay would place a buffered key in the wrong
   batch.
@@ -5929,9 +5936,11 @@ weaker than a test.
   `s26_touch_registers_a_map_without_a_record`,
   `s33_an_exhausted_map_id_space_refuses_a_new_map_and_changes_nothing`,
   `s34_the_public_codecs_read_what_the_store_wrote` — in
-  `storage/datastores/engine_store_tests.rs`, each over the in-memory and the redb engine;
+  `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
+  engines (`mem`, `redb`, `rocksdb` arms);
   `ac10h_drop_removes_exactly_the_owned_maps_over_the_memory_engine`,
-  `ac10h_drop_removes_exactly_the_owned_maps_over_redb` and
+  `ac10h_drop_removes_exactly_the_owned_maps_over_redb`,
+  `ac10h_drop_removes_exactly_the_owned_maps_over_rocksdb` and
   `ac10h_a_crash_leaves_each_map_intact_or_dropped_and_a_rerun_finishes` (`engine_store.rs`).
 - **Violation consequence:** two maps would share an id and read each other's records, a record
   would be stored under an id no name resolves to, a dropped map's records would be read under a
@@ -5974,7 +5983,8 @@ weaker than a test.
   `s21_a_key_in_a_reserved_keyspace_is_refused_at_open`,
   `s29_a_store_with_a_migration_mark_is_refused_by_open_and_admitted_by_open_for_migration`,
   `s30_a_migration_mark_is_written_in_the_batch_of_its_records` — in
-  `storage/datastores/engine_store_tests.rs`, each over the in-memory and the redb engine;
+  `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
+  engines (`mem`, `redb`, `rocksdb` arms);
   `a15_the_engine_refuses_malformed_partition_metadata` and
   `a24_a_store_just_migrated_beside_a_used_wal_directory_imports_the_sidecars_once` — in
   `storage/wal/store_mode_tests.rs`.
@@ -6251,9 +6261,8 @@ weaker than a test.
 - **Enforcing test:** `flipping_any_byte_of_a_sealed_value_is_refused`,
   `a_sealed_value_moved_to_another_row_fails_authentication`,
   `a_thousand_seals_of_one_value_never_repeat_a_nonce` (`sealing.rs`);
-  `a_transplanted_sealed_value_fails_authentication_over_redb`,
-  `a_transplanted_sealed_value_fails_authentication_over_the_reference_engine`,
-  `a_stolen_engine_file_holds_no_marker_and_opens_only_with_its_key` (`engine_store.rs`).
+  `a_stolen_engine_file_holds_no_marker_and_opens_only_with_its_key` (`engine_store.rs`);
+  `s39_a_transplanted_sealed_value_fails_authentication` (`engine_store_tests.rs`, every engine).
 - **Violation consequence:** a value copied to another key or map by someone with write access to
   the data directory would be served as genuine, or a damaged value would be returned or silently
   skipped.
@@ -6262,7 +6271,8 @@ weaker than a test.
   key, is outside the threat model.
 - **Discovered by:** SPEC-399 (TODO-861), part 399b.
 - **Status:** decided, **enforced**. Shown red on one-change mutants: a nonce reused across seals
-  (`a_thousand_seals_…`), associated data without the map id (both `a_transplanted_…` tests).
+  (`a_thousand_seals_…`), associated data without the map id (the `a_transplanted_…` tests, now
+  `s39_…` on every engine).
 
 ### TG-ENC-003: A segment's header is durable before its first frame is acknowledged; header and filename agree; a frame that fails authentication with an intact CRC is corruption, not a torn tail
 
@@ -6384,9 +6394,11 @@ weaker than a test.
   path reads sealed values without keys.
 - **Maintaining code:** `bin/topgun_server.rs` `encryption_config`, `load_encryption`,
   `select_datastore`; `engine_store.rs` `open_sealed`, `unwrap_keyring`, `key_refusal`, `open`.
-- **Enforcing test:** `a_stolen_engine_file_holds_no_marker_and_opens_only_with_its_key`,
-  `a_wrong_master_key_is_refused_over_the_reference_engine_too`,
-  `the_plain_open_refuses_a_sealed_store_and_writes_nothing` (`engine_store.rs`),
+- **Enforcing test:** `a_stolen_engine_file_holds_no_marker_and_opens_only_with_its_key`
+  (`engine_store.rs`),
+  `s37_a_sealed_store_opens_only_under_its_master_key_and_a_refusal_writes_nothing` (every
+  engine) and `a_stolen_rocksdb_directory_holds_no_marker_written_under_encryption`
+  (`engine_store_tests.rs`),
   `the_file_provider_reads_64_hex_characters_and_refuses_everything_else` (`sealing.rs`),
   `the_encryption_variables_refuse_every_value_they_do_not_name` (`bin/topgun_server.rs`); at the
   process, `tests/integration-rust/encryption-at-rest.test.ts` (exit 1, the line, no WAL file, no
@@ -6405,7 +6417,8 @@ weaker than a test.
   value, no other row and no WAL segment is rewritten. When the fingerprint already matches the new
   key, the previous key is ignored.
 - **Maintaining code:** `engine_store.rs` `unwrap_keyring`; `storage/sealing.rs` `Keyring::rewrapped`.
-- **Enforcing test:** `a_master_key_rotation_rewrites_only_the_keyring_row` (`engine_store.rs`),
+- **Enforcing test:** `s38_a_master_key_rotation_rewrites_only_the_keyring_row`
+  (`engine_store_tests.rs`, every engine),
   `a_rewrapped_keyring_opens_under_the_new_kek_only` (`sealing.rs`); at the process,
   `tests/integration-rust/encryption-at-rest.test.ts` (rotation, and a backup restored after it).
 - **Violation consequence:** a rotation that rewrote values or segments would take time proportional
