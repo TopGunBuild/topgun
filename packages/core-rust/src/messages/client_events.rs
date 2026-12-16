@@ -97,7 +97,10 @@ pub struct QueryUpdatePayload {
 
     /// Timestamp of the LWW put that produced this delta, on the deltas of
     /// the written key only (TG-LIVE-001): for a server-minted stamp the
-    /// value `OP_ACK.stamps` carries for that op (TG-LWW-002). Absent on
+    /// value `OP_ACK.stamps` carries for that op (TG-LWW-002). When writes
+    /// of the key fold into one delta (TG-LIVE-004) it carries the highest
+    /// of their stamps, so a client confirms its write once a frame's stamp
+    /// is at or above its ack's stamp, not only on equality. Absent on
     /// every other delta; a frame without it decodes to `None`, so older
     /// senders stay readable, and `None` is not written, so an unstamped
     /// frame is byte-identical to one encoded before the field existed.

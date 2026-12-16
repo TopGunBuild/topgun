@@ -92,6 +92,12 @@ impl OutboundMessage {
 ///
 /// `stamp` is the payload's `stamp` field, the timestamp of the LWW put that
 /// produced the delta (TG-LIVE-001); `None` omits the field.
+///
+/// # Panics
+///
+/// Never in practice: it panics only if encoding a `Timestamp` into a `Vec`
+/// fails, which would otherwise leave a frame whose arity counts a missing
+/// field.
 #[must_use]
 pub fn encode_query_update(
     query_id: &str,
@@ -136,8 +142,10 @@ pub fn encode_query_update(
     if let Some(stamp) = stamp {
         frame.extend_from_slice(b"\xa5stamp");
         // The serializer the whole message would use, writing straight into
-        // the frame; a `Timestamp` into a `Vec` cannot fail to encode.
-        let _ = rmp_serde::encode::write_named(&mut frame, stamp);
+        // the frame. The arity byte above already promised this field, so a
+        // failure would leave a malformed frame: fail loudly instead.
+        rmp_serde::encode::write_named(&mut frame, stamp)
+            .expect("a Timestamp encodes into a Vec without error");
     }
     frame
 }

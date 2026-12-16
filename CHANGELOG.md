@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own writes after the snapshot, so later updates computed against it could be wrong for it. Now:
   (i) on the wire, a `QUERY_UPDATE` of the written key may carry `stamp` (`{ millis, counter,
   nodeId }`), the timestamp of the LWW `PUT` that produced it — a null-valued `PUT` included — which
-  for a client write is the value `OP_ACK.stamps` carries for that op; promotions, displacements,
+  for a client write is the value `OP_ACK.stamps` carries for that op — when several writes of the
+  key fold into one delta it carries the highest of their stamps, so a write counts as confirmed
+  once a frame's stamp is at or above its ack's; promotions, displacements,
   removes and OR-Map updates carry none, and older clients ignore the field; (ii) a connection now
   receives the live `QUERY_UPDATE`s of its own writes like any subscriber (it still receives no
   `SERVER_EVENT` of its own write), so today's client shows its own writes in its live queries one

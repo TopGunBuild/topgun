@@ -50,9 +50,8 @@
  *
  * Two clients are used deliberately: a separate writer drives the mutation while
  * the subscriber observes the live query. The server now also sends a writer the
- * QUERY_UPDATE deltas of its own writes, but a self-writing client would mix its
- * own local write into the view, so a second connection isolates the
- * displacement stream the server sends.
+ * QUERY_UPDATE deltas of its own writes; a second connection keeps the
+ * displacement stream the server sends apart from the writer's own echo.
  */
 
 import { TopGunClient, SyncState } from '@topgunbuild/client';
