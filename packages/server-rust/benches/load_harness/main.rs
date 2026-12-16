@@ -97,6 +97,7 @@ async fn main() {
     let mut json_output: Option<String> = None;
     let mut ttl_ms: Option<u64> = None;
     let mut op_origin = false;
+    let mut writers_subscribe = false;
     // Vector search scenario flags
     let mut vector_mode = "build".to_string();
     let mut vector_count: usize = 10_000;
@@ -180,6 +181,10 @@ async fn main() {
             }
             "--op-origin" => {
                 op_origin = true;
+                i += 1;
+            }
+            "--writers-subscribe" => {
+                writers_subscribe = true;
                 i += 1;
             }
             "--chunked" => {
@@ -550,6 +555,7 @@ async fn main() {
                 fire_and_forget,
                 ttl_ms,
                 op_origin,
+                writers_subscribe,
                 ..Default::default()
             };
             Box::new(ThroughputScenario::new(config))
@@ -617,6 +623,10 @@ async fn main() {
         ttl_ms.map_or_else(|| "off".to_string(), |t| t.to_string())
     );
     println!("op_origin: {}", if op_origin { "on" } else { "off" });
+    println!(
+        "writers_subscribe: {}",
+        if writers_subscribe { "on" } else { "off" }
+    );
     // Every op of a run is new, so any skip is a false one.
     let replay_skipped = counter_sum(&render, "topgun_op_replay_skipped_total");
     let floors_stopped = result.custom.get("floors_stopped_connections").copied();

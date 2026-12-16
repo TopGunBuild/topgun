@@ -12,7 +12,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
 use topgun_core::hlc::{LWWRecord, Timestamp};
-use topgun_core::messages::{ClientOp, Message, OpBatchMessage, OpBatchPayload};
+use topgun_core::messages::{
+    ClientOp, Message, OpBatchMessage, OpBatchPayload, Query, QuerySubMessage, QuerySubPayload,
+};
 
 use crate::connection_pool::ConnectionPool;
 use crate::open_loop::Heartbeat;
@@ -37,6 +39,10 @@ pub struct ThroughputConfig {
     /// unique on that connection, as an S2 client's ops do (`--op-origin`); in
     /// fire-and-wait the connection also sends floors frames (`FloorTracker`).
     pub op_origin: bool,
+    /// Before the loop, connection `i` subscribes an unfiltered live query on
+    /// its own map `bench-w{i}` and writes only that map, so each write
+    /// delivers exactly one echo, to its writer (`--writers-subscribe`).
+    pub writers_subscribe: bool,
 }
 
 impl Default for ThroughputConfig {
@@ -49,6 +55,7 @@ impl Default for ThroughputConfig {
             fire_and_forget: false,
             ttl_ms: None,
             op_origin: false,
+            writers_subscribe: false,
         }
     }
 }
@@ -98,6 +105,11 @@ impl LoadScenario for ThroughputScenario {
             &ctx.jwt_secret,
         )
         .await?;
+        if self.config.writers_subscribe {
+            for conn_idx in 0..self.config.num_connections {
+                subscribe_own_map(&pool, conn_idx).await?;
+            }
+        }
         // Store via OnceCell — setup() takes &self so interior mutability is required.
         self.pool
             .set(Arc::new(pool))
@@ -126,6 +138,7 @@ impl LoadScenario for ThroughputScenario {
         let fire_and_forget = self.config.fire_and_forget;
         let ttl_ms = self.config.ttl_ms;
         let op_origin = self.config.op_origin;
+        let writers_subscribe = self.config.writers_subscribe;
         let metrics = Arc::clone(&ctx.metrics);
 
         let mut join_set = tokio::task::JoinSet::new();
@@ -135,11 +148,13 @@ impl LoadScenario for ThroughputScenario {
             let metrics = Arc::clone(&metrics);
 
             join_set.spawn(async move {
+                let map = map_of(conn_idx, writers_subscribe);
                 let _heartbeat = Heartbeat::start(Arc::clone(&pool), conn_idx);
                 if fire_and_forget {
                     run_fire_and_forget(
                         &pool,
                         conn_idx,
+                        &map,
                         duration_secs,
                         batch_size,
                         ttl_ms,
@@ -152,6 +167,7 @@ impl LoadScenario for ThroughputScenario {
                     run_fire_and_wait(
                         &pool,
                         conn_idx,
+                        &map,
                         duration_secs,
                         batch_size,
                         ttl_ms,
@@ -210,8 +226,45 @@ impl LoadScenario for ThroughputScenario {
 // Per-connection task implementations
 // ---------------------------------------------------------------------------
 
+/// The map connection `conn_idx` writes: its own with `--writers-subscribe`.
+fn map_of(conn_idx: usize, writers_subscribe: bool) -> String {
+    if writers_subscribe {
+        format!("bench-w{conn_idx}")
+    } else {
+        "bench".to_string()
+    }
+}
+
+/// Subscribes connection `conn_idx` to an unfiltered live query of its own map
+/// and waits for the snapshot, so the run measures only the echoes.
+async fn subscribe_own_map(pool: &ConnectionPool, conn_idx: usize) -> Result<()> {
+    let query_id = format!("w{conn_idx}");
+    let sub = rmp_serde::to_vec_named(&Message::QuerySub(QuerySubMessage {
+        payload: QuerySubPayload {
+            query_id: query_id.clone(),
+            map_name: map_of(conn_idx, true),
+            query: Query::default(),
+            fields: None,
+            snapshot_only: false,
+        },
+    }))?;
+    pool.send_to(conn_idx, &sub).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let bytes = tokio::time::timeout_at(deadline, pool.recv_from(conn_idx))
+            .await
+            .map_err(|_| anyhow::anyhow!("conn-{conn_idx}: no snapshot within 10 s"))??;
+        match rmp_serde::from_slice::<Message>(&bytes) {
+            Ok(Message::QueryResp(resp)) if resp.payload.query_id == query_id => return Ok(()),
+            Ok(Message::Pong(_)) => {}
+            other => anyhow::bail!("conn-{conn_idx}: answered the subscribe with {other:?}"),
+        }
+    }
+}
+
 fn build_batch(
     conn_idx: usize,
+    map: &str,
     seq: u64,
     batch_size: usize,
     ttl_ms: Option<u64>,
@@ -235,7 +288,7 @@ fn build_batch(
             rmpv::Value::from((seq + i as u64) as i64),
         )]);
         let op = ClientOp {
-            map_name: "bench".to_string(),
+            map_name: map.to_string(),
             key,
             op_type: Some("PUT".to_string()),
             record: Some(Some(LWWRecord {
@@ -493,6 +546,7 @@ pub fn floor_tracker_self_check() -> Result<(), String> {
 async fn run_fire_and_wait(
     pool: &ConnectionPool,
     conn_idx: usize,
+    map: &str,
     duration_secs: u64,
     batch_size: usize,
     ttl_ms: Option<u64>,
@@ -509,7 +563,7 @@ async fn run_fire_and_wait(
     let mut last_floors: Option<tokio::time::Instant> = None;
 
     while tokio::time::Instant::now() < deadline {
-        let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms, op_origin);
+        let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin);
         let last_id = seq + batch_size as u64 - 1;
         let send_time = std::time::Instant::now();
         tracker.on_batch_sent(seq, last_id);
@@ -524,15 +578,17 @@ async fn run_fire_and_wait(
             continue;
         }
 
-        // A heartbeat PONG answers no batch: read past it until the batch's
-        // own answer, or the next answer would be taken for the next batch's.
+        // A heartbeat PONG answers no batch, nor does a live query's echo of
+        // the connection's own writes (`--writers-subscribe`): read past them
+        // until the batch's own answer, or the next answer would be taken for
+        // the next batch's.
         // With `--op-origin` an ack is the batch's only by its `lastId`; an
         // ack of an earlier batch is read past the same way.
         let answer_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let confirmed = loop {
             match tokio::time::timeout_at(answer_deadline, pool.recv_from(conn_idx)).await {
                 Ok(Ok(bytes)) => match rmp_serde::from_slice::<Message>(&bytes) {
-                    Ok(Message::Pong(_)) => {}
+                    Ok(Message::Pong(_) | Message::QueryUpdate { .. }) => {}
                     Ok(Message::OpAck(ack)) if op_origin => {
                         let has_results = ack.payload.results.is_some();
                         match tracker.on_answer(&ack.payload.last_id, has_results) {
@@ -595,6 +651,7 @@ async fn run_fire_and_wait(
 async fn run_fire_and_forget(
     pool: &ConnectionPool,
     conn_idx: usize,
+    map: &str,
     duration_secs: u64,
     batch_size: usize,
     ttl_ms: Option<u64>,
@@ -619,7 +676,7 @@ async fn run_fire_and_forget(
     };
     let send = async {
         while tokio::time::Instant::now() < deadline {
-            let bytes = build_batch(conn_idx, seq, batch_size, ttl_ms, op_origin);
+            let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin);
 
             let Ok(sent) = tokio::time::timeout_at(deadline, pool.send_to(conn_idx, &bytes)).await
             else {
