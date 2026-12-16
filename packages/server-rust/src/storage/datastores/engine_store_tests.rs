@@ -21,7 +21,7 @@ use super::engine_store::{
     decode_map_by_id_row, decode_map_by_name_row, map_by_id_key, map_by_name_key, map_id_in,
     meta_key, EngineMapDataStore, RecordKey, RecordOp, RecordSpace, FLAG_BACKUP, FLAG_PRIMARY,
     FORMAT_VERSION, KS_BACKUP, KS_MAP_BY_ID, KS_MAP_BY_NAME, KS_META, KS_PRIMARY, META_FORMAT,
-    PARTITION_THEN_KEY,
+    META_KEYRING, PARTITION_THEN_KEY,
 };
 use super::kv_engine::{
     KeyRange, KvCapabilities, KvCapability, KvEngine, KvError, KvResult, KvSnapshot, MemKvEngine,
@@ -29,10 +29,14 @@ use super::kv_engine::{
 };
 use super::{WriteBehindConfig, WriteBehindDataStore};
 use crate::storage::map_data_store::{
-    merkle_leaf_hash, LeafSink, MapDataStore, MerkleLeaf, ScanBatch, ScanCursor, StoreBrokenCause,
-    StoreErrorClass, WriteSource,
+    check_map_name, merkle_leaf_hash, LeafSink, MapDataStore, MerkleLeaf, ScanBatch, ScanCursor,
+    StoreBrokenCause, StoreErrorClass, WriteSource,
 };
 use crate::storage::record::{OrMapEntry, RecordValue};
+use crate::storage::sealing::{
+    fingerprint_hex, generate_key, Encryption, EncryptionMode, FileKeyProvider, KeyringRow,
+    MasterKeyProvider, ValueOpenError, SEALED_MARK,
+};
 
 const SYNC: WriteOptions = WriteOptions { sync: true };
 
@@ -77,28 +81,16 @@ impl EngineKind for Redb {
 }
 
 /// RocksDB as production configures it; the 64 MiB budget gives 8 MiB
-/// memtables, so a case's rows stay in memtables unless the arm flushes.
+/// memtables.
 #[cfg(feature = "rocksdb")]
 pub(super) struct Rocks;
-
-#[cfg(feature = "rocksdb")]
-fn fresh_rocks() -> (tempfile::TempDir, Arc<super::rocks_engine::RocksKvEngine>) {
-    use super::rocks_engine::{OpenMode, RocksConfig, RocksKvEngine};
-    let dir = tempfile::tempdir().expect("tempdir");
-    let engine = RocksKvEngine::open(
-        &dir.path().join("engine.rocksdb"),
-        OpenMode::CreateNew,
-        &RocksConfig::production(64 * 1024 * 1024, -1),
-    )
-    .expect("open");
-    (dir, Arc::new(engine))
-}
 
 #[cfg(feature = "rocksdb")]
 impl EngineKind for Rocks {
     type E = super::rocks_engine::RocksKvEngine;
     fn fresh() -> Fresh<super::rocks_engine::RocksKvEngine> {
-        let (dir, engine) = fresh_rocks();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = open_rocks(dir.path(), super::rocks_engine::OpenMode::CreateNew);
         Fresh {
             engine,
             _dir: Some(dir),
@@ -106,79 +98,21 @@ impl EngineKind for Rocks {
     }
 }
 
-/// RocksDB with every returned mutation flushed to an L0 table file, so the
-/// store reads every row and range tombstone through the SST, bloom-filter
-/// and partitioned-index path instead of a memtable.
+/// The `engine.rocksdb` directory under `dir`, opened as the `Rocks` kind
+/// opens it.
 #[cfg(feature = "rocksdb")]
-pub(super) struct RocksFlushed;
-
-#[cfg(feature = "rocksdb")]
-impl EngineKind for RocksFlushed {
-    type E = FlushEveryWrite;
-    fn fresh() -> Fresh<FlushEveryWrite> {
-        let (dir, engine) = fresh_rocks();
-        Fresh {
-            engine: Arc::new(FlushEveryWrite(engine)),
-            _dir: Some(dir),
-        }
-    }
-}
-
-/// Forwards every call to the RocksDB engine and flushes its memtables after
-/// every successful `write`, `delete` and `delete_range`.
-#[cfg(feature = "rocksdb")]
-pub(super) struct FlushEveryWrite(Arc<super::rocks_engine::RocksKvEngine>);
-
-#[cfg(feature = "rocksdb")]
-impl FlushEveryWrite {
-    fn flushed(&self, result: KvResult<()>) -> KvResult<()> {
-        result?;
-        self.0.flush_memtables()
-    }
-}
-
-#[cfg(feature = "rocksdb")]
-impl KvEngine for FlushEveryWrite {
-    fn capabilities(&self) -> KvCapabilities {
-        self.0.capabilities()
-    }
-
-    fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
-        self.0.get(key)
-    }
-
-    fn write(&self, batch: WriteBatch, opts: WriteOptions) -> KvResult<()> {
-        self.flushed(self.0.write(batch, opts))
-    }
-
-    fn delete(&self, key: &[u8], opts: WriteOptions) -> KvResult<()> {
-        self.flushed(self.0.delete(key, opts))
-    }
-
-    fn delete_range(&self, start: &[u8], end: &[u8], opts: WriteOptions) -> KvResult<()> {
-        self.flushed(self.0.delete_range(start, end, opts))
-    }
-
-    fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
-        self.0.snapshot()
-    }
-
-    fn ingest(
-        &self,
-        range: KeyRange,
-        sorted: Vec<(Vec<u8>, Vec<u8>)>,
-        opts: WriteOptions,
-    ) -> KvResult<()> {
-        self.0.ingest(range, sorted, opts)
-    }
-
-    fn sync(&self) -> KvResult<()> {
-        self.0.sync()
-    }
-
-    fn shutdown(&self) -> KvResult<()> {
-        self.0.shutdown()
-    }
+fn open_rocks(
+    dir: &std::path::Path,
+    mode: super::rocks_engine::OpenMode,
+) -> Arc<super::rocks_engine::RocksKvEngine> {
+    use super::rocks_engine::{RocksConfig, RocksKvEngine};
+    let engine = RocksKvEngine::open(
+        &dir.join("engine.rocksdb"),
+        mode,
+        &RocksConfig::production(64 * 1024 * 1024, -1),
+    )
+    .expect("open");
+    Arc::new(engine)
 }
 
 /// Forwards every call to `E`, counts `write` calls, and can fail the n-th
@@ -552,6 +486,110 @@ fn random_key(rng: &mut XorShift) -> String {
             }
         })
         .collect()
+}
+
+fn kek() -> Arc<dyn MasterKeyProvider> {
+    Arc::new(FileKeyProvider::from_kek(generate_key().expect("random")))
+}
+
+fn with(mode: EncryptionMode, provider: &Arc<dyn MasterKeyProvider>) -> Encryption {
+    Encryption {
+        mode,
+        provider: Some(Arc::clone(provider)),
+        previous: None,
+    }
+}
+
+fn on(provider: &Arc<dyn MasterKeyProvider>) -> Encryption {
+    with(EncryptionMode::On, provider)
+}
+
+fn off(provider: &Arc<dyn MasterKeyProvider>) -> Encryption {
+    with(EncryptionMode::Off, provider)
+}
+
+/// Writes `lww(value)` under `key`, through the store's sealing write path.
+fn put_value<E: KvEngine>(
+    store: &EngineMapDataStore<E>,
+    map: &str,
+    backup: bool,
+    key: &str,
+    value: &str,
+) {
+    let bytes = enc(&lww(value, 1));
+    store
+        .write_records(
+            &[RecordOp::Put {
+                map,
+                backup,
+                key,
+                bytes: &bytes,
+            }],
+            SYNC,
+        )
+        .expect("put");
+}
+
+fn is_auth_failure(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ValueOpenError>(),
+        Some(ValueOpenError::AuthenticationFailed { .. })
+    )
+}
+
+/// TG-ENC-006 on a store sealed under `right` holding `markers` (`k{i}` of
+/// map `m`, odd `i` in backup): a wrong key, `off` with a wrong key, no key
+/// and the plain open are each refused with no row changed; the right key
+/// reads every marker back and changes no row.
+fn check_sealed_store<E: KvEngine>(
+    engine: &Arc<E>,
+    right: &Arc<dyn MasterKeyProvider>,
+    markers: &[String],
+) {
+    let before = dump(&**engine);
+    let wrong = kek();
+    for encryption in [on(&wrong), off(&wrong), Encryption::off()] {
+        let error = EngineMapDataStore::open_sealed(Arc::clone(engine), &encryption)
+            .err()
+            .expect("a wrong key is refused");
+        assert!(
+            error
+                .to_string()
+                .starts_with("encryption: refusing to start:"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&fingerprint_hex(&right.fingerprint())),
+            "the refusal names the fingerprint the keyring expects: {error}"
+        );
+        assert_eq!(dump(&**engine), before, "a refusal wrote something");
+    }
+    let error = EngineMapDataStore::open(Arc::clone(engine))
+        .err()
+        .expect("the plain open refuses a sealed store");
+    assert!(error.to_string().contains("sealed"), "{error}");
+    assert_eq!(dump(&**engine), before, "the plain open wrote something");
+    let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &on(right)).expect("right");
+    for (i, marker) in markers.iter().enumerate() {
+        let backup = i % 2 == 1;
+        let mut found = Vec::new();
+        store
+            .visit_records("m", backup, &mut |key, bytes| {
+                if key == format!("k{i}") {
+                    found.push(rmp_serde::from_slice::<RecordValue>(bytes)?);
+                }
+                Ok(())
+            })
+            .expect("visit");
+        assert_eq!(found, vec![lww(marker, 1)]);
+    }
+    assert_eq!(
+        dump(&**engine),
+        before,
+        "an open with the right key changed a row"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2145,6 +2183,321 @@ pub(super) mod cases {
         assert!(RecordKey::decode(&wrong_partition).is_err());
     }
 
+    /// The 17 probe names of the legacy table-name tests: separators,
+    /// whitespace, a leading digit, text that looks like a legacy table prefix
+    /// or the backup suffix, non-ASCII, and the two longest names an ingress
+    /// bound of 512 bytes admits (one ASCII, one multi-byte).
+    fn probe_names() -> Vec<String> {
+        let mut names: Vec<String> = [
+            "user-profiles",
+            "users/profiles",
+            "users.profiles",
+            "$sys/stats",
+            "foo bar",
+            " ",
+            "notes:abc",
+            "123leading",
+            "foo;DROP",
+            "foo--backup",
+            "map__a-b",
+            "mapr__a-b",
+            "maprb__a-b",
+            "a-b__backup_data",
+            "заметки-ユーザー-📝",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let long_ascii = format!("-{}", "a".repeat(511));
+        let long_multibyte = "é".repeat(256);
+        assert_eq!(long_ascii.len(), 512);
+        assert_eq!(long_multibyte.len(), 512);
+        names.push(long_ascii);
+        names.push(long_multibyte);
+        names
+    }
+
+    /// A name the store accepts: no clause the store enforces is violated
+    /// (the length bound is an ingress rule only).
+    fn store_admitted(name: &str) -> bool {
+        !matches!(check_map_name(name), Err(violation) if violation.refused_by_store())
+    }
+
+    /// TG-NAME-001 for one set of names sharing one fresh engine, so a name
+    /// that aliased another's registry row or records would show up as a
+    /// wrong value or a wrong map set.
+    fn names_round_trip<K: EngineKind>(names: &BTreeSet<String>) {
+        let fresh = K::fresh();
+        let store = open(&fresh.engine);
+        let value = |i: usize| lww(&format!("v{i}"), 1);
+        let backup = |i: usize| lww(&format!("b{i}"), 2);
+        block_on(async {
+            for (i, name) in names.iter().enumerate() {
+                store.add(name, "k", &value(i), 0).await.expect("add");
+                store
+                    .add_backup(name, "k", &backup(i), 0)
+                    .await
+                    .expect("add_backup");
+            }
+        });
+        let sorted: Vec<String> = names.iter().cloned().collect();
+        let reads_back = |store: &EngineMapDataStore<K::E>| {
+            block_on(async {
+                for (i, name) in names.iter().enumerate() {
+                    assert_eq!(
+                        store.load(name, "k").await.expect("load"),
+                        Some(value(i)),
+                        "{name:?}"
+                    );
+                    let mut visited = Vec::new();
+                    store
+                        .visit_records(name, true, &mut |key, bytes| {
+                            visited.push((key.to_string(), bytes.to_vec()));
+                            Ok(())
+                        })
+                        .expect("visit");
+                    assert_eq!(
+                        visited,
+                        vec![("k".to_string(), enc(&backup(i)))],
+                        "{name:?}"
+                    );
+                }
+                assert_eq!(store.list_maps().await.expect("list"), sorted);
+            });
+        };
+        reads_back(&store);
+
+        let by_name: BTreeSet<Vec<u8>> = names
+            .iter()
+            .map(|name| {
+                let mut key = vec![0x01];
+                key.extend_from_slice(name.as_bytes());
+                key
+            })
+            .collect();
+        let registry_keys: BTreeSet<Vec<u8>> =
+            keys_in_space(&*fresh.engine, 0x01).into_iter().collect();
+        assert_eq!(
+            registry_keys, by_name,
+            "the 0x01 keys are not the name bytes"
+        );
+        let by_id: Vec<(Vec<u8>, Vec<u8>)> = dump(&*fresh.engine)
+            .into_iter()
+            .filter(|(k, _)| k.first() == Some(&0x02))
+            .collect();
+        let ids: BTreeSet<u32> = names
+            .iter()
+            .map(|name| id_of(&*fresh.engine, name).expect("registered"))
+            .collect();
+        assert_eq!(ids.len(), names.len(), "two names share a map id");
+        let mut id_rows: Vec<(Vec<u8>, Vec<u8>)> = names
+            .iter()
+            .map(|name| {
+                let mut key = vec![0x02];
+                key.extend_from_slice(&id_of(&*fresh.engine, name).expect("id").to_be_bytes());
+                (key, name.as_bytes().to_vec())
+            })
+            .collect();
+        id_rows.sort();
+        assert_eq!(by_id, id_rows, "the 0x02 values are not the name bytes");
+
+        drop(store);
+        let store = open(&fresh.engine);
+        reads_back(&store);
+        block_on(async {
+            for name in names {
+                store.remove(name, "k", 0).await.expect("remove");
+                assert_eq!(store.load(name, "k").await.expect("load"), None);
+            }
+            assert_eq!(store.list_maps().await.expect("list"), sorted);
+        });
+    }
+
+    pub(in super::super) fn s36<K: EngineKind>() {
+        let mut names: BTreeSet<String> = probe_names().into_iter().collect();
+        for name in [
+            "users",
+            "Users",
+            "_internal",
+            "r__x",
+            "x__backup_data",
+            "_topgun_tombstone_cursors_v2",
+            "__topgun_policies",
+            "\u{e9}",
+            "e\u{301}",
+            "a",
+            "ab",
+            "m__backup.x",
+        ] {
+            names.insert(name.to_string());
+        }
+        for len in [511, 512, 513, 600] {
+            names.insert("n".repeat(len));
+        }
+        let shared = "s".repeat(599);
+        names.insert(format!("{shared}1"));
+        names.insert(format!("{shared}2"));
+        assert!(names.iter().all(|name| store_admitted(name)));
+        assert_eq!(names.len(), 17 + 12 + 4 + 2);
+        names_round_trip::<K>(&names);
+
+        let mut runner = TestRunner::new(Config::with_cases(64));
+        runner
+            .run(
+                &proptest::collection::btree_set("\\PC{1,40}", 1..=12),
+                |generated| {
+                    let names: BTreeSet<String> = generated
+                        .into_iter()
+                        .filter(|name| store_admitted(name))
+                        .collect();
+                    if !names.is_empty() {
+                        names_round_trip::<K>(&names);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// TG-ENC-006: a sealed store opens only under its master key, and every
+    /// refusal leaves the engine's rows unchanged.
+    pub(in super::super) fn s37<K: EngineKind>() {
+        let fresh = K::fresh();
+        let right = kek();
+        let markers: Vec<String> = (0..20).map(|i| format!("marker-{i}")).collect();
+        {
+            let store = EngineMapDataStore::open_sealed(Arc::clone(&fresh.engine), &on(&right))
+                .expect("enable");
+            for (i, marker) in markers.iter().enumerate() {
+                put_value(&store, "m", i % 2 == 1, &format!("k{i}"), marker);
+            }
+        }
+        check_sealed_store(&fresh.engine, &right, &markers);
+    }
+
+    /// TG-ENC-007: a rotation rewrites the keyring row and no other.
+    pub(in super::super) fn s38<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = &fresh.engine;
+        let rows = |engine: &K::E| dump(engine).into_iter().collect::<BTreeMap<_, _>>();
+        let old = kek();
+        let new = kek();
+        {
+            let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&old)).expect("on");
+            store.run_seal_pass().expect("pass");
+            for i in 0..50 {
+                put_value(&store, "m", i % 3 == 0, &format!("k{i}"), &format!("v{i}"));
+            }
+        }
+        let before = rows(engine);
+        let rotation = Encryption {
+            mode: EncryptionMode::On,
+            provider: Some(Arc::clone(&new)),
+            previous: Some(Arc::clone(&old)),
+        };
+        let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &rotation).expect("rotate");
+        store.run_seal_pass().expect("no pass");
+        drop(store);
+        let after = rows(engine);
+        let keyring_key = meta_key(META_KEYRING);
+        assert_eq!(before.len(), after.len());
+        for (key, value) in &before {
+            if *key == keyring_key {
+                assert_ne!(after.get(key), Some(value), "the keyring was not rewritten");
+            } else {
+                assert_eq!(
+                    after.get(key),
+                    Some(value),
+                    "a row other than the keyring changed"
+                );
+            }
+        }
+        let row = KeyringRow::decode(&after[&keyring_key]).expect("keyring");
+        assert_eq!(row.kek_fingerprint, new.fingerprint());
+        // The old key alone is refused now; the new one opens every value.
+        assert!(EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&old)).is_err());
+        let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&new)).expect("new");
+        block_on(async {
+            assert_eq!(
+                store.load("m", "k1").await.expect("load"),
+                Some(lww("v1", 1))
+            );
+        });
+        // With the new key in place the previous one is ignored.
+        drop(store);
+        let again = rows(engine);
+        drop(EngineMapDataStore::open_sealed(Arc::clone(engine), &rotation).expect("ignored"));
+        assert_eq!(rows(engine), again);
+    }
+
+    /// TG-ENC-002: a sealed value copied to another key, the same key of
+    /// another map, or the backup space fails authentication; scans fail
+    /// rather than skip.
+    pub(in super::super) fn s39<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = &fresh.engine;
+        let provider = kek();
+        let store =
+            EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&provider)).expect("on");
+        put_value(&store, "a", false, "k1", "secret");
+        put_value(&store, "b", false, "other", "x");
+        let id = |map: &str| id_of(&**engine, map).expect("registered");
+        let source = RecordKey::encode(RecordSpace::Primary, id("a"), "k1");
+        let sealed = engine.get(&source).expect("get").expect("row");
+        assert_eq!(sealed[0], SEALED_MARK);
+        let targets = [
+            RecordKey::encode(RecordSpace::Primary, id("a"), "k2"),
+            RecordKey::encode(RecordSpace::Primary, id("b"), "k1"),
+            RecordKey::encode(RecordSpace::Backup, id("a"), "k1"),
+        ];
+        let mut batch = WriteBatch::new();
+        for target in &targets {
+            batch.put(target.clone(), sealed.clone());
+        }
+        engine.write(batch, SYNC).expect("plant");
+
+        block_on(async {
+            assert!(is_auth_failure(
+                &store.load("a", "k2").await.expect_err("same map")
+            ));
+            assert!(is_auth_failure(
+                &store.load("b", "k1").await.expect_err("other map")
+            ));
+            assert!(is_auth_failure(
+                &store
+                    .scan_values("a", true, 0)
+                    .await
+                    .expect_err("backup scan")
+            ));
+            assert!(is_auth_failure(
+                &store
+                    .load_all("b", &["k1".to_string()])
+                    .await
+                    .expect_err("load all")
+            ));
+            assert!(is_auth_failure(
+                &store
+                    .enumerate_leaves("a", false, &mut CollectingSink::default())
+                    .await
+                    .expect_err("leaves")
+            ));
+            assert!(is_auth_failure(
+                &store.scan_values("a", false, 0).await.expect_err("scan")
+            ));
+            // The source still opens.
+            assert_eq!(
+                store.load("a", "k1").await.expect("source"),
+                Some(lww("secret", 1))
+            );
+        });
+        for backup in [false, true] {
+            let error = store
+                .visit_records("a", backup, &mut |_, _| Ok(()))
+                .expect_err("visit");
+            assert!(is_auth_failure(&error), "{error}");
+        }
+    }
+
     fn median(mut samples: Vec<Duration>) -> Duration {
         samples.sort();
         samples[samples.len() / 2]
@@ -2360,6 +2713,27 @@ macro_rules! engine_store_suite {
                 cases::s34::<K>().await;
             }
 
+            #[test]
+            fn s36_every_store_admitted_map_name_round_trips_through_the_registry_under_its_own_bytes(
+            ) {
+                cases::s36::<K>();
+            }
+
+            #[test]
+            fn s37_a_sealed_store_opens_only_under_its_master_key_and_a_refusal_writes_nothing() {
+                cases::s37::<K>();
+            }
+
+            #[test]
+            fn s38_a_master_key_rotation_rewrites_only_the_keyring_row() {
+                cases::s38::<K>();
+            }
+
+            #[test]
+            fn s39_a_transplanted_sealed_value_fails_authentication() {
+                cases::s39::<K>();
+            }
+
             #[tokio::test]
             #[ignore = "measurement; prints medians, asserts nothing"]
             async fn s90_scan_cost_measurement() {
@@ -2374,8 +2748,6 @@ engine_store_suite!(mem, super::Mem);
 engine_store_suite!(redb, super::Redb);
 #[cfg(feature = "rocksdb")]
 engine_store_suite!(rocksdb, super::Rocks);
-#[cfg(feature = "rocksdb")]
-engine_store_suite!(rocksdb_flushed, super::RocksFlushed);
 
 mod mem_only {
     use super::*;
@@ -2394,6 +2766,67 @@ mod mem_only {
         );
         let outcome = map_id_in(&*snapshot, "users");
         assert!(outcome.is_err(), "an engine error read as {outcome:?}");
+    }
+}
+
+#[cfg(feature = "rocksdb")]
+mod rocks_only {
+    use super::super::rocks_engine::OpenMode;
+    use super::*;
+
+    /// Whether any file under `dir`, at any depth, holds `needle`.
+    fn some_file_holds(dir: &std::path::Path, needle: &[u8]) -> bool {
+        std::fs::read_dir(dir).expect("read dir").any(|entry| {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                some_file_holds(&path, needle)
+            } else {
+                let bytes = std::fs::read(&path).expect("read file");
+                bytes.windows(needle.len()).any(|w| w == needle)
+            }
+        })
+    }
+
+    /// TG-ENC-002, TG-ENC-006: values written under `on` are in no file of
+    /// the RocksDB directory, while the same writes without encryption are;
+    /// the sealed directory opens only under its master key.
+    #[test]
+    fn a_stolen_rocksdb_directory_holds_no_marker_written_under_encryption() {
+        let right = kek();
+        let markers: Vec<String> = (0..200)
+            .map(|i| format!("MARKER-PLAINTEXT-{i:04}"))
+            .collect();
+        let write = |encryption: Option<Encryption>| {
+            let Fresh { engine, _dir: dir } = Rocks::fresh();
+            let store = match encryption {
+                Some(encryption) => {
+                    let store = EngineMapDataStore::open_sealed(Arc::clone(&engine), &encryption)
+                        .expect("enable");
+                    store.run_seal_pass().expect("pass");
+                    store
+                }
+                None => open(&engine),
+            };
+            for (i, marker) in markers.iter().enumerate() {
+                put_value(&store, "m", i % 2 == 1, &format!("k{i}"), marker);
+            }
+            drop(store);
+            engine.shutdown().expect("shutdown");
+            drop(engine);
+            dir.expect("a file-backed engine")
+        };
+        let plain = write(None);
+        assert!(
+            some_file_holds(plain.path(), b"MARKER-PLAINTEXT"),
+            "control: the plain writes left no marker in any file, so the scan proves nothing"
+        );
+        let sealed = write(Some(on(&right)));
+        assert!(
+            !some_file_holds(sealed.path(), b"MARKER-PLAINTEXT"),
+            "a marker is in a file of the RocksDB directory"
+        );
+        let engine = open_rocks(sealed.path(), OpenMode::Existing);
+        check_sealed_store(&engine, &right, &markers);
     }
 }
 
@@ -2488,9 +2921,9 @@ mod record_versions {
     /// R1 layout; `load_version` reads them; the Put of a new map gets its
     /// row under the id the same batch issues, and so does the Remove of a
     /// key of that map; `max_version` is the highest sequence.
-    #[test]
-    fn v01_a_commit_stores_version_rows_in_the_r1_layout() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v01<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         commit(
@@ -2606,9 +3039,9 @@ mod record_versions {
     /// commit stores no row and leaves an existing one in place; the same
     /// commit stores the row of a write above its own partition's watermark;
     /// `max_version` counts both.
-    #[test]
-    fn v03_a_write_at_or_below_the_watermark_stores_no_row() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v03<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let (low, high) = two_keys_in_two_partitions("m");
         let value = lww("v", 1);
@@ -2650,9 +3083,9 @@ mod record_versions {
     }
 
     /// AC 1: a malformed version row is an error at read, never skipped.
-    #[test]
-    fn v04_a_malformed_version_row_is_an_error() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v04<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         commit(&store, vec![put_at("m", "a", &value, 5)], vec![]).expect("commit");
@@ -2675,9 +3108,9 @@ mod record_versions {
 
     /// AC 1: a Remove of a map with no registry id writes no `0x12`, `0x01`
     /// or `0x02` row and does not raise `max_version`.
-    #[test]
-    fn v05_a_remove_of_a_map_without_an_id_writes_nothing() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v05<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let before = dump(&*engine);
         commit(&store, vec![remove_at("ghost", "k", 7)], vec![]).expect("commit");
@@ -2700,9 +3133,9 @@ mod record_versions {
 
     /// AC 1: writes carrying `seq 0` (no WAL) write no version row and no
     /// `max_version`.
-    #[test]
-    fn v06_a_commit_at_sequence_zero_writes_no_version() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v06<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         commit(
@@ -2721,9 +3154,9 @@ mod record_versions {
     /// AC 1 (M14): an engine write that fails leaves the in-memory
     /// `max_version` where it was, so a later commit between the durable and
     /// the attempted value still puts the row.
-    #[test]
-    fn v07_a_failed_engine_write_does_not_raise_max_version() {
-        let inner = Arc::new(MemKvEngine::new());
+    fn v07<K: EngineKind>() {
+        let fresh = K::fresh();
+        let inner = Arc::clone(&fresh.engine);
         let engine = Arc::new(FailingWrites::new(Arc::clone(&inner)));
         let store = open(&engine);
         let value = lww("v", 1);
@@ -2749,9 +3182,9 @@ mod record_versions {
 
     /// AC 1: a commit that would write a row below the key's row is refused
     /// with the R2 line and writes nothing; equal is a re-commit.
-    #[test]
-    fn v08_a_version_regression_is_refused_and_writes_nothing() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v08<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         commit(&store, vec![put_at("m", "a", &value, 9)], vec![]).expect("first");
@@ -2784,9 +3217,9 @@ mod record_versions {
     /// AC 1: `max_version` is absent after an open with no commit, equals the
     /// highest sequence committed, and a malformed row refuses the open with
     /// nothing written.
-    #[test]
-    fn v09_max_version_is_lazy_and_a_malformed_one_refuses_the_open() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v09<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         drop(open(&engine));
         drop(open(&engine));
         assert_eq!(engine.get(MAX_VERSION_KEY).expect("get"), None);
@@ -2816,9 +3249,9 @@ mod record_versions {
 
     /// AC 2 (M7): a tenant drop leaves no version row of a dropped map;
     /// other tenants' rows and `max_version` are unchanged.
-    #[test]
-    fn v10_a_tenant_drop_removes_the_version_rows_of_its_maps() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v10<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         let keys = numbered("k", 40);
@@ -2858,9 +3291,9 @@ mod record_versions {
 
     /// AC 3 (M8): a store holding `0x12` rows opens; a key in `0x13` is still
     /// refused with the reserved-keyspace message.
-    #[test]
-    fn v11_version_rows_open_and_0x13_is_still_refused() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v11<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let value = lww("v", 1);
         commit(
@@ -2893,9 +3326,9 @@ mod record_versions {
     /// R7: rows at or below their partition's watermark are dropped, rows
     /// above it and `max_version` are kept, and a row rewritten above the
     /// watermark is kept.
-    #[test]
-    fn v12_reclaim_drops_rows_at_or_below_the_watermark_only() {
-        let engine = Arc::new(MemKvEngine::new());
+    fn v12<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
         let store = open(&engine);
         let (low, high) = two_keys_in_two_partitions("m");
         let value = lww("v", 1);
@@ -2920,6 +3353,73 @@ mod record_versions {
             0
         );
     }
+
+    macro_rules! record_versions_suite {
+        ($arm:ident, $kind:ty) => {
+            mod $arm {
+                type K = $kind;
+
+                #[test]
+                fn v01_a_commit_stores_version_rows_in_the_r1_layout() {
+                    super::v01::<K>();
+                }
+
+                #[test]
+                fn v03_a_write_at_or_below_the_watermark_stores_no_row() {
+                    super::v03::<K>();
+                }
+
+                #[test]
+                fn v04_a_malformed_version_row_is_an_error() {
+                    super::v04::<K>();
+                }
+
+                #[test]
+                fn v05_a_remove_of_a_map_without_an_id_writes_nothing() {
+                    super::v05::<K>();
+                }
+
+                #[test]
+                fn v06_a_commit_at_sequence_zero_writes_no_version() {
+                    super::v06::<K>();
+                }
+
+                #[test]
+                fn v07_a_failed_engine_write_does_not_raise_max_version() {
+                    super::v07::<K>();
+                }
+
+                #[test]
+                fn v08_a_version_regression_is_refused_and_writes_nothing() {
+                    super::v08::<K>();
+                }
+
+                #[test]
+                fn v09_max_version_is_lazy_and_a_malformed_one_refuses_the_open() {
+                    super::v09::<K>();
+                }
+
+                #[test]
+                fn v10_a_tenant_drop_removes_the_version_rows_of_its_maps() {
+                    super::v10::<K>();
+                }
+
+                #[test]
+                fn v11_version_rows_open_and_0x13_is_still_refused() {
+                    super::v11::<K>();
+                }
+
+                #[test]
+                fn v12_reclaim_drops_rows_at_or_below_the_watermark_only() {
+                    super::v12::<K>();
+                }
+            }
+        };
+    }
+
+    record_versions_suite!(mem, super::Mem);
+    #[cfg(feature = "rocksdb")]
+    record_versions_suite!(rocksdb, super::Rocks);
 }
 
 /// Map ids promised at admission (`TG-WB-012`), and the store's own

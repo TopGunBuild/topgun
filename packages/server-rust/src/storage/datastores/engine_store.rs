@@ -2618,9 +2618,7 @@ mod sealing_tests {
     use super::super::kv_engine::MemKvEngine;
     use super::super::redb_engine::RedbKvEngine;
     use super::*;
-    use crate::storage::sealing::{
-        generate_key, FileKeyProvider, MasterKeyProvider, ValueOpenError, SEALED_MARK,
-    };
+    use crate::storage::sealing::{generate_key, FileKeyProvider, MasterKeyProvider, SEALED_MARK};
 
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -2695,13 +2693,6 @@ mod sealing_tests {
             .block_on(future)
     }
 
-    fn is_auth_failure(error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<ValueOpenError>(),
-            Some(ValueOpenError::AuthenticationFailed { .. })
-        )
-    }
-
     /// TG-ENC-002, TG-ENC-006: values written under `on` are not in the
     /// file; a wrong master key is refused with nothing changed; the right
     /// one reads every value back.
@@ -2729,22 +2720,6 @@ mod sealing_tests {
             "a marker is in the engine file"
         );
         let engine = Arc::new(RedbKvEngine::open(&path).expect("reopen"));
-        check_wrong_key_then_right_key(&engine, &right, &markers);
-    }
-
-    /// The same over the reference engine: the refusal and the read-back.
-    #[test]
-    fn a_wrong_master_key_is_refused_over_the_reference_engine_too() {
-        let engine = Arc::new(MemKvEngine::new());
-        let right = kek();
-        let markers: Vec<String> = (0..20).map(|i| format!("marker-{i}")).collect();
-        {
-            let store =
-                EngineMapDataStore::open_sealed(Arc::clone(&engine), &on(&right)).expect("enable");
-            for (i, marker) in markers.iter().enumerate() {
-                put(&store, "m", i % 2 == 1, &format!("k{i}"), marker);
-            }
-        }
         check_wrong_key_then_right_key(&engine, &right, &markers);
     }
 
@@ -2792,114 +2767,6 @@ mod sealing_tests {
             before,
             "an open with the right key changed a row"
         );
-    }
-
-    struct Sink;
-
-    #[async_trait]
-    impl LeafSink for Sink {
-        async fn consume(&mut self, _batch: Vec<MerkleLeaf>) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// TG-ENC-002: a sealed value copied to another key, the same key
-    /// of another map, or the backup space fails authentication; scans fail
-    /// rather than skip.
-    fn transplant<E: KvEngine>(engine: &Arc<E>) {
-        let provider = kek();
-        let store =
-            EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&provider)).expect("on");
-        put(&store, "a", false, "k1", "secret");
-        put(&store, "b", false, "other", "x");
-        let id = |map: &str| store.cached_row(map).expect("row").expect("registered").0;
-        let source = RecordKey::encode(RecordSpace::Primary, id("a"), "k1");
-        let sealed = engine.get(&source).expect("get").expect("row");
-        assert_eq!(sealed[0], SEALED_MARK);
-        let targets = [
-            RecordKey::encode(RecordSpace::Primary, id("a"), "k2"),
-            RecordKey::encode(RecordSpace::Primary, id("b"), "k1"),
-            RecordKey::encode(RecordSpace::Backup, id("a"), "k1"),
-        ];
-        let mut batch = WriteBatch::new();
-        for target in &targets {
-            batch.put(target.clone(), sealed.clone());
-        }
-        engine
-            .write(batch, WriteOptions { sync: true })
-            .expect("plant");
-
-        block_on(async {
-            assert!(is_auth_failure(
-                &store.load("a", "k2").await.expect_err("same map")
-            ));
-            assert!(is_auth_failure(
-                &store.load("b", "k1").await.expect_err("other map")
-            ));
-            assert!(is_auth_failure(
-                &store
-                    .scan_values("a", true, 0)
-                    .await
-                    .expect_err("backup scan")
-            ));
-            assert!(is_auth_failure(
-                &store
-                    .load_all("b", &["k1".to_string()])
-                    .await
-                    .expect_err("load all")
-            ));
-            assert!(is_auth_failure(
-                &store
-                    .enumerate_leaves("a", false, &mut Sink)
-                    .await
-                    .expect_err("leaves")
-            ));
-            assert!(is_auth_failure(
-                &store.scan_values("a", false, 0).await.expect_err("scan")
-            ));
-            // The source still opens.
-            assert_eq!(
-                store.load("a", "k1").await.expect("source"),
-                Some(lww("secret"))
-            );
-        });
-        for backup in [false, true] {
-            let error = store
-                .visit_records("a", backup, &mut |_, _| Ok(()))
-                .expect_err("visit");
-            assert!(is_auth_failure(&error), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_transplanted_sealed_value_fails_authentication_over_the_reference_engine() {
-        transplant(&Arc::new(MemKvEngine::new()));
-    }
-
-    #[test]
-    fn a_transplanted_sealed_value_fails_authentication_over_redb() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        transplant(&Arc::new(
-            RedbKvEngine::open(&dir.path().join("engine.redb")).expect("open"),
-        ));
-    }
-
-    /// TG-ENC-006: the plain open refuses a store with a keyring and
-    /// writes nothing.
-    #[test]
-    fn the_plain_open_refuses_a_sealed_store_and_writes_nothing() {
-        let engine = Arc::new(MemKvEngine::new());
-        let provider = kek();
-        let store =
-            EngineMapDataStore::open_sealed(Arc::clone(&engine), &on(&provider)).expect("on");
-        put(&store, "m", false, "k", "v");
-        drop(store);
-        let before = rows(&*engine);
-        let error = EngineMapDataStore::open(Arc::clone(&engine))
-            .err()
-            .expect("refused");
-        assert!(error.to_string().contains("sealed"), "{error}");
-        assert_eq!(rows(&*engine), before);
     }
 
     /// TG-ENC-004: a keyring or seal pass row this store does not produce is
@@ -2956,64 +2823,6 @@ mod sealing_tests {
             assert!(error.to_string().starts_with(REFUSAL), "{error}");
             assert_eq!(rows(&*engine), before);
         }
-    }
-
-    /// TG-ENC-007: a rotation rewrites the keyring row and no other.
-    #[test]
-    fn a_master_key_rotation_rewrites_only_the_keyring_row() {
-        rotate(&Arc::new(MemKvEngine::new()));
-        let dir = tempfile::tempdir().expect("tempdir");
-        rotate(&Arc::new(
-            RedbKvEngine::open(&dir.path().join("engine.redb")).expect("open"),
-        ));
-    }
-
-    fn rotate<E: KvEngine>(engine: &Arc<E>) {
-        let old = kek();
-        let new = kek();
-        {
-            let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&old)).expect("on");
-            store.run_seal_pass().expect("pass");
-            for i in 0..50 {
-                put(&store, "m", i % 3 == 0, &format!("k{i}"), &format!("v{i}"));
-            }
-        }
-        let before = rows(&**engine);
-        let rotation = Encryption {
-            mode: EncryptionMode::On,
-            provider: Some(Arc::clone(&new)),
-            previous: Some(Arc::clone(&old)),
-        };
-        let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &rotation).expect("rotate");
-        store.run_seal_pass().expect("no pass");
-        drop(store);
-        let after = rows(&**engine);
-        let keyring_key = meta_key(META_KEYRING);
-        assert_eq!(before.len(), after.len());
-        for (key, value) in &before {
-            if *key == keyring_key {
-                assert_ne!(after.get(key), Some(value), "the keyring was not rewritten");
-            } else {
-                assert_eq!(
-                    after.get(key),
-                    Some(value),
-                    "a row other than the keyring changed"
-                );
-            }
-        }
-        let row = KeyringRow::decode(&after[&keyring_key]).expect("keyring");
-        assert_eq!(row.kek_fingerprint, new.fingerprint());
-        // The old key alone is refused now; the new one opens every value.
-        assert!(EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&old)).is_err());
-        let store = EngineMapDataStore::open_sealed(Arc::clone(engine), &on(&new)).expect("new");
-        block_on(async {
-            assert_eq!(store.load("m", "k1").await.expect("load"), Some(lww("v1")));
-        });
-        // With the new key in place the previous one is ignored.
-        drop(store);
-        let again = rows(&**engine);
-        drop(EngineMapDataStore::open_sealed(Arc::clone(engine), &rotation).expect("ignored"));
-        assert_eq!(rows(&**engine), again);
     }
 
     /// Seal and unseal passes walk `0x10`/`0x11` only: the version rows and
@@ -3403,6 +3212,13 @@ mod tenant_drop_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = Arc::new(RedbKvEngine::open(&dir.path().join("engine.redb")).expect("open"));
         drop_removes_exactly_the_owned_maps(&engine);
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn ac10h_drop_removes_exactly_the_owned_maps_over_rocksdb() {
+        use super::super::engine_store_tests::{EngineKind, Rocks};
+        drop_removes_exactly_the_owned_maps(&Rocks::fresh().engine);
     }
 
     /// TG-ENG-005 crash clause: a map is intact or fully dropped after a

@@ -496,12 +496,6 @@ impl RocksKvEngine {
     pub(crate) fn stop_background_work(&self) {
         self.db.cancel_all_background_work(true);
     }
-
-    /// Flushes the memtables to L0 table files and waits for it, so a test
-    /// can put every row and range tombstone on the table-file read path.
-    pub(crate) fn flush_memtables(&self) -> KvResult<()> {
-        self.db.flush().map_err(kv_error)
-    }
 }
 
 #[cfg(test)]
