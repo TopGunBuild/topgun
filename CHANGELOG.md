@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server, protocol): a connection receives the live query updates of its own writes,
+  and the written key's update names the write's timestamp (`TG-LIVE-001`, `TG-LIVE-004`).**
+  Until now the server left the writing connection out of the live delivery: a client was never sent
+  a `QUERY_UPDATE` of its own write, and its server-side window of a sorted, limited query never saw
+  its own writes after the snapshot, so later updates computed against it could be wrong for it. Now:
+  (i) on the wire, a `QUERY_UPDATE` of the written key may carry `stamp` (`{ millis, counter,
+  nodeId }`), the timestamp of the LWW `PUT` that produced it — a null-valued `PUT` included — which
+  for a client write is the value `OP_ACK.stamps` carries for that op; promotions, displacements,
+  removes and OR-Map updates carry none, and older clients ignore the field; (ii) a connection now
+  receives the live `QUERY_UPDATE`s of its own writes like any subscriber (it still receives no
+  `SERVER_EVENT` of its own write), so today's client shows its own writes in its live queries one
+  round trip after the write, and an MCP `topgun_subscribe` feed reports its own session's mutations;
+  (iii) the writer's limited live window now follows its own writes: the promotion and displacement
+  updates its own write causes are sent to it; (iv) a subscriber that reads slowly may receive a
+  `LEAVE` of a key it does not hold — the delta stage keeps a stamped `ENTER` followed by a `LEAVE`
+  of one key as that `LEAVE`, so the timestamp is not lost — which clients ignore; (v) upgrade the
+  server before or with the client.
+
 - **Fixed (client): a device whose clock is ahead of or behind the server no longer keeps a losing
   write as synced (`TG-LWW-002`).** The server keeps the last LWW write of a key to reach it, but a
   device compared the server's records with the timestamp its own clock had put on its write: a
