@@ -6,8 +6,7 @@
  * refuses a live grouped handle before sending anything, and `queryOnce` keeps
  * serving grouped results.
  *
- * The "no QUERY_UPDATE" checks write from a second connection: the server does
- * not echo a writer's own changes back to it, so a self-write would prove nothing.
+ * The "no QUERY_UPDATE" checks drive their writes from a second connection.
  */
 
 import { TopGunClient, QueryError, SyncState } from '@topgunbuild/client';

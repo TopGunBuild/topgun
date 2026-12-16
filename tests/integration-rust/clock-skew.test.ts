@@ -432,10 +432,10 @@ describe('Integration: clients with skewed clocks converge on the server values'
     const server: Record<string, string> = { a: 'on-time-a', b: 'ahead-b', c: 'behind-c' };
     const lastWriter: Record<string, Participant> = { a: onTime, b: ahead, c: behind };
 
-    // The server sends a live query's deltas to every subscriber except the
-    // writing connection, and a client's own writes do not reach its live
-    // queries (TODO-1117), so a live query shows the keys another client wrote
-    // last; those must carry the server's value on every client.
+    // The server now sends a writer the live deltas of its own writes too, but
+    // today's client shows its own write in a live query only at that echo
+    // (TODO-1117), so this compares the keys another client wrote last; those
+    // must carry the server's value on every client.
     const liveView = () =>
       Object.fromEntries(
         all.map((p) => [
