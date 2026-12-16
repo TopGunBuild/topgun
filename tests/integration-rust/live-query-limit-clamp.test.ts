@@ -49,9 +49,9 @@
  * load-bearing mechanism here, because the real server never forces it to be.
  *
  * Two clients are used deliberately: a separate writer drives the mutation while
- * the subscriber observes the live query. The server suppresses self-echo of
- * QUERY_UPDATE deltas back to the originating writer, so a single self-writing
- * client would never receive the displacement stream this test must verify.
+ * the subscriber observes the live query. The server now also sends a writer the
+ * QUERY_UPDATE deltas of its own writes; a second connection keeps the
+ * displacement stream the server sends apart from the writer's own echo.
  */
 
 import { TopGunClient, SyncState } from '@topgunbuild/client';

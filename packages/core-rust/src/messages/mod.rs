@@ -2342,6 +2342,7 @@ mod client_events_tests {
             key: "user-1".into(),
             value: rmpv::Value::String("Alice".into()),
             change_type: ChangeEventType::ENTER,
+            stamp: None,
         };
         let bytes = rmp_serde::to_vec_named(&payload).expect("serialize");
         let decoded: QueryUpdatePayload = rmp_serde::from_slice(&bytes).expect("deserialize");
@@ -2355,6 +2356,7 @@ mod client_events_tests {
             key: "user-2".into(),
             value: rmpv::Value::Nil,
             change_type: ChangeEventType::LEAVE,
+            stamp: None,
         };
         let bytes = rmp_serde::to_vec_named(&payload).expect("serialize");
         let decoded: QueryUpdatePayload = rmp_serde::from_slice(&bytes).expect("deserialize");

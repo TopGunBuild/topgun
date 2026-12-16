@@ -1,7 +1,8 @@
 //! A live subscribe whose map has writes still queued on the fan-out lane,
 //! under a partition and heal of the other nodes, gets those writes in its
-//! snapshot, the subscriber's own newer write included (TG-LIVE-001,
-//! TG-FAN-001).
+//! snapshot, the subscriber's own newer write included, and its own writes
+//! after the snapshot live, each stamped with the write's timestamp, under a
+//! partition again (TG-LIVE-001, TG-FAN-001).
 
 #![cfg(feature = "simulation")]
 
@@ -36,7 +37,7 @@ fn stamp(node_id: &str) -> Timestamp {
 }
 
 /// A client write of `key` = `n` from `connection` (stamped by the server;
-/// `connection` is the excluded writer).
+/// `connection` is left out of its `SERVER_EVENT` only).
 async fn client_put(
     crdt: &Arc<CrdtService>,
     map: &str,
@@ -171,7 +172,10 @@ async fn stored(cluster: &SimCluster, map: &str, keys: &[String]) -> BTreeMap<St
 /// while nodes 1 and 2 are partitioned. A live subscribe then scans the newer
 /// values; the lanes are released while it waits on the fence. The view must
 /// equal the stored rows: without the fence the older write would arrive live
-/// after the snapshot, and the own newer one, excluded on the live path, never.
+/// after the snapshot, over the own newer one. With nodes 1 and 2 partitioned
+/// again, the subscriber then writes each key once more: each own write
+/// reaches it live, stamped with the stored record's timestamp, and its view
+/// stays the stored rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition() {
     let mut cluster = SimCluster::new(3, 7);
@@ -234,9 +238,47 @@ async fn sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition(
         }
 
         assert_eq!(
-            view(frames),
+            view(frames.clone()),
             stored(&cluster, &map, &keys).await,
             "iteration {iteration}: the view is the stored rows"
+        );
+
+        cluster.inject_partition(&[1], &[2]);
+        let snapshot_frames = frames.len();
+        for (i, key) in keys.iter().enumerate() {
+            let n = i64::try_from(i).expect("small") * 10 + 2;
+            client_put(&crdt, &map, subscriber.id, key, n).await;
+        }
+        registry.fence_lanes().await;
+        while let Ok(frame) = rx.try_recv() {
+            let Some(bytes) = frame.payload() else { break };
+            frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
+        }
+        cluster.heal_partition();
+        for (i, key) in keys.iter().enumerate() {
+            let n = i64::try_from(i).expect("small") * 10 + 2;
+            // The own write is the key's last, so its stamp is the stored one.
+            let Some(RecordValue::Lww { timestamp, .. }) =
+                cluster.read(0, &map, key).await.expect("read")
+            else {
+                panic!("iteration {iteration}: {key} is stored");
+            };
+            assert!(
+                frames[snapshot_frames..].iter().any(|frame| matches!(
+                    frame,
+                    Message::QueryUpdate { payload }
+                        if payload.query_id == QUERY_ID
+                            && payload.key == *key
+                            && payload.value.as_i64() == Some(n)
+                            && payload.stamp.as_ref() == Some(&timestamp)
+                )),
+                "iteration {iteration}: the own write of {key} is delivered live, stamped"
+            );
+        }
+        assert_eq!(
+            view(frames),
+            stored(&cluster, &map, &keys).await,
+            "iteration {iteration}: after its own writes, the view is the stored rows"
         );
         let _ = connections.remove(subscriber.id);
         let _ = connections.remove(other.id);

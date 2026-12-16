@@ -94,6 +94,18 @@ pub struct QueryUpdatePayload {
 
     /// Type of subscription change (ENTER/UPDATE/LEAVE).
     pub change_type: ChangeEventType,
+
+    /// Timestamp of the LWW put that produced this delta, on the deltas of
+    /// the written key only (TG-LIVE-001): for a server-minted stamp the
+    /// value `OP_ACK.stamps` carries for that op (TG-LWW-002). When writes
+    /// of the key fold into one delta (TG-LIVE-004) it carries the highest
+    /// of their stamps, so a client confirms its write once a frame's stamp
+    /// is at or above its ack's stamp, not only on equality. Absent on
+    /// every other delta; a frame without it decodes to `None`, so older
+    /// senders stay readable, and `None` is not written, so an unstamped
+    /// frame is byte-identical to one encoded before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stamp: Option<Timestamp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,4 +255,79 @@ pub struct SyncResetRequiredPayload {
 
     /// Human-readable reason for the reset.
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::Message;
+
+    fn payload_map(stamp: Option<rmpv::Value>) -> rmpv::Value {
+        let mut fields = vec![
+            (rmpv::Value::from("queryId"), rmpv::Value::from("q")),
+            (rmpv::Value::from("key"), rmpv::Value::from("k")),
+            (rmpv::Value::from("value"), rmpv::Value::from(7)),
+            (rmpv::Value::from("changeType"), rmpv::Value::from("ENTER")),
+        ];
+        fields.extend(stamp.map(|stamp| (rmpv::Value::from("stamp"), stamp)));
+        rmpv::Value::Map(vec![
+            (rmpv::Value::from("type"), rmpv::Value::from("QUERY_UPDATE")),
+            (rmpv::Value::from("payload"), rmpv::Value::Map(fields)),
+        ])
+    }
+
+    fn decode(frame: &rmpv::Value) -> QueryUpdatePayload {
+        let bytes = rmp_serde::to_vec_named(frame).expect("encodes");
+        match rmp_serde::from_slice(&bytes).expect("decodes") {
+            Message::QueryUpdate { payload } => payload,
+            other => panic!("not a QUERY_UPDATE: {other:?}"),
+        }
+    }
+
+    /// A frame of a sender that writes no `stamp` decodes, to no stamp.
+    #[test]
+    fn a_query_update_without_a_stamp_decodes_to_none() {
+        let payload = decode(&payload_map(None));
+        assert_eq!(payload.stamp, None);
+        assert_eq!(payload.key, "k");
+        assert_eq!(payload.change_type, ChangeEventType::ENTER);
+    }
+
+    /// A stamped frame decodes to its stamp and round-trips; an unstamped
+    /// one is written without the field.
+    #[test]
+    fn a_stamped_query_update_round_trips() {
+        let stamp = Timestamp {
+            millis: 1_700_000_000_000,
+            counter: 3,
+            node_id: "node-a".to_string(),
+        };
+        let wire_stamp = rmpv::Value::Map(vec![
+            (rmpv::Value::from("millis"), rmpv::Value::from(stamp.millis)),
+            (
+                rmpv::Value::from("counter"),
+                rmpv::Value::from(stamp.counter),
+            ),
+            (rmpv::Value::from("nodeId"), rmpv::Value::from("node-a")),
+        ]);
+        let payload = decode(&payload_map(Some(wire_stamp)));
+        assert_eq!(payload.stamp.as_ref(), Some(&stamp));
+
+        let message = Message::QueryUpdate {
+            payload: payload.clone(),
+        };
+        let bytes = rmp_serde::to_vec_named(&message).expect("encodes");
+        let back: Message = rmp_serde::from_slice(&bytes).expect("decodes");
+        assert_eq!(back, message);
+
+        let unstamped = Message::QueryUpdate {
+            payload: QueryUpdatePayload {
+                stamp: None,
+                ..payload
+            },
+        };
+        let bytes = rmp_serde::to_vec_named(&unstamped).expect("encodes");
+        let value = rmpv::decode::read_value(&mut bytes.as_slice()).expect("decodes");
+        assert_eq!(value, payload_map(None), "no stamp field is written");
+    }
 }

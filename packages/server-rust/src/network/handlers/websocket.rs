@@ -8927,6 +8927,7 @@ mod writer_tests {
                 key: "k".to_string(),
                 value: rmpv::Value::String(value.into()),
                 change_type: ChangeEventType::UPDATE,
+                stamp: None,
             },
         }
     }
@@ -9802,7 +9803,7 @@ mod writer_tests {
                 .expect("slot");
         }
         let value = Bytes::from(rmp_serde::to_vec_named(&rmpv::Value::from(7)).expect("encodes"));
-        stage.push(&tx, &sub, [("k", ChangeEventType::UPDATE, value)]);
+        stage.push(&tx, &sub, [("k", ChangeEventType::UPDATE, value, None)]);
         assert_eq!(stage.entries(), 1, "held until the re-snapshot is written");
 
         let frames: Recorded = Arc::default();
