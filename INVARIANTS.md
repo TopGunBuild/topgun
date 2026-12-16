@@ -4399,8 +4399,7 @@ weaker than a test.
   (a) its snapshot `QUERY_RESP` is enqueued on the connection before every `QUERY_UPDATE` of that
   registration;
   (b) for every key, the subscriber ends on the last write of the key whose fan-out ran: the last
-  frame of that registration the connection is sent that concerns the key reflects it, except a
-  write of the subscriber's own connection after the snapshot, which is not sent;
+  frame of that registration the connection is sent that concerns the key reflects it;
   (c) an overflow (more than 4096 distinct keys of any event kind captured) answers with the
   snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, sent by the subscribe's task, and that registration
   is removed; a full outbound queue is no overflow: a live subscribe waits, with no timeout, for a
@@ -4433,7 +4432,21 @@ weaker than a test.
   (h) a re-snapshot (`TG-LIVE-004`) is a new snapshot epoch of the same registration: (a) holds per
   epoch, on the wire — the re-snapshot's `QUERY_RESP` precedes every `QUERY_UPDATE` of the
   registration pumped after it — and (b) holds for its capture, which runs the subscribe's buffer,
-  fence, fold and close.
+  fence, fold and close;
+  (i) a `QUERY_UPDATE` of the written key carries `stamp`, the timestamp of the LWW put that
+  produced it — of any write event with a record, a null-valued put included (its LEAVE is
+  stamped); for a server-minted stamp (`StampPolicy::Mint`, every client connection and HTTP
+  `/sync` origin) that is the value `OP_ACK.stamps` carries for the op (`TG-LWW-002`), while a
+  trusted-origin (`StampPolicy::Verbatim`) write's stamp is its caller's timestamp, has no ack
+  counterpart and need not follow the key's apply order; no stage fold drops a stamp — a folded
+  entry carries the highest stamp folded into it, and a stamped ENTER+LEAVE is kept as a LEAVE (an
+  ENTER when the key enters again) (`TG-LIVE-004`) — while a re-snapshot replaces the stream by an
+  unstamped snapshot; other deltas (a promotion, a displacement, an LWW remove, an expiry remove,
+  an OR event) carry none.
+  The writing connection is a subscriber like any other: its window applies its own writes and it
+  is sent their `QUERY_UPDATE`s, so its window follows its own writes (a promotion or a
+  displacement its own write causes is sent to it); only the `SERVER_EVENT` of a write leaves the
+  writer out.
   The mechanism: the subscription's snapshot buffer is active before the subscription is
   registered; while it is active the fan-out records each write in it (the last arrival per key,
   no stamp compared) instead of sending it; when the scan is done the handler closes the buffer
@@ -4448,10 +4461,10 @@ weaker than a test.
   subscription, the pending entry read first. If it is enqueued, its entry is consumed before the
   close, after every older entry of its key, and it is captured if consumed while the buffer is
   active. If it is not, no older entry of its key was pending and no subscription was registered
-  when it was checked, so no older entry of its key is captured after it. Capture ignores the
-  writer's exclusion; exclusion applies only on the live path. So the subscriber's own write is
-  captured as well, and a queued older value cannot be folded over a newer one the scan read whose
-  apply returned `Ok`. A `snapshot_only` query does not fence.
+  when it was checked, so no older entry of its key is captured after it. The subscriber's own
+  write is treated like any write: captured while its buffer is active, delivered live after it.
+  So a queued older value cannot be folded over a newer one the scan read whose apply returned
+  `Ok`. A `snapshot_only` query does not fence.
 - **Not claimed:**
   - Cross-node live delivery (TODO-276/277/471/494/850).
   - OR-Map entries as rows: an OR event is a non-match (TODO-993).
@@ -4476,17 +4489,15 @@ weaker than a test.
     before their snapshot; the `QueryManager` hold applies them after it, and frames of a
     superseded `QUERY_SUB` send are ignored by their wire id (`TG-WS-004`).
   - The order of `SERVER_EVENT` relative to `QUERY_RESP` (TODO-995); the subscriber-path throughput (TODO-996); clients
-    older than error routing (TODO-997); window membership after the subscriber's own writes on
-    the live path (TODO-999).
+    older than error routing (TODO-997).
   - The overflow against a running server is shown by `query-snapshot-overflow.test.ts`; its
     resubscribed rows equal every key of the map only because the local scan returns more than
     4096 rows (TODO-1001).
   - A write whose `apply_single_op` returned an error after its change became readable
     (TODO-992) is not enqueued, even when its key has a pending entry. A scan that read it can
     then have an older queued value of its key folded over it; the snapshot holds the older value
-    until the client's resend (≥ 10 s) is applied and delivered, and for the subscriber's own
-    resend, excluded on the live path, the server window holds it until the key's next write. The
-    write was not acknowledged, so it is not lost.
+    until the client's resend (≥ 10 s) is applied and delivered. The write was not acknowledged,
+    so it is not lost.
   - A subscribe that ends without a falsely empty settled view: the timeout and shed answer of (c)
     empties and settles the client's handle until its resubscribe answers. An answer the client
     resubscribes on without applying rows is TODO-1110.
@@ -4503,7 +4514,10 @@ weaker than a test.
   is a candidate of every write, `TG-LIVE-005`); the two fan-out sites of `service/domain/crdt.rs`
   (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
   fan-out is delivered from, its tickets and the fence); `network/handlers/websocket.rs`
-  (`dispatch_one_message`, the timeout and shed answer of (c)). Lock order: as `TG-FAN-001` states it.
+  (`dispatch_one_message`, the timeout and shed answer of (c)); for (i), `network/delta_stage.rs`
+  (the fold's stamp), `network/connection.rs` (`encode_query_update`) and
+  `core-rust/src/messages/client_events.rs` (`QueryUpdatePayload.stamp`). Lock order: as
+  `TG-FAN-001` states it.
   Citations are line-number-free.
 - **Enforcing test:** `a_write_during_the_scan_is_in_the_snapshot_and_no_update_precedes_it`,
   `an_overflow_sends_the_snapshot_then_the_overflow_and_drops_the_subscription`,
@@ -4540,7 +4554,20 @@ weaker than a test.
   `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`,
   `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`,
   `a_delivery_routed_before_the_resnapshot_cannot_follow_it`,
-  `entries_discarded_at_the_mark_never_follow_the_resnapshot` (`query.rs`);
+  `entries_discarded_at_the_mark_never_follow_the_resnapshot`,
+  `the_writer_gets_its_own_live_delta`,
+  `an_own_write_entering_a_full_window_sends_the_writer_the_displacement`,
+  `an_own_write_leaving_the_window_sends_the_writer_the_promotion`,
+  `a_foreign_write_after_own_writes_gives_the_writer_the_fresh_windows_deltas`,
+  `the_written_keys_deltas_carry_the_write_stamp` (`query.rs`);
+  `deliver_mutation_echoes_the_writer_and_projects` (`crdt.rs`);
+  `a_fold_keeps_the_highest_stamp`, `a_stamped_pair_that_would_cancel_keeps_a_leave`,
+  `folded_delivery_leaves_the_client_at_the_unfolded_rows` (`network/delta_stage.rs`);
+  `the_spliced_query_update_equals_the_named_encoding`,
+  `the_spliced_query_update_equals_the_named_encoding_at_every_header_boundary`
+  (`network/connection.rs`);
+  `a_query_update_without_a_stamp_decodes_to_none`, `a_stamped_query_update_round_trips`
+  (`topgun_core::messages::client_events::tests`);
   `the_bound_counts_distinct_keys_of_any_event_kind` (`delta_buffer.rs`);
   `a_batch_ends_where_its_mutations_one_by_one_end`,
   `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`);
@@ -4587,11 +4614,18 @@ weaker than a test.
 | `a_write_applied_before_the_scan_ended_but_still_queued_is_in_the_snapshot` | the fence: an older write of a key is captured during the snapshot while a newer one, which the scan read, is still queued; the fence waits for it and the snapshot holds the newer value. Shown red on the tree without the fence | CI (`cargo test`) |
 | `the_subscribers_own_queued_write_is_in_the_snapshot` | the fence, own write: another connection's older write and the subscriber's own newer write of a key are both queued during the scan; both are captured and the subscriber's view ends on its own write. Shown red on the tree without the fence | CI (`cargo test`) |
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `…_for_the_subscribers_own_write` | the ticket: a newer write parked between its apply and its enqueue, read by the scan, holds the fence while an older queued value is captured; the snapshot and the view end on the newer value, for another connection's write and for the subscriber's own. Shown red on the tree that takes the ticket at the enqueue | CI (`cargo test`) |
-| `the_subscribers_own_write_is_captured_while_its_buffer_is_open` | capture ignores exclusion: the subscriber's own write after its scan, with its buffer open, is in the snapshot. Shown red on the tree that tests the exclusion before `route` | CI (`cargo test`) |
+| `the_subscribers_own_write_is_captured_while_its_buffer_is_open` | the subscriber's own write after its scan, with its buffer open, is in the snapshot. Shown red, when the live path still left the writer out, on the tree that tested that exclusion before `route` | CI (`cargo test`) |
 | `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`, `a_newer_own_write_…` | the pending-key enqueue: with `W1(k)` queued and the map's last subscription gone, a newer `W2(k)` (from another connection, or from the new subscriber's own) is enqueued, so a new subscriber whose scan read `W2` ends on `W2`. Shown red on the tree that enqueues only when the map holds a subscription | CI (`cargo test`) |
 | `a_write_during_the_scan_that_matches_nothing_leaves_the_snapshot` | (b): a write during the scan to a value the filter excludes is captured, so the row the scan read is not in the snapshot. Shown red on the tree whose candidates leave the capturing subscriptions out | CI (`cargo test`) |
 | `a_write_collected_inside_the_close_is_delivered`, `a_delivery_parked_between_its_reads_across_the_close_is_delivered` | (b) across the close, as `TG-LIVE-005` lists them | CI (`cargo test`) |
-| `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition` (`tests/sim_fanout_lane.rs`) | (a), (b) under a fault: on node 0 of three, with nodes 1–2 partitioned, another connection's older and the subscriber's own newer write of each key are queued on parked lanes while a live subscribe scans; the lanes are released while it waits on the fence; no update precedes the snapshot and the view ends at the stored rows. Shown red on the tree without the fence | CI (`pnpm test:sim`) |
+| `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition` (`tests/sim_fanout_lane.rs`) | (a), (b), (i) under a fault: on node 0 of three, with nodes 1–2 partitioned, another connection's older and the subscriber's own newer write of each key are queued on parked lanes while a live subscribe scans; the lanes are released while it waits on the fence; no update precedes the snapshot and the view ends at the stored rows; then, partitioned again, the subscriber writes each key once more and each own write reaches it live, stamped with the stored record's timestamp, and its view stays the stored rows. Shown red on the tree without the fence, and on the tree that leaves the writer out of the live delivery (M1) | CI (`pnpm test:sim`) |
+| `the_writer_gets_its_own_live_delta` | (b), the writer: a subscribed connection that writes is sent the projected ENTER of its own write. Shown red on the tree that leaves the writer out of the live delivery (M1) | CI (`cargo test`) |
+| `deliver_mutation_echoes_the_writer_and_projects` (`crdt.rs`) | (b), (i) through the CRDT service: a subscribed writer gets its own projected `QUERY_UPDATE`, stamped with the stamp its `OP_ACK` carries, and no `SERVER_EVENT` of its write; another subscriber gets both, under its projection, the same stamp on its delta. Shown red on M1 | CI (`cargo test`) |
+| `an_own_write_entering_a_full_window_sends_the_writer_the_displacement`, `an_own_write_leaving_the_window_sends_the_writer_the_promotion`, `a_foreign_write_after_own_writes_gives_the_writer_the_fresh_windows_deltas` | (b), the writer's window on `v asc, limit 3`, writer W and observer O both subscribed after six rows were written: each window seeds the first three, a row a write pushes out is retained, and no write moves a row out of a window that retains none to promote, so a fresh one-shot query is the oracle (TODO-1005 cannot fail it). W's own write that enters the full window sends W the displacement LEAVE; W's own write that leaves it sends W the promotion ENTER; after W's own writes a foreign write sends W what it sends O, and both views equal a fresh one-shot query. Each shown red on M1 | CI (`cargo test`) |
+| `the_written_keys_deltas_carry_the_write_stamp` | (i), which deltas: the ENTER, UPDATE and LEAVE of the written key carry the stamp its `OP_ACK` carries, and so does the LEAVE of a null-valued put of a held key; a promotion ENTER, a displacement LEAVE and an LWW remove's LEAVE carry none. Shown red on three trees: a stamp on every delta of the delivery (M2a, the promotion arm), no stamp (M2b), a stamp only for a record with a value (M2f, the null-put arm) | CI (`cargo test`) |
+| `a_fold_keeps_the_highest_stamp`, `a_stamped_pair_that_would_cancel_keeps_a_leave`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` (`network/delta_stage.rs`) | (i), the fold, as `TG-LIVE-004` lists them | CI (`cargo test`) |
+| `the_spliced_query_update_equals_the_named_encoding`, `…_at_every_header_boundary` (`network/connection.rs`) | (i) on the wire: the spliced `QUERY_UPDATE`, with and without `stamp`, equals `rmp_serde::to_vec_named` of the message. Shown red on the tree that omits the payload's arity bump for a stamped frame (M2d) | CI (`cargo test`) |
+| `a_query_update_without_a_stamp_decodes_to_none`, `a_stamped_query_update_round_trips` (`topgun_core::messages::client_events::tests`) | (i), compatibility: a `QUERY_UPDATE` without `stamp` decodes to `stamp: None`, and a stamped one round-trips; `cross_lang_compat.rs` still decodes the unstamped fixture | CI (`cargo test`) |
 | `a_write_during_the_resnapshot_scan_is_in_it`, `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`, `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`, `a_delivery_routed_before_the_resnapshot_cannot_follow_it`, `entries_discarded_at_the_mark_never_follow_the_resnapshot` | (h), as `TG-LIVE-004` lists them | CI (`cargo test`) |
 | `live-event-loss`, stage arms (`tests/integration-rust`) | (h) on the wire, as `TG-LIVE-004` lists them | CI (`pnpm test:integration-rust`) |
 | `sim_live_subscribe_converges_under_concurrent_writes` | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes) that checks the replayed frames end at the stored rows; nothing in it makes a write land during the scan | CI (`pnpm test:sim`) |
@@ -4871,10 +4905,25 @@ weaker than a test.
     (also when the connection is disconnected for its map events, below). A delta whose value
     cannot be encoded marks its stream for re-snapshot. A full outbound queue never disconnects the
     connection for a `QUERY_UPDATE`.
-  - The fold of an undelivered entry `old` with a new delta `new` of the same key, in place:
-    ENTER+ENTER, ENTER+UPDATE → ENTER(new); ENTER+LEAVE → no entry; UPDATE+ENTER, UPDATE+UPDATE,
-    LEAVE+ENTER, LEAVE+UPDATE → UPDATE(new); UPDATE+LEAVE, LEAVE+LEAVE → LEAVE. A client that
-    upserts on ENTER and UPDATE and removes on LEAVE ends at the rows the unfolded deltas give.
+  - The fold of an undelivered entry with a new delta of the same key, in place, by presence: the
+    entry records whether the client held the key before its first delta (not after an ENTER,
+    held after an UPDATE or a LEAVE), whether it holds it after its latest delta (after an ENTER
+    or an UPDATE, not after a LEAVE), the latest value, and the highest stamp folded into it (an
+    unstamped later delta keeps the earlier stamp). It is pumped as ENTER when the client did not
+    hold the key before and holds it after, UPDATE when it held it before and after, LEAVE when
+    it held it before and not after, and — when it held it neither before nor after — as a LEAVE
+    carrying the highest stamp if a delta folded into it carries one, else not at all (no entry:
+    the slot is cancelled, and a later delta retakes it as a new entry with its own presence and
+    stamp). For unstamped deltas this is the pairwise table: ENTER+ENTER, ENTER+UPDATE →
+    ENTER(new); ENTER+LEAVE → no entry; UPDATE+ENTER, UPDATE+UPDATE, LEAVE+ENTER, LEAVE+UPDATE →
+    UPDATE(new); UPDATE+LEAVE, LEAVE+LEAVE → LEAVE, and every longer unstamped sequence folds as
+    those pairs applied in turn. A stamped ENTER+LEAVE → LEAVE with the highest stamp; such a LEAVE
+    followed by ENTER → ENTER with the highest stamp, followed by LEAVE → LEAVE (an UPDATE cannot
+    follow it: a window sends none for a key the client does not hold). So no fold drops a stamp
+    (`TG-LIVE-001`(i)); only an unstamped entry that ends absent → absent is cancelled, counted as
+    `result="cancelled"` in `topgun_live_stage_folds_total`, every other fold as
+    `"replaced"`. A client that upserts on ENTER and UPDATE and removes on LEAVE, a LEAVE of a key
+    it does not hold being a no-op, ends at the rows the unfolded deltas give.
   - A re-snapshot `QUERY_RESP` carries the registration's `query_id` and no `code`, and precedes the
     registration's later updates on the wire: no entry of the stream is pumped until the frame's
     last chunk is written (`TG-LIVE-001`(h)).
@@ -4995,7 +5044,8 @@ weaker than a test.
   `deliver_mutation`, `deliver_live_snapshot`, `resnapshot`, `start_resnapshot`, `resnapshot_drain`,
   `handle_query_unsubscribe`, `subscribe_prefix`, `subscribe_tail`. Citations are line-number-free.
 - **Enforcing test:** `the_fold_table_is_total`,
-  `folded_delivery_leaves_the_client_at_the_unfolded_rows`,
+  `folded_delivery_leaves_the_client_at_the_unfolded_rows`, `a_fold_keeps_the_highest_stamp`,
+  `a_stamped_pair_that_would_cancel_keeps_a_leave`,
   `a_short_stream_is_not_queued_behind_a_long_one`,
   `a_push_of_a_replaced_registration_lands_nowhere`, `a_push_into_an_idle_channel_is_sent_at_once`,
   `a_push_after_the_writer_drained_sends_its_own_entry`, `the_release_of_a_hold_pumps`,
@@ -5044,7 +5094,9 @@ weaker than a test.
 
 | Enforcer | What it covers | Where it runs |
 |----------|----------------|---------------|
-| `the_fold_table_is_total`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` | the fold: its nine pairs, and a proptest over a window's deltas and any interleaving of reads (the client model's rows equal the unfolded delivery's, and no delta reaches a client state it could not have been sent in). Both shown red on the tree that folds ENTER+LEAVE into LEAVE | CI (`cargo test`) |
+| `the_fold_table_is_total`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` | the fold: its nine unstamped pairs, driven through the stage's own fold and pump, and a proptest over a window's deltas, each stamped or not (stamps rising in push order), and any interleaving of reads (the client model's rows equal the unfolded delivery's, no delta reaches a client state it could not have been sent in — a LEAVE of a key the client does not hold only when it is stamped — and, per key, the highest stamp delivered equals the highest stamp pushed). Both shown red on the tree that folds an **unstamped** ENTER+LEAVE into LEAVE (`Entry::fold` never cancels and marks an entry that ends absent → absent as held before); the proptest's stamp assertion red on the tree whose fold takes the later delta's stamp (M2c) and on the tree that cancels a stamped absent → absent entry (M2e); the tree that pumps a kept LEAVE followed by an ENTER as an UPDATE (M2g) red through the oracle (an UPDATE of an absent key) | CI (`cargo test`) |
+| `a_fold_keeps_the_highest_stamp` | a stamped UPDATE then an unstamped LEAVE pump a LEAVE with the first stamp; two stamped deltas, the higher pushed first, keep the higher. Shown red on both arms on the tree whose fold takes the later delta's stamp (M2c) | CI (`cargo test`) |
+| `a_stamped_pair_that_would_cancel_keeps_a_leave` | ENTER(s1)+LEAVE(s2), in both orders of the stamps, pumps one LEAVE carrying the higher; ENTER(s1) + an unstamped LEAVE pumps a LEAVE carrying s1; ENTER(s1)+LEAVE+ENTER pumps one ENTER carrying the highest stamp; an unstamped ENTER+LEAVE pumps nothing. Shown red on the tree that cancels a stamped absent → absent entry (M2e) and on the tree that pumps a kept LEAVE followed by an ENTER as an UPDATE (M2g) | CI (`cargo test`) |
 | `a_short_stream_is_not_queued_behind_a_long_one` | round-robin: one stream's single entry leaves before another's 1000-entry backlog. Shown red on the tree with one FIFO across streams | CI (`cargo test`) |
 | `a_push_of_a_replaced_registration_lands_nowhere` | the stream key: a push of a replaced registration lands nowhere. Shown red on the tree that matches a push by `query_id` alone | CI (`cargo test`) |
 | `a_push_into_an_idle_channel_is_sent_at_once`, `a_push_after_the_writer_drained_sends_its_own_entry`, `the_release_of_a_hold_pumps` | the pump points: on push, after the insert, and on release. Shown red on the tree whose push does not pump, on the tree whose push pumps before it inserts, and on the tree whose release does not pump | CI (`cargo test`) |
