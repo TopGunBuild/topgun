@@ -540,7 +540,14 @@ pub struct ConnectionRegistry {
     resnapshot_tx: mpsc::UnboundedSender<ResnapshotRequest>,
     /// The requests' receiver, until the query service takes it.
     resnapshot_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ResnapshotRequest>>>,
+    /// The probe a test may set, run at the start of every shed.
+    #[cfg(test)]
+    shed_probe: parking_lot::RwLock<Option<ShedProbe>>,
 }
+
+/// A test's probe, run at the start of every shed.
+#[cfg(test)]
+pub(crate) type ShedProbe = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for ConnectionRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -580,6 +587,8 @@ impl ConnectionRegistry {
             stage_budget: Arc::new(NodeStageBudget::default()),
             resnapshot_tx,
             resnapshot_rx: std::sync::Mutex::new(Some(resnapshot_rx)),
+            #[cfg(test)]
+            shed_probe: parking_lot::RwLock::default(),
         }
     }
 
@@ -869,9 +878,7 @@ impl ConnectionRegistry {
                 }
             }
         }
-        if self.stage_budget.over_budget() {
-            self.shed();
-        }
+        self.shed_if_over_budget();
     }
 
     /// Stages `deltas` of `sub`, owned by `handle`'s connection, and pumps
@@ -888,9 +895,20 @@ impl ConnectionRegistry {
         deltas: impl IntoIterator<Item = (&'a str, ChangeEventType, Bytes, Option<Arc<Timestamp>>)>,
     ) {
         handle.stage.push(&handle.tx, sub, deltas);
+        self.shed_if_over_budget();
+    }
+
+    /// Sheds when the node's stages are over the node budget.
+    pub(crate) fn shed_if_over_budget(&self) {
         if self.stage_budget.over_budget() {
             self.shed();
         }
+    }
+
+    /// Sets the probe every shed runs at its start.
+    #[cfg(test)]
+    pub(crate) fn set_shed_probe(&self, probe: Option<ShedProbe>) {
+        *self.shed_probe.write() = probe;
     }
 
     /// Brings the node's stages within the node budget, one victim stage at
@@ -905,6 +923,10 @@ impl ConnectionRegistry {
     /// the most staged map-event bytes (`stage_overflow`), whose stage then
     /// drops them.
     fn shed(&self) {
+        #[cfg(test)]
+        if let Some(probe) = self.shed_probe.read().clone() {
+            probe();
+        }
         let Some(_shed) = self.stage_budget.try_shed() else {
             return;
         };

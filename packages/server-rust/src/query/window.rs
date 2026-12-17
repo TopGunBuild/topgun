@@ -455,6 +455,22 @@ impl LiveWindow {
         }
     }
 
+    /// Applies `mutations` as [`apply_batch`](Self::apply_batch) does and runs
+    /// `then` with the deltas.
+    pub fn apply_batch_then<'a, R>(
+        &self,
+        mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
+        then: impl FnOnce(Vec<WindowDelta>) -> R,
+    ) -> R {
+        then(self.apply_batch(mutations))
+    }
+
+    /// Whether the window's state is locked, by any thread.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.state.is_locked()
+    }
+
     /// Publishes the window's keys, from now on, in its map's reverse index. A detached
     /// window stays detached.
     pub(crate) fn attach(&self, index: TrackedBy) {

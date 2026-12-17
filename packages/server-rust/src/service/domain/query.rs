@@ -387,15 +387,26 @@ impl QuerySubscription {
         &self,
         mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
     ) -> Vec<WindowDelta> {
-        let mut deltas = self.live_window.apply_batch(mutations);
-        if let Some(fields) = &self.fields {
-            for delta in &mut deltas {
-                if !matches!(delta.event, ChangeEventType::LEAVE) {
-                    delta.value = project_fields(fields, &delta.value);
+        self.apply_and_project_then(mutations, |deltas| deltas)
+    }
+
+    /// [`apply_and_project`](Self::apply_and_project), with `then` run on the
+    /// projected deltas through [`LiveWindow::apply_batch_then`].
+    pub fn apply_and_project_then<'a, R>(
+        &self,
+        mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
+        then: impl FnOnce(Vec<WindowDelta>) -> R,
+    ) -> R {
+        self.live_window.apply_batch_then(mutations, |mut deltas| {
+            if let Some(fields) = &self.fields {
+                for delta in &mut deltas {
+                    if !matches!(delta.event, ChangeEventType::LEAVE) {
+                        delta.value = project_fields(fields, &delta.value);
+                    }
                 }
             }
-        }
-        deltas
+            then(deltas)
+        })
     }
 }
 
@@ -460,6 +471,12 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 #[cfg(test)]
 type RouteHold = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A test's hold between a delivery's window apply and its first push or
+/// mark, with the written key and the apply's deltas. It must not call into
+/// the window: everything it checks is passed to it.
+#[cfg(test)]
+pub(crate) type ApplyHold = Arc<dyn Fn(&str, &[WindowDelta]) + Send + Sync>;
+
 /// In-memory registry of standing query subscriptions.
 ///
 /// Keyed by `map_name`, then, inside the map's index, by the owning connection
@@ -487,6 +504,10 @@ pub struct QueryRegistry {
     /// apply, with the delivery's key.
     #[cfg(test)]
     route_hold: parking_lot::RwLock<Option<RouteHold>>,
+    /// The hold a test may set between a delivery's window apply and its
+    /// first push or mark.
+    #[cfg(test)]
+    apply_hold: parking_lot::RwLock<Option<ApplyHold>>,
 }
 
 impl QueryRegistry {
@@ -502,6 +523,8 @@ impl QueryRegistry {
             live_at_register: parking_lot::Mutex::default(),
             #[cfg(test)]
             route_hold: parking_lot::RwLock::default(),
+            #[cfg(test)]
+            apply_hold: parking_lot::RwLock::default(),
         }
     }
 
@@ -923,52 +946,55 @@ impl QueryRegistry {
             }
             #[cfg(test)]
             self.pass_route_hold(key);
-            let deltas = sub.apply_and_project([(key, new_value, matches)]);
-            if deltas.is_empty() {
-                continue;
-            }
-            let Some(handle) = connections.get(sub.connection_id) else {
-                continue;
-            };
-            // A connection that lost an owed event is being torn down and its
-            // subscriptions end with it: nothing more is encoded for it
-            // (`TG-LIVE-003`).
-            if handle.owed_closed() {
-                continue;
-            }
-            #[cfg(test)]
-            self.install_live_at_register(&handle, sub);
-            let mut encoded = Vec::with_capacity(deltas.len());
-            for delta in &deltas {
-                // Only the written key's ENTER or UPDATE carries the same value in
-                // every window (the write's, projected); a promoted row carries the
-                // value its own window retained, under its own projection, so it is
-                // encoded here, per window.
-                let value = if matches!(delta.event, ChangeEventType::LEAVE) {
-                    Some(Bytes::from_static(ENCODED_NIL))
-                } else if delta.key == key {
-                    written
-                        .entry(sub.fields.as_deref())
-                        .or_insert_with(|| encode_value(map_name, key, &delta.value))
-                        .clone()
+            sub.apply_and_project_then([(key, new_value, matches)], |deltas| {
+                #[cfg(test)]
+                self.pass_apply_hold(key, &deltas);
+                if deltas.is_empty() {
+                    return;
+                }
+                let Some(handle) = connections.get(sub.connection_id) else {
+                    return;
+                };
+                // A connection that lost an owed event is being torn down and its
+                // subscriptions end with it: nothing more is encoded for it
+                // (`TG-LIVE-003`).
+                if handle.owed_closed() {
+                    return;
+                }
+                #[cfg(test)]
+                self.install_live_at_register(&handle, sub);
+                let mut encoded = Vec::with_capacity(deltas.len());
+                for delta in &deltas {
+                    // Only the written key's ENTER or UPDATE carries the same value in
+                    // every window (the write's, projected); a promoted row carries the
+                    // value its own window retained, under its own projection, so it is
+                    // encoded here, per window.
+                    let value = if matches!(delta.event, ChangeEventType::LEAVE) {
+                        Some(Bytes::from_static(ENCODED_NIL))
+                    } else if delta.key == key {
+                        written
+                            .entry(sub.fields.as_deref())
+                            .or_insert_with(|| encode_value(map_name, key, &delta.value))
+                            .clone()
+                    } else {
+                        encode_value(map_name, &delta.key, &delta.value)
+                    };
+                    let Some(value) = value else {
+                        break;
+                    };
+                    let delta_stamp = if delta.key == key {
+                        stamp.clone()
+                    } else {
+                        None
+                    };
+                    encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
+                }
+                if encoded.len() == deltas.len() {
+                    connections.push_query_updates(&handle, sub, encoded);
                 } else {
-                    encode_value(map_name, &delta.key, &delta.value)
-                };
-                let Some(value) = value else {
-                    break;
-                };
-                let delta_stamp = if delta.key == key {
-                    stamp.clone()
-                } else {
-                    None
-                };
-                encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
-            }
-            if encoded.len() == deltas.len() {
-                connections.push_query_updates(&handle, sub, encoded);
-            } else {
-                handle.stage.mark(sub);
-            }
+                    handle.stage.mark(sub);
+                }
+            });
         }
     }
 
@@ -1006,6 +1032,25 @@ impl QueryRegistry {
     #[cfg(test)]
     pub(crate) fn set_route_hold(&self, hold: Option<RouteHold>) {
         *self.route_hold.write() = hold;
+    }
+
+    /// Runs the test's hold between a delivery's window apply and its first
+    /// push or mark.
+    #[cfg(test)]
+    fn pass_apply_hold(&self, key: &str, deltas: &[WindowDelta]) {
+        let hold = self.apply_hold.read().clone();
+        if let Some(hold) = hold {
+            hold(key, deltas);
+        }
+    }
+
+    /// Sets the hold every delivery passes between its window apply and its
+    /// first push or mark, with the written key and the apply's deltas. The
+    /// hold must not call any method of the window: a delivery may hold the
+    /// window's lock while it runs.
+    #[cfg(test)]
+    pub(crate) fn set_apply_hold(&self, hold: Option<ApplyHold>) {
+        *self.apply_hold.write() = hold;
     }
 
     /// Looks up `connection_id`'s subscription `query_id` on `map_name`.
