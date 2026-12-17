@@ -4311,8 +4311,11 @@ weaker than a test.
   stage (`TG-LIVE-004`) adds `buffer < stage` and `shed < stage`: the stage lock is a leaf — nothing
   of this list, and no other stage, is taken under it, only the channel's own `try_reserve` and the
   unbounded send of a re-snapshot request — the close takes it under the buffer lock, and a node
-  shed runs with no stage lock of the pusher held and takes one victim stage at a time. The tests
-  below.
+  shed runs with no stage lock of the pusher held and takes one victim stage at a time. A live
+  delivery adds `window < stage`: it takes its connection's stage lock under its window's lock (the
+  push or mark of `TG-LIVE-001`(b)), and nothing takes a window lock under a stage lock; its handle
+  lookup is made before the window lock and its node shed after it, so neither the connection
+  registry nor the shed is taken under a window lock. The tests below.
 - **Not claimed:**
   - A hard entries or bytes bound: both are soft by the writes between their admission and their
     enqueue (at most one per held key writer; `n` entries for an expiry admission of `n`
@@ -4321,7 +4324,8 @@ weaker than a test.
   - An order across keys: writes of different keys — also from one connection in sequence, and
     of one map — can reach a subscriber in another order than they were applied, since their
     lanes deliver independently. One key's order and the converged state are kept, as across the
-    nodes of a cluster.
+    nodes of a cluster — the frames of different keys may still leave in another order; one
+    window's staged deltas follow its applies (`TG-LIVE-001`(b)).
   - Entries queued when the process stops: they are discarded (the writes are durable; their
     subscribers reconnect).
   - A per-map share of a lane: one subscribed map whose fan-out is slow can fill lane *i*, and
@@ -4364,7 +4368,8 @@ weaker than a test.
   `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe`,
   `the_lane_bounds_hold_for_a_pending_key_after_the_last_unsubscribe`,
   `the_lane_threads_end_once_the_registry_is_dropped`,
-  `every_lane_series_is_registered_at_zero_and_a_fence_is_observed`. Each was shown red on the
+  `every_lane_series_is_registered_at_zero_and_a_fence_is_observed`,
+  `a_node_shed_runs_with_no_window_lock_held`. Each was shown red on the
   mutant the table below names.
 - **Violation consequence:** a subscriber receives one key's changes out of order and ends on an
   older value; a write is left without fan-out and its subscribers hold a stale row; a write
@@ -4395,6 +4400,7 @@ weaker than a test.
 | `a_connection_is_a_target_while_it_holds_a_query` (`query.rs`) | the `SERVER_EVENT` targets through a connection's first and last query, by every removal and a replacement. Shown red on the trees whose `unregister` does not lower the count, that keep the set at a connection's last query, and that keep it at its first | CI (`cargo test`) |
 | `every_set_read_after_a_register_returned_carries_it` (`query.rs`) | the races between a fill of the connection set and a change. Shown red on the tree whose fill stores the set after it released the structure | CI (`cargo test`) |
 | `a_write_parked_between_apply_and_enqueue_holds_the_fence`, `a_newer_write_is_not_folded_under_a_queued_older_one_after_the_last_unsubscribe` (`query.rs`) | the ticket and the pending-key enqueue, as `TG-LIVE-001` lists them | CI (`cargo test`) |
+| `a_node_shed_runs_with_no_window_lock_held` (`query.rs`) | the node shed's position in `window < stage`: a live delivery whose staged bytes pass the node budget runs the shed once its window lock is released, and the shed still marks the victim's stream. Shown red on the tree that pushes and sheds (`push_query_updates`) inside the continuation and on the one without the shed call | CI (`cargo test`) |
 
 ### TG-LIVE-001: A live query's snapshot carries the writes made during its scan and precedes every update of its subscription
 
@@ -4405,7 +4411,14 @@ weaker than a test.
   (a) its snapshot `QUERY_RESP` is enqueued on the connection before every `QUERY_UPDATE` of that
   registration;
   (b) for every key, the subscriber ends on the last write of the key whose fan-out ran: the last
-  frame of that registration the connection is sent that concerns the key reflects it;
+  frame of that registration the connection is sent that concerns the key reflects it, and one
+  subscription's deltas reach its connection's delta stage in the order of its window's applies: a
+  live delivery applies, projects, encodes and pushes in one critical section of the window's
+  lock, so no delivery on another lane applies to that window between another delivery's apply and
+  its push; so a displacement `LEAVE` or a promotion `ENTER` of a key is never staged before, nor
+  after, a delta of that key from an apply on the other side of it, and for every key the last
+  frame of the registration that concerns it reflects the key's place in the window after the last
+  apply that changed it;
   (c) an overflow (more than 4096 distinct keys of any event kind captured) answers with the
   snapshot and then `QUERY_SNAPSHOT_OVERFLOW`, sent by the subscribe's task, and that registration
   is removed; a full outbound queue is no overflow: a live subscribe waits, with no timeout, for a
@@ -4471,6 +4484,19 @@ weaker than a test.
   write is treated like any write: captured while its buffer is active, delivered live after it.
   So a queued older value cannot be folded over a newer one the scan read whose apply returned
   `Ok`. A `snapshot_only` query does not fence.
+  For (b)'s push order, `deliver_mutation` looks the connection's handle up and encodes the
+  written key's value (once per projection) before the window lock, and then applies, projects,
+  encodes the other keys' values and pushes (or marks) inside `LiveWindow::apply_batch_then`'s
+  continuation, which runs under the window's lock — also for an empty batch, which takes the lock
+  and runs the continuation with no deltas. Every stage push or mark that a window apply causes for
+  its subscription is made inside that apply's continuation, through `handle.stage.push` /
+  `handle.stage.mark`; the node shed (`ConnectionRegistry::shed_if_over_budget`) runs after the
+  section and only when the continuation pushed or marked, so `push_query_updates` (push and shed)
+  is never called inside a continuation. A push made for a delivery whose apply produced no delta,
+  or for a subscription with no apply, is made inside the same continuation (through
+  `apply_batch_then` with an empty batch), so it is ordered with the window's applies and
+  re-snapshots. Inside a continuation only the connection's stage lock is taken: no `.await`, no
+  registry, buffer, index or lane lock, and no node shed (`TG-FAN-001`'s `window < stage`).
 - **Not claimed:**
   - Cross-node live delivery (TODO-276/277/471/494/850).
   - OR-Map entries as rows: an OR event is a non-match (TODO-993).
@@ -4516,7 +4542,9 @@ weaker than a test.
   capturing registration is installed in the tail, immediately before the scan; the reservation
   captures nothing), `deliver_live_snapshot`, the subscribe guard and the fold;
   `query/delta_buffer.rs`; `query/window.rs` (`LiveWindow::apply_batch`, which the fold, the
-  window's first load and each live write share); `query/sub_index.rs` (a capturing subscription
+  window's first load and each live write share, and `LiveWindow::apply_batch_then`, the
+  continuation form a live delivery pushes in, `QuerySubscription::apply_and_project_then`);
+  `network/connection.rs` (`ConnectionRegistry::shed_if_over_budget`); `query/sub_index.rs` (a capturing subscription
   is a candidate of every write, `TG-LIVE-005`); the two fan-out sites of `service/domain/crdt.rs`
   (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
   fan-out is delivered from, its tickets and the fence); `network/handlers/websocket.rs`
@@ -4565,7 +4593,13 @@ weaker than a test.
   `an_own_write_entering_a_full_window_sends_the_writer_the_displacement`,
   `an_own_write_leaving_the_window_sends_the_writer_the_promotion`,
   `a_foreign_write_after_own_writes_gives_the_writer_the_fresh_windows_deltas`,
-  `the_written_keys_deltas_carry_the_write_stamp` (`query.rs`);
+  `the_written_keys_deltas_carry_the_write_stamp`,
+  `a_displacement_cannot_be_pushed_before_the_update_it_followed`,
+  `a_promotion_cannot_be_pushed_after_the_leave_that_followed_it`,
+  `the_apply_hold_runs_between_the_apply_and_the_push`,
+  `an_empty_batch_continuation_is_ordered_with_a_reseed`,
+  `a_node_shed_runs_with_no_window_lock_held`,
+  `a_delivery_with_no_handle_still_moves_the_window` (`query.rs`);
   `deliver_mutation_echoes_the_writer_and_projects` (`crdt.rs`);
   `a_fold_keeps_the_highest_stamp`, `a_stamped_pair_that_would_cancel_keeps_a_leave`,
   `folded_delivery_leaves_the_client_at_the_unfolded_rows` (`network/delta_stage.rs`);
@@ -4579,9 +4613,11 @@ weaker than a test.
   `a_batch_shows_the_page_of_the_values_its_keys_end_with` (`window.rs`);
   `sim_a_subscribe_gets_writes_still_queued_on_the_lane_under_a_partition`
   (`tests/sim_fanout_lane.rs`). Each but the disconnect test was shown red on the mutant the table
-  below names. The simulation smoke
-  `sim_live_subscribe_converges_under_concurrent_writes` is not an enforcer: nothing in it makes a
-  write land during the scan. Against a running server (a `fault-injection` build that holds a
+  below names. The simulation smokes
+  `sim_live_subscribe_converges_under_concurrent_writes` and
+  `sim_a_limited_windows_client_view_equals_its_window_under_a_partition`
+  (`tests/sim_fanout_lane.rs`) are not enforcers: nothing in the first makes a write land during
+  the scan, and nothing in the second makes a delivery park between its apply and its push. Against a running server (a `fault-injection` build that holds a
   live subscribe after its scan): `tests/integration-rust/query-snapshot-overflow.test.ts`, in the
   liveness suite. Its fold case was shown red with the buffer bypassed (`route` skipped, so the
   held writes went out as `QUERY_UPDATE`s before the snapshot), and its overflow case with the
@@ -4590,7 +4626,7 @@ weaker than a test.
   from it and never reaches the client as a change, so the subscriber holds a stale row for as
   long as the key is not written again; or a change reaches the client before the result it
   belongs to and is overwritten by it.
-- **Discovered by:** TODO-985 (the snapshot fence dropped writes made during the scan by their stamp); fixed and catalogued by SPEC-418a.
+- **Discovered by:** TODO-985 (the snapshot fence dropped writes made during the scan by their stamp); fixed and catalogued by SPEC-418a. (b)'s push order: SPEC-452c Audit v1 (one window's apply and its push were two critical sections, so two lanes could stage its deltas in the opposite order); fixed and catalogued by SPEC-452c0.
 - **Status:** decided, **enforced**.
 
 | Enforcer | What it covers | Where it runs |
@@ -4635,6 +4671,11 @@ weaker than a test.
 | `a_write_during_the_resnapshot_scan_is_in_it`, `a_row_moved_out_between_the_resnapshot_scan_and_its_seed_leaves`, `a_delivery_parked_at_its_structure_read_loses_nothing_to_the_reset`, `a_delivery_routed_before_the_resnapshot_cannot_follow_it`, `entries_discarded_at_the_mark_never_follow_the_resnapshot` | (h), as `TG-LIVE-004` lists them | CI (`cargo test`) |
 | `live-event-loss`, stage arms (`tests/integration-rust`) | (h) on the wire, as `TG-LIVE-004` lists them | CI (`pnpm test:integration-rust`) |
 | `sim_live_subscribe_converges_under_concurrent_writes` | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes) that checks the replayed frames end at the stored rows; nothing in it makes a write land during the scan | CI (`pnpm test:sim`) |
+| `a_displacement_cannot_be_pushed_before_the_update_it_followed`, `a_promotion_cannot_be_pushed_after_the_leave_that_followed_it` (`query.rs`) | (b)'s push order on a limited window: a delivery on one lane parked between its apply and its push while a delivery of another key on another lane displaces, or removes the promoted, key; the client's rows built from the frames equal the window and a fresh query. Shown red on the tree whose `apply_batch_then` runs its continuation after the window lock is released (the client keeps a key the window does not hold) | CI (`cargo test`) |
+| `the_apply_hold_runs_between_the_apply_and_the_push` (`query.rs`) | the continuation's position: the apply hold sees the window locked, the apply's deltas with the written key's `ENTER`, and nothing of the delivery staged yet, while the entry is staged once the delivery returns (the subscriber's channel is kept full). Shown red on the trees that call the hold after the push, before the apply, and outside the window lock | CI (`cargo test`) |
+| `an_empty_batch_continuation_is_ordered_with_a_reseed` (`query.rs`) | an empty batch's continuation runs under the window lock, so a `LEAVE` it pushes while a re-snapshot waits for the lock lands in the marked stream and the client ends at the reseeded rows. Shown red on the tree whose empty batch runs the continuation without the lock and on the one that skips it | CI (`cargo test`) |
+| `a_delivery_with_no_handle_still_moves_the_window` (`query.rs`) | a delivery to a subscription whose connection is gone from the connection registry still applies to its window, as a twin window predicts. Shown red on the tree that skips the apply when there is no handle | CI (`cargo test`) |
+| `sim_a_limited_windows_client_view_equals_its_window_under_a_partition` (`tests/sim_fanout_lane.rs`) | not an enforcer: a fault-scenario smoke (partition and heal of the other nodes around concurrent writes and removes over keys on several lanes) that checks a limited window's replayed frames end at a fresh limited query; nothing in it parks a delivery between its apply and its push | CI (`pnpm test:sim`) |
 
 ### TG-LIVE-002: A live search's view converges to a fresh search, whatever the interleaving of its subscribe with writes
 
