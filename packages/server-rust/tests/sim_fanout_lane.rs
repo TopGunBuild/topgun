@@ -447,7 +447,7 @@ async fn sim_a_limited_windows_client_view_equals_its_window_under_a_partition()
 
     for iteration in 0..ITERATIONS {
         cluster.inject_partition(&[1], &[2]);
-        let writes: Vec<_> = keys
+        let ops: Vec<_> = keys
             .iter()
             .enumerate()
             .map(|(i, key)| {
@@ -468,7 +468,7 @@ async fn sim_a_limited_windows_client_view_equals_its_window_under_a_partition()
                 ))
             })
             .collect();
-        for write in writes {
+        for write in ops {
             write.await.expect("the write task");
         }
         cluster.heal_partition();
