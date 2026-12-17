@@ -946,29 +946,56 @@ impl QueryRegistry {
             }
             #[cfg(test)]
             self.pass_route_hold(key);
-            sub.apply_and_project_then([(key, new_value, matches)], |deltas| {
+            // Everything that takes a registry lock or encodes the write's own
+            // value is done before the window lock, which is held through the
+            // push: under it only the connection's stage lock may be taken
+            // (`TG-FAN-001`). The apply itself runs with or without a handle, so
+            // the window follows every write.
+            let handle = connections.get(sub.connection_id);
+            if handle.as_ref().is_some_and(|handle| !handle.owed_closed()) {
+                #[cfg(test)]
+                if let Some(handle) = &handle {
+                    self.install_live_at_register(handle, sub);
+                }
+                // The written key's ENTER or UPDATE carries the write's value, so
+                // it is encoded here, once per projection, and a large write does
+                // not lengthen the window's critical section.
+                if let Some(value) = new_value.filter(|_| matches) {
+                    written
+                        .entry(sub.fields.as_deref())
+                        .or_insert_with(|| match &sub.fields {
+                            Some(fields) => {
+                                encode_value(map_name, key, &project_fields(fields, value))
+                            }
+                            None => encode_value(map_name, key, value),
+                        });
+                }
+            }
+            // The deltas are pushed under the window lock that applied them, so
+            // one window's deltas reach its stage in the order of its applies
+            // (`TG-LIVE-001`(b)); the node shed takes other connections' stages
+            // and runs only after the lock is released.
+            let pushed = sub.apply_and_project_then([(key, new_value, matches)], |deltas| {
                 #[cfg(test)]
                 self.pass_apply_hold(key, &deltas);
                 if deltas.is_empty() {
-                    return;
+                    return false;
                 }
-                let Some(handle) = connections.get(sub.connection_id) else {
-                    return;
+                let Some(handle) = &handle else {
+                    return false;
                 };
                 // A connection that lost an owed event is being torn down and its
                 // subscriptions end with it: nothing more is encoded for it
                 // (`TG-LIVE-003`).
                 if handle.owed_closed() {
-                    return;
+                    return false;
                 }
-                #[cfg(test)]
-                self.install_live_at_register(&handle, sub);
                 let mut encoded = Vec::with_capacity(deltas.len());
                 for delta in &deltas {
                     // Only the written key's ENTER or UPDATE carries the same value in
-                    // every window (the write's, projected); a promoted row carries the
-                    // value its own window retained, under its own projection, so it is
-                    // encoded here, per window.
+                    // every window (the write's, projected, encoded above); a promoted
+                    // row carries the value its own window retained, under its own
+                    // projection, so it is encoded here, per window.
                     let value = if matches!(delta.event, ChangeEventType::LEAVE) {
                         Some(Bytes::from_static(ENCODED_NIL))
                     } else if delta.key == key {
@@ -990,11 +1017,15 @@ impl QueryRegistry {
                     encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
                 }
                 if encoded.len() == deltas.len() {
-                    connections.push_query_updates(&handle, sub, encoded);
+                    handle.stage.push(&handle.tx, sub, encoded);
                 } else {
                     handle.stage.mark(sub);
                 }
+                true
             });
+            if pushed {
+                connections.shed_if_over_budget();
+            }
         }
     }
 
@@ -1045,9 +1076,22 @@ impl QueryRegistry {
     }
 
     /// Sets the hold every delivery passes between its window apply and its
-    /// first push or mark, with the written key and the apply's deltas. The
-    /// hold must not call any method of the window: a delivery may hold the
-    /// window's lock while it runs.
+    /// first push or mark, with the written key and the apply's deltas, also
+    /// when they are empty. The hold runs with the window's lock held, so it
+    /// must not call any method of the window: the lock is not reentrant.
+    ///
+    /// The contract the hold observes (`TG-LIVE-001`(b)): every stage push or
+    /// mark a window apply causes for its subscription is made inside that
+    /// apply's [`LiveWindow::apply_batch_then`] continuation, under the window
+    /// lock, through `handle.stage.push` / `handle.stage.mark`; the node shed
+    /// ([`ConnectionRegistry::shed_if_over_budget`]) runs after the
+    /// continuation returns, so `ConnectionRegistry::push_query_updates` is
+    /// never called inside one. A push for a delivery whose apply produced no
+    /// delta is made in the same continuation, which is reached with empty
+    /// deltas too; a subscription with nothing to apply enters the same section
+    /// through `apply_batch_then(std::iter::empty(), ..)`. Inside a
+    /// continuation only the connection's stage lock may be taken: no
+    /// `.await`, no registry, buffer, index or lane lock, and no node shed.
     #[cfg(test)]
     pub(crate) fn set_apply_hold(&self, hold: Option<ApplyHold>) {
         *self.apply_hold.write() = hold;
@@ -11115,7 +11159,7 @@ mod tests {
         /// The first key `{prefix}{n}` on another lane than `of`.
         fn key_off_lane(&self, of: &str, prefix: &str) -> String {
             assert!(self.lanes().lane_count() >= 2, "two lanes can interleave");
-            (0..)
+            (0..u32::MAX)
                 .map(|n| format!("{prefix}{n}"))
                 .find(|key| self.lane(key) != self.lane(of))
                 .expect("a key on another lane")
@@ -11492,7 +11536,10 @@ mod tests {
         mark_for_resnapshot(&fx, LIVE_ID);
         let mut frames =
             snapshot_within(&s, &mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
-        release_tx.send(()).expect("release");
+        // The gate is only a bound: the continuation may already have timed
+        // out of it and dropped its end, which leaves the push's order to the
+        // window lock alone, as this test means.
+        let _ = release_tx.send(());
         continuation.join().expect("the continuation's thread");
         if !frames
             .iter()

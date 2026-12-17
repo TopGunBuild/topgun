@@ -549,6 +549,8 @@ pub struct ConnectionRegistry {
 #[cfg(test)]
 pub(crate) type ShedProbe = Arc<dyn Fn() + Send + Sync>;
 
+// The test-only shed probe is a closure, with nothing to show.
+#[cfg_attr(test, allow(clippy::missing_fields_in_debug))]
 impl std::fmt::Debug for ConnectionRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let observer_count = self
