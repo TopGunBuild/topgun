@@ -2305,4 +2305,488 @@ mod tests {
             None
         );
     }
+
+    // -- Generated placeholder matching against a segment-wise reference --
+
+    use proptest::strategy::{BoxedStrategy, Just, Strategy, Union};
+
+    /// One segment of a generated pattern. Kept structured, so the reference
+    /// below never re-parses the rendered pattern string.
+    #[derive(Debug, Clone)]
+    enum GenSeg {
+        Lit(String),
+        Star,
+        StarStar,
+        Id,
+        Tenant,
+    }
+
+    impl GenSeg {
+        fn render(&self) -> &str {
+            match self {
+                Self::Lit(literal) => literal,
+                Self::Star => "*",
+                Self::StarStar => "**",
+                Self::Id => "{auth.id}",
+                Self::Tenant => "{auth.tenant}",
+            }
+        }
+
+        /// The principal's value a placeholder names, raw: `None` for a
+        /// segment that is no placeholder or a value the principal lacks.
+        fn value<'a>(&self, who: Option<&'a topgun_core::Principal>) -> Option<&'a str> {
+            match self {
+                Self::Id => who.map(|p| p.id.as_str()),
+                Self::Tenant => who.and_then(|p| p.tenant.as_deref()),
+                _ => None,
+            }
+        }
+
+        fn is_placeholder(&self) -> bool {
+            matches!(self, Self::Id | Self::Tenant)
+        }
+    }
+
+    fn render_segments(segments: &[GenSeg], sep: char) -> String {
+        segments
+            .iter()
+            .map(GenSeg::render)
+            .collect::<Vec<_>>()
+            .join(&sep.to_string())
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RefSeg<'a> {
+        Lit(&'a str),
+        One,
+        Any,
+    }
+
+    /// TG-AUTHZ-003 clauses (1)-(2), read from the statement rather than from
+    /// `resolve_pattern`: a placeholder takes the principal's value when the
+    /// principal is present and the value is present, non-empty and free of
+    /// `sep`, and is then compared byte for byte, whatever it contains. The
+    /// flag reports an unfillable placeholder, resolved here as one segment.
+    fn reference_segments<'a>(
+        segments: &'a [GenSeg],
+        who: Option<&'a topgun_core::Principal>,
+        sep: char,
+    ) -> (Vec<RefSeg<'a>>, bool) {
+        let mut unfilled = false;
+        let resolved = segments
+            .iter()
+            .map(|segment| match segment {
+                GenSeg::Lit(literal) => RefSeg::Lit(literal),
+                GenSeg::Star => RefSeg::One,
+                GenSeg::StarStar => RefSeg::Any,
+                GenSeg::Id | GenSeg::Tenant => match segment.value(who) {
+                    Some(value) if who.is_some() && !value.is_empty() && !value.contains(sep) => {
+                        RefSeg::Lit(value)
+                    }
+                    _ => {
+                        unfilled = true;
+                        RefSeg::One
+                    }
+                },
+            })
+            .collect();
+        (resolved, unfilled)
+    }
+
+    /// Whether `pattern` matches `name` split at `sep`, by a boolean table
+    /// over (pattern position, input position) instead of the recursion
+    /// `match_segments` uses, so the two cannot share a mistake.
+    fn reference_match(pattern: &[RefSeg], name: &str, sep: char) -> bool {
+        let input: Vec<&str> = name.split(sep).collect();
+        let (n, m) = (pattern.len(), input.len());
+        // matches[i][j]: pattern[i..] matches input[j..].
+        let mut matches = vec![vec![false; m + 1]; n + 1];
+        matches[n][m] = true;
+        for i in (0..n).rev() {
+            for j in (0..=m).rev() {
+                matches[i][j] = match pattern[i] {
+                    RefSeg::Any => matches[i + 1][j] || (j < m && matches[i][j + 1]),
+                    RefSeg::One => j < m && matches[i + 1][j + 1],
+                    RefSeg::Lit(literal) => j < m && literal == input[j] && matches[i + 1][j + 1],
+                };
+            }
+        }
+        matches[0][0]
+    }
+
+    #[derive(Debug, Clone)]
+    struct PlaceholderCase {
+        map_pattern: Vec<GenSeg>,
+        key_pattern: Option<Vec<GenSeg>>,
+        who: Option<topgun_core::Principal>,
+        map: String,
+        key: Option<String>,
+        /// Some segment of the map or key was derived as a near miss.
+        near_miss: bool,
+        allow_id: usize,
+        deny_id: usize,
+    }
+
+    /// Whether a write policy with the case's patterns applies, per
+    /// TG-AUTHZ-003 and TG-AUTHZ-004: an unfilled placeholder makes an allow
+    /// not apply and a deny's map segment one `*`; a deny's `keyPattern` with
+    /// an unfilled placeholder, or on an operation with no key, applies to
+    /// every key; a pattern that is a lone `*` matches every name.
+    fn reference_applies(case: &PlaceholderCase, deny: bool) -> bool {
+        let who = case.who.as_ref();
+        let map_applies = render_segments(&case.map_pattern, '.') == "*" || {
+            let (segments, unfilled) = reference_segments(&case.map_pattern, who, '.');
+            (deny || !unfilled) && reference_match(&segments, &case.map, '.')
+        };
+        let key_applies = match (&case.key_pattern, &case.key) {
+            (None, _) => true,
+            (Some(_), None) => deny,
+            (Some(key_pattern), Some(key)) => {
+                render_segments(key_pattern, ':') == "*" || {
+                    let (segments, unfilled) = reference_segments(key_pattern, who, ':');
+                    if unfilled {
+                        deny
+                    } else {
+                        reference_match(&segments, key, ':')
+                    }
+                }
+            }
+        };
+        map_applies && key_applies
+    }
+
+    const LITERAL_CHARS: [char; 6] = ['a', 'b', 'A', 'é', 'İ', 'ß'];
+
+    /// A literal of 1-3 characters; `other_sep`, the other pattern's
+    /// separator, is an ordinary character here.
+    fn gen_literal(other_sep: char) -> impl Strategy<Value = String> {
+        let mut chars = LITERAL_CHARS.to_vec();
+        chars.push(other_sep);
+        proptest::collection::vec(proptest::sample::select(chars), 1..=3)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn gen_segment(other_sep: char) -> impl Strategy<Value = GenSeg> {
+        proptest::prop_oneof![
+            3 => gen_literal(other_sep).prop_map(GenSeg::Lit),
+            1 => Just(GenSeg::Star),
+            1 => Just(GenSeg::StarStar),
+            4 => Just(GenSeg::Id),
+            4 => Just(GenSeg::Tenant),
+        ]
+    }
+
+    /// Ids and tenants an operator would not expect: empty, glob-like,
+    /// placeholder-like, holding either separator, case variants, non-ASCII
+    /// and a NUL.
+    fn gen_principal_value() -> impl Strategy<Value = String> {
+        let raw = proptest::collection::vec(
+            proptest::sample::select(vec!['a', 'A', '.', ':', '*', '{', '}', 'é', 'İ', '\u{0}']),
+            1..=4,
+        )
+        .prop_map(|chars| chars.into_iter().collect::<String>());
+        proptest::prop_oneof![
+            Just(String::new()),
+            Just("*".to_string()),
+            Just("**".to_string()),
+            Just("{auth.id}".to_string()),
+            Just("a.b".to_string()),
+            Just("a:b".to_string()),
+            Just("A".to_string()),
+            raw,
+        ]
+    }
+
+    fn gen_principal() -> impl Strategy<Value = Option<topgun_core::Principal>> {
+        let tenant = proptest::prop_oneof![
+            1 => Just(None),
+            2 => gen_principal_value().prop_map(Some),
+        ];
+        proptest::prop_oneof![
+            1 => Just(None),
+            7 => (gen_principal_value(), tenant).prop_map(|(id, tenant)| Some(topgun_core::Principal {
+                id,
+                roles: Vec::new(),
+                tenant,
+                kind: PrincipalKind::User,
+            })),
+        ]
+    }
+
+    /// `value` changed slightly: every character's case flipped, one
+    /// character appended or the last one dropped; never `value` itself.
+    fn near_miss(value: String) -> impl Strategy<Value = String> {
+        (0..3_u8, proptest::sample::select(LITERAL_CHARS.to_vec())).prop_map(move |(how, extra)| {
+            let flipped: String = value
+                .chars()
+                .map(|c| {
+                    if c.is_uppercase() {
+                        c.to_lowercase().to_string()
+                    } else {
+                        c.to_uppercase().to_string()
+                    }
+                })
+                .collect();
+            match how {
+                0 if flipped != value => flipped,
+                2 if !value.is_empty() => {
+                    let mut shorter = value.clone();
+                    shorter.pop();
+                    shorter
+                }
+                _ => format!("{value}{extra}"),
+            }
+        })
+    }
+
+    /// The input segments one pattern segment is matched against, and
+    /// whether they are a near miss.
+    fn derived_segments(
+        segment: &GenSeg,
+        who: Option<&topgun_core::Principal>,
+        other_sep: char,
+    ) -> BoxedStrategy<(Vec<String>, bool)> {
+        let exact_or_near = |value: String| -> BoxedStrategy<(Vec<String>, bool)> {
+            proptest::prop_oneof![
+                8 => Just((vec![value.clone()], false)),
+                1 => near_miss(value).prop_map(|near| (vec![near], true)),
+            ]
+            .boxed()
+        };
+        match segment {
+            GenSeg::Lit(literal) => exact_or_near(literal.clone()),
+            GenSeg::Star => gen_literal(other_sep)
+                .prop_map(|one| (vec![one], false))
+                .boxed(),
+            GenSeg::StarStar => proptest::collection::vec(gen_literal(other_sep), 0..=2)
+                .prop_map(|many| (many, false))
+                .boxed(),
+            GenSeg::Id | GenSeg::Tenant => {
+                // The placeholder's own raw value, separators and all, and
+                // sometimes the other placeholder's, so a value read from the
+                // wrong principal field lands on the segment too.
+                let other = if matches!(segment, GenSeg::Id) {
+                    GenSeg::Tenant
+                } else {
+                    GenSeg::Id
+                };
+                let mut options = Vec::new();
+                if let Some(own) = segment.value(who) {
+                    options.push((3, exact_or_near(own.to_string())));
+                }
+                if let Some(theirs) = other.value(who) {
+                    options.push((1, exact_or_near(theirs.to_string())));
+                }
+                if options.is_empty() {
+                    return gen_literal(other_sep)
+                        .prop_map(|one| (vec![one], false))
+                        .boxed();
+                }
+                Union::new_weighted(options).boxed()
+            }
+        }
+    }
+
+    /// A map name or key: half the time random segments, half derived
+    /// segment by segment from `pattern`.
+    fn gen_name(
+        pattern: &[GenSeg],
+        who: Option<&topgun_core::Principal>,
+        sep: char,
+    ) -> BoxedStrategy<(String, bool)> {
+        let other_sep = if sep == '.' { ':' } else { '.' };
+        let joiner = sep.to_string();
+        let random = proptest::collection::vec(gen_literal(other_sep), 1..=5)
+            .prop_map(move |segments| (segments.join(&joiner), false));
+        let joiner = sep.to_string();
+        let derived = pattern
+            .iter()
+            .map(|segment| derived_segments(segment, who, other_sep))
+            .collect::<Vec<_>>()
+            .prop_map(move |parts| {
+                let near = parts.iter().any(|(_, near)| *near);
+                let segments: Vec<String> = parts.into_iter().flat_map(|(s, _)| s).collect();
+                (segments.join(&joiner), near)
+            });
+        proptest::prop_oneof![random, derived].boxed()
+    }
+
+    fn gen_placeholder_case() -> impl Strategy<Value = PlaceholderCase> {
+        (
+            proptest::collection::vec(gen_segment(':'), 1..=4),
+            proptest::option::of(proptest::collection::vec(gen_segment('.'), 1..=3)),
+            gen_principal(),
+            0..8_usize,
+            0..8_usize,
+        )
+            .prop_flat_map(|(map_pattern, key_pattern, who, allow_id, deny_id)| {
+                let map = gen_name(&map_pattern, who.as_ref(), '.');
+                // A key pattern absent still meets random keys.
+                let key_source = key_pattern.clone().unwrap_or_else(|| vec![GenSeg::Star]);
+                let key = proptest::prop_oneof![
+                    1 => Just(None),
+                    5 => gen_name(&key_source, who.as_ref(), ':').prop_map(Some),
+                ];
+                (
+                    Just(map_pattern),
+                    Just(key_pattern),
+                    Just(who),
+                    map,
+                    key,
+                    Just(allow_id),
+                    Just(deny_id),
+                )
+            })
+            .prop_map(
+                |(map_pattern, key_pattern, who, (map, map_near), key, allow_id, deny_id)| {
+                    let key_near = key.as_ref().is_some_and(|(_, near)| *near);
+                    PlaceholderCase {
+                        map_pattern,
+                        key_pattern,
+                        who,
+                        map,
+                        key: key.map(|(key, _)| key),
+                        near_miss: map_near || key_near,
+                        allow_id,
+                        deny_id,
+                    }
+                },
+            )
+    }
+
+    /// The case's patterns as a write allow and a write deny, checked against
+    /// the grammar upsert admits, and the case as a failure message shows it.
+    fn case_policies(case: &PlaceholderCase) -> (PermissionPolicy, PermissionPolicy, String) {
+        let map_pattern = render_segments(&case.map_pattern, '.');
+        let key_pattern = case
+            .key_pattern
+            .as_ref()
+            .map(|segments| render_segments(segments, ':'));
+        validate_pattern(&map_pattern, '.', "mapPattern", Some(true))
+            .unwrap_or_else(|refusal| panic!("{map_pattern:?}: {refusal:?}"));
+        if let Some(key_pattern) = &key_pattern {
+            validate_pattern(key_pattern, ':', "keyPattern", Some(true))
+                .unwrap_or_else(|refusal| panic!("{key_pattern:?}: {refusal:?}"));
+        }
+        let policy = |id: String, effect| PermissionPolicy {
+            id,
+            map_pattern: map_pattern.clone(),
+            key_pattern: key_pattern.clone(),
+            action: PermissionAction::Write,
+            effect,
+            condition: None,
+        };
+        let shown = format!(
+            "mapPattern {map_pattern:?}, keyPattern {key_pattern:?}, principal {:?}, \
+             map {:?}, key {:?}",
+            case.who, case.map, case.key
+        );
+        (
+            policy(format!("gen-allow-{}", case.allow_id), PolicyEffect::Allow),
+            policy(format!("gen-deny-{}", case.deny_id), PolicyEffect::Deny),
+            shown,
+        )
+    }
+
+    /// TG-AUTHZ-003 over generated patterns, principals and names: through
+    /// `evaluate_key` (so the store pre-filter is on the path) an allow
+    /// applies exactly where the segment reference says, a deny applies
+    /// exactly where it says, and a deny never narrows what its allow twin
+    /// admits.
+    #[test]
+    fn placeholder_matching_agrees_with_a_segment_reference() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::cell::Cell;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let filled_allows = Cell::new(0_u32);
+        let unfilled_denies = Cell::new(0_u32);
+        let near_misses_denied = Cell::new(0_u32);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 4096,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&gen_placeholder_case(), |case| {
+                let (allow_policy, deny_policy, shown) = case_policies(&case);
+                let decide = |policies| {
+                    rt.block_on(configured(policies).evaluate_key(
+                        case.who.as_ref(),
+                        PermissionAction::Write,
+                        &case.map,
+                        case.key.as_deref(),
+                        &rmpv::Value::Nil,
+                    ))
+                };
+                let allow = decide(vec![allow_policy]);
+                let deny = decide(vec![allow_all(), deny_policy]);
+                proptest::prop_assert_eq!(
+                    allow == Allowed,
+                    reference_applies(&case, false),
+                    "allow: {}",
+                    shown
+                );
+                proptest::prop_assert_eq!(
+                    deny == Denied,
+                    reference_applies(&case, true),
+                    "deny: {}",
+                    shown
+                );
+                proptest::prop_assert!(
+                    allow != Allowed || deny == Denied,
+                    "a deny narrowed its allow twin: {}",
+                    shown
+                );
+
+                let has_placeholder =
+                    |segments: &[GenSeg]| segments.iter().any(GenSeg::is_placeholder);
+                let has_unfilled = |segments: &[GenSeg], sep| {
+                    reference_segments(segments, case.who.as_ref(), sep).1
+                };
+                if allow == Allowed
+                    && (has_placeholder(&case.map_pattern)
+                        || case.key_pattern.as_deref().is_some_and(has_placeholder))
+                {
+                    filled_allows.set(filled_allows.get() + 1);
+                }
+                if deny == Denied
+                    && (has_unfilled(&case.map_pattern, '.')
+                        || case
+                            .key_pattern
+                            .as_deref()
+                            .is_some_and(|segments| has_unfilled(segments, ':')))
+                {
+                    unfilled_denies.set(unfilled_denies.get() + 1);
+                }
+                if case.near_miss && allow == Denied {
+                    near_misses_denied.set(near_misses_denied.get() + 1);
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
+
+        // Read only after a green run, in which nothing was shrunk, so each
+        // counts generated cases.
+        let counts = (
+            filled_allows.get(),
+            unfilled_denies.get(),
+            near_misses_denied.get(),
+        );
+        eprintln!("filled allows, unfilled denies, near misses denied: {counts:?}");
+        assert!(
+            counts.0 >= 200,
+            "allows through a filled placeholder: {counts:?}"
+        );
+        assert!(
+            counts.1 >= 200,
+            "denies through an unfilled placeholder: {counts:?}"
+        );
+        assert!(counts.2 >= 200, "near misses an allow refused: {counts:?}");
+    }
 }
