@@ -999,6 +999,10 @@ impl QueryRegistry {
                     let value = if matches!(delta.event, ChangeEventType::LEAVE) {
                         Some(Bytes::from_static(ENCODED_NIL))
                     } else if delta.key == key {
+                        // Always filled before the lock: the written key has an
+                        // ENTER or UPDATE only when it matches, and the pre-lock
+                        // encode ran under the same handle and `owed_closed`
+                        // checks. The fallback only keeps a drifted gate correct.
                         written
                             .entry(sub.fields.as_deref())
                             .or_insert_with(|| encode_value(map_name, key, &delta.value))

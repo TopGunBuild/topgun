@@ -889,7 +889,10 @@ impl ConnectionRegistry {
     /// the node's stages over the node budget then sheds, with no stage lock
     /// held: the connection with the most staged query bytes has every stream
     /// that holds entries marked for re-snapshot, then the next one, until the
-    /// node is within its budget.
+    /// node is within its budget. A live delivery does not call it: it pushes
+    /// inside its window's apply continuation and sheds after the window lock
+    /// is released (`TG-LIVE-001`(b), `TG-FAN-001`), which this call, shedding
+    /// at once, must never be placed in.
     pub fn push_query_updates<'a>(
         &self,
         handle: &ConnectionHandle,
