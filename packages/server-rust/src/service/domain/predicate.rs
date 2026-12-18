@@ -2817,4 +2817,419 @@ mod tests {
             &EvalContext::data_only(&forged_k)
         ));
     }
+
+    // ---- Generated: policy verdicts never read record fields named `auth` ----
+
+    use proptest::strategy::{Just, Strategy};
+
+    /// The `auth` value `PolicyEvaluator::evaluate_key` builds from a
+    /// principal: `id`, `roles`, `kind`, then `tenant` only when present.
+    fn auth_value(principal: &topgun_core::Principal) -> rmpv::Value {
+        let mut fields = vec![
+            ("id", s(&principal.id)),
+            (
+                "roles",
+                rmpv::Value::Array(principal.roles.iter().map(|r| s(r)).collect()),
+            ),
+            ("kind", s(principal.kind.as_str())),
+        ];
+        if let Some(tenant) = &principal.tenant {
+            fields.push(("tenant", s(tenant)));
+        }
+        make_map(fields)
+    }
+
+    /// The resource `evaluate_key` builds: `map`, then `key` when present.
+    fn resource_value(map: &str, key: Option<&str>) -> rmpv::Value {
+        let mut fields = vec![("map", s(map))];
+        if let Some(key) = key {
+            fields.push(("key", s(key)));
+        }
+        make_map(fields)
+    }
+
+    /// Strings shared by principals, records and literals, so comparisons
+    /// meet equal values on both sides.
+    const STRING_POOL: [&str; 9] = [
+        "alice", "bob", "x", "admin", "user", "guest", "acme", "m", "k",
+    ];
+
+    fn gen_pool_string() -> impl Strategy<Value = String> {
+        proptest::sample::select(STRING_POOL.to_vec()).prop_map(str::to_string)
+    }
+
+    fn gen_scalar() -> impl Strategy<Value = rmpv::Value> {
+        proptest::prop_oneof![
+            3 => gen_pool_string().prop_map(|v| s(&v)),
+            2 => (0..=5_i64).prop_map(|n| rmpv::Value::Integer(n.into())),
+            1 => proptest::bool::ANY.prop_map(rmpv::Value::Boolean),
+            1 => Just(rmpv::Value::Nil),
+        ]
+    }
+
+    fn gen_literal_value() -> impl Strategy<Value = rmpv::Value> {
+        proptest::prop_oneof![
+            4 => gen_scalar(),
+            1 => proptest::collection::vec(gen_scalar(), 0..=2).prop_map(rmpv::Value::Array),
+        ]
+    }
+
+    const ATTRIBUTES: [&str; 14] = [
+        "auth",
+        "auth.id",
+        "auth.roles",
+        "auth.kind",
+        "auth.tenant",
+        "auth.level",
+        "auth.id.x",
+        "ownerId",
+        "role",
+        "level",
+        "public",
+        "resource.map",
+        "resource.key",
+        "resource.to",
+    ];
+
+    /// `data` names the whole record by definition, and so the generated
+    /// `auth` field with it; it is not an `auth` reference, so the invariant
+    /// says nothing about it.
+    fn names_the_whole_record(value_ref: &str) -> bool {
+        value_ref == "data"
+    }
+
+    /// A JSON condition is not validated, and its `value_ref` `data.auth…`
+    /// reads the record: the stated limit of TG-AUTHZ-002.
+    fn is_the_stated_data_auth_limit(value_ref: &str) -> bool {
+        value_ref == "data.auth" || value_ref.starts_with("data.auth.")
+    }
+
+    /// The `value_ref` pool, with the excluded forms listed and filtered out
+    /// so their exclusion is explicit.
+    fn value_refs() -> Vec<&'static str> {
+        [
+            "auth",
+            "auth.id",
+            "auth.roles",
+            "auth.tenant",
+            "auth.level",
+            "data.ownerId",
+            "data.role",
+            "resource.map",
+            "resource.key",
+            "foo.bar",
+            "data",
+            "data.auth",
+            "data.auth.id",
+        ]
+        .into_iter()
+        .filter(|r| !names_the_whole_record(r) && !is_the_stated_data_auth_limit(r))
+        .collect()
+    }
+
+    fn gen_leaf() -> impl Strategy<Value = PredicateNode> {
+        // Eq and Neq weighted up: they decide on most value pairs, where an
+        // ordered or pattern comparison of unrelated values is just false.
+        let op = proptest::prop_oneof![
+            5 => proptest::sample::select(vec![PredicateOp::Eq, PredicateOp::Neq]),
+            3 => proptest::sample::select(vec![
+                PredicateOp::Gt,
+                PredicateOp::Gte,
+                PredicateOp::Lt,
+                PredicateOp::Lte,
+                PredicateOp::Like,
+                PredicateOp::In,
+                PredicateOp::Between,
+                PredicateOp::ContainsAll,
+                PredicateOp::ContainsAny,
+                PredicateOp::StartsWith,
+                PredicateOp::EndsWith,
+            ]),
+            2 => proptest::sample::select(vec![PredicateOp::IsNull, PredicateOp::IsNotNull]),
+        ];
+        // Weighted toward the `auth` attributes, the half of the pool the
+        // invariant is about.
+        let attribute = proptest::prop_oneof![
+            12 => proptest::sample::select(ATTRIBUTES[..7].to_vec()).prop_map(|a| Some(a.to_string())),
+            4 => proptest::sample::select(ATTRIBUTES[7..].to_vec()).prop_map(|a| Some(a.to_string())),
+            1 => Just(None),
+        ];
+        let side = proptest::prop_oneof![
+            4 => gen_literal_value().prop_map(|v| (Some(v), None)),
+            1 => proptest::sample::select(value_refs()).prop_map(|r| (None, Some(r.to_string()))),
+        ];
+        (op, attribute, side).prop_map(|(op, attribute, (value, value_ref))| PredicateNode {
+            op,
+            attribute,
+            value,
+            value_ref,
+            children: None,
+        })
+    }
+
+    /// Mostly a lone leaf, whose verdict no sibling masks; else a tree.
+    fn gen_condition() -> impl Strategy<Value = PredicateNode> {
+        let tree = gen_leaf().prop_recursive(3, 8, 2, |inner| {
+            proptest::prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..=3)
+                    .prop_map(|children| combinator(PredicateOp::And, children)),
+                proptest::collection::vec(inner.clone(), 0..=3)
+                    .prop_map(|children| combinator(PredicateOp::Or, children)),
+                proptest::collection::vec(inner, 0..=1)
+                    .prop_map(|children| combinator(PredicateOp::Not, children)),
+            ]
+        });
+        proptest::prop_oneof![8 => gen_leaf(), 1 => tree]
+    }
+
+    fn gen_auth_principal() -> impl Strategy<Value = Option<topgun_core::Principal>> {
+        let principal = (
+            proptest::sample::select(vec!["alice", "bob", "x"]),
+            proptest::sample::subsequence(vec!["user", "admin", "editor"], 0..=2),
+            proptest::bool::ANY,
+            proptest::option::of(proptest::sample::select(vec!["acme", "x"])),
+        )
+            .prop_map(|(id, roles, guest, tenant)| topgun_core::Principal {
+                id: id.to_string(),
+                roles: roles.into_iter().map(str::to_string).collect(),
+                tenant: tenant.map(str::to_string),
+                kind: if guest {
+                    topgun_core::types::PrincipalKind::Guest
+                } else {
+                    topgun_core::types::PrincipalKind::User
+                },
+            });
+        proptest::prop_oneof![1 => Just(None), 5 => principal.prop_map(Some)]
+    }
+
+    /// The part of a record a forger controls under the name `auth`: the
+    /// top-level `auth` field and the flat keys `auth.id` / `auth.tenant`.
+    fn gen_forged_auth() -> impl Strategy<Value = Vec<(String, rmpv::Value)>> {
+        let id_value = proptest::prop_oneof![
+            3 => gen_literal_value(),
+            1 => gen_literal_value().prop_map(|x| make_map(vec![("x", x)])),
+        ];
+        // Mostly three or four fields, so a leaf's field is usually there.
+        let names = proptest::prop_oneof![
+            1 => proptest::sample::subsequence(vec!["id", "roles", "kind", "tenant", "level"], 0..=4),
+            2 => proptest::sample::subsequence(vec!["id", "roles", "kind", "tenant", "level"], 3..=4),
+        ];
+        let auth_map = (
+            names,
+            id_value,
+            proptest::collection::vec(gen_literal_value(), 4),
+        )
+            .prop_map(|(names, id, mut values)| {
+                make_map(
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let value = if name == "id" {
+                                id.clone()
+                            } else {
+                                values.pop().unwrap_or(rmpv::Value::Nil)
+                            };
+                            (name, value)
+                        })
+                        .collect(),
+                )
+            });
+        let auth = proptest::prop_oneof![
+            1 => Just(None),
+            1 => Just(Some(rmpv::Value::Nil)),
+            1 => gen_pool_string().prop_map(|v| Some(s(&v))),
+            1 => (0..=5_i64).prop_map(|n| Some(rmpv::Value::Integer(n.into()))),
+            8 => auth_map.prop_map(Some),
+        ];
+        (
+            auth,
+            proptest::option::of(gen_pool_string()),
+            proptest::option::of(gen_pool_string()),
+        )
+            .prop_map(|(auth, flat_id, flat_tenant)| {
+                let mut fields = Vec::new();
+                if let Some(auth) = auth {
+                    fields.push(("auth".to_string(), auth));
+                }
+                if let Some(id) = flat_id {
+                    fields.push(("auth.id".to_string(), s(&id)));
+                }
+                if let Some(tenant) = flat_tenant {
+                    fields.push(("auth.tenant".to_string(), s(&tenant)));
+                }
+                fields
+            })
+    }
+
+    fn gen_base_record() -> impl Strategy<Value = Vec<(String, rmpv::Value)>> {
+        (
+            proptest::sample::subsequence(vec!["ownerId", "role", "level", "public"], 0..=4),
+            proptest::collection::vec(gen_literal_value(), 4),
+        )
+            .prop_map(|(names, values)| {
+                names
+                    .into_iter()
+                    .zip(values)
+                    .map(|(name, value)| (name.to_string(), value))
+                    .collect()
+            })
+    }
+
+    fn record(base: &[(String, rmpv::Value)], forged: &[(String, rmpv::Value)]) -> rmpv::Value {
+        rmpv::Value::Map(
+            base.iter()
+                .chain(forged)
+                .map(|(k, v)| (s(k), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn has_auth_null_check(node: &PredicateNode) -> bool {
+        let here = matches!(node.op, PredicateOp::IsNull | PredicateOp::IsNotNull)
+            && node.attribute.as_deref().is_some_and(is_auth_ref);
+        here || node.children.iter().flatten().any(has_auth_null_check)
+    }
+
+    /// TG-AUTHZ-002 over generated condition trees: two records that differ
+    /// only in what they hold under the name `auth` get the same policy
+    /// verdict, for either `unknown` polarity and either resource shape, on
+    /// the entry `evaluate_key` uses.
+    #[test]
+    fn policy_verdict_is_invariant_under_record_fields_named_auth() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::cell::Cell;
+
+        let verdicts_true = Cell::new(0_u32);
+        let verdicts_false = Cell::new(0_u32);
+        let query_scope_differs = Cell::new(0_u32);
+        let auth_null_checks = Cell::new(0_u32);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 4096,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        let case = (
+            gen_condition(),
+            gen_auth_principal(),
+            gen_base_record(),
+            gen_forged_auth(),
+            gen_forged_auth(),
+        );
+        runner
+            .run(&case, |(condition, principal, base, forged_1, forged_2)| {
+                let auth = principal.as_ref().map(auth_value);
+                let r1 = record(&base, &forged_1);
+                let r2 = record(&base, &forged_2);
+                let ctx_1 = EvalContext {
+                    auth: auth.as_ref(),
+                    data: &r1,
+                };
+                let ctx_2 = EvalContext {
+                    auth: auth.as_ref(),
+                    data: &r2,
+                };
+                for resource in [resource_value("m", None), resource_value("m", Some("k"))] {
+                    for unknown in [false, true] {
+                        let v1 = evaluate_policy_condition_on(&condition, &ctx_1, unknown, &resource);
+                        let v2 = evaluate_policy_condition_on(&condition, &ctx_2, unknown, &resource);
+                        proptest::prop_assert_eq!(
+                            v1,
+                            v2,
+                            "condition {:?}, principal {:?}, R1 {:?}, R2 {:?}, unknown {}, resource {:?}",
+                            condition,
+                            principal,
+                            r1,
+                            r2,
+                            unknown,
+                            resource
+                        );
+                    }
+                }
+
+                let verdict = evaluate_policy_condition_on(
+                    &condition,
+                    &ctx_1,
+                    false,
+                    &resource_value("m", Some("k")),
+                );
+                let counter = if verdict { &verdicts_true } else { &verdicts_false };
+                counter.set(counter.get() + 1);
+                if evaluate_predicate(&condition, &ctx_1) != evaluate_predicate(&condition, &ctx_2) {
+                    query_scope_differs.set(query_scope_differs.get() + 1);
+                }
+                if has_auth_null_check(&condition) {
+                    auth_null_checks.set(auth_null_checks.get() + 1);
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
+
+        // Read only after a green run, in which nothing was shrunk, so each
+        // counts generated cases.
+        let counts = (
+            verdicts_true.get(),
+            verdicts_false.get(),
+            query_scope_differs.get(),
+            auth_null_checks.get(),
+        );
+        eprintln!("true, false, query scope differs, auth null checks: {counts:?}");
+        assert!(counts.0 >= 400, "true verdicts: {counts:?}");
+        assert!(counts.1 >= 400, "false verdicts: {counts:?}");
+        assert!(
+            counts.2 >= 200,
+            "record fields named auth a query sees: {counts:?}"
+        );
+        assert!(counts.3 >= 100, "null checks on auth: {counts:?}");
+    }
+
+    // ---- Pinned inputs of the generated `auth` property ----
+
+    fn policy_verdict(
+        condition: &PredicateNode,
+        auth: Option<&rmpv::Value>,
+        data: &rmpv::Value,
+    ) -> bool {
+        evaluate_policy_condition_on(
+            condition,
+            &EvalContext { auth, data },
+            false,
+            &resource_value("m", None),
+        )
+    }
+
+    #[test]
+    fn a_field_the_principal_lacks_is_null_whatever_the_record_holds_under_auth() {
+        // TG-AUTHZ-002: `auth.level` is decided from the principal alone; a
+        // record's own `auth.level` never stands in for the missing field.
+        let condition = leaf(PredicateOp::IsNull, "auth.level", s("alice"));
+        let alice = auth_value(&topgun_core::Principal {
+            id: "alice".to_string(),
+            roles: Vec::new(),
+            tenant: None,
+            kind: topgun_core::types::PrincipalKind::User,
+        });
+        let forged = make_map(vec![("auth", make_map(vec![("level", s("alice"))]))]);
+        assert!(policy_verdict(&condition, Some(&alice), &forged));
+    }
+
+    #[test]
+    fn no_principal_is_null_auth_whatever_the_record_holds_under_auth() {
+        // TG-AUTHZ-002: bare `auth == null` asks whether there is a
+        // principal; a record field `auth` does not answer it.
+        let condition = leaf(PredicateOp::IsNull, "auth", s("alice"));
+        let forged = make_map(vec![("auth", rmpv::Value::Nil)]);
+        assert!(policy_verdict(&condition, None, &forged));
+    }
+
+    #[test]
+    fn no_principal_makes_every_auth_field_null_whatever_the_record_holds() {
+        // TG-AUTHZ-002: without a principal `auth.roles` is null; the
+        // record's `auth.roles` is never read in its place.
+        let condition = leaf(PredicateOp::IsNull, "auth.roles", s("alice"));
+        let forged = make_map(vec![("auth", make_map(vec![("roles", s("alice"))]))]);
+        assert!(policy_verdict(&condition, None, &forged));
+    }
 }

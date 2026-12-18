@@ -3636,8 +3636,18 @@ weaker than a test.
 - **Enforcing test:** `policy_auth_attributes_read_the_principal_not_the_record`
   (`predicate.rs`), `a_condition_needing_a_missing_principal_fails_closed` (`mod.rs`); also
   `auth_only_conditions_without_a_record_decide_from_the_principal`,
-  `stored_auth_literal_condition_reads_the_principal`, `a_record_field_named_auth_is_refused`, and
-  at the wire the forged-`auth` case of `tests/integration-rust/rbac.test.ts`.
+  `stored_auth_literal_condition_reads_the_principal`, `a_record_field_named_auth_is_refused`,
+  `policy_verdict_is_invariant_under_record_fields_named_auth` (`predicate.rs`, generated, fixed
+  seed; Shown red on the tree that reads a field the principal lacks from the record's `auth`, on
+  the tree that takes bare `auth` as null only when the record has no `auth` either, and on the
+  tree that reads `auth.…` from the record when there is no principal),
+  `a_field_the_principal_lacks_is_null_whatever_the_record_holds_under_auth` (Shown red on the
+  tree that reads a field the principal lacks from the record's `auth`),
+  `no_principal_is_null_auth_whatever_the_record_holds_under_auth` (Shown red on the tree that
+  takes bare `auth` as null only when the record has no `auth` either),
+  `no_principal_makes_every_auth_field_null_whatever_the_record_holds` (Shown red on the tree
+  that reads `auth.…` from the record when there is no principal) (`predicate.rs`), and at the
+  wire the forged-`auth` case of `tests/integration-rust/rbac.test.ts`.
 - **Violation consequence:** a writer satisfies an allow written for another caller, or escapes a
   deny, by putting an `auth` object in its value or leaving it out; a deny that needs the caller
   stops applying to an anonymous one.
@@ -3654,7 +3664,9 @@ weaker than a test.
   the principal's value is fillable — a principal is present, the value is present, non-empty and
   free of the pattern's separator — and byte-equal to that segment; a `*` in the value is a
   literal, and the value is never interpolated into the pattern and re-globbed. `{auth.tenant}` is
-  filled from the principal's tenant, never from the evaluated name. (2) A placeholder that is not
+  filled from the principal's tenant, never from the evaluated name. A `mapPattern` that is a
+  lone `*` matches every map name, and a `keyPattern` that is a lone `*` every key of an
+  operation that has one, whatever their segments. (2) A placeholder that is not
   fillable never widens an allow and never narrows a deny: an allow does not match; a deny's map
   segment matches as one `*`; a deny's `keyPattern` applies to every key. The first time a policy
   meets one in the process it logs one `WARN` naming the policy and the placeholder. (3) The
@@ -3692,7 +3704,17 @@ weaker than a test.
   `a_condition_on_an_unknown_namespace_fails_closed`, `auth_value_carries_tenant`,
   `guest_kind_reaches_policy_conditions`,
   `scoped_policies_are_unreadable_to_older_binaries_and_plain_ones_unchanged`,
-  `stored_conditions_on_unknown_namespaces_load_with_one_warning` (`mod.rs`);
+  `stored_conditions_on_unknown_namespaces_load_with_one_warning`,
+  `lone_star_key_pattern_matches_every_key_of_an_operation_with_a_key` (the lone-`*` rule of
+  clause (1); Shown red on the tree that matches a lone-`*` `keyPattern` as one segment),
+  `placeholder_matching_agrees_with_a_segment_reference` (generated, fixed seed; Shown red on the
+  tree that compares a filled segment ignoring ASCII case, on the tree that reads a filled `**`
+  as zero or more segments, and on the tree that fills a missing tenant from the principal's id),
+  `a_filled_placeholder_matches_its_value_case_sensitively` (Shown red on the tree that compares
+  a filled segment ignoring ASCII case), `a_filled_double_star_tenant_is_a_literal_segment`
+  (Shown red on the tree that reads a filled `**` as zero or more segments),
+  `a_missing_tenant_is_not_filled_from_the_principal_id` (Shown red on the tree that fills a
+  missing tenant from the principal's id) (`mod.rs`);
   `policy_resource_fields_read_the_resource_not_the_record` (`predicate.rs`);
   `policy_upsert_refuses_malformed_templates` (`admin.rs`); at the wire
   `tests/integration-rust/policy-templating.test.ts` and, two-binary,
