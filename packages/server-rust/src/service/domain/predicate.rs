@@ -3184,4 +3184,52 @@ mod tests {
         );
         assert!(counts.3 >= 100, "null checks on auth: {counts:?}");
     }
+
+    // ---- Pinned inputs of the generated `auth` property ----
+
+    fn policy_verdict(
+        condition: &PredicateNode,
+        auth: Option<&rmpv::Value>,
+        data: &rmpv::Value,
+    ) -> bool {
+        evaluate_policy_condition_on(
+            condition,
+            &EvalContext { auth, data },
+            false,
+            &resource_value("m", None),
+        )
+    }
+
+    #[test]
+    fn a_field_the_principal_lacks_is_null_whatever_the_record_holds_under_auth() {
+        // TG-AUTHZ-002: `auth.level` is decided from the principal alone; a
+        // record's own `auth.level` never stands in for the missing field.
+        let condition = leaf(PredicateOp::IsNull, "auth.level", s("alice"));
+        let alice = auth_value(&topgun_core::Principal {
+            id: "alice".to_string(),
+            roles: Vec::new(),
+            tenant: None,
+            kind: topgun_core::types::PrincipalKind::User,
+        });
+        let forged = make_map(vec![("auth", make_map(vec![("level", s("alice"))]))]);
+        assert!(policy_verdict(&condition, Some(&alice), &forged));
+    }
+
+    #[test]
+    fn no_principal_is_null_auth_whatever_the_record_holds_under_auth() {
+        // TG-AUTHZ-002: bare `auth == null` asks whether there is a
+        // principal; a record field `auth` does not answer it.
+        let condition = leaf(PredicateOp::IsNull, "auth", s("alice"));
+        let forged = make_map(vec![("auth", rmpv::Value::Nil)]);
+        assert!(policy_verdict(&condition, None, &forged));
+    }
+
+    #[test]
+    fn no_principal_makes_every_auth_field_null_whatever_the_record_holds() {
+        // TG-AUTHZ-002: without a principal `auth.roles` is null; the
+        // record's `auth.roles` is never read in its place.
+        let condition = leaf(PredicateOp::IsNull, "auth.roles", s("alice"));
+        let forged = make_map(vec![("auth", make_map(vec![("roles", s("alice"))]))]);
+        assert!(policy_verdict(&condition, None, &forged));
+    }
 }

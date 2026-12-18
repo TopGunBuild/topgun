@@ -2789,4 +2789,94 @@ mod tests {
         );
         assert!(counts.2 >= 200, "near misses an allow refused: {counts:?}");
     }
+
+    // -- Pinned inputs of the generated placeholder property --
+
+    #[tokio::test]
+    async fn a_filled_placeholder_matches_its_value_case_sensitively() {
+        // TG-AUTHZ-003: a filled value is compared byte for byte, so an id
+        // that differs from the map name only in case does not match it.
+        let eval = configured(vec![rule(
+            "own-map",
+            "{auth.id}",
+            None,
+            PermissionAction::Write,
+            PolicyEffect::Allow,
+            None,
+        )]);
+        let who = tenanted("a:b", None);
+        assert_eq!(write_key(&eval, Some(&who), "A:B", None).await, Denied);
+    }
+
+    #[tokio::test]
+    async fn a_filled_double_star_tenant_is_a_literal_segment() {
+        // TG-AUTHZ-003: a filled `**` is the literal text `**`, never the
+        // zero-or-more glob it would be if it were interpolated and re-read.
+        let eval = configured(vec![rule(
+            "own-tenant",
+            "{auth.tenant}",
+            None,
+            PermissionAction::Write,
+            PolicyEffect::Allow,
+            None,
+        )]);
+        let who = tenanted("", Some("**"));
+        assert_eq!(write_key(&eval, Some(&who), "a", None).await, Denied);
+    }
+
+    #[tokio::test]
+    async fn a_missing_tenant_is_not_filled_from_the_principal_id() {
+        // TG-AUTHZ-003: `{auth.tenant}` reads only the tenant; with none, the
+        // deny's segment is one `*` and applies, whatever the id is.
+        let eval = configured(vec![
+            allow_all(),
+            rule(
+                "tenant-deny",
+                "{auth.tenant}",
+                None,
+                PermissionAction::Write,
+                PolicyEffect::Deny,
+                None,
+            ),
+        ]);
+        let who = tenanted("a:b", None);
+        assert_eq!(write_key(&eval, Some(&who), "a", None).await, Denied);
+    }
+
+    #[tokio::test]
+    async fn lone_star_key_pattern_matches_every_key_of_an_operation_with_a_key() {
+        // TG-AUTHZ-003: a `keyPattern` that is a lone `*` matches every key,
+        // whatever its segments; TG-AUTHZ-004: an operation with no key is
+        // not admitted by such an allow, and such a deny applies to it.
+        let allow = configured(vec![rule(
+            "any-key",
+            "m",
+            Some("*"),
+            PermissionAction::Write,
+            PolicyEffect::Allow,
+            None,
+        )]);
+        for key in ["a", "a:b", "a.b", ""] {
+            assert_eq!(
+                write_key(&allow, None, "m", Some(key)).await,
+                Allowed,
+                "key {key:?}"
+            );
+        }
+        assert_eq!(write_key(&allow, None, "m", None).await, Denied);
+
+        let deny = configured(vec![
+            allow_all(),
+            rule(
+                "any-key-deny",
+                "m",
+                Some("*"),
+                PermissionAction::Write,
+                PolicyEffect::Deny,
+                None,
+            ),
+        ]);
+        assert_eq!(write_key(&deny, None, "m", Some("a:b")).await, Denied);
+        assert_eq!(write_key(&deny, None, "m", None).await, Denied);
+    }
 }
