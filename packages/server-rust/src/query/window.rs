@@ -405,6 +405,37 @@ impl LiveWindow {
         &self,
         mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
     ) -> Vec<WindowDelta> {
+        self.apply_locked(mutations, false, |deltas| deltas)
+    }
+
+    /// Applies `mutations` as [`apply_batch`](Self::apply_batch) does and runs
+    /// `then` with the deltas while the window's state is still locked, so
+    /// whatever `then` does with them is ordered with the window's applies: no
+    /// other apply to this window runs between this apply and `then`
+    /// (`TG-LIVE-001`). An empty batch also takes the lock and runs
+    /// `then(Vec::new())` under it, so a caller with nothing to apply can still
+    /// order a push with the window's applies and re-snapshots.
+    ///
+    /// `then` must not call any method of this window: the lock is not
+    /// reentrant. Under it a caller may take only its connection's stage lock
+    /// (`TG-FAN-001`'s `window < stage`).
+    pub fn apply_batch_then<'a, R>(
+        &self,
+        mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
+        then: impl FnOnce(Vec<WindowDelta>) -> R,
+    ) -> R {
+        self.apply_locked(mutations, true, then)
+    }
+
+    /// The one apply body of [`apply_batch`](Self::apply_batch) and
+    /// [`apply_batch_then`](Self::apply_batch_then): `then` runs under the
+    /// state lock, which an empty batch takes only when `lock_empty` is set.
+    fn apply_locked<'a, R>(
+        &self,
+        mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
+        lock_empty: bool,
+        then: impl FnOnce(Vec<WindowDelta>) -> R,
+    ) -> R {
         // The value a mutated key ends with; `None` = no row (delete, predicate-false, or a
         // row at or before the page cursor).
         let mut mutations = mutations
@@ -418,7 +449,8 @@ impl LiveWindow {
                 (key, value.filter(|v| matches_predicate && after(v)))
             });
         let Some((key, mut value)) = mutations.next() else {
-            return Vec::new();
+            let _state = lock_empty.then(|| self.state.lock());
+            return then(Vec::new());
         };
         let mut last = HashMap::new();
         for (next, next_value) in mutations {
@@ -430,7 +462,7 @@ impl LiveWindow {
             }
         }
         let mut state = self.state.lock();
-        match (self.limit, last.is_empty()) {
+        let deltas = match (self.limit, last.is_empty()) {
             (None, true) => state
                 .apply_unlimited(&self.sort, key, value)
                 .into_iter()
@@ -452,7 +484,14 @@ impl LiveWindow {
                 leaves
             }
             (Some(limit), false) => state.apply_limited_batch(&self.sort, limit as usize, last),
-        }
+        };
+        then(deltas)
+    }
+
+    /// Whether the window's state is locked, by any thread.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.state.is_locked()
     }
 
     /// Publishes the window's keys, from now on, in its map's reverse index. A detached

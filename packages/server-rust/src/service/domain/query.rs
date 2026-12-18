@@ -387,15 +387,26 @@ impl QuerySubscription {
         &self,
         mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
     ) -> Vec<WindowDelta> {
-        let mut deltas = self.live_window.apply_batch(mutations);
-        if let Some(fields) = &self.fields {
-            for delta in &mut deltas {
-                if !matches!(delta.event, ChangeEventType::LEAVE) {
-                    delta.value = project_fields(fields, &delta.value);
+        self.apply_and_project_then(mutations, |deltas| deltas)
+    }
+
+    /// [`apply_and_project`](Self::apply_and_project), with `then` run on the
+    /// projected deltas through [`LiveWindow::apply_batch_then`].
+    pub fn apply_and_project_then<'a, R>(
+        &self,
+        mutations: impl IntoIterator<Item = (&'a str, Option<&'a rmpv::Value>, bool)>,
+        then: impl FnOnce(Vec<WindowDelta>) -> R,
+    ) -> R {
+        self.live_window.apply_batch_then(mutations, |mut deltas| {
+            if let Some(fields) = &self.fields {
+                for delta in &mut deltas {
+                    if !matches!(delta.event, ChangeEventType::LEAVE) {
+                        delta.value = project_fields(fields, &delta.value);
+                    }
                 }
             }
-        }
-        deltas
+            then(deltas)
+        })
     }
 }
 
@@ -460,6 +471,12 @@ fn encode_value(map_name: &str, key: &str, value: &rmpv::Value) -> Option<Bytes>
 #[cfg(test)]
 type RouteHold = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A test's hold between a delivery's window apply and its first push or
+/// mark, with the written key and the apply's deltas. It must not call into
+/// the window: everything it checks is passed to it.
+#[cfg(test)]
+pub(crate) type ApplyHold = Arc<dyn Fn(&str, &[WindowDelta]) + Send + Sync>;
+
 /// In-memory registry of standing query subscriptions.
 ///
 /// Keyed by `map_name`, then, inside the map's index, by the owning connection
@@ -487,6 +504,10 @@ pub struct QueryRegistry {
     /// apply, with the delivery's key.
     #[cfg(test)]
     route_hold: parking_lot::RwLock<Option<RouteHold>>,
+    /// The hold a test may set between a delivery's window apply and its
+    /// first push or mark.
+    #[cfg(test)]
+    apply_hold: parking_lot::RwLock<Option<ApplyHold>>,
 }
 
 impl QueryRegistry {
@@ -502,6 +523,8 @@ impl QueryRegistry {
             live_at_register: parking_lot::Mutex::default(),
             #[cfg(test)]
             route_hold: parking_lot::RwLock::default(),
+            #[cfg(test)]
+            apply_hold: parking_lot::RwLock::default(),
         }
     }
 
@@ -923,51 +946,89 @@ impl QueryRegistry {
             }
             #[cfg(test)]
             self.pass_route_hold(key);
-            let deltas = sub.apply_and_project([(key, new_value, matches)]);
-            if deltas.is_empty() {
-                continue;
-            }
-            let Some(handle) = connections.get(sub.connection_id) else {
-                continue;
-            };
-            // A connection that lost an owed event is being torn down and its
-            // subscriptions end with it: nothing more is encoded for it
-            // (`TG-LIVE-003`).
-            if handle.owed_closed() {
-                continue;
-            }
-            #[cfg(test)]
-            self.install_live_at_register(&handle, sub);
-            let mut encoded = Vec::with_capacity(deltas.len());
-            for delta in &deltas {
-                // Only the written key's ENTER or UPDATE carries the same value in
-                // every window (the write's, projected); a promoted row carries the
-                // value its own window retained, under its own projection, so it is
-                // encoded here, per window.
-                let value = if matches!(delta.event, ChangeEventType::LEAVE) {
-                    Some(Bytes::from_static(ENCODED_NIL))
-                } else if delta.key == key {
+            // Everything that takes a registry lock or encodes the write's own
+            // value is done before the window lock, which is held through the
+            // push: under it only the connection's stage lock may be taken
+            // (`TG-FAN-001`). The apply itself runs with or without a handle, so
+            // the window follows every write.
+            let handle = connections.get(sub.connection_id);
+            if handle.as_ref().is_some_and(|handle| !handle.owed_closed()) {
+                #[cfg(test)]
+                if let Some(handle) = &handle {
+                    self.install_live_at_register(handle, sub);
+                }
+                // The written key's ENTER or UPDATE carries the write's value, so
+                // it is encoded here, once per projection, and a large write does
+                // not lengthen the window's critical section.
+                if let Some(value) = new_value.filter(|_| matches) {
                     written
                         .entry(sub.fields.as_deref())
-                        .or_insert_with(|| encode_value(map_name, key, &delta.value))
-                        .clone()
-                } else {
-                    encode_value(map_name, &delta.key, &delta.value)
-                };
-                let Some(value) = value else {
-                    break;
-                };
-                let delta_stamp = if delta.key == key {
-                    stamp.clone()
-                } else {
-                    None
-                };
-                encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
+                        .or_insert_with(|| match &sub.fields {
+                            Some(fields) => {
+                                encode_value(map_name, key, &project_fields(fields, value))
+                            }
+                            None => encode_value(map_name, key, value),
+                        });
+                }
             }
-            if encoded.len() == deltas.len() {
-                connections.push_query_updates(&handle, sub, encoded);
-            } else {
-                handle.stage.mark(sub);
+            // The deltas are pushed under the window lock that applied them, so
+            // one window's deltas reach its stage in the order of its applies
+            // (`TG-LIVE-001`(b)); the node shed takes other connections' stages
+            // and runs only after the lock is released.
+            let pushed = sub.apply_and_project_then([(key, new_value, matches)], |deltas| {
+                #[cfg(test)]
+                self.pass_apply_hold(key, &deltas);
+                if deltas.is_empty() {
+                    return false;
+                }
+                let Some(handle) = &handle else {
+                    return false;
+                };
+                // A connection that lost an owed event is being torn down and its
+                // subscriptions end with it: nothing more is encoded for it
+                // (`TG-LIVE-003`).
+                if handle.owed_closed() {
+                    return false;
+                }
+                let mut encoded = Vec::with_capacity(deltas.len());
+                for delta in &deltas {
+                    // Only the written key's ENTER or UPDATE carries the same value in
+                    // every window (the write's, projected, encoded above); a promoted
+                    // row carries the value its own window retained, under its own
+                    // projection, so it is encoded here, per window.
+                    let value = if matches!(delta.event, ChangeEventType::LEAVE) {
+                        Some(Bytes::from_static(ENCODED_NIL))
+                    } else if delta.key == key {
+                        // Always filled before the lock: the written key has an
+                        // ENTER or UPDATE only when it matches, and the pre-lock
+                        // encode ran under the same handle and `owed_closed`
+                        // checks. The fallback only keeps a drifted gate correct.
+                        written
+                            .entry(sub.fields.as_deref())
+                            .or_insert_with(|| encode_value(map_name, key, &delta.value))
+                            .clone()
+                    } else {
+                        encode_value(map_name, &delta.key, &delta.value)
+                    };
+                    let Some(value) = value else {
+                        break;
+                    };
+                    let delta_stamp = if delta.key == key {
+                        stamp.clone()
+                    } else {
+                        None
+                    };
+                    encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
+                }
+                if encoded.len() == deltas.len() {
+                    handle.stage.push(&handle.tx, sub, encoded);
+                } else {
+                    handle.stage.mark(sub);
+                }
+                true
+            });
+            if pushed {
+                connections.shed_if_over_budget();
             }
         }
     }
@@ -1006,6 +1067,38 @@ impl QueryRegistry {
     #[cfg(test)]
     pub(crate) fn set_route_hold(&self, hold: Option<RouteHold>) {
         *self.route_hold.write() = hold;
+    }
+
+    /// Runs the test's hold between a delivery's window apply and its first
+    /// push or mark.
+    #[cfg(test)]
+    fn pass_apply_hold(&self, key: &str, deltas: &[WindowDelta]) {
+        let hold = self.apply_hold.read().clone();
+        if let Some(hold) = hold {
+            hold(key, deltas);
+        }
+    }
+
+    /// Sets the hold every delivery passes between its window apply and its
+    /// first push or mark, with the written key and the apply's deltas, also
+    /// when they are empty. The hold runs with the window's lock held, so it
+    /// must not call any method of the window: the lock is not reentrant.
+    ///
+    /// The contract the hold observes (`TG-LIVE-001`(b)): every stage push or
+    /// mark a window apply causes for its subscription is made inside that
+    /// apply's [`LiveWindow::apply_batch_then`] continuation, under the window
+    /// lock, through `handle.stage.push` / `handle.stage.mark`; the node shed
+    /// ([`ConnectionRegistry::shed_if_over_budget`]) runs after the
+    /// continuation returns, so `ConnectionRegistry::push_query_updates` is
+    /// never called inside one. A push for a delivery whose apply produced no
+    /// delta is made in the same continuation, which is reached with empty
+    /// deltas too; a subscription with nothing to apply enters the same section
+    /// through `apply_batch_then(std::iter::empty(), ..)`. Inside a
+    /// continuation only the connection's stage lock may be taken: no
+    /// `.await`, no registry, buffer, index or lane lock, and no node shed.
+    #[cfg(test)]
+    pub(crate) fn set_apply_hold(&self, hold: Option<ApplyHold>) {
+        *self.apply_hold.write() = hold;
     }
 
     /// Looks up `connection_id`'s subscription `query_id` on `map_name`.
@@ -11055,5 +11148,431 @@ mod tests {
             assert_eq!(overflows(), before);
             assert_eq!(rows, fx.fresh_rows(Query::default()).await);
         });
+    }
+
+    // --- TG-LIVE-001(b): one window's pushes reach its stage in apply order ---
+
+    impl Live {
+        /// The live subscription of `s`.
+        fn sub(&self) -> Arc<QuerySubscription> {
+            self.registry
+                .get_subscription(LIVE_MAP, self.s, LIVE_ID)
+                .expect("registered")
+        }
+
+        /// The first key `{prefix}{n}` on another lane than `of`.
+        fn key_off_lane(&self, of: &str, prefix: &str) -> String {
+            assert!(self.lanes().lane_count() >= 2, "two lanes can interleave");
+            (0..u32::MAX)
+                .map(|n| format!("{prefix}{n}"))
+                .find(|key| self.lane(key) != self.lane(of))
+                .expect("a key on another lane")
+        }
+
+        /// The keys inside the first `limit` places of the subscription's
+        /// window. No delivery may be parked in it: this takes its lock.
+        fn in_window(&self, limit: usize) -> std::collections::BTreeSet<String> {
+            self.sub()
+                .live_window
+                .ranks()
+                .into_iter()
+                .filter(|(_, rank)| *rank < limit)
+                .map(|(key, _)| key)
+                .collect()
+        }
+
+        /// Sends `op` from the writer with an apply hold that parks the first
+        /// delivery of `key` between its window apply and its push, and returns
+        /// once it is parked, with the sender that releases it.
+        async fn park_at_apply(&self, key: &str, op: ClientOp) -> std::sync::mpsc::Sender<()> {
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+            let parked = key.to_string();
+            self.registry
+                .set_apply_hold(Some(Arc::new(move |key: &str, _: &[WindowDelta]| {
+                    if key == parked {
+                        let taken = gate.lock().expect("gate").take();
+                        if let Some((reached, release)) = taken {
+                            let _ = reached.send(());
+                            let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                        }
+                    }
+                })));
+            self.client_queued(self.w, op).await;
+            tokio::task::spawn_blocking(move || {
+                reached_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("parked");
+            })
+            .await
+            .expect("join");
+            release_tx
+        }
+    }
+
+    /// `query_id`'s frames that reach `rx` within `within`, read until the
+    /// first `QUERY_UPDATE` among them. The bound only limits how long a test
+    /// waits for a frame that a parked delivery keeps from being sent.
+    async fn query_update_within(
+        rx: &mut Rx,
+        query_id: &str,
+        within: std::time::Duration,
+    ) -> Vec<Message> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut frames = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            frames.extend(query_frames(rx, query_id));
+            if frames
+                .iter()
+                .any(|frame| matches!(frame, Message::QueryUpdate { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        frames
+    }
+
+    /// `query_id`'s frames read as S's writer would within `within`, until
+    /// its next `QUERY_RESP`.
+    async fn snapshot_within(
+        handle: &ConnectionHandle,
+        rx: &mut Rx,
+        query_id: &str,
+        within: std::time::Duration,
+    ) -> Vec<Message> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut frames = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            frames.extend(read_rest(handle, rx, query_id));
+            if frames
+                .iter()
+                .any(|frame| matches!(frame, Message::QueryResp(_)))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        frames
+    }
+
+    /// Limit 2 by `v`, window `[a, k]`: a delivery of `k` parked after its
+    /// apply (`UPDATE(k)`) and a delivery of `j` on another lane that displaces
+    /// `k` (`ENTER(j)`, `LEAVE(k)`) reach the stage in the order of their
+    /// applies, so the client does not end holding `k`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_displacement_cannot_be_pushed_before_the_update_it_followed() {
+        let mut fx = live();
+        let j = fx.key_off_lane("k", "j");
+        fx.client(fx.w, put("a", v(1))).await;
+        fx.client(fx.w, put("k", v(2))).await;
+        fx.spawn_subscribe_query(by_v(2))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(view.keys().collect::<Vec<_>>(), ["a", "k"]);
+
+        let release = fx.park_at_apply("k", put("k", v(3))).await;
+        fx.client_queued(fx.w, put(&j, v(0))).await;
+        let early =
+            query_update_within(&mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
+        release.send(()).expect("release");
+        fx.registry.fence_lanes().await;
+        fx.registry.set_apply_hold(None);
+        let mut frames = early;
+        frames.extend(read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        apply_frames(&mut view, &frames);
+
+        assert_eq!(
+            view,
+            fx.fresh_rows(by_v(2)).await,
+            "the client ends at a fresh query's rows: {frames:?}"
+        );
+        assert_eq!(
+            view.keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fx.in_window(2)
+        );
+    }
+
+    /// Limit 1 by `v`, window `[a]` with `k` retained: a delivery of a remove
+    /// of `a` parked after its apply (`LEAVE(a)`, `ENTER(k)`) and a delivery of
+    /// a remove of `k` on another lane (`LEAVE(k)`) reach the stage in the
+    /// order of their applies, so the client does not end holding `k`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_promotion_cannot_be_pushed_after_the_leave_that_followed_it() {
+        let mut fx = live();
+        let a = fx.key_off_lane("k", "a");
+        fx.client(fx.w, put("k", v(2))).await;
+        fx.spawn_subscribe_query(by_v(1))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put(&a, v(1))).await;
+        assert!(fx.sub().live_window.holds_past_limit(), "k is retained");
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(view.keys().collect::<Vec<_>>(), [&a]);
+
+        let release = fx.park_at_apply(&a, remove(&a)).await;
+        fx.client_queued(fx.w, remove("k")).await;
+        let early =
+            query_update_within(&mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
+        release.send(()).expect("release");
+        fx.registry.fence_lanes().await;
+        fx.registry.set_apply_hold(None);
+        let mut frames = early;
+        frames.extend(read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        apply_frames(&mut view, &frames);
+
+        assert_eq!(
+            view,
+            fx.fresh_rows(by_v(1)).await,
+            "the client ends at a fresh query's rows: {frames:?}"
+        );
+        assert_eq!(
+            view.keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fx.in_window(1)
+        );
+    }
+
+    /// The node shed a delivery's push calls for runs once the window lock is
+    /// released, and still sheds. S's channel is three quarters full, so its
+    /// entry stays staged; only the node budget is lowered, so the stage's own
+    /// bounds do not mark the stream inside the push.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_shed_runs_with_no_window_lock_held() {
+        let mut fx = live_over(make_factory(), 8);
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx.sub();
+        for _ in 0..6 {
+            assert!(s.try_send(OutboundMessage::Close(None)));
+        }
+        fx.conns.stage_budget().set_limits(
+            crate::network::delta_stage::STAGE_MAX_ENTRIES,
+            crate::network::delta_stage::STAGE_MAX_BYTES,
+            1,
+        );
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (probe_sub, probe_seen) = (Arc::clone(&sub), Arc::clone(&seen));
+        fx.conns.set_shed_probe(Some(Arc::new(move || {
+            probe_seen.lock().push(probe_sub.live_window.is_locked());
+        })));
+        fx.registry
+            .deliver_mutation(&fx.conns, LIVE_MAP, "k", Some(&lww_record(v(1))), || 0);
+        fx.conns.set_shed_probe(None);
+
+        let seen = seen.lock().clone();
+        assert!(!seen.is_empty(), "the delivery ran a node shed");
+        assert!(
+            seen.iter().all(|locked| !locked),
+            "the node shed ran under the window lock: {seen:?}"
+        );
+        assert!(s.stage.is_marked(&sub), "the shed marked S's stream");
+    }
+
+    /// A write delivered to a limited subscription whose connection is gone
+    /// from the connection registry still moves its window.
+    #[tokio::test]
+    async fn a_delivery_with_no_handle_still_moves_the_window() {
+        let mut t = TwoConnections::new();
+        t.register_query(t.a, "qa", by_v(2));
+        let sub = t
+            .registry
+            .get_subscription(LIVE_MAP, t.a, "qa")
+            .expect("registered");
+        let twin = LiveWindow::new(by_v(2).sort.unwrap_or_default(), Some(2));
+        for (key, n) in [("k1", 1), ("k2", 2)] {
+            t.write(key, Some(v(n)));
+            let _ = twin.apply_mutation(key, Some(&v(n)), true);
+        }
+        let before = sub.live_window.ranks();
+        assert_eq!(before, twin.ranks());
+
+        assert!(t.conns.remove(t.a).is_some());
+        t.write("k3", Some(v(0)));
+        let _ = twin.apply_mutation("k3", Some(&v(0)), true);
+        assert_ne!(
+            sub.live_window.ranks(),
+            before,
+            "the write moved the window"
+        );
+        assert_eq!(sub.live_window.ranks(), twin.ranks());
+    }
+
+    /// The apply hold runs after the window apply, under the window lock, and
+    /// before the delivery's push. S's channel is three quarters full, so the
+    /// pushed entry stays staged and its absence in the hold is the push's.
+    /// The delivery runs on the test thread: a failed check inside the hold
+    /// would be a lane panic, so the hold records and the test asserts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_apply_hold_runs_between_the_apply_and_the_push() {
+        let mut fx = live_over(make_factory(), 8);
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx.sub();
+        for _ in 0..6 {
+            assert!(s.try_send(OutboundMessage::Close(None)));
+        }
+        assert_eq!(s.stage.query_bytes(), 0, "nothing of S's query is staged");
+        let lane_panics = || {
+            (0..fx.lanes().lane_count())
+                .map(|lane| fx.lanes().panics(lane))
+                .sum::<u64>()
+        };
+        let panics = lane_panics();
+
+        // (window locked, the written key's delta passed, S's entry staged)
+        let seen = Arc::new(parking_lot::Mutex::new(None::<(bool, bool, bool)>));
+        let (hold_sub, hold_s, hold_seen) = (Arc::clone(&sub), Arc::clone(&s), Arc::clone(&seen));
+        fx.registry
+            .set_apply_hold(Some(Arc::new(move |key: &str, deltas: &[WindowDelta]| {
+                if key != "k" {
+                    return;
+                }
+                let written = deltas.iter().any(|delta| {
+                    delta.key == "k"
+                        && matches!(
+                            delta.event,
+                            ChangeEventType::ENTER | ChangeEventType::UPDATE
+                        )
+                        && delta.value == v(1)
+                });
+                *hold_seen.lock() = Some((
+                    hold_sub.live_window.is_locked(),
+                    written,
+                    hold_s.stage.query_bytes() > 0,
+                ));
+            })));
+        fx.registry
+            .deliver_mutation(&fx.conns, LIVE_MAP, "k", Some(&lww_record(v(1))), || 0);
+        fx.registry.set_apply_hold(None);
+
+        let (locked, written, staged) = seen.lock().take().expect("the hold ran");
+        assert!(locked, "(1) the hold runs under the window lock");
+        assert!(written, "(2) the hold is given the written key's ENTER");
+        assert!(!staged, "(3) the hold runs before the push");
+        assert!(
+            s.stage.query_bytes() > 0,
+            "the delivery's entry is staged after it returns"
+        );
+        assert_eq!(lane_panics(), panics, "no lane panicked");
+        assert!(!s.owed_closed());
+    }
+
+    /// A continuation of an empty batch runs under the window lock, so a
+    /// push it makes is ordered with a re-snapshot of the window: one made
+    /// while the re-snapshot waits for the lock lands in the marked stream and
+    /// is dropped, and the client ends at the reseeded rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_batch_continuation_is_ordered_with_a_reseed() {
+        let mut fx = live();
+        fx.client(fx.w, put("k", v(1))).await;
+        fx.spawn_subscribe_query(by_v(2))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx.sub();
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(view.contains_key("k"), "{view:?}");
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let continuation = std::thread::spawn({
+            let (sub, handle) = (Arc::clone(&sub), Arc::clone(&s));
+            let (ran, locked) = (Arc::clone(&ran), Arc::clone(&locked));
+            move || {
+                sub.live_window.apply_batch_then(
+                    std::iter::empty::<(&str, Option<&rmpv::Value>, bool)>(),
+                    |deltas| {
+                        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        locked.store(
+                            sub.live_window.is_locked(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        assert!(deltas.is_empty(), "{deltas:?}");
+                        let _ = reached_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(1));
+                        // A stand-in for a confirm: a stamped LEAVE of `k`.
+                        handle.stage.push(
+                            &handle.tx,
+                            &sub,
+                            [(
+                                "k",
+                                ChangeEventType::LEAVE,
+                                Bytes::from_static(ENCODED_NIL),
+                                Some(Arc::new(make_timestamp())),
+                            )],
+                        );
+                    },
+                );
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            reached_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("parked");
+        })
+        .await
+        .expect("join");
+
+        mark_for_resnapshot(&fx, LIVE_ID);
+        let mut frames =
+            snapshot_within(&s, &mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
+        // The gate is only a bound: the continuation may already have timed
+        // out of it and dropped its end, which leaves the push's order to the
+        // window lock alone, as this test means.
+        let _ = release_tx.send(());
+        continuation.join().expect("the continuation's thread");
+        if !frames
+            .iter()
+            .any(|frame| matches!(frame, Message::QueryResp(_)))
+        {
+            frames.extend(read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await);
+        }
+        fx.registry.fence_lanes().await;
+        frames.extend(read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        apply_frames(&mut view, &frames);
+
+        assert!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the continuation ran"
+        );
+        assert!(
+            view.contains_key("k"),
+            "the client holds the reseeded k: {frames:?}"
+        );
+        assert_eq!(view, fx.fresh_rows(by_v(2)).await, "{frames:?}");
+        assert_eq!(
+            view.keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fx.in_window(2)
+        );
+        assert!(
+            locked.load(std::sync::atomic::Ordering::SeqCst),
+            "the empty batch's continuation runs under the window lock"
+        );
     }
 }
