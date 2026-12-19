@@ -83,8 +83,9 @@ Every event in TopGun is tagged with an HLC timestamp. This timestamp combines:
 <div className="bg-brand-subtle/10 p-6 rounded-lg border border-brand-subtle/20 mt-6 not-prose">
   <h4 className="font-semibold text-brand mb-2">Why is this important?</h4>
   <p className="text-sm text-brand">
-    It allows TopGun to correctly order events across devices even if their clocks are slightly off.
-    "Last-Write-Wins" is determined by comparing HLCs, not unreliable system time.
+    It gives every write a place in one order without trusting a device's wall clock. The server
+    stamps each client write with its own HLC as it applies it, so "Last-Write-Wins" on the server
+    means the write that reached it last, not the one with the latest device time.
   </p>
 </div>
 
@@ -100,8 +101,9 @@ Every event in TopGun is tagged with an HLC timestamp. This timestamp combines:
 
 ## Conflict-Free Replicated Data Types (CRDTs)
 
-TopGun guarantees that all clients eventually converge to the same state without manual conflict resolution code.
-It uses a **Last-Write-Wins (LWW) Map** CRDT structure.
+Clients that sync with the same server converge on the server's state without manual conflict resolution code.
+For a **Last-Write-Wins (LWW) Map**, that state is the write of each key that reached the server last; the earlier write is replaced, and neither device is told.
+On `@topgunbuild/client` 2.0.2 and earlier, a device whose clock runs ahead can keep its own write instead; see [Data reverted after reconnect](/docs/guides/troubleshooting#data-reverted-after-reconnect).
 
 <div className="not-prose">
   <CodeBlock
