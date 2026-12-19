@@ -924,13 +924,16 @@ impl QueryRegistry {
     /// Every delta of the written key carries `new_record`'s timestamp when
     /// there is a record, so a client can tell which of its writes the stream
     /// has passed: for a server-minted stamp it is the value `OP_ACK.stamps`
-    /// carries for the op (TG-LWW-002). Deltas of other keys, and every delta
-    /// of a write without a record, carry none. The stamp is one `Arc` per
+    /// carries for the op (TG-LWW-002). Deltas of other keys carry none, and
+    /// so does every delta of a write without a record, except on the
+    /// subscriptions of `confirm`'s connection. The stamp is one `Arc` per
     /// delivery, shared by every subscriber's staged entry instead of cloning
     /// its node id per subscriber.
     ///
     /// `confirm` is the writing connection and the write's ack stamp, for a
-    /// write its live queries confirm (TG-LIVE-008).
+    /// write its live queries confirm (TG-LIVE-008): on that connection's
+    /// subscriptions the written key's deltas carry the ack stamp, a REMOVE's
+    /// included.
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
@@ -945,6 +948,16 @@ impl QueryRegistry {
         };
         let now = now();
         let stamp = new_record.map(|r| Arc::new(r.timestamp.clone()));
+        // The writer's subscriptions carry the ack stamp also on a REMOVE's
+        // deltas, which have no record; for a PUT it is the record's stamp, so
+        // its `Arc` is shared (TG-LIVE-001, TG-LWW-002).
+        let confirm = confirm.map(|(conn, c)| {
+            let c = match &stamp {
+                Some(stamp) if **stamp == *c => Arc::clone(stamp),
+                _ => Arc::new(c.clone()),
+            };
+            (conn, c)
+        });
         let new_value = new_record
             .filter(|r| lww_is_live(&r.timestamp, r.ttl_ms, now))
             .and_then(|r| r.value.as_ref());
@@ -952,7 +965,7 @@ impl QueryRegistry {
         // subscription that sends it; `None` is a failed encode, which marks
         // every one of them for re-snapshot (TG-LIVE-004).
         let mut written: HashMap<Option<&[String]>, Option<Bytes>> = HashMap::new();
-        let candidates = index.candidates(key, new_value, confirm.map(|(conn, _)| conn));
+        let candidates = index.candidates(key, new_value, confirm.as_ref().map(|(conn, _)| *conn));
         for sub in candidates.iter() {
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
             if sub.delta_buffer.route(key, new_record, matches) {
@@ -960,6 +973,13 @@ impl QueryRegistry {
             }
             #[cfg(test)]
             self.pass_route_hold(key);
+            // The written key's deltas carry the ack stamp on the writer's own
+            // subscriptions only, so every other connection is sent what it
+            // was sent before (TG-LIVE-001(i)).
+            let key_stamp = match &confirm {
+                Some((conn, c)) if *conn == sub.connection_id => Some(Arc::clone(c)),
+                _ => stamp.clone(),
+            };
             // Everything that takes a registry lock or encodes the write's own
             // value is done before the window lock, which is held through the
             // push: under it only the connection's stage lock may be taken
@@ -1028,7 +1048,7 @@ impl QueryRegistry {
                         break;
                     };
                     let delta_stamp = if delta.key == key {
-                        stamp.clone()
+                        key_stamp.clone()
                     } else {
                         None
                     };
@@ -8030,11 +8050,33 @@ mod tests {
             .collect()
     }
 
+    /// The raw `QUERY_UPDATE` frames of `query_id` waiting on `rx`, as pumped
+    /// (`SERVER_EVENT`s and fillers skipped).
+    fn raw_query_updates(rx: &mut Rx, query_id: &str) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let Some(bytes) = frame.payload() else {
+                continue;
+            };
+            if let Ok(Message::QueryUpdate { payload }) = rmp_serde::from_slice(bytes) {
+                if payload.query_id == query_id {
+                    frames.push(bytes.to_vec());
+                }
+            }
+        }
+        frames
+    }
+
     /// Every delta of the written key carries the stamp of the LWW put that
     /// produced it, the one its `OP_ACK` carries (TG-LIVE-001, TG-LWW-002) —
     /// a null-valued put's LEAVE included; a promotion, a displacement and an
-    /// LWW remove's LEAVE carry none.
+    /// id-less LWW remove's LEAVE carry none. An LWW remove with an id stamps
+    /// its LEAVE with its `OP_ACK` stamp on the writer's own subscription
+    /// only: an observer's frame stays unstamped, byte for byte what it was
+    /// sent before, so in the observer's lagging stage the remove's LEAVE
+    /// still cancels the unstamped promotion it follows.
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
     async fn the_written_keys_deltas_carry_the_write_stamp() {
         let mut fx = live();
         fx.client(fx.w, put("k1", v(10))).await;
@@ -8044,6 +8086,13 @@ mod tests {
             .expect("join")
             .expect("subscribe");
         let _ = query_frames(&mut fx.s_rx, LIVE_ID);
+        let (observer, mut o_rx) = fx.connect();
+        let mut op = fx.subscribe_from(observer, "qo", LIVE_MAP);
+        if let Operation::QuerySubscribe { payload, .. } = &mut op {
+            payload.payload.query = by_v(2);
+        }
+        subscribe(&fx.svc, op).await.expect("O subscribes");
+        let _ = query_frames(&mut o_rx, "qo");
         let conn = fx.s;
 
         let a = fx.client_acked(conn, put("k3", v(5)), "a").await;
@@ -8086,13 +8135,121 @@ mod tests {
                     .all(|(_, key, stamp)| key == "k1" || stamp.is_none()),
             "a null-valued put's LEAVE is stamped, nothing else is: {frames:?}"
         );
+        let _ = query_frames(&mut o_rx, "qo");
 
-        fx.client(conn, remove("k2")).await;
+        // The window shows k2 and k3; the writer removes k2 under an id.
+        let e_stamp = fx.client_acked(conn, remove("k2"), "e").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            frames,
+            [(ChangeEventType::LEAVE, "k2".to_string(), Some(e_stamp))],
+            "the writer's own remove is stamped on its own subscription"
+        );
+        assert_eq!(
+            raw_query_updates(&mut o_rx, "qo"),
+            [crate::network::connection::encode_query_update(
+                "qo",
+                "k2",
+                ENCODED_NIL,
+                &ChangeEventType::LEAVE,
+                None,
+            )],
+            "the observer is sent the unstamped LEAVE, byte for byte"
+        );
+
+        // kb and kc fill the window and push k3 out, retained for promotion.
+        fx.client(fx.w, put("kb", v(30))).await;
+        fx.client(fx.w, put("kc", v(35))).await;
+        let _ = query_frames(&mut fx.s_rx, LIVE_ID);
+        let _ = query_frames(&mut o_rx, "qo");
+        let o_handle = fx.conns.get(observer).expect("O registered");
+        fill_queue(&o_handle);
+
+        // The writer's id-less remove of kb promotes k3, unstamped everywhere.
+        fx.client(conn, remove("kb")).await;
         let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
         assert!(
-            frames.contains(&(ChangeEventType::LEAVE, "k2".to_string(), None))
+            frames.contains(&(ChangeEventType::LEAVE, "kb".to_string(), None))
+                && frames.contains(&(ChangeEventType::ENTER, "k3".to_string(), None))
                 && frames.iter().all(|(_, _, stamp)| stamp.is_none()),
-            "an LWW remove carries no stamp: {frames:?}"
+            "an id-less remove and its promotion carry no stamp: {frames:?}"
+        );
+
+        // The writer's remove of k3 under an id: stamped for the writer; in
+        // O's stage its unstamped LEAVE cancels the staged promotion.
+        let f_stamp = fx.client_acked(conn, remove("k3"), "f").await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            frames,
+            [(ChangeEventType::LEAVE, "k3".to_string(), Some(f_stamp))],
+            "the writer is sent its stamped LEAVE"
+        );
+        while o_rx.try_recv().is_ok() {}
+        o_handle.pump();
+        let o_frames = stamped(query_frames(&mut o_rx, "qo"));
+        assert_eq!(
+            o_frames,
+            [(ChangeEventType::LEAVE, "kb".to_string(), None)],
+            "O is sent nothing of k3: its promotion and the remove cancel"
+        );
+    }
+
+    /// An own OR op confirms nothing: its LEAVE of a key that held an LWW row
+    /// carries no stamp, and an own OR op on a key the writer's query does not
+    /// show sends it nothing (TG-LIVE-008 Not claimed; OR entries are not
+    /// rows).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_or_op_confirms_nothing() {
+        let mut fx = live();
+        fx.client(fx.w, put("k1", v(1))).await;
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = query_frames(&mut fx.s_rx, LIVE_ID);
+        let conn = fx.s;
+
+        fx.client_queued(
+            conn,
+            ClientOp {
+                id: Some("a".to_string()),
+                ..or_add("k1", v(2))
+            },
+        )
+        .await;
+        fx.registry.fence_lanes().await;
+        let frames = stamped(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(
+            frames,
+            [(ChangeEventType::LEAVE, "k1".to_string(), None)],
+            "the OR op's LEAVE of the LWW row carries no stamp"
+        );
+
+        fx.client_queued(
+            conn,
+            ClientOp {
+                id: Some("b".to_string()),
+                ..or_add("o1", v(3))
+            },
+        )
+        .await;
+        let tag = match fx.stored("o1").await {
+            Some(RecordValue::OrMap { records, .. }) => records[0].tag.clone(),
+            other => panic!("expected an OR slot, got {other:?}"),
+        };
+        fx.client_queued(
+            conn,
+            ClientOp {
+                id: Some("c".to_string()),
+                ..or_remove("o1", tag)
+            },
+        )
+        .await;
+        fx.registry.fence_lanes().await;
+        let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+        assert!(
+            frames.is_empty(),
+            "an own OR op on a key the query does not show sends nothing: {frames:?}"
         );
     }
 
