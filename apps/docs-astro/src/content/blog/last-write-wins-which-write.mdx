@@ -1,7 +1,7 @@
 ---
 title: "Last-Write-Wins Picks a Loser: Which Write an Offline Sync Drops"
 excerpt: "Two devices edit the same record, one of them offline. Last-write-wins keeps one edit and drops the other without telling anyone. Which one it drops depends on what \"last\" means, and the two meanings lose different writes."
-date: "Dec 21, 2026"
+date: "Dec 19, 2026"
 readTime: "7 min read"
 author: "Ivan Kalashnik"
 role: "Creator"
@@ -12,7 +12,7 @@ avatar: "/images/ivan-avatar.jpeg"
 
 I went back over how TopGun orders conflicting writes to one record and found that our own docs described it wrong, and that the client had a bug in the same place. Both are fixed on main, and both are below. Most of this post is the mechanism, though, and none of it needs TopGun installed.
 
-A commenter on r/webdev described the problem in one line: "silent last-write-wins has definitely burned me before… one guy's notes just vanished into the void." Last-write-wins is the usual name for the rule, and docs often stop at the name.
+A commenter on r/Supabase put it in one line: "local-first just means you own all the conflict resolution now, thats the regret nobody puts in the pitch." The usual default for that is last-write-wins, and docs often stop at the name.
 
 ## Two meanings of "last"
 
@@ -88,7 +88,7 @@ WHERE id = $2 AND version = $3;
 
 This turns a silent loss into a visible conflict. It costs you a UI for "two versions of this note exist", and an offline device that edited a stale copy will hit it often. TopGun can't run this check for you today: a map write has no condition, and entry processors, where one would go, are on the roadmap too. With TopGun it belongs on a backend of your own.
 
-**Test the bad order on purpose.** Two devices offline, an edit on one, a delete on the other, then reconnect in both orders. Two of the threads I read proposed this exact test, and it's the cheapest way to see which edit your stack drops. Then set one device's clock an hour ahead and run it again. That second run is the one that would have caught our bug.
+**Test the bad order on purpose.** Two devices offline, an edit on one, a delete on the other, then reconnect in both orders. It's the cheapest way to see which edit your stack drops. Then set one device's clock an hour ahead and run it again. That second run is the one that would have caught our bug.
 
 ## Correction to our docs
 
