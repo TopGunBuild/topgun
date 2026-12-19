@@ -1222,6 +1222,7 @@ impl CrdtService {
                 ticket,
                 Arc::clone(&event_payload),
                 exclude_connection_id,
+                None,
                 Arc::clone(&self.connection_registry),
                 Arc::clone(&self.record_store_factory),
             );
@@ -1359,6 +1360,7 @@ impl CrdtService {
             self.query_registry.enqueue_fanout(
                 ticket,
                 Arc::clone(&event_payload),
+                None,
                 None,
                 Arc::clone(&self.connection_registry),
                 Arc::clone(&self.record_store_factory),

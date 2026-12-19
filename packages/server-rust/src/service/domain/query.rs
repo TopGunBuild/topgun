@@ -21,6 +21,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+use topgun_core::hlc::Timestamp;
 use topgun_core::LWWRecord;
 use tower::Service;
 
@@ -575,20 +576,29 @@ impl QueryRegistry {
     /// Enqueues an applied write's fan-out on its lane, spending `ticket`, when
     /// its key has a pending entry or its map holds a query subscription; else
     /// gives the ticket back. The caller still holds the key's writer, so one
-    /// key's entries are enqueued in apply order. Returns whether it enqueued.
+    /// key's entries are enqueued in apply order. `confirm` is the writing
+    /// connection and the write's ack stamp, for a write its live queries
+    /// confirm (TG-LIVE-008). Returns whether it enqueued.
     pub(crate) fn enqueue_fanout(
         self: &Arc<Self>,
         ticket: LaneTicket,
         payload: Arc<ServerEventPayload>,
         exclude: Option<ConnectionId>,
+        confirm: Option<(ConnectionId, Timestamp)>,
         connections: Arc<ConnectionRegistry>,
         clock: Arc<RecordStoreFactory>,
     ) -> bool {
         let map_name = payload.map_name.clone();
-        self.lanes
-            .enqueue(self, ticket, payload, exclude, connections, clock, || {
-                self.holds_subscription(&map_name)
-            })
+        self.lanes.enqueue(
+            self,
+            ticket,
+            payload,
+            exclude,
+            confirm,
+            connections,
+            clock,
+            || self.holds_subscription(&map_name),
+        )
     }
 
     /// Resolves once every fan-out ticket taken before the call has been given
@@ -918,12 +928,16 @@ impl QueryRegistry {
     /// of a write without a record, carry none. The stamp is one `Arc` per
     /// delivery, shared by every subscriber's staged entry instead of cloning
     /// its node id per subscriber.
+    ///
+    /// `confirm` is the writing connection and the write's ack stamp, for a
+    /// write its live queries confirm (TG-LIVE-008).
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
         map_name: &str,
         key: &str,
         new_record: Option<&LWWRecord<rmpv::Value>>,
+        confirm: Option<(ConnectionId, &Timestamp)>,
         now: impl FnOnce() -> u64,
     ) {
         let Some(index) = self.index(map_name).filter(|index| index.len() > 0) else {
@@ -938,7 +952,7 @@ impl QueryRegistry {
         // subscription that sends it; `None` is a failed encode, which marks
         // every one of them for re-snapshot (TG-LIVE-004).
         let mut written: HashMap<Option<&[String]>, Option<Bytes>> = HashMap::new();
-        let candidates = index.candidates(key, new_value);
+        let candidates = index.candidates(key, new_value, confirm.map(|(conn, _)| conn));
         for sub in candidates.iter() {
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
             if sub.delta_buffer.route(key, new_record, matches) {
@@ -4555,9 +4569,14 @@ mod tests {
             rmpv::Value::from("n"),
             rmpv::Value::from(1),
         )]));
-        writer
-            .registry
-            .deliver_mutation(&writer.connections, "users", key, Some(&record), || 0);
+        writer.registry.deliver_mutation(
+            &writer.connections,
+            "users",
+            key,
+            Some(&record),
+            None,
+            || 0,
+        );
     }
 
     fn update(query_id: &str, key: &str) -> Vec<(String, String)> {
@@ -5019,7 +5038,7 @@ mod tests {
             (rmpv::Value::from("price"), rmpv::Value::from(5)),
         ]));
         fx.registry
-            .deliver_mutation(&fx.conn_registry, "orders", "o4", Some(&record), || 0);
+            .deliver_mutation(&fx.conn_registry, "orders", "o4", Some(&record), None, || 0);
         assert!(fx.rx.try_recv().is_err(), "no frame for a refused query");
     }
 
@@ -9002,7 +9021,7 @@ mod tests {
                 ttl_ms: None,
             };
             self.registry
-                .deliver_mutation(&self.conns, map, &key, Some(&record), || 0);
+                .deliver_mutation(&self.conns, map, &key, Some(&record), None, || 0);
             let ids = |rx: &mut tokio::sync::mpsc::Receiver<OutboundMessage>| {
                 let mut ids: Vec<String> = received_updates(rx)
                     .into_iter()
@@ -9288,7 +9307,7 @@ mod tests {
             let record = value.map(lww);
             let (conns, record) = (&self.conns, record.as_ref());
             self.registry
-                .deliver_mutation(conns, LIVE_MAP, key, record, || 0);
+                .deliver_mutation(conns, LIVE_MAP, key, record, None, || 0);
             self.index(LIVE_MAP).assert_consistent();
             query_frames(&mut self.a_rx, "qa")
                 .into_iter()
@@ -9446,7 +9465,7 @@ mod tests {
         }));
         let (registry, conns) = (Arc::clone(&t.registry), Arc::clone(&t.conns));
         let lane = std::thread::spawn(move || {
-            registry.deliver_mutation(&conns, LIVE_MAP, "k", Some(&lww(v(1))), || 0);
+            registry.deliver_mutation(&conns, LIVE_MAP, "k", Some(&lww(v(1))), None, || 0);
         });
         wait_collected.recv_timeout(HELD).expect("collected");
         assert!(t.registry.unregister(t.a, "qa"));
@@ -9749,7 +9768,7 @@ mod tests {
         let mut deliver = |registry: &QueryRegistry, key: &str, n: i64| {
             let record = record(n);
             let start = Instant::now();
-            registry.deliver_mutation(&conns, LIVE_MAP, key, Some(&record), || 0);
+            registry.deliver_mutation(&conns, LIVE_MAP, key, Some(&record), None, || 0);
             let took = start.elapsed();
             for (_, rx) in &mut readers {
                 while rx.try_recv().is_ok() {}
@@ -9828,7 +9847,14 @@ mod tests {
                         // No queue is drained: the sends of a full queue fail,
                         // and the filters and windows still run.
                         let key = format!("t{t}-{i}");
-                        registry.deliver_mutation(&conns, LIVE_MAP, &key, Some(&record), || 0);
+                        registry.deliver_mutation(
+                            &conns,
+                            LIVE_MAP,
+                            &key,
+                            Some(&record),
+                            None,
+                            || 0,
+                        );
                     }
                 })
             })
@@ -10047,7 +10073,7 @@ mod tests {
         value: Option<rmpv::Value>,
     ) {
         let record = value.map(lww_record);
-        registry.deliver_mutation(connections, "m", key, record.as_ref(), || 0);
+        registry.deliver_mutation(connections, "m", key, record.as_ref(), None, || 0);
     }
 
     /// The `QUERY_UPDATE` payloads waiting on `rx`.
@@ -11371,8 +11397,14 @@ mod tests {
         fx.conns.set_shed_probe(Some(Arc::new(move || {
             probe_seen.lock().push(probe_sub.live_window.is_locked());
         })));
-        fx.registry
-            .deliver_mutation(&fx.conns, LIVE_MAP, "k", Some(&lww_record(v(1))), || 0);
+        fx.registry.deliver_mutation(
+            &fx.conns,
+            LIVE_MAP,
+            "k",
+            Some(&lww_record(v(1))),
+            None,
+            || 0,
+        );
         fx.conns.set_shed_probe(None);
 
         let seen = seen.lock().clone();
@@ -11461,8 +11493,14 @@ mod tests {
                     hold_s.stage.query_bytes() > 0,
                 ));
             })));
-        fx.registry
-            .deliver_mutation(&fx.conns, LIVE_MAP, "k", Some(&lww_record(v(1))), || 0);
+        fx.registry.deliver_mutation(
+            &fx.conns,
+            LIVE_MAP,
+            "k",
+            Some(&lww_record(v(1))),
+            None,
+            || 0,
+        );
         fx.registry.set_apply_hold(None);
 
         let (locked, written, staged) = seen.lock().take().expect("the hold ran");

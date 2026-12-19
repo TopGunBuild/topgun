@@ -344,8 +344,8 @@ struct Structure {
     always: List,
     /// The subscriptions whose snapshot buffer is active.
     capturing: List,
-    /// How many subscriptions each connection holds.
-    conn_count: AHashMap<ConnectionId, u32>,
+    /// Each connection's subscriptions; a connection with none has no entry.
+    by_conn: AHashMap<ConnectionId, List>,
 }
 
 impl Structure {
@@ -480,8 +480,8 @@ pub(crate) struct MapIndex {
     /// lock: admission reads it under its lane's lock and takes no other.
     len: AtomicUsize,
     structure: RwLock<Structure>,
-    /// The connections of `conn_count`, forgotten when a connection's count
-    /// leaves or reaches zero.
+    /// The connections of `by_conn`, forgotten when a connection's list
+    /// leaves or reaches empty.
     conns: RwLock<Option<Arc<Subscribers>>>,
     /// Created with the map's first placed subscription.
     tracking: OnceLock<Arc<Tracking>>,
@@ -519,6 +519,10 @@ pub(crate) struct Candidates {
     always: Option<List>,
     hits: Vec<List>,
     tracked: Vec<Arc<QuerySubscription>>,
+    /// The writing connection's subscriptions, read in the same critical
+    /// section as `capturing`, `always` and `hits` (TG-LIVE-005).
+    #[expect(dead_code, reason = "the writer's own-write confirm reads it")]
+    writer: Option<List>,
 }
 
 impl Candidates {
@@ -576,12 +580,13 @@ impl MapIndex {
         let mut s = self.structure.write();
         let replaced = s.take(&id);
         let mut conns = None;
-        if replaced.is_none() {
-            let count = s.conn_count.entry(sub.connection_id).or_default();
-            *count += 1;
-            if *count == 1 {
-                conns = self.conns.write().take();
-            }
+        let list = s.by_conn.entry(sub.connection_id).or_default();
+        if let Some(old) = &replaced {
+            remove_from(list, old);
+        }
+        Arc::make_mut(list).push(Arc::clone(sub));
+        if replaced.is_none() && list.len() == 1 {
+            conns = self.conns.write().take();
         }
         s.place(sub, &placement);
         if capturing {
@@ -611,10 +616,10 @@ impl MapIndex {
         let removed = if accepted { s.take(id) } else { None };
         let mut conns = None;
         if removed.is_some() {
-            if let Some(count) = s.conn_count.get_mut(&id.0) {
-                *count -= 1;
-                if *count == 0 {
-                    s.conn_count.remove(&id.0);
+            if let (Some(sub), Some(list)) = (&removed, s.by_conn.get_mut(&id.0)) {
+                remove_from(list, sub);
+                if list.is_empty() {
+                    s.by_conn.remove(&id.0);
                     conns = self.conns.write().take();
                 }
             }
@@ -629,7 +634,7 @@ impl MapIndex {
     /// Removes every registration of `conn_id`, each list in one pass.
     pub(crate) fn remove_connection(&self, conn_id: ConnectionId) -> Removed {
         let mut s = self.structure.write();
-        if s.conn_count.remove(&conn_id).is_none() {
+        if s.by_conn.remove(&conn_id).is_none() {
             return Removed {
                 subs: Vec::new(),
                 conns: None,
@@ -684,7 +689,7 @@ impl MapIndex {
 
     /// Whether `conn_id` holds a subscription of the map.
     pub(crate) fn holds_connection(&self, conn_id: ConnectionId) -> bool {
-        self.structure.read().conn_count.contains_key(&conn_id)
+        self.structure.read().by_conn.contains_key(&conn_id)
     }
 
     /// The connections that hold a subscription, as one shared handle.
@@ -693,10 +698,10 @@ impl MapIndex {
             return Arc::clone(subscribers);
         }
         // Held until the set is stored, so no change falls between the read of
-        // the counts and the store: a set that misses one would stay behind it.
+        // the lists and the store: a set that misses one would stay behind it.
         let s = self.structure.read();
         let subscribers = Arc::new(Subscribers {
-            connection_ids: s.conn_count.keys().copied().collect(),
+            connection_ids: s.by_conn.keys().copied().collect(),
         });
         *self.conns.write() = Some(Arc::clone(&subscribers));
         subscribers
@@ -732,12 +737,18 @@ impl MapIndex {
     }
 
     /// The candidates of a write of `key` whose live value is `value` (`None`:
-    /// a delete, an expired or a value-less record). The capturing list is read
-    /// before the reverse index, in one critical section with the placement
-    /// (TG-LIVE-005).
-    pub(crate) fn candidates(&self, key: &str, value: Option<&rmpv::Value>) -> Candidates {
+    /// a delete, an expired or a value-less record), with the subscriptions of
+    /// `writer`, the writing connection. The capturing list is read before the
+    /// reverse index, in one critical section with the placement and the
+    /// writer's list (TG-LIVE-005).
+    pub(crate) fn candidates(
+        &self,
+        key: &str,
+        value: Option<&rmpv::Value>,
+        writer: Option<ConnectionId>,
+    ) -> Candidates {
         let held = |list: &List| (!list.is_empty()).then(|| Arc::clone(list));
-        let (capturing, always, hits) = {
+        let (capturing, always, hits, writer) = {
             let s = self.structure.read();
             let mut hits = Vec::new();
             if let Some(value) = value {
@@ -747,7 +758,8 @@ impl MapIndex {
                     }
                 }
             }
-            (held(&s.capturing), held(&s.always), hits)
+            let writer = writer.and_then(|conn| s.by_conn.get(&conn).map(Arc::clone));
+            (held(&s.capturing), held(&s.always), hits, writer)
         };
         #[cfg(test)]
         self.probe(Step::StructureRead, key);
@@ -759,6 +771,7 @@ impl MapIndex {
             always,
             hits,
             tracked,
+            writer,
         }
     }
 
@@ -868,13 +881,13 @@ mod probe {
             let s = self.structure.read();
             assert_eq!(self.len(), s.by_id.len(), "len");
 
-            let mut counts: AHashMap<ConnectionId, u32> = AHashMap::new();
+            let mut by_conn: AHashMap<ConnectionId, AHashSet<SubPtr>> = AHashMap::new();
             let (mut always, mut capturing) = (AHashSet::new(), AHashSet::new());
             let mut slots: AHashMap<Slot<'_>, AHashSet<SubPtr>> = AHashMap::new();
             let mut tracked: AHashMap<String, AHashSet<SubPtr>> = AHashMap::new();
             for (id, reg) in &s.by_id {
                 assert_eq!(*id, id_of(&reg.sub));
-                *counts.entry(id.0).or_default() += 1;
+                by_conn.entry(id.0).or_default().insert(ptr(&reg.sub));
                 if reg.capturing {
                     capturing.insert(ptr(&reg.sub));
                 }
@@ -894,7 +907,12 @@ mod probe {
                 assert_eq!(set.len(), list.len(), "listed twice");
                 set
             };
-            assert_eq!(s.conn_count, counts, "connection counts");
+            let listed_by_conn: AHashMap<ConnectionId, AHashSet<SubPtr>> = s
+                .by_conn
+                .iter()
+                .map(|(conn, list)| (*conn, set(list)))
+                .collect();
+            assert_eq!(listed_by_conn, by_conn, "connection lists");
             assert_eq!(set(&s.always), always, "always");
             assert_eq!(set(&s.capturing), capturing, "capturing");
             let mut listed = AHashMap::new();
@@ -917,7 +935,7 @@ mod probe {
                 .collect();
             assert_eq!(reverse, tracked, "reverse index");
             if let Some(subscribers) = &*self.conns.read() {
-                let ids: HashSet<_> = counts.into_keys().collect();
+                let ids: HashSet<_> = by_conn.into_keys().collect();
                 assert_eq!(subscribers.connection_ids, ids, "cached connections");
             }
         }
@@ -1178,7 +1196,7 @@ mod tests {
             index.assert_consistent();
             for (key, value) in &writes {
                 let key = format!("k{key}");
-                let candidates = index.candidates(&key, value.as_ref());
+                let candidates = index.candidates(&key, value.as_ref(), None);
                 let candidates = pointers(candidates.iter());
                 let set: AHashSet<SubPtr> = candidates.iter().copied().collect();
                 prop_assert_eq!(set.len(), candidates.len(), "a candidate came up twice");
@@ -1256,7 +1274,7 @@ mod tests {
             register(&index, &sub, false).detach();
             let value = record(&[("a", value)]);
             assert!(!matches_query(&sub.query, &value));
-            let candidates = index.candidates("k", Some(&value));
+            let candidates = index.candidates("k", Some(&value), None);
             assert_eq!(candidates.iter().count(), 0, "{:?}", sub.query);
         }
     }
@@ -1422,7 +1440,7 @@ mod tests {
             let value = record(&[("v", value.into())]);
             let start = std::time::Instant::now();
             for _ in 0..1000 {
-                assert_eq!(index.candidates(key, Some(&value)).iter().count(), of);
+                assert_eq!(index.candidates(key, Some(&value), None).iter().count(), of);
             }
             println!("{name}: {:.3} us", start.elapsed().as_secs_f64() * 1e3);
         };
