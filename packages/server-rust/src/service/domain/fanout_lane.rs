@@ -836,6 +836,22 @@ impl FanoutLanes {
             .pending_of(map, key)
     }
 
+    /// The confirms of the queued entries of `(map, key)`, in queue order.
+    pub(crate) fn queued_confirms(
+        &self,
+        map: &str,
+        key: &str,
+    ) -> Vec<Option<(ConnectionId, Timestamp)>> {
+        self.shared.lanes[self.lane_of(map, key)]
+            .state
+            .lock()
+            .queue
+            .iter()
+            .filter(|entry| entry.payload.map_name == map && entry.payload.key == key)
+            .map(|entry| entry.confirm.clone())
+            .collect()
+    }
+
     /// The entries `lane` holds.
     pub(crate) fn entries(&self, lane: usize) -> usize {
         self.shared.lanes[lane].state.lock().entries
