@@ -18,7 +18,7 @@ import { ChevronRight } from 'lucide-react';
 
 # Roadmap
 
-Last updated: 2026-07-27
+Last updated: 2026-12-20
 
 This page tracks the maturity level of distributed primitives across deployment modes and consolidates every Planned / not-yet-implemented feature into one auditable status table. It is the canonical single source of truth for "what works today vs what is planned."
 
@@ -38,14 +38,15 @@ use. The receipts are in the repository, not in marketing copy:
 - **Crash-safe shutdown drain and WAL recovery** — a graceful stop drains the write-behind
   buffer, and writes still buffered at an unclean shutdown are replayed from the write-ahead log
   at the next start.
-- **A 72-hour endurance gate** — the final exam (sustained churn + kill -9 loops with hard
-  memory/disk/tombstone gates) runs once the remaining gates above are closed; we publish the
+- **A 72-hour endurance gate** — the final exam (sustained churn + kill -9 loops; the memory and
+  tombstone-level checks are hard today, and the disk and durable-tombstone checks are being made
+  hard before the run) runs once the remaining gates above are closed; we publish the
   criteria rather than the adjective "production-ready".
 
 Known, documented trade-offs (not hidden): the default `batched` WAL fsync policy acks writes
-before fsync — an unclean crash can lose the last ~10 ms group-commit window server-side (the
-originating client re-converges via its local op-log); set `TOPGUN_WAL_FSYNC_POLICY=per_op` for
-acked-implies-durable. See the server configuration docs for the full list.
+before fsync — a host crash or power loss (not a process crash) can lose the last ~10 ms
+group-commit window server-side, and for LWW maps such a lost write is not recovered from the
+client today; set `TOPGUN_WAL_FSYNC_POLICY=per_op` for acked-implies-durable. See the server configuration docs for the full list.
 
 Single-node APIs are stable for development and self-hosted evaluation today.
 

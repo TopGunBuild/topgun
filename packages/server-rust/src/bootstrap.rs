@@ -683,10 +683,11 @@ pub fn build_services(
     // for SYNC reads and does not depend on this warm-up. This accelerator may be
     // retired once the durable index is the sole read path.
     //
-    // This is an index-only seed: `rebuild_from_datastore` reads keys + u32 leaf
-    // hashes via `enumerate_leaves` and never loads record VALUES, so it is
-    // RAM-ceiling-safe and does NOT rehydrate the in-memory engine — the
-    // residency/eviction story is unchanged. The eager (pre-listener) variant is
+    // This is an index-only seed: `rebuild_from_datastore` reads and decodes
+    // every record through `enumerate_leaves` to hash it, but keeps only keys
+    // and u32 leaf hashes, in fixed-size batches, so it is RAM-ceiling-safe and
+    // does NOT rehydrate the in-memory engine — the residency/eviction story is
+    // unchanged. Its startup cost still grows with the store (TODO-932). The eager (pre-listener) variant is
     // chosen over a lazy-on-first-sync hook because it lives entirely in this
     // binary's startup path: the lazy path would have to reach into the
     // SyncService SYNC_INIT handler (a different file) and thread a data_store
