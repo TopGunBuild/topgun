@@ -366,20 +366,11 @@ async fn dispatch_operations(
     // Every id-bearing operation was refused: the per-operation entries are the
     // whole answer. No `ack`, and no context-less error to go with it — the
     // caller processes `ack` only when present and does not retry on its absence.
-    if outcome.accepted.is_empty() {
-        return;
-    }
-
-    // Same silence for an acceptance set no numeric `last_id` can address: a
-    // non-numeric one makes the caller treat every pending operation as
-    // acknowledged, which here would include the one just refused.
-    let Some(partial_last_id) = numeric_max_op_id(&outcome.accepted) else {
-        tracing::warn!(
-            "http sync: accepted operations carry no numeric id; sending no partial ack \
-             rather than one the caller would over-apply"
-        );
+    let Some(last_accepted) = outcome.accepted.last() else {
         return;
     };
+    let partial_last_id =
+        numeric_max_op_id(&outcome.accepted).unwrap_or_else(|| last_accepted.op_id.clone());
 
     response.ack = Some(HttpSyncAck {
         last_id: partial_last_id,
@@ -2087,6 +2078,38 @@ mod tests {
             ack.last_id, "3",
             "lastId is the numeric max accepted id, never the refused one"
         );
+    }
+
+    /// A refusal beside accepted operations none of whose ids is decimal still
+    /// ends in a partial `ack` naming them (TG-SYNC-001 clause (b')): the caller
+    /// applies it by its `results` and never reads its `last_id` (TG-SYNC-004).
+    #[tokio::test]
+    async fn http_sync_partial_ack_is_sent_when_no_accepted_id_is_decimal() {
+        let keys = keys_in_one_partition(2);
+        let ops = vec![
+            put_op("op-a", &keys[0], allowed_fields("first")),
+            put_op("op-b", &keys[1], blocked_fields()),
+        ];
+
+        let response = http_dispatch(false, ops).await;
+
+        let errors = response.errors.expect("the refusal is reported");
+        assert_eq!(errors.len(), 1, "one entry, for the one refused operation");
+        assert_eq!(errors[0].code, 403);
+        assert_eq!(errors[0].context.as_deref(), Some("op-b"));
+
+        let ack = response
+            .ack
+            .expect("the accepted operation is acknowledged");
+        let named: Vec<(&str, bool)> = ack
+            .results
+            .as_ref()
+            .expect("a partial ack names its acceptances")
+            .iter()
+            .map(|result| (result.op_id.as_str(), result.success))
+            .collect();
+        assert_eq!(named, vec![("op-a", true)]);
+        assert_eq!(ack.last_id, "op-a", "lastId falls back to the accepted id");
     }
 
     /// A batch nobody refused anything in is acknowledged exactly as before: one

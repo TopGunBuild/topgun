@@ -2071,18 +2071,14 @@ fn ack_stamps(resp: OperationResponse) -> Vec<OpStamp> {
     }
 }
 
-/// The `lastId` an acknowledgement that names operations individually may carry.
+/// The `lastId` of a partial acknowledgement: the numeric maximum of the
+/// accepted ids, returned in its original spelling. Numeric and not
+/// lexicographic, so a reader of an older prefix shape is not told less than was
+/// accepted (`"9"` would win over `"10"` lexicographically).
 ///
-/// The numeric maximum of the accepted ids, returned in its original spelling.
-/// Numeric and not lexicographic: operation ids are stringified autoincrement
-/// integers, so a lexicographic maximum picks `"9"` over `"10"` and would leave
-/// the client believing everything up to `"9"` was acknowledged.
-///
-/// `None` when no accepted id is a number at all. A non-numeric `lastId` makes
-/// the client mark **every** pending operation as synced, which on an exchange
-/// that refused something would durably discard a write the server never
-/// accepted — so the caller sends no acknowledgement instead, and the accepted
-/// operations are re-sent on the next flush.
+/// `None` when no accepted id is decimal; the callers then send the last
+/// accepted id, because the client applies a partial acknowledgement by its
+/// `results` and never reads its `lastId` (TG-SYNC-004).
 pub(crate) fn numeric_max_op_id(accepted: &[topgun_core::messages::OpResult]) -> Option<String> {
     accepted
         .iter()
@@ -2155,11 +2151,9 @@ async fn send_op_rejected_frames(refused: &[OpVerdict], tx: &mpsc::Sender<Outbou
 ///   nothing to acknowledge;
 /// - otherwise → one `OP_ACK` naming the accepted operations in `results`.
 ///
-/// **Why no partial acknowledgement beside a transient error.** Take sub-batches
-/// `{1,3,5}` (all refused) and `{2,4,6}` (transient). An acknowledgement whose
-/// `lastId` is the largest accepted id lets the client durably delete every
-/// operation at or below it — including 2 and 4, which nobody ever accepted. The
-/// operations a client re-sends must be exactly the operations nobody confirmed.
+/// **Why no partial acknowledgement beside a transient error.** An `ERROR` leaves
+/// the whole batch retryable, and TG-SYNC-001 (c) promises that no operation of
+/// such an exchange is marked synced.
 async fn dispatch_op_batch(
     batch_msg: &topgun_core::messages::OpBatchMessage,
     conn_id: ConnectionId,
@@ -2274,25 +2268,17 @@ async fn dispatch_op_batch(
     // (iii) Every id-bearing operation was refused: the `OP_REJECTED` frames are
     //       the whole answer. No `OP_ACK` (there is nothing to acknowledge) and
     //       no `ERROR` (the exchange is already explained operation by operation).
-    if outcome.accepted.is_empty() {
-        return;
-    }
-
-    // Same silence for an acceptance set no numeric `lastId` can address: see
-    // `numeric_max_op_id`. The accepted operations stay pending and are re-sent,
-    // which is safe; falsely acknowledging the refused one would not be.
-    let Some(partial_last_id) = numeric_max_op_id(&outcome.accepted) else {
-        warn!(
-            "op batch for {:?}: accepted operations carry no numeric id; \
-             sending no partial ack rather than one the client would over-apply",
-            conn_id
-        );
+    let Some(last_accepted) = outcome.accepted.last() else {
         return;
     };
+    let partial_last_id =
+        numeric_max_op_id(&outcome.accepted).unwrap_or_else(|| last_accepted.op_id.clone());
 
     // (iv) Partial: `results` is the authoritative acceptance set, and it is
     //      never empty on this path. Every stamp was named by an accepted
     //      sub-batch or singleton, so it belongs to an operation `results` lists.
+    //      The client applies this ack by its `results` and does not read its
+    //      `lastId` (TG-SYNC-004), so a `lastId` that is not decimal is harmless.
     let ack = TopGunMessage::OpAck(OpAckMessage {
         payload: OpAckPayload {
             last_id: partial_last_id,
@@ -4512,6 +4498,68 @@ mod tests {
             !ack_coverage(ack, &["801", "802", "803"]).contains("802"),
             "the acknowledgement must not cover the refused operation"
         );
+    }
+
+    /// A refusal beside accepted operations none of whose ids is decimal still
+    /// ends in a partial acknowledgement naming them (TG-SYNC-001 clause (b')).
+    ///
+    /// The client applies a partial acknowledgement by its `results` and never
+    /// reads its `lastId` (TG-SYNC-004), so the spelling of the accepted ids must
+    /// not decide whether they get a verdict; the `lastId` is then the last
+    /// accepted id.
+    #[tokio::test]
+    async fn a_partial_ack_is_sent_when_no_accepted_id_is_decimal() {
+        let fx = build_fold_fixture(deny_blocked_records(), None).await;
+        let keys = keys_in_one_partition(2);
+        let ops = vec![
+            put_op("op-a", FOLD_MAP, &keys[0], allowed_fields("first")),
+            put_op("op-b", FOLD_MAP, &keys[1], blocked_fields()),
+        ];
+
+        let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
+
+        assert_eq!(
+            rejections(&msgs),
+            vec![("op-b".to_string(), Some(403), true)]
+        );
+        assert!(
+            error_payloads(&msgs).is_empty(),
+            "an attributed refusal is not also a batch error"
+        );
+        let rejected_at = msgs
+            .iter()
+            .position(|msg| matches!(msg, TopGunMessage::OpRejected(_)))
+            .expect("the refusal is delivered");
+        let acked_at: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| matches!(msg, TopGunMessage::OpAck(_)))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            acked_at.len(),
+            1,
+            "the accepted operation must be acknowledged once"
+        );
+        assert!(
+            rejected_at < acked_at[0],
+            "OP_REJECTED must be queued before OP_ACK"
+        );
+
+        let ack = ack_payloads(&msgs)[0];
+        let named: Vec<(&str, bool)> = ack
+            .results
+            .as_ref()
+            .expect("a partial ack names its acceptances")
+            .iter()
+            .map(|result| (result.op_id.as_str(), result.success))
+            .collect();
+        assert_eq!(named, vec![("op-a", true)]);
+        assert_eq!(ack.last_id, "op-a", "lastId falls back to the accepted id");
+
+        assert_eq!(fx.journalled_keys(), vec![keys[0].clone()]);
+        assert!(fx.holds(FOLD_MAP, &keys[0]).await);
+        assert!(!fx.holds(FOLD_MAP, &keys[1]).await);
     }
 
     /// A batch nobody refused anything in is acknowledged with the bytes of
