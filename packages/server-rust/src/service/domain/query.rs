@@ -40,7 +40,7 @@ use crate::query::cursor::{
 use crate::query::delta_buffer::{
     Captured, Closing, DeltaBuffer, DeltaEntry, QUERY_SNAPSHOT_OVERFLOW,
 };
-use crate::query::sub_index::{MapIndex, Placement, Removed, Subscribers};
+use crate::query::sub_index::{Candidates, MapIndex, Placement, Removed, Subscribers};
 use crate::query::window::{LiveWindow, WindowDelta};
 
 use tracing::Instrument;
@@ -966,20 +966,28 @@ impl QueryRegistry {
         // every one of them for re-snapshot (TG-LIVE-004).
         let mut written: HashMap<Option<&[String]>, Option<Bytes>> = HashMap::new();
         let candidates = index.candidates(key, new_value, confirm.as_ref().map(|(conn, _)| *conn));
+        // The writer's subscriptions met as candidates: each is confirmed on
+        // the candidate path, the others after it (TG-LIVE-008).
+        let mut own_candidates: Vec<*const QuerySubscription> = Vec::new();
         for sub in candidates.iter() {
+            // The confirm's stamp when `sub` is the writer's: the written key's
+            // deltas carry it on the writer's own subscriptions only, so every
+            // other connection is sent what it was sent before
+            // (TG-LIVE-001(i)).
+            let own = match &confirm {
+                Some((conn, c)) if *conn == sub.connection_id => {
+                    own_candidates.push(Arc::as_ptr(sub));
+                    Some(Arc::clone(c))
+                }
+                _ => None,
+            };
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
             if sub.delta_buffer.route(key, new_record, matches) {
                 continue;
             }
             #[cfg(test)]
             self.pass_route_hold(key);
-            // The written key's deltas carry the ack stamp on the writer's own
-            // subscriptions only, so every other connection is sent what it
-            // was sent before (TG-LIVE-001(i)).
-            let key_stamp = match &confirm {
-                Some((conn, c)) if *conn == sub.connection_id => Some(Arc::clone(c)),
-                _ => stamp.clone(),
-            };
+            let key_stamp = own.clone().or_else(|| stamp.clone());
             // Everything that takes a registry lock or encodes the write's own
             // value is done before the window lock, which is held through the
             // push: under it only the connection's stage lock may be taken
@@ -1012,7 +1020,7 @@ impl QueryRegistry {
             let pushed = sub.apply_and_project_then([(key, new_value, matches)], |deltas| {
                 #[cfg(test)]
                 self.pass_apply_hold(key, &deltas);
-                if deltas.is_empty() {
+                if deltas.is_empty() && own.is_none() {
                     return false;
                 }
                 let Some(handle) = &handle else {
@@ -1055,10 +1063,78 @@ impl QueryRegistry {
                     encoded.push((delta.key.as_str(), delta.event.clone(), value, delta_stamp));
                 }
                 if encoded.len() == deltas.len() {
+                    // A writer's subscription the apply gives no delta of the
+                    // key still gets one frame of it stamped with the ack
+                    // stamp, the confirm entry: a LEAVE, since the window shows
+                    // the key neither before nor after the write (TG-LIVE-008).
+                    if let Some(c) = own.filter(|_| deltas.iter().all(|d| d.key != key)) {
+                        encoded.push((
+                            key,
+                            ChangeEventType::LEAVE,
+                            Bytes::from_static(ENCODED_NIL),
+                            Some(c),
+                        ));
+                    }
                     handle.stage.push(&handle.tx, sub, encoded);
                 } else {
                     handle.stage.mark(sub);
                 }
+                true
+            });
+            if pushed {
+                connections.shed_if_over_budget();
+            }
+        }
+        if let Some((conn, c)) = &confirm {
+            self.confirm_non_candidates(connections, &candidates, &own_candidates, *conn, key, c);
+        }
+    }
+
+    /// Stages the confirm entry — a `LEAVE` of `key`, value nil, stamped `c` —
+    /// in each subscription of the writing connection `conn` that was not a
+    /// candidate of the write (TG-LIVE-008). Such a subscription's window
+    /// does not show the key: it was not capturing, its predicate rejects the
+    /// written value and its window did not track the key when the candidates
+    /// were read, and only this delivery or a later write's re-snapshot seed
+    /// can add it (TG-LIVE-005). The push runs inside an empty window apply,
+    /// under the window lock, so it is ordered with the window's applies and
+    /// re-snapshots like any delta (TG-LIVE-001(b)); the node shed runs after.
+    fn confirm_non_candidates(
+        &self,
+        connections: &ConnectionRegistry,
+        candidates: &Candidates,
+        own_candidates: &[*const QuerySubscription],
+        conn: ConnectionId,
+        key: &str,
+        c: &Arc<Timestamp>,
+    ) {
+        let mut others = candidates
+            .writer()
+            .filter(|sub| !own_candidates.contains(&Arc::as_ptr(sub)))
+            .peekable();
+        if others.peek().is_none() {
+            return;
+        }
+        // Looked up before any window lock: under one only the connection's
+        // stage lock may be taken (TG-FAN-001).
+        let handle = connections.get(conn);
+        for sub in others {
+            let pushed = sub.live_window.apply_batch_then(std::iter::empty(), |_| {
+                #[cfg(test)]
+                self.pass_apply_hold(key, &[]);
+                let Some(handle) = &handle else {
+                    return false;
+                };
+                if handle.owed_closed() {
+                    return false;
+                }
+                let confirm = (
+                    key,
+                    ChangeEventType::LEAVE,
+                    Bytes::from_static(ENCODED_NIL),
+                    Some(Arc::clone(c)),
+                );
+                handle.stage.push(&handle.tx, sub, [confirm]);
                 true
             });
             if pushed {
@@ -7540,7 +7616,9 @@ mod tests {
             let mut fx = live_bounded(default_scan_permits(), 1);
             let (z, mut z_rx) = stalled_reader(&fx);
             let mut parked = fx.svc.test_tail_end(z, "parked");
-            let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
+            let answered = fx
+                .prefix(fx.subscribe_from(z, "parked", LIVE_MAP, Query::default()))
+                .await;
             assert!(matches!(answered, Ok(OperationResponse::Empty)));
             eventually(
                 "the subscribe parked on its client's queue gives its node permit back",
@@ -7621,7 +7699,7 @@ mod tests {
         with_recorder(|_render| async move {
             let mut fx = live_bounded(default_scan_permits(), 1);
             let (z, mut z_rx) = stalled_reader(&fx);
-            let mut once = fx.subscribe_from(z, "once", LIVE_MAP);
+            let mut once = fx.subscribe_from(z, "once", LIVE_MAP, Query::default());
             if let Operation::QuerySubscribe { payload, .. } = &mut once {
                 payload.payload.snapshot_only = true;
             }
@@ -7683,7 +7761,9 @@ mod tests {
             let fx = live_bounded(default_scan_permits(), 1);
             let (z, mut z_rx) = stalled_reader(&fx);
             let parked = fx.svc.test_tail_end(z, "parked");
-            let answered = fx.prefix(fx.subscribe_from(z, "parked", LIVE_MAP)).await;
+            let answered = fx
+                .prefix(fx.subscribe_from(z, "parked", LIVE_MAP, Query::default()))
+                .await;
             assert!(matches!(answered, Ok(OperationResponse::Empty)));
             eventually(
                 "the subscribe parked on its client's queue gives its node permit back",
@@ -8087,10 +8167,7 @@ mod tests {
             .expect("subscribe");
         let _ = query_frames(&mut fx.s_rx, LIVE_ID);
         let (observer, mut o_rx) = fx.connect();
-        let mut op = fx.subscribe_from(observer, "qo", LIVE_MAP);
-        if let Operation::QuerySubscribe { payload, .. } = &mut op {
-            payload.payload.query = by_v(2);
-        }
+        let op = fx.subscribe_from(observer, "qo", LIVE_MAP, by_v(2));
         subscribe(&fx.svc, op).await.expect("O subscribes");
         let _ = query_frames(&mut o_rx, "qo");
         let conn = fx.s;
@@ -10770,11 +10847,18 @@ mod tests {
     }
 
     impl Live {
-        /// A live subscribe of the whole of `map` as `query_id` from `conn`.
-        fn subscribe_from(&self, conn: ConnectionId, query_id: &str, map: &str) -> Operation {
+        /// A live subscribe of `query` on `map` as `query_id` from `conn`.
+        fn subscribe_from(
+            &self,
+            conn: ConnectionId,
+            query_id: &str,
+            map: &str,
+            query: Query,
+        ) -> Operation {
             let mut op = self.subscribe_op(query_id, map, None);
-            if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+            if let Operation::QuerySubscribe { ctx, payload } = &mut op {
                 ctx.connection_id = Some(conn);
+                payload.payload.query = query;
             }
             op
         }
@@ -10886,7 +10970,10 @@ mod tests {
         let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
         let (a, mut a_rx) = fx.connect();
         let mut hold = fx.svc.test_hold_after_scan("a");
-        let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        let task_a = spawn_subscribe_op(
+            &fx.svc,
+            fx.subscribe_from(a, "a", "other", Query::default()),
+        );
         hold.wait_reached().await;
 
         let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
@@ -11003,7 +11090,10 @@ mod tests {
         let mut fx = live_bounded(2, 1);
         let (a, _a_rx) = fx.connect();
         let mut hold = fx.svc.test_hold_after_scan("a");
-        let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+        let task_a = spawn_subscribe_op(
+            &fx.svc,
+            fx.subscribe_from(a, "a", "other", Query::default()),
+        );
         hold.wait_reached().await;
 
         let live = fx.prefix(fx.subscribe_op(LIVE_ID, LIVE_MAP, None)).await;
@@ -11183,12 +11273,16 @@ mod tests {
             let (a, _a_rx) = fx.connect();
             let (b, mut b_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(
+                &fx.svc,
+                fx.subscribe_from(a, "a", "other", Query::default()),
+            );
             hold.wait_reached().await;
 
             let b_end = fx.svc.test_tail_end(b, "b");
             assert!(matches!(
-                fx.prefix(fx.subscribe_from(b, "b", LIVE_MAP)).await,
+                fx.prefix(fx.subscribe_from(b, "b", LIVE_MAP, Query::default()))
+                    .await,
                 Ok(OperationResponse::Empty)
             ));
             eventually("tasks 2 and waiters 1", second, || {
@@ -11248,7 +11342,10 @@ mod tests {
             assert_eq!(query_frames(&mut fx.s_rx, LIVE_ID).len(), 1);
             let (a, _a_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(
+                &fx.svc,
+                fx.subscribe_from(a, "a", "other", Query::default()),
+            );
             hold.wait_reached().await;
             // Armed once A holds: the slot is free again, and a scan of C
             // would reach it.
@@ -11293,7 +11390,10 @@ mod tests {
             let mut fx = live_bounded(1, SUBSCRIBE_TASKS_MAX);
             let (a, _a_rx) = fx.connect();
             let mut hold = fx.svc.test_hold_after_scan("a");
-            let task_a = spawn_subscribe_op(&fx.svc, fx.subscribe_from(a, "a", "other"));
+            let task_a = spawn_subscribe_op(
+                &fx.svc,
+                fx.subscribe_from(a, "a", "other", Query::default()),
+            );
             hold.wait_reached().await;
             let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
             assert!(matches!(
@@ -11364,10 +11464,15 @@ mod tests {
                 .collect()
         }
 
-        /// Sends `op` from the writer with an apply hold that parks the first
+        /// Sends `op` from `conn` with an apply hold that parks the first
         /// delivery of `key` between its window apply and its push, and returns
         /// once it is parked, with the sender that releases it.
-        async fn park_at_apply(&self, key: &str, op: ClientOp) -> std::sync::mpsc::Sender<()> {
+        async fn park_at_apply(
+            &self,
+            conn: ConnectionId,
+            key: &str,
+            op: ClientOp,
+        ) -> std::sync::mpsc::Sender<()> {
             let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let gate = std::sync::Mutex::new(Some((reached_tx, release_rx)));
@@ -11382,7 +11487,7 @@ mod tests {
                         }
                     }
                 })));
-            self.client_queued(self.w, op).await;
+            self.client_queued(conn, op).await;
             tokio::task::spawn_blocking(move || {
                 reached_rx
                     .recv_timeout(std::time::Duration::from_secs(10))
@@ -11459,7 +11564,7 @@ mod tests {
         apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
         assert_eq!(view.keys().collect::<Vec<_>>(), ["a", "k"]);
 
-        let release = fx.park_at_apply("k", put("k", v(3))).await;
+        let release = fx.park_at_apply(fx.w, "k", put("k", v(3))).await;
         fx.client_queued(fx.w, put(&j, v(0))).await;
         let early =
             query_update_within(&mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
@@ -11503,7 +11608,7 @@ mod tests {
         apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
         assert_eq!(view.keys().collect::<Vec<_>>(), [&a]);
 
-        let release = fx.park_at_apply(&a, remove(&a)).await;
+        let release = fx.park_at_apply(fx.w, &a, remove(&a)).await;
         fx.client_queued(fx.w, remove("k")).await;
         let early =
             query_update_within(&mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
@@ -11769,5 +11874,465 @@ mod tests {
             locked.load(std::sync::atomic::Ordering::SeqCst),
             "the empty batch's continuation runs under the window lock"
         );
+    }
+
+    // --- TG-LIVE-008: a writer's own write reaches each of its live queries ---
+
+    /// `{"t": t, "v": n}`, its fields in the order a stored value reads back.
+    fn vt(n: i64, t: &str) -> rmpv::Value {
+        rmpv::Value::Map(vec![
+            (rmpv::Value::from("t"), rmpv::Value::from(t)),
+            (rmpv::Value::from("v"), rmpv::Value::from(n)),
+        ])
+    }
+
+    /// The rows whose `t` is `t`: one equality conjunct, so the query is
+    /// placed in a field index, not in `always`.
+    fn t_is(t: &str) -> Query {
+        Query {
+            predicate: Some(PredicateNode {
+                op: PredicateOp::Eq,
+                attribute: Some("t".to_string()),
+                value: Some(rmpv::Value::from(t)),
+                ..Default::default()
+            }),
+            ..Query::default()
+        }
+    }
+
+    /// `(change, key, stamp)` of each `QUERY_UPDATE` among `frames`.
+    fn updates(frames: &[Message]) -> Vec<(ChangeEventType, String, Option<Timestamp>)> {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Message::QueryUpdate { payload } => Some((
+                    payload.change_type.clone(),
+                    payload.key.clone(),
+                    payload.stamp.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `QUERY_RESP` and `QUERY_UPDATE` waiting on `rx`, by query id, in
+    /// order.
+    fn frames_by_query(rx: &mut Rx) -> HashMap<String, Vec<Message>> {
+        let mut by_query: HashMap<String, Vec<Message>> = HashMap::new();
+        while let Ok(frame) = rx.try_recv() {
+            let Some(bytes) = frame.payload() else {
+                continue;
+            };
+            let msg: Message = rmp_serde::from_slice(bytes).expect("decodes");
+            let id = match &msg {
+                Message::QueryResp(resp) => resp.payload.query_id.clone(),
+                Message::QueryUpdate { payload } => payload.query_id.clone(),
+                _ => continue,
+            };
+            by_query.entry(id).or_default().push(msg);
+        }
+        by_query
+    }
+
+    impl Live {
+        /// The timestamp of `key`'s stored LWW record.
+        async fn stored_stamp(&self, key: &str) -> Timestamp {
+            match self.stored(key).await {
+                Some(RecordValue::Lww { timestamp, .. }) => timestamp,
+                other => panic!("expected an LWW record of {key}, got {other:?}"),
+            }
+        }
+    }
+
+    /// The writer `s` and an observer each hold three live queries of the
+    /// map: one that shows `k`, one in a field index whose filter rejects
+    /// `k`'s old and new value (no candidate of the write), and one whose
+    /// window keeps `k` past its limit. An own put of `k` sends the first an
+    /// `UPDATE(k)` stamped with the ack stamp and nothing more, the other two
+    /// one confirm `LEAVE(k)` each with that stamp; the observer is sent what
+    /// it was sent before: the `UPDATE` on its first query, nothing on the
+    /// others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_live_query_of_the_writer_gets_one_frame_of_its_write() {
+        let mut fx = live();
+        fx.client(fx.w, put("a", vt(1, "a"))).await;
+        fx.client(fx.w, put("k", vt(9, "b"))).await;
+        let (o, mut o_rx) = fx.connect();
+        let queries = [("1", Query::default()), ("2", t_is("a")), ("3", by_v(1))];
+        for (conn, prefix) in [(fx.s, "w"), (o, "o")] {
+            for (n, query) in &queries {
+                let op = fx.subscribe_from(conn, &format!("{prefix}{n}"), LIVE_MAP, query.clone());
+                subscribe(&fx.svc, op).await.expect("subscribes");
+            }
+        }
+        let written = vt(10, "b");
+        let index = fx.registry.index(LIVE_MAP).expect("indexed");
+        let candidates: Vec<String> = index
+            .candidates("k", Some(&written), None)
+            .iter()
+            .filter(|sub| sub.connection_id == fx.s)
+            .map(|sub| sub.query_id.clone())
+            .collect();
+        assert!(
+            candidates.contains(&"w1".to_string()) && candidates.contains(&"w3".to_string()),
+            "{candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&"w2".to_string()),
+            "the field-index query is no candidate: {candidates:?}"
+        );
+
+        let c = fx
+            .client_acked(fx.s, put("k", written.clone()), "own")
+            .await;
+        let w = frames_by_query(&mut fx.s_rx);
+        let o = frames_by_query(&mut o_rx);
+        let of = |frames: &HashMap<String, Vec<Message>>, id: &str| {
+            updates(frames.get(id).map_or(&[][..], Vec::as_slice))
+        };
+        assert_eq!(
+            of(&w, "w1"),
+            [(ChangeEventType::UPDATE, "k".to_string(), Some(c.clone()))],
+            "the query that shows k gets its stamped UPDATE and no confirm"
+        );
+        let mut w1 = BTreeMap::new();
+        apply_frames(&mut w1, w.get("w1").expect("w1's frames"));
+        assert_eq!(w1.get("k"), Some(&written), "w1 still shows k: {w1:?}");
+        for id in ["w2", "w3"] {
+            assert_eq!(
+                of(&w, id),
+                [(ChangeEventType::LEAVE, "k".to_string(), Some(c.clone()))],
+                "{id} gets one confirm"
+            );
+        }
+        assert_eq!(
+            of(&o, "o1"),
+            [(ChangeEventType::UPDATE, "k".to_string(), Some(c.clone()))],
+            "the observer's query that shows k"
+        );
+        assert!(of(&o, "o2").is_empty(), "{o:?}");
+        assert!(of(&o, "o3").is_empty(), "{o:?}");
+    }
+
+    /// An own remove of a key the writer's query does not show is confirmed
+    /// with a `LEAVE` stamped with its ack stamp. In a lagging stage an own
+    /// put and then an own remove of one key — the put matching or not —
+    /// fold to one `LEAVE` carrying the remove's stamp.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_remove_of_a_key_the_query_does_not_show_is_confirmed() {
+        let mut fx = live_over(make_factory(), 8);
+        fx.client(fx.w, put("k", vt(1, "b"))).await;
+        let op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, t_is("a"));
+        subscribe(&fx.svc, op).await.expect("subscribes");
+        let s = fx.conns.get(fx.s).expect("s");
+        let _ = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+
+        let c = fx.client_acked(fx.s, remove("k"), "r").await;
+        assert_eq!(
+            updates(&read_rest(&s, &mut fx.s_rx, LIVE_ID)),
+            [(ChangeEventType::LEAVE, "k".to_string(), Some(c))],
+            "the lone own remove is confirmed"
+        );
+
+        fill_queue(&s);
+        let _ = fx.client_acked(fx.s, put("m", vt(2, "a")), "m1").await;
+        let m = fx.client_acked(fx.s, remove("m"), "m2").await;
+        let _ = fx.client_acked(fx.s, put("n", vt(3, "b")), "n1").await;
+        let n = fx.client_acked(fx.s, remove("n"), "n2").await;
+        let mut folded = updates(&read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        folded.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            folded,
+            [
+                (ChangeEventType::LEAVE, "m".to_string(), Some(m)),
+                (ChangeEventType::LEAVE, "n".to_string(), Some(n)),
+            ],
+            "each key's put and remove fold to one LEAVE with the remove's stamp"
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+
+        /// A write of a key a window shows before or after it yields a delta
+        /// of that key, an equal-value rewrite of a shown key included: so a
+        /// window apply that yields no delta of the written key leaves a
+        /// window that shows it neither before nor after, which a confirm
+        /// `LEAVE` relies on (TG-LIVE-008).
+        #[test]
+        fn a_write_of_a_shown_key_yields_a_delta_of_it(
+            limit in proptest::option::of(1u32..4),
+            writes in proptest::collection::vec(
+                (0u8..6, proptest::option::of(0i64..5), proptest::bool::ANY),
+                0..24,
+            ),
+            last in (0u8..6, proptest::option::of(0i64..5), proptest::bool::ANY),
+            rewrite in proptest::bool::ANY,
+        ) {
+            let window = LiveWindow::new(by_v(1).sort.unwrap_or_default(), limit);
+            let mut current: HashMap<String, rmpv::Value> = HashMap::new();
+            for (key, n, matches) in writes {
+                let key = format!("k{key}");
+                let value = n.map(v);
+                let _ = window.apply_mutation(&key, value.as_ref(), matches);
+                match value.filter(|_| matches) {
+                    Some(value) => current.insert(key, value),
+                    None => current.remove(&key),
+                };
+            }
+            let shown = |window: &LiveWindow| -> std::collections::BTreeSet<String> {
+                window
+                    .ranks()
+                    .into_iter()
+                    .filter(|(_, rank)| limit.is_none_or(|limit| *rank < limit as usize))
+                    .map(|(key, _)| key)
+                    .collect()
+            };
+            let before = shown(&window);
+            let (key, value, matches) = match before.iter().next().filter(|_| rewrite) {
+                Some(key) => (key.clone(), current.get(key).cloned(), true),
+                None => (format!("k{}", last.0), last.1.map(v), last.2),
+            };
+            let deltas = window.apply_mutation(&key, value.as_ref(), matches);
+            let after = shown(&window);
+            if before.contains(&key) || after.contains(&key) {
+                proptest::prop_assert!(
+                    deltas.iter().any(|delta| delta.key == key),
+                    "{key} = {value:?} gave {deltas:?}; shown {before:?} -> {after:?}"
+                );
+            }
+        }
+    }
+
+    /// Limit 1 by `v`, window `[j]` with `k` retained: the writer's own put
+    /// of `k`, which keeps `k` past the limit, is parked in its continuation
+    /// with its confirm not yet pushed; a remove of `j` on another lane, which
+    /// promotes `k`, cannot be applied until the confirm is pushed, so the
+    /// confirm comes before the promotion and the client ends holding `k`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirm_cannot_be_pushed_after_a_promotion_that_followed_it() {
+        let mut fx = live();
+        let j = fx.key_off_lane("k", "j");
+        fx.client(fx.w, put("k", v(2))).await;
+        fx.spawn_subscribe_query(by_v(1))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        fx.client(fx.w, put(&j, v(1))).await;
+        assert!(fx.sub().live_window.holds_past_limit(), "k is retained");
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        assert_eq!(view.keys().collect::<Vec<_>>(), [&j]);
+
+        let own = ClientOp {
+            id: Some("own".to_string()),
+            ..put("k", v(3))
+        };
+        let release = fx.park_at_apply(fx.s, "k", own).await;
+        fx.client_queued(fx.w, remove(&j)).await;
+        let early =
+            query_update_within(&mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
+        release.send(()).expect("release");
+        fx.registry.fence_lanes().await;
+        fx.registry.set_apply_hold(None);
+        let c = fx.stored_stamp("k").await;
+        let mut frames = early.clone();
+        frames.extend(read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        apply_frames(&mut view, &frames);
+
+        assert!(
+            !early
+                .iter()
+                .any(|frame| matches!(frame, Message::QueryUpdate { .. })),
+            "the remove of j was pushed while the confirm was parked: {early:?}"
+        );
+        let of_k: Vec<_> = updates(&frames)
+            .into_iter()
+            .filter(|(_, key, _)| key == "k")
+            .collect();
+        assert!(
+            matches!(
+                of_k.last(),
+                Some((ChangeEventType::ENTER | ChangeEventType::UPDATE, _, _))
+            ),
+            "the last frame of k shows it: {frames:?}"
+        );
+        let confirm = of_k
+            .iter()
+            .position(|frame| *frame == (ChangeEventType::LEAVE, "k".to_string(), Some(c.clone())));
+        assert!(
+            confirm.is_some_and(|at| at + 1 < of_k.len()),
+            "the confirm comes before the promotion: {frames:?}"
+        );
+        assert_eq!(
+            view,
+            fx.fresh_rows(by_v(1)).await,
+            "the client ends at a fresh query's rows: {frames:?}"
+        );
+        assert_eq!(
+            view.keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fx.in_window(1)
+        );
+    }
+
+    /// The writer's query rejects `k = x` and accepts `k = y`. A delivery of
+    /// `k = x` with a confirm for the writer, run with no lane ticket, parks
+    /// in the non-candidate confirm's continuation under the window lock; the
+    /// writer then writes `k = y` and the query is marked for re-snapshot. The
+    /// re-snapshot cannot reseed the window until the confirm is pushed, so the
+    /// confirm lands in the marked stream and is dropped, and the client ends
+    /// holding `k = y`. Only the window lock orders the two here; on a lane the
+    /// re-snapshot's fence also would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_candidate_confirm_is_ordered_with_a_reseed() {
+        let mut fx = live();
+        fx.client(fx.w, put("k", vt(1, "x"))).await;
+        fx.spawn_subscribe_query(t_is("y"))
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(view.is_empty(), "{view:?}");
+        let c = fx.stored_stamp("k").await;
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+        fx.registry
+            .set_apply_hold(Some(Arc::new(move |key: &str, _: &[WindowDelta]| {
+                if key == "k" {
+                    let taken = gate.lock().expect("gate").take();
+                    if let Some((reached, release)) = taken {
+                        let _ = reached.send(());
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+            })));
+        let delivery = std::thread::spawn({
+            let (registry, conns, writer) = (Arc::clone(&fx.registry), Arc::clone(&fx.conns), fx.s);
+            let record = LWWRecord {
+                value: Some(vt(1, "x")),
+                timestamp: c.clone(),
+                ttl_ms: None,
+            };
+            let c = c.clone();
+            move || {
+                registry.deliver_mutation(
+                    &conns,
+                    LIVE_MAP,
+                    "k",
+                    Some(&record),
+                    Some((writer, &c)),
+                    || 0,
+                );
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            reached_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("parked");
+        })
+        .await
+        .expect("join");
+
+        fx.client_queued(fx.s, put("k", vt(2, "y"))).await;
+        mark_for_resnapshot(&fx, LIVE_ID);
+        let mut frames =
+            snapshot_within(&s, &mut fx.s_rx, LIVE_ID, std::time::Duration::from_secs(1)).await;
+        let early = frames
+            .iter()
+            .any(|frame| matches!(frame, Message::QueryResp(_)));
+        let _ = release_tx.send(());
+        delivery.join().expect("the delivery's thread");
+        if !early {
+            frames.extend(read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await);
+        }
+        fx.registry.fence_lanes().await;
+        fx.registry.set_apply_hold(None);
+        frames.extend(read_rest(&s, &mut fx.s_rx, LIVE_ID));
+        apply_frames(&mut view, &frames);
+
+        assert!(
+            !early,
+            "the re-snapshot was sent while the confirm was parked: {frames:?}"
+        );
+        assert_eq!(
+            view.get("k"),
+            Some(&vt(2, "y")),
+            "the client holds the reseeded k: {frames:?}"
+        );
+        assert_eq!(view, fx.fresh_rows(t_is("y")).await, "{frames:?}");
+        assert_eq!(
+            view.keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            fx.in_window(usize::MAX)
+        );
+    }
+
+    /// Confirms from own writes of keys the writer's query does not show,
+    /// folded in a lagging stage: a lone confirm pumps as a `LEAVE` stamped
+    /// with its ack stamp and is charged what an unstamped `LEAVE` is (stamps
+    /// are not charged); a confirm then an `ENTER` pumps as an `UPDATE` with
+    /// the higher stamp; a confirm after a stamped `ENTER` and `LEAVE` keeps
+    /// the highest stamp; a confirm after an unstamped `ENTER` staged at the
+    /// stage is not cancelled by it (TG-LIVE-004).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirm_entry_folds_as_a_stamped_leave() {
+        use crate::network::delta_stage::ENTRY_OVERHEAD;
+
+        let mut fx = live_over(make_factory(), 8);
+        let op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, t_is("a"));
+        subscribe(&fx.svc, op).await.expect("subscribes");
+        let s = fx.conns.get(fx.s).expect("s");
+        let sub = fx.sub();
+        let _ = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+        fill_queue(&s);
+        let budget = Arc::clone(fx.conns.stage_budget());
+
+        let before = (budget.bytes(), s.stage.query_bytes());
+        let c1 = fx.client_acked(fx.s, put("k1", vt(1, "b")), "1").await;
+        let charge = ENCODED_NIL.len() as u64 + ENTRY_OVERHEAD;
+        assert_eq!(charge, 129);
+        assert_eq!(budget.bytes() - before.0, charge, "node stage bytes");
+        assert_eq!(
+            s.stage.query_bytes() - before.1,
+            charge,
+            "staged query bytes"
+        );
+
+        let _ = fx.client_acked(fx.s, put("k2", vt(2, "b")), "2a").await;
+        let c2 = fx.client_acked(fx.s, put("k2", vt(2, "a")), "2b").await;
+
+        let _ = fx.client_acked(fx.s, put("k3", vt(3, "a")), "3a").await;
+        let _ = fx.client_acked(fx.s, remove("k3"), "3b").await;
+        let c3 = fx.client_acked(fx.s, put("k3", vt(3, "b")), "3c").await;
+
+        let enter = encode_value(LIVE_MAP, "k4", &vt(4, "a")).expect("encodes");
+        fx.conns
+            .push_query_updates(&s, &sub, [("k4", ChangeEventType::ENTER, enter, None)]);
+        let c4 = fx.client_acked(fx.s, put("k4", vt(4, "b")), "4").await;
+
+        let frames = read_rest(&s, &mut fx.s_rx, LIVE_ID);
+        let mut folded = updates(&frames);
+        folded.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            folded,
+            [
+                (ChangeEventType::LEAVE, "k1".to_string(), Some(c1)),
+                (ChangeEventType::UPDATE, "k2".to_string(), Some(c2)),
+                (ChangeEventType::LEAVE, "k3".to_string(), Some(c3)),
+                (ChangeEventType::LEAVE, "k4".to_string(), Some(c4)),
+            ],
+            "{frames:?}"
+        );
+        let mut view = BTreeMap::new();
+        apply_frames(&mut view, &frames);
+        assert_eq!(view.get("k2"), Some(&vt(2, "a")), "{view:?}");
     }
 }

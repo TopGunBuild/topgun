@@ -521,7 +521,6 @@ pub(crate) struct Candidates {
     tracked: Vec<Arc<QuerySubscription>>,
     /// The writing connection's subscriptions, read in the same critical
     /// section as `capturing`, `always` and `hits` (TG-LIVE-005).
-    #[expect(dead_code, reason = "the writer's own-write confirm reads it")]
     writer: Option<List>,
 }
 
@@ -539,6 +538,11 @@ impl Candidates {
                 .filter(move |sub| seen.is_empty() || !seen.contains(&ptr(sub)))
                 .chain(&self.tracked),
         )
+    }
+
+    /// The writing connection's subscriptions, candidates among them.
+    pub(crate) fn writer(&self) -> impl Iterator<Item = &Arc<QuerySubscription>> {
+        self.writer.iter().flat_map(|list| list.iter())
     }
 }
 
