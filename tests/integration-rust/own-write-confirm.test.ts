@@ -181,17 +181,15 @@ describe('Integration: own-write confirm (TG-LIVE-008)', () => {
     await until('the LEAVEs', () => p.updates('shows').length > 0 && o.updates('shows').length > 0);
     await sleep(QUIET_MS);
 
-    const expected = unstampedLeave('shows', key);
-    for (const [who, conn] of [
-      ['P', p],
-      ['O', o],
-    ] as const) {
-      const frames = conn.updates('shows');
-      expect({ who, frames: frames.map((f) => Buffer.from(f.raw).toString('hex')) }).toEqual({
-        who,
-        frames: [Buffer.from(expected).toString('hex')],
-      });
-    }
-    expect(p.updates('hides')).toEqual([]);
+    // One assertion over every stream, so a wrong confirm shows on each of
+    // them at once: P's and O's LEAVE byte for byte, and P's other query.
+    const hex = (conn: RawConn, queryId: string) =>
+      conn.updates(queryId).map((f) => Buffer.from(f.raw).toString('hex'));
+    const leave = [Buffer.from(unstampedLeave('shows', key)).toString('hex')];
+    expect({ pShows: hex(p, 'shows'), oShows: hex(o, 'shows'), pHides: hex(p, 'hides') }).toEqual({
+      pShows: leave,
+      oShows: leave,
+      pHides: [],
+    });
   });
 });
