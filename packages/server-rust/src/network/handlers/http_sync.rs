@@ -366,20 +366,11 @@ async fn dispatch_operations(
     // Every id-bearing operation was refused: the per-operation entries are the
     // whole answer. No `ack`, and no context-less error to go with it — the
     // caller processes `ack` only when present and does not retry on its absence.
-    if outcome.accepted.is_empty() {
-        return;
-    }
-
-    // Same silence for an acceptance set no numeric `last_id` can address: a
-    // non-numeric one makes the caller treat every pending operation as
-    // acknowledged, which here would include the one just refused.
-    let Some(partial_last_id) = numeric_max_op_id(&outcome.accepted) else {
-        tracing::warn!(
-            "http sync: accepted operations carry no numeric id; sending no partial ack \
-             rather than one the caller would over-apply"
-        );
+    let Some(last_accepted) = outcome.accepted.last() else {
         return;
     };
+    let partial_last_id =
+        numeric_max_op_id(&outcome.accepted).unwrap_or_else(|| last_accepted.op_id.clone());
 
     response.ack = Some(HttpSyncAck {
         last_id: partial_last_id,
@@ -1845,15 +1836,30 @@ mod tests {
     /// the denied write is identified by its content and not by its map name.
     const HTTP_MAP: &str = "notes";
 
-    /// A domain service that is always overloaded.
+    /// Which operations the CRDT service of an HTTP test pipeline answers with
+    /// `Overloaded` instead of running them.
     ///
-    /// `Overloaded` is transient, so the whole batch stays retryable and no
-    /// operation may be attributed a verdict — which is the case the
-    /// context-less error entry exists for.
-    #[derive(Clone)]
-    struct AlwaysOverloaded;
+    /// `Overloaded` is transient, so a shed sub-batch stays retryable and none of
+    /// its operations may be attributed a verdict — which is the case the
+    /// context-less error entry exists for. `All` sheds every operation; `Key`
+    /// sheds only what carries that key, so an accepted sub-batch can stand
+    /// beside the transient one.
+    #[derive(Clone, Debug)]
+    enum Shed {
+        None,
+        All,
+        Key(String),
+    }
 
-    impl tower::Service<Operation> for AlwaysOverloaded {
+    /// The CRDT service with the operations its [`Shed`] names answered
+    /// `Overloaded`; every other operation reaches `inner`.
+    #[derive(Clone)]
+    struct ShedCrdt {
+        shed: Shed,
+        inner: Arc<CrdtService>,
+    }
+
+    impl tower::Service<Operation> for ShedCrdt {
         type Response = OperationResponse;
         type Error = OperationError;
         type Future = std::pin::Pin<
@@ -1867,8 +1873,27 @@ mod tests {
             std::task::Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, _op: Operation) -> Self::Future {
-            Box::pin(async { Err(OperationError::Overloaded) })
+        fn call(&mut self, op: Operation) -> Self::Future {
+            let sheds = match &self.shed {
+                Shed::None => false,
+                Shed::All => true,
+                Shed::Key(key) => match &op {
+                    Operation::OpBatch { payload, .. } => payload
+                        .payload
+                        .ops
+                        .iter()
+                        .any(|client_op| &client_op.key == key),
+                    // A fallback singleton may arrive as a single write, and it
+                    // must be shed like the sub-batch that held it.
+                    Operation::ClientOp { payload, .. } => &payload.payload.key == key,
+                    _ => false,
+                },
+            };
+            if sheds {
+                return Box::pin(async { Err(OperationError::Overloaded) });
+            }
+            let mut inner = Arc::clone(&self.inner);
+            Box::pin(async move { tower::Service::call(&mut inner, op).await })
         }
     }
 
@@ -1904,11 +1929,11 @@ mod tests {
     /// A whole pipeline wired the way the server wires it, so the refusal comes
     /// from the real Authorization middleware.
     ///
-    /// `overloaded` swaps the CRDT service for one that always answers
-    /// `Overloaded`, which is how the transient row of the mapping is exercised
-    /// without a timing race.
+    /// `Shed::None` registers the CRDT service itself; `All` and `Key` register a
+    /// [`ShedCrdt`] over it, which is how the transient row of the mapping is
+    /// exercised without a timing race.
     fn build_http_pipeline(
-        overloaded: bool,
+        shed: Shed,
         evaluator: PolicyEvaluator,
     ) -> (
         crate::service::classify::OperationService,
@@ -1936,6 +1961,13 @@ mod tests {
         ));
 
         let evaluator = Arc::new(evaluator);
+        let shed_crdt = match shed {
+            Shed::None => None,
+            shed => Some(ShedCrdt {
+                shed,
+                inner: Arc::clone(&crdt),
+            }),
+        };
 
         let dispatch_config = DispatchConfig {
             worker_count: 1,
@@ -1943,8 +1975,8 @@ mod tests {
         };
         let dispatcher = Arc::new(PartitionDispatcher::new(&dispatch_config, || {
             let mut router = OperationRouter::new();
-            if overloaded {
-                router.register(service_names::CRDT, AlwaysOverloaded);
+            if let Some(shed_crdt) = &shed_crdt {
+                router.register(service_names::CRDT, shed_crdt.clone());
             } else {
                 router.register(service_names::CRDT, Arc::clone(&crdt));
             }
@@ -1972,16 +2004,26 @@ mod tests {
     /// `n` distinct keys that all hash to the SAME partition, so the batch forms
     /// exactly one sub-batch and one denied operation fails the whole group.
     fn keys_in_one_partition(n: usize) -> Vec<String> {
+        keys_in_partitions(1, n).remove(0)
+    }
+
+    /// `pools` pools of `n` distinct keys each, every pool hashing to its own
+    /// partition: the first `pools` partitions to collect `n` keys.
+    fn keys_in_partitions(pools: usize, n: usize) -> Vec<Vec<String>> {
         let mut buckets: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut full = Vec::new();
         for i in 0..100_000_u32 {
             let key = format!("http-key-{i}");
             let bucket = buckets.entry(hash_to_partition(&key)).or_default();
             bucket.push(key);
             if bucket.len() == n {
-                return bucket.clone();
+                full.push(bucket.clone());
+                if full.len() == pools {
+                    return full;
+                }
             }
         }
-        panic!("no partition collected {n} keys");
+        panic!("fewer than {pools} partitions collected {n} keys");
     }
 
     /// A client PUT carrying `fields` as its record value.
@@ -2019,9 +2061,8 @@ mod tests {
     }
 
     /// Runs one batch through the HTTP dispatch path and returns the response.
-    async fn http_dispatch(overloaded: bool, ops: Vec<ClientOp>) -> HttpSyncResponse {
-        let (classify_svc, dispatcher) =
-            build_http_pipeline(overloaded, deny_blocked_evaluator().await);
+    async fn http_dispatch(shed: Shed, ops: Vec<ClientOp>) -> HttpSyncResponse {
+        let (classify_svc, dispatcher) = build_http_pipeline(shed, deny_blocked_evaluator().await);
         let principal = Principal {
             id: "writer-1".to_string(),
             roles: vec!["user".to_string()],
@@ -2068,7 +2109,7 @@ mod tests {
             put_op("3", &keys[2], allowed_fields("third")),
         ];
 
-        let response = http_dispatch(false, ops).await;
+        let response = http_dispatch(Shed::None, ops).await;
 
         let errors = response.errors.expect("the refusal is reported");
         assert_eq!(errors.len(), 1, "one entry, for the one refused operation");
@@ -2089,6 +2130,38 @@ mod tests {
         );
     }
 
+    /// A refusal beside accepted operations none of whose ids is decimal still
+    /// ends in a partial `ack` naming them (TG-SYNC-001 clause (b')): the caller
+    /// applies it by its `results` and never reads its `last_id` (TG-SYNC-004).
+    #[tokio::test]
+    async fn http_sync_partial_ack_is_sent_when_no_accepted_id_is_decimal() {
+        let keys = keys_in_one_partition(2);
+        let ops = vec![
+            put_op("op-a", &keys[0], allowed_fields("first")),
+            put_op("op-b", &keys[1], blocked_fields()),
+        ];
+
+        let response = http_dispatch(Shed::None, ops).await;
+
+        let errors = response.errors.expect("the refusal is reported");
+        assert_eq!(errors.len(), 1, "one entry, for the one refused operation");
+        assert_eq!(errors[0].code, 403);
+        assert_eq!(errors[0].context.as_deref(), Some("op-b"));
+
+        let ack = response
+            .ack
+            .expect("the accepted operation is acknowledged");
+        let named: Vec<(&str, bool)> = ack
+            .results
+            .as_ref()
+            .expect("a partial ack names its acceptances")
+            .iter()
+            .map(|result| (result.op_id.as_str(), result.success))
+            .collect();
+        assert_eq!(named, vec![("op-a", true)]);
+        assert_eq!(ack.last_id, "op-a", "lastId falls back to the accepted id");
+    }
+
     /// A batch nobody refused anything in is acknowledged exactly as before: one
     /// `ack`, no `results`, no error entries.
     #[tokio::test]
@@ -2099,7 +2172,7 @@ mod tests {
             put_op("12", &keys[1], allowed_fields("second")),
         ];
 
-        let response = http_dispatch(false, ops).await;
+        let response = http_dispatch(Shed::None, ops).await;
 
         assert!(response.errors.is_none(), "nothing was refused");
         let ack = response.ack.expect("the batch is acknowledged");
@@ -2121,7 +2194,7 @@ mod tests {
             put_op("23", &keys[2], allowed_fields("third")),
         ];
 
-        let response = http_dispatch(true, ops).await;
+        let response = http_dispatch(Shed::All, ops).await;
 
         let errors = response.errors.expect("the failure is reported");
         assert_eq!(
@@ -2154,7 +2227,7 @@ mod tests {
             put_op("32", &keys[1], blocked_fields()),
         ];
 
-        let response = http_dispatch(false, ops).await;
+        let response = http_dispatch(Shed::None, ops).await;
 
         let errors = response.errors.expect("both refusals are reported");
         assert_eq!(errors.len(), 2, "one entry per refused operation");
@@ -2172,6 +2245,565 @@ mod tests {
         );
     }
 
+    /// What one generated operation is meant to meet on the HTTP path.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GenOutcome {
+        /// An allowed write to `HTTP_MAP`.
+        Accept,
+        /// A write the deny policy matches: refused 403 by the Authorization
+        /// middleware.
+        Forbidden,
+        /// A write to a reserved map name: refused 400 by the Authorization
+        /// middleware (TG-NAME-002).
+        InvalidName,
+        /// A write whose sub-batch the CRDT service sheds as `Overloaded`.
+        Transient,
+    }
+
+    impl GenOutcome {
+        fn refusal_code(self) -> Option<u32> {
+            match self {
+                Self::Forbidden => Some(403),
+                Self::InvalidName => Some(400),
+                Self::Accept | Self::Transient => None,
+            }
+        }
+    }
+
+    /// One operation of a generated batch.
+    #[derive(Clone, Debug)]
+    struct GenOp {
+        id: String,
+        outcome: GenOutcome,
+        /// Which key pool, hence which partition, the key came from.
+        pool: usize,
+        key: String,
+    }
+
+    impl GenOp {
+        fn client_op(&self) -> ClientOp {
+            match self.outcome {
+                GenOutcome::Accept | GenOutcome::Transient => {
+                    put_op(&self.id, &self.key, allowed_fields("x"))
+                }
+                GenOutcome::Forbidden => put_op(&self.id, &self.key, blocked_fields()),
+                GenOutcome::InvalidName => ClientOp {
+                    map_name: format!("{HTTP_MAP}__backup"),
+                    ..put_op(&self.id, &self.key, allowed_fields("x"))
+                },
+            }
+        }
+    }
+
+    /// How a batch is drawn as a whole, before its operations: per-op weights
+    /// alone make all-accepted and all-refused batches too rare to exercise.
+    #[derive(Clone, Copy, Debug)]
+    enum GenProfile {
+        AllAccept,
+        AllRefused,
+        /// At least one `Accept` and one refusal, no `Transient`.
+        Mixed,
+        /// Exactly one `Transient`.
+        WithTransient,
+    }
+
+    /// How the exchange ends, as the per-op model predicts it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ModelEnd {
+        Error,
+        Ack,
+        Neither,
+    }
+
+    /// The verdicts TG-SYNC-001/002 promise for a batch, computed from the
+    /// generated batch alone, never from the fold.
+    struct VerdictModel {
+        /// Refused op id → its code.
+        refused: HashMap<String, u32>,
+        /// Ids of the `Accept` ops the model says are applied.
+        applied: Vec<String>,
+        end: ModelEnd,
+    }
+
+    /// The fold's contract per sub-batch (ops sharing a partition): a sub-batch
+    /// holding a refusal fails Permanently in its batch pass and falls back to
+    /// singletons, which refuse exactly the refusal-kind ops; a sub-batch holding
+    /// the transient op and no refusal fails Transiently and applies nothing.
+    /// No schema is registered on the HTTP pipeline, so no other failure exists.
+    fn http_verdict_model(batch: &[GenOp]) -> VerdictModel {
+        let mut refused = HashMap::new();
+        let mut applied = Vec::new();
+        for pool in 0..3 {
+            let sub: Vec<&GenOp> = batch.iter().filter(|op| op.pool == pool).collect();
+            let auth = sub.iter().any(|op| op.outcome.refusal_code().is_some());
+            let transient = sub.iter().any(|op| op.outcome == GenOutcome::Transient);
+            for op in sub {
+                if let (Some(code), true) = (op.outcome.refusal_code(), auth) {
+                    refused.insert(op.id.clone(), code);
+                }
+                if op.outcome == GenOutcome::Accept && (!transient || auth) {
+                    applied.push(op.id.clone());
+                }
+            }
+        }
+        let end = if batch.iter().any(|op| op.outcome == GenOutcome::Transient) {
+            ModelEnd::Error
+        } else if batch.iter().any(|op| op.outcome == GenOutcome::Accept) {
+            ModelEnd::Ack
+        } else {
+            ModelEnd::Neither
+        };
+        VerdictModel {
+            refused,
+            applied,
+            end,
+        }
+    }
+
+    /// The ops an HTTP caller marks synced from this body: `HttpSyncProvider`
+    /// turns every entry with a `context` into an `OP_REJECTED` and passes the
+    /// `ack` on, and `applyOpAck` flips, with `results`, each `success` entry
+    /// whose op is not refused; without `results`, the batch's non-refused ops
+    /// only when `lastId` is exactly the batch's last op id (TG-SYNC-004 (b);
+    /// over HTTP no `achievedLevel` is required). A context-less entry flips
+    /// nothing.
+    fn http_client_flips(batch: &[GenOp], response: &HttpSyncResponse) -> Vec<String> {
+        let refused: std::collections::HashSet<&str> = response
+            .errors
+            .iter()
+            .flatten()
+            .filter_map(|error| error.context.as_deref())
+            .collect();
+        let Some(ack) = &response.ack else {
+            return Vec::new();
+        };
+        match &ack.results {
+            Some(results) => results
+                .iter()
+                .filter(|result| result.success && !refused.contains(result.op_id.as_str()))
+                .map(|result| result.op_id.clone())
+                .collect(),
+            None if batch.last().map(|op| op.id.as_str()) == Some(ack.last_id.as_str()) => batch
+                .iter()
+                .filter(|op| !refused.contains(op.id.as_str()))
+                .map(|op| op.id.clone())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// A decimal op id's value in the sense of `numeric_max_op_id` (and the
+    /// WebSocket model's `is_decimal`); `None` for any other spelling.
+    fn decimal_value(id: &str) -> Option<u64> {
+        id.parse().ok()
+    }
+
+    /// Checks one generated batch's body against the model; `Err` names the
+    /// first broken clause.
+    fn check_http_verdicts(
+        batch: &[GenOp],
+        model: &VerdictModel,
+        response: &HttpSyncResponse,
+    ) -> Result<(), String> {
+        let errors = response.errors.as_deref().unwrap_or_default();
+        let mut rejected: HashMap<String, u32> = HashMap::new();
+        for error in errors {
+            if let Some(id) = &error.context {
+                if rejected.insert(id.clone(), error.code).is_some() {
+                    return Err(format!("TG-SYNC-001 (a): {id} is named twice"));
+                }
+            }
+        }
+        if rejected != model.refused {
+            return Err(format!(
+                "the refused set and codes differ from the model {:?}",
+                model.refused
+            ));
+        }
+        let context_less: Vec<usize> = errors
+            .iter()
+            .enumerate()
+            .filter(|(_, error)| error.context.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        let expected_errors = usize::from(model.end == ModelEnd::Error);
+        if context_less.len() != expected_errors {
+            return Err(format!(
+                "{} context-less entries, the model expects {expected_errors}",
+                context_less.len()
+            ));
+        }
+        if let Some(&index) = context_less.first() {
+            if index + 1 != errors.len() || errors[index].code != 429 {
+                return Err(
+                    "the context-less entry is not the last one, or is not the transient 429"
+                        .to_string(),
+                );
+            }
+        }
+        if response.ack.is_some() != (model.end == ModelEnd::Ack) {
+            return Err(format!(
+                "ack present = {}, the model ends in {:?}",
+                response.ack.is_some(),
+                model.end
+            ));
+        }
+        let all_ids: std::collections::BTreeSet<&str> =
+            batch.iter().map(|op| op.id.as_str()).collect();
+        let rejected_ids: std::collections::BTreeSet<&str> =
+            rejected.keys().map(String::as_str).collect();
+        if let Some(ack) = &response.ack {
+            // TG-SYNC-001 (b): a `results` ack covers the ids it names; a
+            // results-less one every id-bearing op of the answered batch.
+            let coverage: std::collections::BTreeSet<&str> = match &ack.results {
+                Some(results) => results.iter().map(|result| result.op_id.as_str()).collect(),
+                None => all_ids.clone(),
+            };
+            if !coverage.is_disjoint(&rejected_ids) {
+                return Err("TG-SYNC-002: the ack covers a refused op".to_string());
+            }
+            if coverage
+                .union(&rejected_ids)
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                != all_ids
+            {
+                return Err("TG-SYNC-001 (b): ack coverage ∪ refusals ≠ the batch".to_string());
+            }
+        } else if model.end == ModelEnd::Neither && rejected_ids != all_ids {
+            return Err("TG-SYNC-001 (b'): no ack, yet an op is not refused".to_string());
+        }
+
+        let flipped = http_client_flips(batch, response);
+        if flipped.iter().any(|id| rejected.contains_key(id)) {
+            return Err("TG-SYNC-002: the client marks a refused op synced".to_string());
+        }
+        let flipped: std::collections::BTreeSet<&str> =
+            flipped.iter().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> = if model.end == ModelEnd::Error {
+            // TG-SYNC-001 (c): an exchange that ends in an error marks nothing.
+            std::collections::BTreeSet::new()
+        } else {
+            batch
+                .iter()
+                .filter(|op| op.outcome == GenOutcome::Accept)
+                .map(|op| op.id.as_str())
+                .collect()
+        };
+        if flipped != expected {
+            return Err(format!(
+                "the client marks {flipped:?} synced, the model expects {expected:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds a batch from the raw draws of the property's strategy.
+    #[allow(clippy::too_many_arguments)]
+    fn build_gen_batch(
+        pools: &[Vec<String>],
+        profile: GenProfile,
+        len: usize,
+        kinds: &[u8],
+        buckets: &[usize],
+        transient_at: usize,
+        decimal_ids: &[u32],
+        non_decimal_density: u8,
+        non_decimal_marks: &[u8],
+    ) -> Vec<GenOp> {
+        // Non-decimal spellings the client could send; the index suffix keeps
+        // them distinct, since TG-SYNC-001 counts verdicts per id and the SDK
+        // never repeats one within a batch.
+        const NON_DECIMAL: [&str; 6] = ["op-a", "x1", "07a", "-3", "1.5", "abc"];
+        let len = match profile {
+            GenProfile::Mixed => len.max(2),
+            _ => len,
+        };
+        let refusal = |kind: u8| {
+            if kind.is_multiple_of(2) {
+                GenOutcome::Forbidden
+            } else {
+                GenOutcome::InvalidName
+            }
+        };
+        let mut outcomes: Vec<GenOutcome> = (0..len)
+            .map(|i| match profile {
+                GenProfile::AllAccept => GenOutcome::Accept,
+                GenProfile::AllRefused => refusal(kinds[i]),
+                GenProfile::Mixed | GenProfile::WithTransient => {
+                    if kinds[i] < 50 {
+                        GenOutcome::Accept
+                    } else {
+                        refusal(kinds[i])
+                    }
+                }
+            })
+            .collect();
+        match profile {
+            GenProfile::Mixed => {
+                if !outcomes.contains(&GenOutcome::Accept) {
+                    outcomes[0] = GenOutcome::Accept;
+                }
+                if !outcomes.iter().any(|o| o.refusal_code().is_some()) {
+                    outcomes[len - 1] = GenOutcome::Forbidden;
+                }
+            }
+            GenProfile::WithTransient => outcomes[transient_at % len] = GenOutcome::Transient,
+            GenProfile::AllAccept | GenProfile::AllRefused => {}
+        }
+        let mut next_in_pool = [0_usize; 3];
+        outcomes
+            .into_iter()
+            .enumerate()
+            .map(|(i, outcome)| {
+                let pool = buckets[i];
+                let key = pools[pool][next_in_pool[pool]].clone();
+                next_in_pool[pool] += 1;
+                let id = if non_decimal_marks[i] < non_decimal_density {
+                    format!("{}{i}", NON_DECIMAL[i % NON_DECIMAL.len()])
+                } else {
+                    decimal_ids[i].to_string()
+                };
+                GenOp {
+                    id,
+                    outcome,
+                    pool,
+                    key,
+                }
+            })
+            .collect()
+    }
+
+    /// Every generated batch's HTTP body names exactly the verdicts a per-op
+    /// model of the fold's contract predicts (TG-SYNC-001 (a)/(b)/(b')/(c),
+    /// TG-SYNC-002), and the caller, reading the body as `HttpSyncProvider` and
+    /// `applyOpAck` do, marks synced exactly the accepted ops — never a refused
+    /// one, and nothing when the exchange ends in an error.
+    ///
+    /// Batches span up to three partitions, ids come in any order and spelling,
+    /// and the transient op is aimed at one key, so an accepted sub-batch can
+    /// stand beside a transient or a refused one. Excluded: id-less ops (outside
+    /// TG-SYNC-001 (b)/(b') by the row's stated residue, TODO-665 item 5),
+    /// duplicate ids within a batch (the SDK never sends them, and TG-SYNC-001
+    /// counts verdicts per id), and `opOrigin` (replay de-duplication,
+    /// TG-SYNC-005, is not this row's subject).
+    ///
+    /// Run under a fixed generator so a verdict is reproducible.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn http_sync_verdicts_match_a_per_op_model_for_generated_batches() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+        use std::cell::Cell;
+
+        let pools = keys_in_partitions(3, 12);
+        let profile = prop_oneof![
+            11 => Just(GenProfile::AllAccept),
+            5 => Just(GenProfile::AllRefused),
+            13 => Just(GenProfile::Mixed),
+            12 => Just(GenProfile::WithTransient),
+        ];
+        let decimal_ids = proptest::collection::btree_set(0_u32..100_000, 12)
+            .prop_map(|ids| ids.into_iter().collect::<Vec<_>>())
+            .prop_shuffle();
+        let case = (
+            profile,
+            1_usize..=12,
+            proptest::collection::vec(0_u8..100, 12),
+            proptest::collection::vec(0_usize..3, 12),
+            0_usize..12,
+            decimal_ids,
+            0_u8..=4,
+            proptest::collection::vec(0_u8..4, 12),
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let partial_beside_accepted_sub_batch = Cell::new(0_u32);
+        let results_less_last_is_not_max = Cell::new(0_u32);
+        let transient_beside_decimal_applied = Cell::new(0_u32);
+        let all_refused = Cell::new(0_u32);
+        let partial_without_decimal_accepted = Cell::new(0_u32);
+
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 1024,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(
+                &case,
+                |(profile, len, kinds, buckets, transient_at, ids, density, marks)| {
+                    let batch = build_gen_batch(
+                        &pools,
+                        profile,
+                        len,
+                        &kinds,
+                        &buckets,
+                        transient_at,
+                        &ids,
+                        density,
+                        &marks,
+                    );
+                    let model = http_verdict_model(&batch);
+                    let shed = batch
+                        .iter()
+                        .find(|op| op.outcome == GenOutcome::Transient)
+                        .map_or(Shed::None, |op| Shed::Key(op.key.clone()));
+                    let ops = batch.iter().map(GenOp::client_op).collect();
+                    let response = rt.block_on(http_dispatch(shed, ops));
+                    check_http_verdicts(&batch, &model, &response).map_err(|clause| {
+                        TestCaseError::fail(format!(
+                            "{clause}\nbatch: {batch:?}\nbody: errors {:?}, ack {:?}",
+                            response.errors, response.ack
+                        ))
+                    })?;
+
+                    // Each counter counts only the cases its mutant can change.
+                    let accepted: Vec<&GenOp> = batch
+                        .iter()
+                        .filter(|op| op.outcome == GenOutcome::Accept)
+                        .collect();
+                    let partial = model.end == ModelEnd::Ack && !model.refused.is_empty();
+                    if partial
+                        && accepted.iter().any(|op| {
+                            !batch.iter().any(|other| {
+                                other.pool == op.pool && other.outcome.refusal_code().is_some()
+                            })
+                        })
+                    {
+                        partial_beside_accepted_sub_batch
+                            .set(partial_beside_accepted_sub_batch.get() + 1);
+                    }
+                    if partial && accepted.iter().all(|op| decimal_value(&op.id).is_none()) {
+                        partial_without_decimal_accepted
+                            .set(partial_without_decimal_accepted.get() + 1);
+                    }
+                    if model.end == ModelEnd::Ack && model.refused.is_empty() {
+                        let max = batch
+                            .iter()
+                            .filter_map(|op| decimal_value(&op.id).map(|n| (n, &op.id)))
+                            .max_by_key(|(n, _)| *n);
+                        if max.is_some_and(|(_, id)| Some(id) != batch.last().map(|op| &op.id)) {
+                            results_less_last_is_not_max
+                                .set(results_less_last_is_not_max.get() + 1);
+                        }
+                    }
+                    if model.end == ModelEnd::Error
+                        && !model.refused.is_empty()
+                        && model.applied.iter().any(|id| decimal_value(id).is_some())
+                    {
+                        transient_beside_decimal_applied
+                            .set(transient_beside_decimal_applied.get() + 1);
+                    }
+                    if model.end == ModelEnd::Neither {
+                        all_refused.set(all_refused.get() + 1);
+                    }
+                    Ok(())
+                },
+            )
+            .expect("every generated batch gets the modelled verdicts");
+
+        let counts = [
+            (
+                "partial ack beside an accepted sub-batch",
+                partial_beside_accepted_sub_batch.get(),
+                150,
+            ),
+            (
+                "results-less ack whose last id is not the decimal max",
+                results_less_last_is_not_max.get(),
+                150,
+            ),
+            (
+                "transient beside a refusal and a decimal applied op",
+                transient_beside_decimal_applied.get(),
+                100,
+            ),
+            ("all refused", all_refused.get(), 100),
+            (
+                "partial ack with no decimal accepted id",
+                partial_without_decimal_accepted.get(),
+                100,
+            ),
+        ];
+        eprintln!("vacuity counters: {counts:?}");
+        for (what, count, floor) in counts {
+            assert!(
+                count >= floor,
+                "{what}: {count} cases, at least {floor} needed"
+            );
+        }
+    }
+
+    // ---- Pinned inputs of the generated verdict property ----
+
+    /// A pinned op of the generated property: the key is the `index`-th of key
+    /// pool `pool` of `keys_in_partitions(3, 12)`, as the property drew it.
+    fn pinned_op(id: &str, outcome: GenOutcome, pool: usize, index: usize) -> GenOp {
+        GenOp {
+            id: id.to_string(),
+            outcome,
+            pool,
+            key: keys_in_partitions(3, 12)[pool][index].clone(),
+        }
+    }
+
+    /// A batch nothing was refused in is acknowledged by the id of its last
+    /// operation, which is what a client matches against the batch it sent, not
+    /// by the largest id it holds (TG-SYNC-001 (b), read the TG-SYNC-004 (b) way).
+    #[tokio::test]
+    async fn http_sync_a_results_less_ack_names_the_batch_s_last_id_not_its_largest() {
+        let batch: Vec<GenOp> = ["10", "11", "8"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| pinned_op(id, GenOutcome::Accept, 0, index))
+            .collect();
+
+        let response =
+            http_dispatch(Shed::None, batch.iter().map(GenOp::client_op).collect()).await;
+
+        assert!(response.errors.is_none(), "nothing refused");
+        let ack = response.ack.as_ref().expect("the batch is acknowledged");
+        assert!(ack.results.is_none(), "nothing refused, no results");
+        assert_eq!(ack.last_id, "8", "lastId is the batch's last id");
+        assert_eq!(http_client_flips(&batch, &response), vec!["10", "11", "8"]);
+    }
+
+    /// A transient failure ends the exchange in a context-less error and no
+    /// `ack`, even when other ops of the batch were refused and the rest
+    /// applied: no op of such an exchange is marked synced (TG-SYNC-001 (c)).
+    #[tokio::test]
+    async fn http_sync_a_transient_failure_beside_a_partly_refused_batch_acknowledges_nothing() {
+        let batch = vec![
+            pinned_op("0", GenOutcome::Transient, 0, 0),
+            pinned_op("1", GenOutcome::Accept, 0, 1),
+            pinned_op("2", GenOutcome::Forbidden, 0, 2),
+            pinned_op("3", GenOutcome::Accept, 0, 3),
+        ];
+
+        let response = http_dispatch(
+            Shed::Key(batch[0].key.clone()),
+            batch.iter().map(GenOp::client_op).collect(),
+        )
+        .await;
+
+        let errors: Vec<(Option<&str>, u32)> = response
+            .errors
+            .iter()
+            .flatten()
+            .map(|error| (error.context.as_deref(), error.code))
+            .collect();
+        assert_eq!(errors, vec![(Some("2"), 403), (None, 429)]);
+        assert!(response.ack.is_none(), "no ack beside a transient error");
+        assert!(http_client_flips(&batch, &response).is_empty());
+    }
+
     /// Both halves of one `/sync` response write an id into `errors[].context`:
     /// the operations half an operation id, the queries half a query id. A
     /// caller that reads `context` as "an operation was refused" would retire a
@@ -2185,7 +2817,8 @@ mod tests {
             put_op("42", &keys[1], blocked_fields()),
         ];
 
-        let (classify_svc, dispatcher) = build_http_pipeline(false, deny_blocked_evaluator().await);
+        let (classify_svc, dispatcher) =
+            build_http_pipeline(Shed::None, deny_blocked_evaluator().await);
         let principal = Principal {
             id: "writer-1".to_string(),
             roles: vec!["user".to_string()],
@@ -2501,7 +3134,7 @@ mod tests {
         ];
         let never_configured = PolicyEvaluator::new(Arc::new(InMemoryPolicyStore::new()));
         let (classify_svc, dispatcher) =
-            build_http_pipeline(false, never_configured.with_tenancy(true));
+            build_http_pipeline(Shed::None, never_configured.with_tenancy(true));
         let mut response = HttpSyncResponse::default();
         dispatch_operations(
             ops,

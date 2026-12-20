@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are confirmed nowhere. A confirm is a staged delta like any other: a bulk writer with live queries
   its writes leave unchanged stages one per key per query, under the existing stage bounds
   (TODO-1137 tracks coalescing them).
+- **Fixed (server, protocol): an exchange that refuses an operation and accepts others whose ids are not
+  decimal integers now ends in a partial acknowledgement (`TG-SYNC-001`).** The `OP_ACK` (over HTTP, the
+  `ack` of the `/sync` response) names the accepted operations in `results`, where the server used to send
+  no acknowledgement after the refusals and left them pending, to be sent again. Its `lastId` is then one of the
+  accepted ids, as a non-decimal `lastId` already reached such clients on the path where nothing is
+  refused. SDK clients always send decimal ids and see no change.
 
 - **Changed (server, protocol): a connection receives the live query updates of its own writes,
   and the written key's update names the write's timestamp (`TG-LIVE-001`, `TG-LIVE-004`).**

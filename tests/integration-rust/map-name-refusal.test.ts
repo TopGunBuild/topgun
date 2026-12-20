@@ -26,8 +26,7 @@
  * first name only.
  *
  * Operation ids are numeric strings because the acknowledgement of a partly
- * refused batch is addressed by the highest numeric id that was accepted;
- * with other ids there is no acknowledgement to observe.
+ * refused batch is addressed by the highest numeric id that was accepted.
  */
 
 import * as crypto from 'crypto';
