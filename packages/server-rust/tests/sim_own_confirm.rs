@@ -216,7 +216,7 @@ async fn sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_p
                 // displaces and promotes keys other than the one written; some
                 // ops remove, so own removes are confirmed too.
                 let value = |offset: usize| {
-                    ((i + round + offset) % 4 != 0)
+                    (!(i + round + offset).is_multiple_of(4))
                         .then(|| i64::try_from((i * 5 + round * 3 + offset) % 32).expect("small"))
                 };
                 for (writer, tag, offset) in [(w.id, "w", 0), (x.id, "x", 1)] {
