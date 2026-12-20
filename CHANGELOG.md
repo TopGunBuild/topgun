@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no acknowledgement after the refusals and left them pending, to be sent again. Its `lastId` is then one of the
   accepted ids, as a non-decimal `lastId` already reached such clients on the path where nothing is
   refused. SDK clients always send decimal ids and see no change.
+- **Fixed (server, protocol): a connection's `QUERY_SUB`s and `QUERY_UNSUB`s now take effect in the
+  order it sent them (`TG-LIVE-006`).** A `QUERY_UNSUB` sent right after its `QUERY_SUB` — as a
+  component that mounts and unmounts at once does (React StrictMode, fast route changes) — could
+  reach the server's query worker first and be a no-op, leaving a subscription the client believed
+  gone, fed with `QUERY_UPDATE`s until the connection closed. A `QUERY_SUB` sent right after a
+  `QUERY_UNSUB` of the same id could be removed by it. The server now reads a connection's next
+  frame only once each `QUERY_SUB` and `QUERY_UNSUB` of the current one is queued for the worker (or
+  refused), so a frame that carries only a `QUERY_UNSUB` is also waited for — at the cost of one
+  wake-up, as a `QUERY_SUB` frame already paid. A refused `QUERY_UNSUB` (server overloaded, or
+  dropped by the op rate limit) still leaves its subscription live.
 
 - **Changed (server, protocol): a connection receives the live query updates of its own writes,
   and the written key's update names the write's timestamp (`TG-LIVE-001`, `TG-LIVE-004`).**
