@@ -384,7 +384,7 @@ fn delta_buffer_route_while_inactive_does_not_change_active_state() {
         },
         ttl_ms: None,
     };
-    assert!(!buf.route("silent-key", Some(&record), true));
+    assert!(!buf.route("silent-key", Some(&record), true, None));
 
     // The buffer must remain inactive; no side-effects from the route call.
     assert!(
@@ -409,11 +409,11 @@ fn delta_buffer_remains_active_after_overflow_until_drain() {
     let buf = DeltaBuffer::new(2);
     buf.activate();
 
-    assert!(buf.route("k1", None, false));
-    assert!(buf.route("k2", None, false));
+    assert!(buf.route("k1", None, false, None));
+    assert!(buf.route("k2", None, false, None));
     // Third distinct key would exceed capacity — the buffer enters overflow state.
     assert!(
-        buf.route("k3", None, false),
+        buf.route("k3", None, false, None),
         "an overflowed buffer still owns the write"
     );
 

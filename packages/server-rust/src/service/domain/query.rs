@@ -986,7 +986,7 @@ impl QueryRegistry {
                 _ => None,
             };
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
-            if sub.delta_buffer.route(key, new_record, matches) {
+            if sub.delta_buffer.route(key, new_record, matches, None) {
                 continue;
             }
             #[cfg(test)]
@@ -1711,6 +1711,10 @@ pub struct QueryService {
     /// the DAG. Set via `with_linear_engine_for_tests()` only where a unit test
     /// must exercise the linear path.
     linear_engine_for_tests: bool,
+    /// The node clock its `WriteAdmission` mints op stamps with, from which a
+    /// live snapshot's watermark is minted before its lane fence
+    /// (TG-LIVE-008). `None` (tests) sends every snapshot without one.
+    node_hlc: Option<Arc<parking_lot::Mutex<topgun_core::HLC>>>,
     /// Set once the re-snapshot request drain is spawned (TG-LIVE-004).
     resnapshot_drain: std::sync::OnceLock<()>,
     /// The subscribe tasks admitted and not yet ended, at most
@@ -1892,6 +1896,7 @@ impl QueryService {
             sql_query_backend,
             coordinator: None,
             linear_engine_for_tests: false,
+            node_hlc: None,
             resnapshot_drain: std::sync::OnceLock::new(),
             subscribe_tasks: Arc::new(Semaphore::new(SUBSCRIBE_TASKS_MAX)),
             subscribe_task_waiters: Arc::new(Waiters::new(
@@ -1923,6 +1928,15 @@ impl QueryService {
     #[must_use]
     pub fn with_coordinator(mut self, coordinator: Arc<ClusterQueryCoordinator>) -> Self {
         self.coordinator = Some(coordinator);
+        self
+    }
+
+    /// Gives the service the node clock, the one its `WriteAdmission` mints op
+    /// stamps with, so a live snapshot's watermark orders against those stamps
+    /// (TG-LIVE-008). Never a private clock or the wall clock.
+    #[must_use]
+    pub fn with_node_hlc(mut self, hlc: Arc<parking_lot::Mutex<topgun_core::HLC>>) -> Self {
+        self.node_hlc = Some(hlc);
         self
     }
 
@@ -10242,7 +10256,7 @@ mod tests {
                 };
                 assert!(sub
                     .delta_buffer
-                    .route(&key, record.as_ref(), record.is_some()));
+                    .route(&key, record.as_ref(), record.is_some(), None));
             }
             let page_cursor = PageCursor {
                 limit: Some(10_000),
