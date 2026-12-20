@@ -1814,7 +1814,10 @@ async fn crash_image(wal_dir: &std::path::Path, store: &KeptStore) -> Arc<KeptSt
     let mut attempts = 0;
     let image_dir = loop {
         attempts += 1;
-        assert!(attempts <= 100, "the WAL directory never held still for a copy");
+        assert!(
+            attempts <= 100,
+            "the WAL directory never held still for a copy"
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let complete = std::fs::read_dir(wal_dir)
             .expect("read the WAL directory")
