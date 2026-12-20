@@ -1380,12 +1380,19 @@ mod tests {
         let (recorder, ops) = recorded(caps(r, pool, 8));
         let cap = THREADS as usize * r + pool;
         let done = AtomicBool::new(false);
+        let started = AtomicBool::new(false);
         let mut sample_rounds = 0usize;
         std::thread::scope(|scope_| {
             let workers: Vec<_> = (0..THREADS)
                 .map(|p| {
                     let ops = &ops;
+                    let started = &started;
                     scope_.spawn(move || {
+                        // Start only once the sampler has taken its first sample,
+                        // so it overlaps the workers even on a loaded machine.
+                        while !started.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
                         let s = user("t", "u");
                         for i in 0..400u64 {
                             let o = origin((u64::from(p) << 32) | (i / 3));
@@ -1405,6 +1412,7 @@ mod tests {
                     assert!(total_marks(&ops, THREADS) <= cap);
                     assert!(ops.pool_used() <= pool);
                     n += 1;
+                    started.store(true, Ordering::Release);
                     std::thread::yield_now();
                 }
                 n
