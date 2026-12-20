@@ -10,8 +10,8 @@
 
 use std::future::{poll_fn, Future};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::pin::pin;
-use std::task::Poll;
+use std::pin::{pin, Pin};
+use std::task::{Context, Poll};
 
 use tokio::sync::{mpsc, oneshot};
 use tower::Service;
@@ -130,6 +130,9 @@ impl PartitionDispatcher {
     /// - `Some(id)`: routes to `workers[id % worker_count]`.
     /// - `None`: routes to the dedicated global worker.
     ///
+    /// The same as [`Self::enqueue`] followed by awaiting the
+    /// [`EnqueuedOperation`] it returns.
+    ///
     /// # Errors
     ///
     /// Returns `OperationError::Overloaded` immediately if the target worker's
@@ -141,6 +144,32 @@ impl PartitionDispatcher {
         &self,
         operation: Operation,
     ) -> Result<OperationResponse, OperationError> {
+        self.enqueue(operation)?.await
+    }
+
+    /// Puts an operation into the inbox of the worker it is routed to, without
+    /// waiting, and returns the pending response.
+    ///
+    /// Routing is that of [`Self::dispatch`]. On `Ok` the operation is in the
+    /// worker's inbox: a worker runs its inbox in order, one operation at a
+    /// time, so anything enqueued to the same worker later runs after it,
+    /// whether or not the returned [`EnqueuedOperation`] is awaited or dropped.
+    /// A caller that must order a later message behind this one waits only for
+    /// this call to return (`TG-LIVE-006`).
+    ///
+    /// In test builds the dispatcher also carries an enqueue seam: a hold, set
+    /// by `test_hold_enqueue` for one operation kind (and query id), that the
+    /// WebSocket dispatch awaits through `test_enqueue_seam` right before it
+    /// enqueues; and a log, read by `test_enqueue_log`, to which this call
+    /// appends the kind, query id and target worker of every operation it puts
+    /// into an inbox, in inbox order. Neither exists outside `cfg(test)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OperationError::Overloaded` if the target worker's inbox is
+    /// full, and `OperationError::Internal` if its channel is closed (the
+    /// worker task has ended); in both cases nothing was enqueued.
+    pub fn enqueue(&self, operation: Operation) -> Result<EnqueuedOperation, OperationError> {
         let partition_id = operation.ctx().partition_id;
 
         let sender = match partition_id {
@@ -163,9 +192,37 @@ impl PartitionDispatcher {
             }
         })?;
 
-        response_rx.await.map_err(|_| {
-            OperationError::Internal(anyhow::anyhow!("worker response channel closed"))
-        })?
+        Ok(EnqueuedOperation { response_rx })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EnqueuedOperation
+// ---------------------------------------------------------------------------
+
+/// An operation in a worker's inbox; awaiting it yields the worker's response.
+///
+/// Dropping it does not take the operation back out of the inbox: the worker
+/// still runs it and its response is discarded.
+#[must_use = "the operation runs either way; await this to get its response"]
+pub struct EnqueuedOperation {
+    response_rx: oneshot::Receiver<Result<OperationResponse, OperationError>>,
+}
+
+impl Future for EnqueuedOperation {
+    type Output = Result<OperationResponse, OperationError>;
+
+    /// # Errors
+    ///
+    /// Yields `OperationError::Internal` if the worker's response channel is
+    /// dropped before it sends a result, and the worker's own error otherwise
+    /// (`OperationError::Internal` for a panicked handler, `TG-DISP-002`).
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.response_rx).poll(cx).map(|received| {
+            received.map_err(|_| {
+                OperationError::Internal(anyhow::anyhow!("worker response channel closed"))
+            })?
+        })
     }
 }
 
