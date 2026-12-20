@@ -144,7 +144,9 @@ async fn client_write(
 /// Every frame already waiting on `rx`, decoded.
 fn drain(rx: &mut mpsc::Receiver<OutboundMessage>, frames: &mut Vec<Message>) {
     while let Ok(frame) = rx.try_recv() {
-        let Some(bytes) = frame.payload() else { break };
+        let Some(bytes) = frame.payload() else {
+            continue;
+        };
         frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
     }
 }

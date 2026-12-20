@@ -1220,7 +1220,8 @@ impl CrdtService {
         if let Some(event_payload) = event_payload.map(Arc::new) {
             // The writer's live queries confirm exactly the ops its OP_ACK
             // stamps, under that stamp (TG-LIVE-008, TG-LWW-002): a write with
-            // no connection (HTTP `/sync`, trusted) has nobody to confirm to.
+            // no connection (HTTP `/sync`, trusted) has nobody to confirm to,
+            // and a trusted write keeps its own stamp, so no ack stamp exists.
             let confirm = exclude_connection_id
                 .zip(sanitized_ts.clone())
                 .filter(|_| acks_with_stamp(op));
