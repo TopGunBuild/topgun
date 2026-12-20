@@ -539,6 +539,62 @@ mod tests {
         assert_eq!(p.merkle_root_hash, None);
     }
 
+    /// A `QUERY_RESP` without a watermark or own stamps encodes byte for byte
+    /// as before the fields existed — a live snapshot with its optional fields
+    /// and a coded overflow, against frames encoded by the release before them
+    /// — and those frames decode with both fields `None`.
+    #[test]
+    fn query_resp_without_the_new_fields_is_byte_identical_to_the_older_encoding() {
+        use crate::messages::Message;
+
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+                .collect()
+        };
+        let snapshot = Message::QueryResp(QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-1".to_string(),
+                results: vec![QueryResultEntry {
+                    key: "k".to_string(),
+                    value: rmpv::Value::Map(vec![(rmpv::Value::from("v"), rmpv::Value::from(1))]),
+                }],
+                next_cursor: Some("c".to_string()),
+                has_more: Some(true),
+                merkle_root_hash: Some(7),
+                ..Default::default()
+            },
+        });
+        let coded = Message::QueryResp(QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-2".to_string(),
+                error: Some("overflow".to_string()),
+                code: Some("QUERY_SNAPSHOT_OVERFLOW".to_string()),
+                ..Default::default()
+            },
+        });
+        let older = [
+            "82a474797065aa51554552595f52455350a77061796c6f616485a771756572794964a3712d31a772\
+             6573756c74739182a36b6579a16ba576616c756581a17601aa6e657874437572736f72a163a76861\
+             734d6f7265c3ae6d65726b6c65526f6f744861736807",
+            "82a474797065aa51554552595f52455350a77061796c6f616484a771756572794964a3712d32a772\
+             6573756c747390a56572726f72a86f766572666c6f77a4636f6465b751554552595f534e41505348\
+             4f545f4f564552464c4f57",
+        ];
+        for (msg, older) in [snapshot, coded].into_iter().zip(older) {
+            let older = hex(older);
+            assert_eq!(rmp_serde::to_vec_named(&msg).expect("serialize"), older);
+            let decoded: Message = rmp_serde::from_slice(&older).expect("deserialize");
+            let Message::QueryResp(resp) = &decoded else {
+                panic!("a QUERY_RESP: {decoded:?}");
+            };
+            assert_eq!(resp.payload.watermark, None);
+            assert_eq!(resp.payload.own_stamps, None);
+            assert_eq!(decoded, msg);
+        }
+    }
+
     /// The default payload carries no watermark and no own stamps: the
     /// WebSocket handler builds the leading empty frame of a shed live
     /// subscribe from it, and that frame covers no write (TG-LIVE-008).
