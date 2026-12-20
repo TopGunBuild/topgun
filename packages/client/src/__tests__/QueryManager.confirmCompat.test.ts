@@ -14,10 +14,20 @@
  * (a five-field payload, `stamp` last), decoded with the client's msgpack
  * decoder, checked against the shared schema and routed as SyncEngine routes
  * a QUERY_UPDATE. The handles' change trackers are never reset.
+ *
+ * A live snapshot `QUERY_RESP` may also carry `watermark`, the stamp below
+ * which it covers every write, and `ownStamps`, the connection's own writes it
+ * captured; the current client reads neither, so a snapshot with them must
+ * give the same rows and events as the same snapshot without them.
  */
 
-import { deserialize, serialize, QueryUpdateMessageSchema } from '@topgunbuild/core';
-import type { QueryUpdatePayload } from '@topgunbuild/core';
+import {
+  deserialize,
+  serialize,
+  QueryRespMessageSchema,
+  QueryUpdateMessageSchema,
+} from '@topgunbuild/core';
+import type { QueryRespPayload, QueryUpdatePayload } from '@topgunbuild/core';
 import { QueryManager } from '../sync/QueryManager';
 import type { IStorageAdapter } from '../IStorageAdapter';
 import { QueryHandle } from '../QueryHandle';
@@ -132,7 +142,56 @@ function decode(frame: Uint8Array): QueryUpdatePayload {
   return parsed.data.payload;
 }
 
-describe('own-write confirm frames on the current client (TG-LIVE-008)', () => {
+/** A MessagePack map or array header for fewer than 16 entries. */
+function fix(base: number, n: number): number[] {
+  if (n >= 16) throw new Error('a fixmap or fixarray holds at most 15 entries');
+  return [base | n];
+}
+
+/** A stamp's three fields, as rmp writes a `Timestamp` or a `KeyStamp`'s. */
+function stampFields(stamp: Stamp): number[] {
+  return [
+    ...str('millis'),
+    ...uint(stamp.millis),
+    ...str('counter'),
+    ...uint(stamp.counter),
+    ...str('nodeId'),
+    ...str(stamp.nodeId),
+  ];
+}
+
+/**
+ * `QUERY_RESP` as the server writes a live snapshot: `queryId`, `results`, and
+ * `watermark` and `ownStamps` last when given, in the order of the payload
+ * struct, each `ownStamps` entry a flat `{key, millis, counter, nodeId}`.
+ */
+function queryRespFrame(
+  queryId: string,
+  rows: Record<string, unknown>,
+  covered?: { watermark: Stamp; ownStamps: Array<{ key: string } & Stamp> },
+): Uint8Array {
+  const bytes: number[] = [0x82, ...str('type'), ...str('QUERY_RESP'), ...str('payload')];
+  bytes.push(...fix(0x80, covered ? 4 : 2));
+  bytes.push(...str('queryId'), ...str(queryId));
+  const entries = Object.entries(rows);
+  bytes.push(...str('results'), ...fix(0x90, entries.length));
+  for (const [key, value] of entries) {
+    bytes.push(0x82, ...str('key'), ...str(key), ...str('value'), ...valueBytes(value));
+  }
+  if (covered) {
+    bytes.push(...str('watermark'), 0x83, ...stampFields(covered.watermark));
+    bytes.push(...str('ownStamps'), ...fix(0x90, covered.ownStamps.length));
+    for (const { key, ...stamp } of covered.ownStamps) {
+      bytes.push(0x84, ...str('key'), ...str(key), ...stampFields(stamp));
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+const WATERMARK: Stamp = { millis: 1_766_181_600_200, counter: 0, nodeId: 'node-1' };
+const COVERED = { watermark: WATERMARK, ownStamps: [{ key: 'k', ...STAMP }] };
+
+describe('own-write confirm and snapshot watermark frames on the current client (TG-LIVE-008)', () => {
   let manager: QueryManager;
   let wireIds: Map<string, QueryHandle<Row>>;
 
@@ -235,6 +294,51 @@ describe('own-write confirm frames on the current client (TG-LIVE-008)', () => {
     manager.handleQueryUpdate(remove);
     jest.runAllTimers();
     expect(rowsOf(handle)).toEqual({ a: '1' });
+  });
+
+  test('(c) a snapshot with watermark and ownStamps gives the rows and events of one without', () => {
+    const outcome = (covered?: typeof COVERED) => {
+      const { handle, wireId, onDelta, onResults } = settled({ a: { v: '1' }, b: { v: '2' } });
+      const frame = queryRespFrame(wireId, { a: { v: '1' }, k: { v: 'x' } }, covered);
+      // Routed as SyncEngine routes it: the decoded payload, fields and all.
+      manager.handleQueryResp(deserialize<{ payload: QueryRespPayload }>(frame).payload);
+      jest.runAllTimers();
+      return {
+        rows: rowsOf(handle),
+        changes: handle.consumeChanges(),
+        deltas: onDelta.mock.calls,
+        results: onResults.mock.calls,
+      };
+    };
+
+    const plain = outcome();
+    expect(plain.rows).toEqual({ a: '1', k: 'x' });
+    expect(plain.changes.length).toBeGreaterThan(0);
+    expect(outcome(COVERED)).toEqual(plain);
+  });
+
+  test('(e) the schema accepts a snapshot with watermark and ownStamps', () => {
+    const raw = deserialize<{ payload: Record<string, unknown> }>(
+      queryRespFrame('q-1', { k: { v: 'x' } }, COVERED),
+    );
+    expect(raw.payload).toMatchObject({
+      watermark: WATERMARK,
+      ownStamps: [{ key: 'k', ...STAMP }],
+    });
+    const parsed = QueryRespMessageSchema.safeParse(raw);
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.payload).toMatchObject({
+      queryId: 'q-1',
+      results: [{ key: 'k', value: { v: 'x' } }],
+    });
+    const plain = deserialize<{ payload: Record<string, unknown> }>(
+      queryRespFrame('q-1', { k: { v: 'x' } }),
+    );
+    expect(raw.payload).toEqual({
+      ...plain.payload,
+      watermark: WATERMARK,
+      ownStamps: [{ key: 'k', ...STAMP }],
+    });
   });
 
   test('a stamped frame decodes to the payload of the same frame without its stamp', () => {
