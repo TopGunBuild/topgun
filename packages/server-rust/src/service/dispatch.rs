@@ -81,6 +81,9 @@ pub struct PartitionDispatcher {
     global_worker: mpsc::Sender<DispatchRequest>,
     /// Number of partition workers (excluding the global worker).
     worker_count: usize,
+    /// The enqueue hold and the inbox-order log of this dispatcher.
+    #[cfg(test)]
+    seam: EnqueueSeam,
 }
 
 impl PartitionDispatcher {
@@ -121,6 +124,8 @@ impl PartitionDispatcher {
             workers,
             global_worker: global_tx,
             worker_count,
+            #[cfg(test)]
+            seam: EnqueueSeam::default(),
         }
     }
 
@@ -177,6 +182,19 @@ impl PartitionDispatcher {
             None => &self.global_worker,
         };
 
+        #[cfg(test)]
+        let record = {
+            let (kind, query_id) = EnqueueKind::of(&operation);
+            EnqueueRecord {
+                kind,
+                query_id,
+                target: match partition_id {
+                    Some(id) => EnqueueTarget::Partition(id as usize % self.worker_count),
+                    None => EnqueueTarget::Global,
+                },
+            }
+        };
+
         let (response_tx, response_rx) = oneshot::channel();
         let request = DispatchRequest {
             operation,
@@ -192,7 +210,153 @@ impl PartitionDispatcher {
             }
         })?;
 
+        // Appended only once the request is in the inbox, so the log is in
+        // inbox order for one worker.
+        #[cfg(test)]
+        self.seam.log.lock().push(record);
+
         Ok(EnqueuedOperation { response_rx })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue seam (test builds only)
+// ---------------------------------------------------------------------------
+
+/// The kind of an operation, as the enqueue seam tells operations apart.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnqueueKind {
+    QuerySub,
+    QueryUnsub,
+    Ping,
+    Other,
+}
+
+#[cfg(test)]
+impl EnqueueKind {
+    /// The kind of `operation` and the query id it names, if any.
+    fn of(operation: &Operation) -> (Self, Option<String>) {
+        match operation {
+            Operation::QuerySubscribe { payload, .. } => {
+                (Self::QuerySub, Some(payload.payload.query_id.clone()))
+            }
+            Operation::QueryUnsubscribe { payload, .. } => {
+                (Self::QueryUnsub, Some(payload.payload.query_id.clone()))
+            }
+            Operation::Ping { .. } => (Self::Ping, None),
+            _ => (Self::Other, None),
+        }
+    }
+}
+
+/// The inbox an operation was put into.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnqueueTarget {
+    /// The global worker's.
+    Global,
+    /// The partition worker's of this index.
+    Partition(usize),
+}
+
+/// One operation [`PartitionDispatcher::enqueue`] put into an inbox.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnqueueRecord {
+    pub(crate) kind: EnqueueKind,
+    pub(crate) query_id: Option<String>,
+    pub(crate) target: EnqueueTarget,
+}
+
+/// The hold and the log of one dispatcher: instance-scoped, so tests that run
+/// in parallel do not see each other's.
+#[cfg(test)]
+#[derive(Default)]
+struct EnqueueSeam {
+    hold: parking_lot::Mutex<Option<ArmedHold>>,
+    log: parking_lot::Mutex<Vec<EnqueueRecord>>,
+}
+
+/// An armed enqueue hold: what it matches, and whether it was released.
+#[cfg(test)]
+struct ArmedHold {
+    kind: EnqueueKind,
+    /// `None` matches any query id.
+    query_id: Option<String>,
+    released: tokio::sync::watch::Receiver<bool>,
+}
+
+/// The test's side of an enqueue hold. Dropping it releases the hold too, so a
+/// failing test never leaves an operation parked.
+#[cfg(test)]
+pub(crate) struct EnqueueHold {
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl EnqueueHold {
+    /// Lets every operation the hold stops, now and later, go on.
+    pub(crate) fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+impl PartitionDispatcher {
+    /// Arms the enqueue hold: from now until it is released, every operation
+    /// of `kind` (of `query_id`, if given) waits in [`Self::test_enqueue_seam`].
+    /// Panics if a hold is armed already.
+    pub(crate) fn test_hold_enqueue(
+        &self,
+        kind: EnqueueKind,
+        query_id: Option<&str>,
+    ) -> EnqueueHold {
+        let (release, released) = tokio::sync::watch::channel(false);
+        let previous = self.seam.hold.lock().replace(ArmedHold {
+            kind,
+            query_id: query_id.map(str::to_string),
+            released,
+        });
+        assert!(previous.is_none(), "an enqueue hold is armed already");
+        EnqueueHold { release }
+    }
+
+    /// Waits while the armed hold matches `operation` and is not released;
+    /// returns at once otherwise. Awaited right before the operation is
+    /// enqueued.
+    pub(crate) async fn test_enqueue_seam(&self, operation: &Operation) {
+        let (kind, query_id) = EnqueueKind::of(operation);
+        let released = self.seam.hold.lock().as_ref().and_then(|hold| {
+            (hold.kind == kind && (hold.query_id.is_none() || hold.query_id == query_id))
+                .then(|| hold.released.clone())
+        });
+        if let Some(mut released) = released {
+            // An error means the test dropped its handle, which releases too.
+            let _ = released.wait_for(|released| *released).await;
+        }
+    }
+
+    /// Every operation enqueued so far, in the order it entered its inbox.
+    pub(crate) fn test_enqueue_log(&self) -> Vec<EnqueueRecord> {
+        self.seam.log.lock().clone()
+    }
+
+    /// A dispatcher whose global worker never runs: the receiver of its global
+    /// inbox is returned undrained, so the inbox stays full once filled, as
+    /// long as the caller keeps the receiver.
+    pub(crate) fn with_parked_global<F>(
+        config: &DispatchConfig,
+        pipeline_factory: F,
+    ) -> (Self, mpsc::Receiver<DispatchRequest>)
+    where
+        F: Fn() -> OperationPipeline,
+    {
+        let mut dispatcher = Self::new(config, pipeline_factory);
+        // Dropping the spawned global worker's sender ends that worker.
+        let (global_tx, global_rx) = mpsc::channel(config.channel_buffer_size);
+        dispatcher.global_worker = global_tx;
+        (dispatcher, global_rx)
     }
 }
 
@@ -755,6 +919,7 @@ mod tests {
             workers: vec![tx.clone()],
             global_worker: global_tx,
             worker_count: 1,
+            seam: EnqueueSeam::default(),
         };
 
         // Pre-fill the channel by sending directly via the raw sender so we
@@ -829,6 +994,7 @@ mod tests {
             workers: vec![tx],
             global_worker: global_tx,
             worker_count: 1,
+            seam: EnqueueSeam::default(),
         };
 
         let op = make_op_with_partition(1, Some(0));
