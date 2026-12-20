@@ -21,6 +21,8 @@ use crate::open_loop::Heartbeat;
 use crate::traits::{Assertion, AssertionResult, HarnessContext, LoadScenario, ScenarioResult};
 
 /// Configuration for the throughput benchmark scenario.
+// Each bool is an independent command-line switch of the harness.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ThroughputConfig {
     /// Number of concurrent WebSocket connections.
     pub num_connections: usize,
@@ -43,6 +45,12 @@ pub struct ThroughputConfig {
     /// its own map `bench-w{i}` and writes only that map, so each write
     /// delivers exactly one echo, to its writer (`--writers-subscribe`).
     pub writers_subscribe: bool,
+    /// Before the loop, connection `i` subscribes a live query on its own map
+    /// `bench-w{i}` that its writes never match, an equality conjunct on the
+    /// field they write (so it sits in a field index and is no candidate of
+    /// any write), and writes only that map: each own write then reaches the
+    /// writer as a confirm alone, never a row (`--writers-subscribe-miss`).
+    pub writers_subscribe_miss: bool,
 }
 
 impl Default for ThroughputConfig {
@@ -56,6 +64,7 @@ impl Default for ThroughputConfig {
             ttl_ms: None,
             op_origin: false,
             writers_subscribe: false,
+            writers_subscribe_miss: false,
         }
     }
 }
@@ -105,9 +114,17 @@ impl LoadScenario for ThroughputScenario {
             &ctx.jwt_secret,
         )
         .await?;
-        if self.config.writers_subscribe {
+        if self.config.writers_subscribe || self.config.writers_subscribe_miss {
+            let query = if self.config.writers_subscribe_miss {
+                Query {
+                    r#where: Some(HashMap::from([("v".to_string(), rmpv::Value::from(-1))])),
+                    ..Query::default()
+                }
+            } else {
+                Query::default()
+            };
             for conn_idx in 0..self.config.num_connections {
-                subscribe_own_map(&pool, conn_idx).await?;
+                subscribe_own_map(&pool, conn_idx, query.clone()).await?;
             }
         }
         // Store via OnceCell — setup() takes &self so interior mutability is required.
@@ -138,7 +155,11 @@ impl LoadScenario for ThroughputScenario {
         let fire_and_forget = self.config.fire_and_forget;
         let ttl_ms = self.config.ttl_ms;
         let op_origin = self.config.op_origin;
-        let writers_subscribe = self.config.writers_subscribe;
+        let own_map = self.config.writers_subscribe || self.config.writers_subscribe_miss;
+        // A live query confirms only the writer's own writes that carry an id
+        // (TG-LIVE-008), so a subscribed writer's ops carry one, as with
+        // `--op-origin`.
+        let op_ids = op_origin || own_map;
         let metrics = Arc::clone(&ctx.metrics);
 
         let mut join_set = tokio::task::JoinSet::new();
@@ -148,7 +169,7 @@ impl LoadScenario for ThroughputScenario {
             let metrics = Arc::clone(&metrics);
 
             join_set.spawn(async move {
-                let map = map_of(conn_idx, writers_subscribe);
+                let map = map_of(conn_idx, own_map);
                 let _heartbeat = Heartbeat::start(Arc::clone(&pool), conn_idx);
                 if fire_and_forget {
                     run_fire_and_forget(
@@ -159,6 +180,7 @@ impl LoadScenario for ThroughputScenario {
                         batch_size,
                         ttl_ms,
                         op_origin,
+                        op_ids,
                         send_interval_ms,
                         &metrics,
                     )
@@ -172,6 +194,7 @@ impl LoadScenario for ThroughputScenario {
                         batch_size,
                         ttl_ms,
                         op_origin,
+                        op_ids,
                         send_interval_ms,
                         &metrics,
                     )
@@ -226,24 +249,25 @@ impl LoadScenario for ThroughputScenario {
 // Per-connection task implementations
 // ---------------------------------------------------------------------------
 
-/// The map connection `conn_idx` writes: its own with `--writers-subscribe`.
-fn map_of(conn_idx: usize, writers_subscribe: bool) -> String {
-    if writers_subscribe {
+/// The map connection `conn_idx` writes: its own with `--writers-subscribe`
+/// or `--writers-subscribe-miss`.
+fn map_of(conn_idx: usize, own_map: bool) -> String {
+    if own_map {
         format!("bench-w{conn_idx}")
     } else {
         "bench".to_string()
     }
 }
 
-/// Subscribes connection `conn_idx` to an unfiltered live query of its own map
-/// and waits for the snapshot, so the run measures only the echoes.
-async fn subscribe_own_map(pool: &ConnectionPool, conn_idx: usize) -> Result<()> {
+/// Subscribes connection `conn_idx` to `query`, live, on its own map and waits
+/// for the snapshot, so the run measures only what its writes send it.
+async fn subscribe_own_map(pool: &ConnectionPool, conn_idx: usize, query: Query) -> Result<()> {
     let query_id = format!("w{conn_idx}");
     let sub = rmp_serde::to_vec_named(&Message::QuerySub(QuerySubMessage {
         payload: QuerySubPayload {
             query_id: query_id.clone(),
             map_name: map_of(conn_idx, true),
-            query: Query::default(),
+            query,
             fields: None,
             snapshot_only: false,
         },
@@ -269,6 +293,7 @@ fn build_batch(
     batch_size: usize,
     ttl_ms: Option<u64>,
     op_origin: bool,
+    op_ids: bool,
 ) -> Vec<u8> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,7 +323,7 @@ fn build_batch(
             })),
             // The connection's op sequence is never reused on it, so the id is
             // unique per origin, and the batch's `lastId` is its last op's id.
-            id: op_origin.then(|| (seq + i as u64).to_string()),
+            id: op_ids.then(|| (seq + i as u64).to_string()),
             ..Default::default()
         };
         ops.push(op);
@@ -551,6 +576,7 @@ async fn run_fire_and_wait(
     batch_size: usize,
     ttl_ms: Option<u64>,
     op_origin: bool,
+    op_ids: bool,
     send_interval_ms: u64,
     metrics: &Arc<dyn crate::traits::MetricsCollector>,
 ) -> (u64, u64, u64, bool) {
@@ -563,7 +589,7 @@ async fn run_fire_and_wait(
     let mut last_floors: Option<tokio::time::Instant> = None;
 
     while tokio::time::Instant::now() < deadline {
-        let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin);
+        let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin, op_ids);
         let last_id = seq + batch_size as u64 - 1;
         let send_time = std::time::Instant::now();
         tracker.on_batch_sent(seq, last_id);
@@ -656,6 +682,7 @@ async fn run_fire_and_forget(
     batch_size: usize,
     ttl_ms: Option<u64>,
     op_origin: bool,
+    op_ids: bool,
     send_interval_ms: u64,
     _metrics: &Arc<dyn crate::traits::MetricsCollector>,
 ) -> (u64, u64, u64, bool) {
@@ -676,7 +703,7 @@ async fn run_fire_and_forget(
     };
     let send = async {
         while tokio::time::Instant::now() < deadline {
-            let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin);
+            let bytes = build_batch(conn_idx, map, seq, batch_size, ttl_ms, op_origin, op_ids);
 
             let Ok(sent) = tokio::time::timeout_at(deadline, pool.send_to(conn_idx, &bytes)).await
             else {

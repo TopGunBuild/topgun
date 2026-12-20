@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server, protocol): each of a connection's live queries confirms its own writes
+  (`TG-LIVE-008`).** For every Last-Write-Wins write a client sends over WebSocket with an operation
+  id — a `PUT` that carries a record, or a `REMOVE` — every live query of that connection on the map
+  now receives one `QUERY_UPDATE` of the key stamped with the timestamp `OP_ACK.stamps` names for the
+  write: the change the write makes to the query's rows as before, or, when it changes nothing there,
+  a `LEAVE` of the key with a nil value (a confirm). A confirm is an ordinary stamped `LEAVE` of a
+  key the query does not show — no new change type, no new message type — so older clients, which
+  ignore a `LEAVE` of a key they do not hold, are unaffected. The writer's own `REMOVE` deltas now
+  carry its ack stamp on its own queries; other connections still receive them unstamped, byte for
+  byte as before, and `SERVER_EVENT` `REMOVE`s stay unstamped (TODO-918). Writes over HTTP `/sync`,
+  OR ops, operations without an id and writes sent on another connection or applied by another node
+  are confirmed nowhere. A confirm is a staged delta like any other: a bulk writer with live queries
+  its writes leave unchanged stages one per key per query, under the existing stage bounds
+  (TODO-1137 tracks coalescing them).
+
 - **Changed (server, protocol): a connection receives the live query updates of its own writes,
   and the written key's update names the write's timestamp (`TG-LIVE-001`, `TG-LIVE-004`).**
   Until now the server left the writing connection out of the live delivery: a client was never sent

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
+use topgun_core::hlc::Timestamp;
 use topgun_core::messages::ServerEventPayload;
 
 use crate::network::connection::{ConnectionId, ConnectionRegistry, OwedLoss};
@@ -113,6 +114,9 @@ impl RefusalBound {
 pub(crate) struct LaneEntry {
     payload: Arc<ServerEventPayload>,
     exclude: Option<ConnectionId>,
+    /// The writing connection and the write's ack stamp, for a write its live
+    /// queries confirm (TG-LIVE-008).
+    confirm: Option<(ConnectionId, Timestamp)>,
     connections: Arc<ConnectionRegistry>,
     /// Read at delivery, so a value whose TTL passes while it is queued is not
     /// delivered as live (TG-TTL-001).
@@ -512,6 +516,7 @@ impl FanoutLanes {
         mut ticket: LaneTicket,
         payload: Arc<ServerEventPayload>,
         exclude: Option<ConnectionId>,
+        confirm: Option<(ConnectionId, Timestamp)>,
         connections: Arc<ConnectionRegistry>,
         clock: Arc<RecordStoreFactory>,
         subscribed: impl FnOnce() -> bool,
@@ -550,6 +555,7 @@ impl FanoutLanes {
         state.queue.push_back(LaneEntry {
             payload,
             exclude,
+            confirm,
             connections,
             clock,
             charge,
@@ -727,6 +733,7 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
             &payload.map_name,
             &payload.key,
             payload.record.as_ref(),
+            entry.confirm.as_ref().map(|(conn, stamp)| (*conn, stamp)),
             || entry.clock.now_ms(),
         );
     }));
@@ -827,6 +834,22 @@ impl FanoutLanes {
             .state
             .lock()
             .pending_of(map, key)
+    }
+
+    /// The confirms of the queued entries of `(map, key)`, in queue order.
+    pub(crate) fn queued_confirms(
+        &self,
+        map: &str,
+        key: &str,
+    ) -> Vec<Option<(ConnectionId, Timestamp)>> {
+        self.shared.lanes[self.lane_of(map, key)]
+            .state
+            .lock()
+            .queue
+            .iter()
+            .filter(|entry| entry.payload.map_name == map && entry.payload.key == key)
+            .map(|entry| entry.confirm.clone())
+            .collect()
     }
 
     /// The entries `lane` holds.

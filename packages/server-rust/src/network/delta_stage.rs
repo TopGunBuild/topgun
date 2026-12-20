@@ -6,7 +6,9 @@
 //! per installed live query registration, keyed by the query id and the
 //! registration's allocation. A stream holds at most one entry per row key: a
 //! delta for a key that still has an undelivered entry is folded into it in
-//! place, by whether the client held the key before the entry and holds it
+//! place, by whether the entry's first delta takes the key as held before it
+//! (an UPDATE or a LEAVE — a stamped confirm LEAVE, TG-LIVE-008, included,
+//! although the client may not hold the key) and whether the key is held
 //! after ([`Entry::change_type`]). Every LWW `SERVER_EVENT` (`PUT`, `REMOVE`) it is owed goes
 //! into a map-event stream of its map, keyed by the record key, whose entry
 //! holds at most two encoded frames ([`MapEventKind`]); OR-Map events do not
@@ -495,14 +497,16 @@ fn signed(n: u64) -> i64 {
 /// One undelivered delta of a key, or the fold of several.
 ///
 /// A fold keeps what the client's row looks like across the folded deltas —
-/// whether it held the key before the first and whether it holds it after
-/// the latest — and the latest value, so the pumped change follows from the
+/// whether the first delta takes the key as held before it (an UPDATE or a
+/// LEAVE, a stamped confirm LEAVE included) and whether the client holds it
+/// after the latest — and the latest value, so the pumped change follows from the
 /// two (TG-LIVE-004): delivering it leaves the client the row delivering
 /// every folded delta would, for a client that upserts on ENTER and UPDATE
 /// and removes on LEAVE.
 struct Entry {
-    /// The client held the key before the entry's first delta: that delta was
-    /// an UPDATE or a LEAVE, not an ENTER.
+    /// The entry's first delta was an UPDATE or a LEAVE, not an ENTER: the
+    /// client held the key before it, except for a stamped confirm LEAVE
+    /// (TG-LIVE-008), which is sent also for a key the client does not hold.
     held_before: bool,
     /// The client holds the key after the entry's latest delta: it was an
     /// ENTER or an UPDATE, not a LEAVE.
@@ -536,8 +540,10 @@ impl Entry {
     /// as a LEAVE of a key the client does not hold, a no-op for it: a write
     /// whose stamp vanished from the stream could never be seen to have
     /// passed by a client waiting for it. A later ENTER makes it an ENTER
-    /// again, never an UPDATE of a key the client does not hold; an UPDATE
-    /// cannot follow it, as a window sends none of a key it does not hold.
+    /// again; an UPDATE cannot follow it, as a window sends none of a key it
+    /// does not show. An entry begun by a confirm LEAVE of a key the client
+    /// does not hold and followed by an ENTER is pumped as an UPDATE of that
+    /// key, which the client upserts as it would the ENTER (TG-LIVE-004).
     fn fold(
         mut self,
         change_type: &ChangeEventType,

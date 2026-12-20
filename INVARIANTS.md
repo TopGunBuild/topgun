@@ -4483,7 +4483,9 @@ weaker than a test.
   entry carries the highest stamp folded into it, and a stamped ENTER+LEAVE is kept as a LEAVE (an
   ENTER when the key enters again) (`TG-LIVE-004`) — while a re-snapshot replaces the stream by an
   unstamped snapshot; other deltas (a promotion, a displacement, an LWW remove, an expiry remove,
-  an OR event) carry none.
+  an OR event) carry none — except that an LWW remove's deltas of the written key carry, on the
+  subscriptions of the writing connection of a client-origin remove with an id, its
+  `OP_ACK.stamps` stamp, and on every other connection's subscriptions none (`TG-LIVE-008`).
   The writing connection is a subscriber like any other: its window applies its own writes and it
   is sent their `QUERY_UPDATE`s, so its window follows its own writes (a promotion or a
   displacement its own write causes is sent to it); only the `SERVER_EVENT` of a write leaves the
@@ -4686,7 +4688,7 @@ weaker than a test.
 | `the_writer_gets_its_own_live_delta` | (b), the writer: a subscribed connection that writes is sent the projected ENTER of its own write. Shown red on the tree that leaves the writer out of the live delivery (M1) | CI (`cargo test`) |
 | `deliver_mutation_echoes_the_writer_and_projects` (`crdt.rs`) | (b), (i) through the CRDT service: a subscribed writer gets its own projected `QUERY_UPDATE`, stamped with the stamp its `OP_ACK` carries, and no `SERVER_EVENT` of its write; another subscriber gets both, under its projection, the same stamp on its delta. Shown red on M1 | CI (`cargo test`) |
 | `an_own_write_entering_a_full_window_sends_the_writer_the_displacement`, `an_own_write_leaving_the_window_sends_the_writer_the_promotion`, `a_foreign_write_after_own_writes_gives_the_writer_the_fresh_windows_deltas` | (b), the writer's window on `v asc, limit 3`, writer W and observer O both subscribed after six rows were written: each window seeds the first three, a row a write pushes out is retained, and no write moves a row out of a window that retains none to promote, so a fresh one-shot query is the oracle (TODO-1005 cannot fail it). W's own write that enters the full window sends W the displacement LEAVE; W's own write that leaves it sends W the promotion ENTER; after W's own writes a foreign write sends W what it sends O, and both views equal a fresh one-shot query. Each shown red on M1 | CI (`cargo test`) |
-| `the_written_keys_deltas_carry_the_write_stamp` | (i), which deltas: the ENTER, UPDATE and LEAVE of the written key carry the stamp its `OP_ACK` carries, and so does the LEAVE of a null-valued put of a held key; a promotion ENTER, a displacement LEAVE and an LWW remove's LEAVE carry none. Shown red on three trees: a stamp on every delta of the delivery (M2a, the promotion arm), no stamp (M2b), a stamp only for a record with a value (M2f, the null-put arm) | CI (`cargo test`) |
+| `the_written_keys_deltas_carry_the_write_stamp` | (i), which deltas: the ENTER, UPDATE and LEAVE of the written key carry the stamp its `OP_ACK` carries, and so does the LEAVE of a null-valued put of a held key; a promotion ENTER and a displacement LEAVE carry none; an own LWW remove's LEAVE carries its `OP_ACK.stamps` stamp on the writer's subscription, while an observer's LEAVE of it is unstamped and its pumped frame byte-identical to the unstamped encoding (`0x84`), and an observer whose lagging stage holds an unstamped promotion ENTER of the key followed by that LEAVE is sent nothing. Shown red on three trees: a stamp on every delta of the delivery (M2a, the promotion arm), no stamp (M2b), a stamp only for a record with a value (M2f, the null-put arm); the remove arms on the tree that takes a remove's stamp from its record (the writer's LEAVE unstamped) and on the one that sends the remove's stamp to every subscriber (the observer's frame not byte-identical, its ENTER+LEAVE kept) | CI (`cargo test`) |
 | `a_fold_keeps_the_highest_stamp`, `a_stamped_pair_that_would_cancel_keeps_a_leave`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` (`network/delta_stage.rs`) | (i), the fold, as `TG-LIVE-004` lists them | CI (`cargo test`) |
 | `the_spliced_query_update_equals_the_named_encoding`, `…_at_every_header_boundary` (`network/connection.rs`) | (i) on the wire: the spliced `QUERY_UPDATE`, with and without `stamp`, equals `rmp_serde::to_vec_named` of the message. Shown red on the tree that omits the payload's arity bump for a stamped frame (M2d) | CI (`cargo test`) |
 | `a_query_update_without_a_stamp_decodes_to_none`, `a_stamped_query_update_round_trips` (`topgun_core::messages::client_events::tests`) | (i), compatibility: a `QUERY_UPDATE` without `stamp` decodes to `stamp: None`, and a stamped one round-trips; `cross_lang_compat.rs` still decodes the unstamped fixture | CI (`cargo test`) |
@@ -4975,8 +4977,9 @@ weaker than a test.
     cannot be encoded marks its stream for re-snapshot. A full outbound queue never disconnects the
     connection for a `QUERY_UPDATE`.
   - The fold of an undelivered entry with a new delta of the same key, in place, by presence: the
-    entry records whether the client held the key before its first delta (not after an ENTER,
-    held after an UPDATE or a LEAVE), whether it holds it after its latest delta (after an ENTER
+    entry records whether the client held the key before its first delta (not after an ENTER;
+    after an UPDATE or a LEAVE it is taken as held, also for a stamped confirm LEAVE
+    (`TG-LIVE-008`), which may be sent for a key the client does not hold), whether it holds it after its latest delta (after an ENTER
     or an UPDATE, not after a LEAVE), the latest value, and the highest stamp folded into it (an
     unstamped later delta keeps the earlier stamp). It is pumped as ENTER when the client did not
     hold the key before and holds it after, UPDATE when it held it before and after, LEAVE when
@@ -4988,10 +4991,12 @@ weaker than a test.
     UPDATE(new); UPDATE+LEAVE, LEAVE+LEAVE → LEAVE, and every longer unstamped sequence folds as
     those pairs applied in turn. A stamped ENTER+LEAVE → LEAVE with the highest stamp; such a LEAVE
     followed by ENTER → ENTER with the highest stamp, followed by LEAVE → LEAVE (an UPDATE cannot
-    follow it: a window sends none for a key the client does not hold). So no fold drops a stamp
+    follow it: a window sends none for a key it does not show). So no fold drops a stamp
     (`TG-LIVE-001`(i)); only an unstamped entry that ends absent → absent is cancelled, counted as
     `result="cancelled"` in `topgun_live_stage_folds_total`, every other fold as
-    `"replaced"`. A client that upserts on ENTER and UPDATE and removes on LEAVE, a LEAVE of a key
+    `"replaced"`. An entry that begins with a confirm LEAVE of a key the client does not hold and
+    is followed by an ENTER before the pump is pumped as an UPDATE carrying the highest stamp — an
+    UPDATE of a key the client does not hold, which the client upserts. A client that upserts on ENTER and UPDATE and removes on LEAVE, a LEAVE of a key
     it does not hold being a no-op, ends at the rows the unfolded deltas give.
   - A re-snapshot `QUERY_RESP` carries the registration's `query_id` and no `code`, and precedes the
     registration's later updates on the wire: no entry of the stream is pumped until the frame's
@@ -5163,7 +5168,7 @@ weaker than a test.
 
 | Enforcer | What it covers | Where it runs |
 |----------|----------------|---------------|
-| `the_fold_table_is_total`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` | the fold: its nine unstamped pairs, driven through the stage's own fold and pump, and a proptest over a window's deltas, each stamped or not (stamps rising in push order), and any interleaving of reads (the client model's rows equal the unfolded delivery's, no delta reaches a client state it could not have been sent in — a LEAVE of a key the client does not hold only when it is stamped — and, per key, the highest stamp delivered equals the highest stamp pushed). Both shown red on the tree that folds an **unstamped** ENTER+LEAVE into LEAVE (`Entry::fold` never cancels and marks an entry that ends absent → absent as held before); the proptest's stamp assertion red on the tree whose fold takes the later delta's stamp (M2c) and on the tree that cancels a stamped absent → absent entry (M2e); the tree that pumps a kept LEAVE followed by an ENTER as an UPDATE (M2g) red through the oracle (an UPDATE of an absent key) | CI (`cargo test`) |
+| `the_fold_table_is_total`, `folded_delivery_leaves_the_client_at_the_unfolded_rows` | the fold: its nine unstamped pairs, driven through the stage's own fold and pump, and a proptest over a window's deltas, each stamped or not (stamps rising in push order), and any interleaving of reads (the client model's rows equal the unfolded delivery's, no delta reaches a client state it could not have been sent in — a LEAVE of a key the client does not hold only when it is stamped — over a window's deltas, which hold no confirm entry, so an UPDATE of a key the client does not hold there comes only from a wrong fold (M2g); a confirm entry's UPDATE of such a key is outside this proptest's domain and is enforced by `a_confirm_entry_folds_as_a_stamped_leave` under `TG-LIVE-008` — and, per key, the highest stamp delivered equals the highest stamp pushed). Both shown red on the tree that folds an **unstamped** ENTER+LEAVE into LEAVE (`Entry::fold` never cancels and marks an entry that ends absent → absent as held before); the proptest's stamp assertion red on the tree whose fold takes the later delta's stamp (M2c) and on the tree that cancels a stamped absent → absent entry (M2e); the tree that pumps a kept LEAVE followed by an ENTER as an UPDATE (M2g) red through the oracle (an UPDATE of an absent key) | CI (`cargo test`) |
 | `a_fold_keeps_the_highest_stamp` | a stamped UPDATE then an unstamped LEAVE pump a LEAVE with the first stamp; two stamped deltas, the higher pushed first, keep the higher. Shown red on both arms on the tree whose fold takes the later delta's stamp (M2c) | CI (`cargo test`) |
 | `a_stamped_pair_that_would_cancel_keeps_a_leave` | ENTER(s1)+LEAVE(s2), in both orders of the stamps, pumps one LEAVE carrying the higher; ENTER(s1) + an unstamped LEAVE pumps a LEAVE carrying s1; ENTER(s1)+LEAVE+ENTER pumps one ENTER carrying the highest stamp; an unstamped ENTER+LEAVE pumps nothing. Shown red on the tree that cancels a stamped absent → absent entry (M2e) and on the tree that pumps a kept LEAVE followed by an ENTER as an UPDATE (M2g) | CI (`cargo test`) |
 | `a_short_stream_is_not_queued_behind_a_long_one` | round-robin: one stream's single entry leaves before another's 1000-entry backlog. Shown red on the tree with one FIFO across streams | CI (`cargo test`) |
@@ -5431,6 +5436,119 @@ weaker than a test.
 - **Discovered by:** TODO-1102 (a reconnect scan of 2.4 s and 5.0 s on the global worker, and the
   `[empty, overflow]` loop of a scan longer than the operation timeout).
 - **Status:** decided, **enforced**.
+
+### TG-LIVE-008: A client connection's own LWW write is confirmed on each of its live queries of the map
+
+- **Scope:** one node; an LWW write a client connection sends over WebSocket with an op id — a PUT
+  carrying a record or a REMOVE, applied under `StampPolicy::Mint`, so its `OP_ACK.stamps` carries
+  the stamp `c` minted for it (`TG-LWW-002` 1, `TG-KEY-001`) — and the live query subscriptions of
+  that same connection on the written map (`TG-LIVE-001`), delivered from the write's fan-out lane
+  entry (`TG-FAN-001`).
+- **Statement:** (a) every live subscription `S` of the writing connection on the map, as
+  registered when the write's delivery reads its candidates, is staged exactly one frame of the
+  written key `k` stamped `c`, in `S`'s apply→push order (`TG-LIVE-001`(b)): either the delta of
+  `k` its window apply yields, carrying `c` (an own REMOVE's deltas included, `TG-LIVE-001`(i)), or,
+  when its apply yields no delta of `k` or `S` is no candidate of the write, the **confirm entry**:
+  a `QUERY_UPDATE` `LEAVE` of `k` with a nil value, stamped `c` — an ordinary stamped `LEAVE`, no new
+  change type and no new message type. Nothing more is sent to `S` for the write. A capturing `S`
+  records the write in its buffer as any write (`TG-LIVE-001`); an `S` whose stream is marked, or
+  has no installed stream, whose delta could not be encoded, or whose connection is closing or gone,
+  is sent nothing, and its re-snapshot or its end covers the write. The confirm entry is folded in
+  the delta stage as any stamped delta (`TG-LIVE-004`): it is never cancelled and keeps the highest
+  stamp; an entry it begins, followed by an `ENTER` of `k` before the pump, is pumped as an `UPDATE`
+  stamped with the highest stamp. No other connection is staged a delta beyond those it would be
+  staged without this invariant: its frames are those of the write's ordinary fan-out, byte for
+  byte, with one exception — confirm entries are charged to the node stage budget like any delta,
+  so under budget pressure the node shed (`TG-LIVE-004`) may pick another connection for
+  re-snapshot where it otherwise would not.
+- **How it is enforced:** `apply_op_under_writer` (`crdt.rs`) gives the lane entry its confirm —
+  the writing connection and `c` — exactly when the op's `ack_stamp` is `Some` and the op came over
+  a connection; `deliver_mutation` (`query.rs`) stamps the written key's deltas with `c` on that
+  connection's subscriptions only, and reads the writer's registrations of the map
+  (`MapIndex::candidates`, the per-connection list `by_conn` of `sub_index.rs`) in the same critical
+  section as the capturing, `always` and field-index lists. For a candidate `S` the confirm entry
+  is appended to the one push of `S`'s apply continuation (`LiveWindow::apply_batch_then`, under
+  `S`'s window lock) when the apply encoded no delta of `k`; by the window's own property — a write
+  of a key the window shows before or after yields a delta of that key, and a single-key apply
+  yields no delta of another key without one of it — that push then holds nothing else. For a
+  writer registration that is no candidate, the confirm entry is pushed inside
+  `apply_batch_then(std::iter::empty(), …)`'s continuation, which runs under `S`'s window lock as
+  an apply that yields no delta does. Every push goes through `handle.stage.push`; the node shed
+  runs after the section. **Why a non-candidate does not show `k`:** `S` was neither capturing nor a
+  field-index hit nor in `always` when the candidates were read, and the reverse index read after
+  them showed its window not tracking `k`. The candidates contain every subscription, registered
+  when they are read, whose predicate accepts the new value, whose window holds the key or whose
+  buffer is active (`TG-LIVE-005`), so `S` rejects the written value (or the write is a remove) and
+  its window did not hold `k`. After that read only `k`'s own lane, which runs this delivery, or a
+  re-snapshot's seed can add `k` to `S`'s window. A re-snapshot whose capture began before the
+  candidates were read made `S` capturing, so `S` is a candidate. One whose capture began after
+  scans the store after this write was applied (capture before scan, `TG-LIVE-004`), so its seed
+  shows `k` only at the value of a later write of `k` that `S` accepts, whose delivery runs on
+  `k`'s lane after this one and yields a delta of `k` after the confirm. The confirm push is ordered
+  with such a re-snapshot twice over: it is made under `S`'s window lock, which the re-snapshot's
+  reset and seed take, and inside a delivery whose lane ticket the re-snapshot's lane fence waits
+  for before its close (`TG-LIVE-004`, `TG-FAN-001`); so it lands before the stream's mark
+  (discarded with the stream) or between the mark and the close (dropped), never after the close.
+- **Not claimed:**
+  - Cluster: an op sent on another connection, or applied on another node, than the query's gets
+    no confirm (TODO-276/277/471/494/850); the confirm target is a connection id of the applying
+    node.
+  - HTTP `/sync` writers (no connection: their remove deltas stay unstamped everywhere), verbatim
+    (trusted-origin) writes, id-less client removes, and OR ops (`OR_ADD` / `OR_REMOVE`, and mixed
+    LWW/OR keys; TODO-993): no confirm and no stamp on their `LEAVE`.
+  - `SERVER_EVENT` REMOVE stamps (TODO-918) and remove stamps on other connections' streams.
+  - Cross-key order (`TG-FAN-001`).
+  - Shed selection under node budget pressure (above). Confirm bytes are delta bytes with no bound
+    of their own: a bulk writer of `N` distinct keys with `M` live queries its writes leave
+    unchanged stages up to `N·M` entries; coalescing beyond one entry per key per stream (a
+    per-subscription "passed up to stamp" marker) is TODO-1137.
+  - Current-client edge cases: after `QueryHandle.resetChangeTracker()` the all-as-add emission
+    comes at a confirm instead of at the next real change; a local pre-load that resolved after an
+    empty server snapshot can hold a key the server window does not show, which a confirm `LEAVE`
+    of it removes.
+  - What the client does with the confirm (the end of a latency-compensated overlay), the
+    snapshot's own-write facts and the replay cover stamp: not stated here.
+- **Maintaining code:** `service/domain/crdt.rs` — `apply_op_under_writer`, `ack_stamp`;
+  `service/domain/fanout_lane.rs` — `LaneEntry`'s confirm; `service/domain/query.rs` —
+  `QueryRegistry::enqueue_fanout`, `deliver_mutation`, `confirm_non_candidates`;
+  `query/sub_index.rs` — `MapIndex::candidates`, `Structure.by_conn`; `network/delta_stage.rs` (the
+  fold, unchanged); `network/connection.rs` (`encode_query_update`, unchanged). Citations are
+  line-number-free.
+- **Enforcing test:** `the_lane_carries_the_confirm_of_a_stamped_client_write` (`crdt.rs`),
+  `the_written_keys_deltas_carry_the_write_stamp`,
+  `each_live_query_of_the_writer_gets_one_frame_of_its_write`,
+  `an_own_remove_of_a_key_the_query_does_not_show_is_confirmed`,
+  `a_write_of_a_shown_key_yields_a_delta_of_it`,
+  `a_confirm_cannot_be_pushed_after_a_promotion_that_followed_it`,
+  `a_non_candidate_confirm_is_ordered_with_a_reseed`,
+  `a_confirm_entry_folds_as_a_stamped_leave`, `an_own_or_op_confirms_nothing` (`query.rs`);
+  `sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_partition`
+  (`tests/sim_own_confirm.rs`). Against a running server: `tests/integration-rust/own-write-confirm.test.ts`.
+  The current client's compatibility: `packages/client/src/__tests__/QueryManager.confirmCompat.test.ts`.
+  Each was shown red on the mutant the table below names.
+- **Violation consequence:** a client that waits for its own write to come back on each of its
+  live queries — to end a latency-compensated overlay at the server's order — waits for ever on a
+  query the write did not change, or ends it at a frame that does not follow the write, so the
+  overlay hides a later server change or shows a stale one; or another connection is sent a frame
+  (a stamped remove, a confirm) it was not sent before.
+- **Discovered by:** latency compensation over a server-ordered stream needs a per-stream
+  acknowledgement of each own write; specified and catalogued by SPEC-452c (part 1, live confirm).
+- **Status:** decided, **enforced**.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `the_lane_carries_the_confirm_of_a_stamped_client_write` (`crdt.rs`) | the confirm's classification: a client PUT's lane entry carries its connection and the record's timestamp, a REMOVE with an id its connection and the minted stamp; an id-less REMOVE, an OR op, a PUT without a record, an expiry remove, a verbatim write and an HTTP `/sync` write carry none. Shown red on the tree that sets the confirm for OR ops (M1a) and on the one that sets it regardless of the ack stamp (M1b, the id-less REMOVE) | CI (`cargo test`) |
+| `the_written_keys_deltas_carry_the_write_stamp` (`query.rs`) | (a), an own REMOVE: its LEAVE is stamped `c` on the writer and unstamped, byte for byte, on an observer, whose lagging unstamped promotion ENTER followed by that LEAVE is still cancelled, as `TG-LIVE-001` lists it. Shown red on the tree that takes the remove's stamp from the record (M2a) and on the one that sends it to every subscriber (M2b) | CI (`cargo test`) |
+| `each_live_query_of_the_writer_gets_one_frame_of_its_write` (`query.rs`) | (a): the writer's three queries — one that shows `k`, one in a field index that is asserted not to be a candidate, one whose limited window keeps `k` past its limit — get the stamped UPDATE alone (still showing `k`), and one confirm LEAVE stamped `c` each; the observer's identical queries get what they got before. Shown red on the trees that send no confirm when the rows are unchanged (M3a), send a confirm to every candidate (M3b, the observer's past-the-limit query), confirm only candidates (M3c, the field-index query) and append the confirm even after a delta of `k` (M3d′, the UPDATE folds into a LEAVE) | CI (`cargo test`) |
+| `an_own_remove_of_a_key_the_query_does_not_show_is_confirmed` (`query.rs`) | (a), removes: a lone own REMOVE of a key the query does not show is confirmed with a stamped LEAVE; an own PUT then REMOVE in a lagging stage fold to one LEAVE with the higher stamp. Shown red on M3a | CI (`cargo test`) |
+| `a_write_of_a_shown_key_yields_a_delta_of_it` (`query.rs`, proptest) | the window property the candidate path relies on: over random limited and unlimited windows and writes, an equal-value rewrite of a shown key included, a write of a key the window shows before or after yields a delta of it. Shown red on a window mutant whose `(true, true)` arm yields nothing for an equal value (M3e) | CI (`cargo test`) |
+| `a_confirm_cannot_be_pushed_after_a_promotion_that_followed_it` (`query.rs`) | (a)'s order, a candidate: the writer's own write of a key past a limited window's limit is parked in its apply continuation while another lane removes a shown key, promoting it; no frame arrives while it is parked, and the confirm comes before the promotion's ENTER, so the client model equals a fresh query. Shown red on the tree that pushes the confirm after the continuation, outside the window lock (M3f) | CI (`cargo test`) |
+| `a_non_candidate_confirm_is_ordered_with_a_reseed` (`query.rs`) | (a)'s order, a non-candidate, the window-lock half only (the lane ticket is taken out by a direct `deliver_mutation`): a confirm parked under the window lock holds back a re-snapshot, so the client ends at the reseeded rows. Shown red on the tree that pushes it after `apply_batch_then` returns (M3g) | CI (`cargo test`) |
+| `a_confirm_entry_folds_as_a_stamped_leave` (`query.rs`) | the fold of confirm entries from own writes: a lone confirm pumps as a LEAVE stamped `c`; a confirm then an ENTER before the pump as an UPDATE with the highest stamp; after a stamped ENTER+LEAVE it keeps the highest stamp; none is cancelled; it is charged exactly what an unstamped LEAVE of the key is. Shown red on the tree that builds the confirm without its stamp (M4) | CI (`cargo test`) |
+| `an_own_or_op_confirms_nothing` (`query.rs`) | Not claimed, OR ops: an own `OR_ADD` / `OR_REMOVE` with an id yields no confirm entry and no stamp on its LEAVE. Shown red on M1a | CI (`cargo test`) |
+| `sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_partition` (`tests/sim_own_confirm.rs`) | (a) under a fault: on node 0 of three, nodes 1–2 partitioned, lanes parked while the writer and another writer write and remove the same keys at once; for every own op of `k` with ack stamp `c`, the writer's field-index query no write matches and its limited query each received a frame of `k` stamped at least `c`, with no re-snapshot. Shown red on M3c | CI (`pnpm test:sim`) |
+| `own-write-confirm` (`tests/integration-rust`) | (a) on the wire, release binary, raw frames: the three queries of `each_live_query_of_the_writer_gets_one_frame_of_its_write`; an own REMOVE stamped on the writer's queries and unstamped, byte for byte, on the observer's; an HTTP `/sync` REMOVE confirms nothing, also to a WebSocket connection of its principal. Shown red on M2a, M2b, M3a–M3c and M3d′ built into the binary, and on the tree that finds the confirm target by principal (M9) | CI (`pnpm test:integration-rust`) |
+| `QueryManager.confirmCompat` (`packages/client`) | compatibility: on the current client, with the change tracker not reset, a confirm LEAVE of a key a handle does not hold and a confirm folded to an UPDATE of a deep-equal value change no row and emit nothing, and the shared schema parses a confirm frame and an own stamped REMOVE frame. Shown red with the confirm frame typed as a new change type (M10) | CI (`pnpm test`) |
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
@@ -7030,7 +7148,10 @@ weaker than a test.
      pending PUT X whose ack arrives after a foreign PUT E and a REMOVE R that the server applied
      after X (the client settles on X, the server removed the key); and an own op applied after the
      REMOVE that is not the key's latest local op (X1 = PUT, X2 = REMOVE, applied X2, R, X1: the
-     client ends on X2's tombstone). The full fix is a stamped REMOVE event (TODO-918).
+     client ends on X2's tombstone). The full fix is a stamped REMOVE event (TODO-918). A
+     `QUERY_UPDATE` of an LWW remove on the writing connection's own live queries carries its
+     `OP_ACK.stamps` stamp (`TG-LIVE-008`); the `SERVER_EVENT` REMOVE, and the remove's
+     `QUERY_UPDATE`s on every other connection, carry none.
   6. A refused op with no held record: the local value stays (TODO-919).
   7. HTTP `/sync` acknowledgements carry no stamps.
   8. Client-side TTL visibility under skew: the client decides expiry by its own clock, the server

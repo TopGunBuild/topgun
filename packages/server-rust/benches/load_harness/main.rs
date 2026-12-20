@@ -98,6 +98,7 @@ async fn main() {
     let mut ttl_ms: Option<u64> = None;
     let mut op_origin = false;
     let mut writers_subscribe = false;
+    let mut writers_subscribe_miss = false;
     // Vector search scenario flags
     let mut vector_mode = "build".to_string();
     let mut vector_count: usize = 10_000;
@@ -185,6 +186,10 @@ async fn main() {
             }
             "--writers-subscribe" => {
                 writers_subscribe = true;
+                i += 1;
+            }
+            "--writers-subscribe-miss" => {
+                writers_subscribe_miss = true;
                 i += 1;
             }
             "--chunked" => {
@@ -556,6 +561,7 @@ async fn main() {
                 ttl_ms,
                 op_origin,
                 writers_subscribe,
+                writers_subscribe_miss,
                 ..Default::default()
             };
             Box::new(ThroughputScenario::new(config))
@@ -626,6 +632,16 @@ async fn main() {
     println!(
         "writers_subscribe: {}",
         if writers_subscribe { "on" } else { "off" }
+    );
+    println!(
+        "writers_subscribe_miss: {}",
+        if writers_subscribe_miss { "on" } else { "off" }
+    );
+    // A confirm is a staged delta: past the stage bounds a writer's streams
+    // are re-snapshotted, so this count shows confirm amplification.
+    println!(
+        "topgun_live_resnapshots_total (all labels): {}",
+        counter_sum(&render, "topgun_live_resnapshots_total")
     );
     // Every op of a run is new, so any skip is a false one.
     let replay_skipped = counter_sum(&render, "topgun_op_replay_skipped_total");

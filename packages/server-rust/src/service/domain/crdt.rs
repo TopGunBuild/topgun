@@ -1218,10 +1218,18 @@ impl CrdtService {
         // An op that changed no entry is neither fanned out nor journaled; its
         // lane ticket is given back when it is dropped.
         if let Some(event_payload) = event_payload.map(Arc::new) {
+            // The writer's live queries confirm exactly the ops its OP_ACK
+            // stamps, under that stamp (TG-LIVE-008, TG-LWW-002): a write with
+            // no connection (HTTP `/sync`, trusted) has nobody to confirm to,
+            // and a trusted write keeps its own stamp, so no ack stamp exists.
+            let confirm = exclude_connection_id
+                .zip(sanitized_ts.clone())
+                .filter(|_| acks_with_stamp(op));
             self.query_registry.enqueue_fanout(
                 ticket,
                 Arc::clone(&event_payload),
                 exclude_connection_id,
+                confirm,
                 Arc::clone(&self.connection_registry),
                 Arc::clone(&self.record_store_factory),
             );
@@ -1359,6 +1367,7 @@ impl CrdtService {
             self.query_registry.enqueue_fanout(
                 ticket,
                 Arc::clone(&event_payload),
+                None,
                 None,
                 Arc::clone(&self.connection_registry),
                 Arc::clone(&self.record_store_factory),
@@ -1604,17 +1613,23 @@ enum OpClass {
     Lww,
 }
 
-/// The acknowledgement entry of `op` stamped `minted`, for an LWW write with
-/// an id: a REMOVE, or a PUT that carries a record. A PUT without a record
-/// stores nothing, and an OR op keeps its stamp per tag, so neither has a stamp
-/// the client could hold its key under.
-fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
+/// Whether `op`, once a stamp is minted for it, is acknowledged with that
+/// stamp: an LWW write with an id, a REMOVE or a PUT that carries a record. A
+/// PUT without a record stores nothing, and an OR op keeps its stamp per tag,
+/// so neither has a stamp the client could hold its key under.
+fn acks_with_stamp(op: &ClientOp) -> bool {
     let lww_write = match classify_op(op) {
         OpClass::Remove => true,
         OpClass::Lww => matches!(&op.record, Some(Some(_))),
         OpClass::OrAdd | OpClass::OrRemove => false,
     };
-    let minted = minted.filter(|_| lww_write)?;
+    lww_write && op.id.is_some()
+}
+
+/// The acknowledgement entry of `op` stamped `minted`, when
+/// [`acks_with_stamp`] holds.
+fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
+    let minted = minted.filter(|_| acks_with_stamp(op))?;
     Some(OpStamp::new(op.id.clone()?, minted))
 }
 
@@ -17051,6 +17066,191 @@ mod tests {
                 strings(&["t1", "t2", "t3"]),
                 "no tag is removed"
             );
+            rig.query_registry.release_fanout_lanes();
+            rig.query_registry.fence_lanes().await;
+        }
+
+        /// A write's lane entry carries a confirm — its connection and its ack
+        /// stamp — exactly when its OP_ACK carries a stamp and it came over a
+        /// connection (TG-LIVE-008): a PUT with a record (the stored stamp)
+        /// and a REMOVE with an id (the minted stamp) do; an id-less REMOVE, an
+        /// OR op with an id, a PUT without a record, a trusted (verbatim) write,
+        /// an expiry removal and an HTTP `/sync` write do not.
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)]
+        async fn the_lane_carries_the_confirm_of_a_stamped_client_write() {
+            let rig = rig();
+            let _rx = rig.listen("m");
+            let config = crate::network::config::ConnectionConfig::default();
+            let (writer, _writer_rx) = rig.conn_registry.register(ConnectionKind::Client, &config);
+            let lanes = rig.query_registry.fanout_lanes();
+            let stamp = ts(wall(), 1);
+            let record = || {
+                Some(Some(topgun_core::LWWRecord {
+                    value: Some(rmpv::Value::from("v")),
+                    timestamp: make_timestamp(),
+                    ttl_ms: None,
+                }))
+            };
+            let op = |id: Option<&str>, key: &str| ClientOp {
+                id: id.map(str::to_string),
+                map_name: "m".to_string(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let send = |mut ctx: OperationContext, op: ClientOp| {
+                ctx.partition_id = Some(hash_to_partition(&op.key));
+                let svc = Arc::clone(&rig.svc);
+                async move {
+                    let answered = svc
+                        .oneshot(Operation::ClientOp {
+                            ctx,
+                            payload: ClientOpMessage { payload: op },
+                        })
+                        .await
+                        .expect("applied");
+                    match answered {
+                        OperationResponse::Message(msg) => match *msg {
+                            Message::OpAck(ack) => ack.payload.stamps,
+                            other => panic!("expected OpAck, got {other:?}"),
+                        },
+                        other => panic!("expected OpAck, got {other:?}"),
+                    }
+                }
+            };
+            let client = || {
+                let mut ctx = make_ctx();
+                ctx.connection_id = Some(writer.id);
+                ctx
+            };
+            let at = |entry: &OpStamp| Timestamp {
+                millis: entry.millis,
+                counter: entry.counter,
+                node_id: entry.node_id.clone(),
+            };
+
+            rig.query_registry.park_fanout_lanes();
+            send(
+                client(),
+                ClientOp {
+                    record: record(),
+                    ..op(Some("p"), "p")
+                },
+            )
+            .await;
+            let stored_p = match rig.stored("m", "p").await {
+                Some(RecordValue::Lww { timestamp, .. }) => timestamp,
+                other => panic!("p is stored: {other:?}"),
+            };
+            assert_eq!(
+                lanes.queued_confirms("m", "p"),
+                [Some((writer.id, stored_p))],
+                "a PUT with a record confirms under its stored stamp"
+            );
+
+            send(
+                client(),
+                ClientOp {
+                    record: record(),
+                    ..op(Some("r1"), "r")
+                },
+            )
+            .await;
+            let acked = send(
+                client(),
+                ClientOp {
+                    record: Some(None),
+                    ..op(Some("r2"), "r")
+                },
+            )
+            .await
+            .expect("the REMOVE's stamp");
+            let confirms = lanes.queued_confirms("m", "r");
+            assert_eq!(confirms.len(), 2, "{confirms:?}");
+            assert_eq!(
+                confirms[1],
+                Some((writer.id, at(&acked[0]))),
+                "a REMOVE with an id confirms under its ack stamp"
+            );
+
+            send(
+                client(),
+                ClientOp {
+                    record: record(),
+                    ..op(Some("n1"), "n")
+                },
+            )
+            .await;
+            send(
+                client(),
+                ClientOp {
+                    record: Some(None),
+                    ..op(None, "n")
+                },
+            )
+            .await;
+            let confirms = lanes.queued_confirms("m", "n");
+            assert_eq!(confirms.len(), 2, "{confirms:?}");
+            assert_eq!(confirms[1], None, "an id-less REMOVE confirms nothing");
+
+            let or_record = topgun_core::ORMapRecord {
+                value: rmpv::Value::from("v"),
+                timestamp: make_timestamp(),
+                tag: "t".to_string(),
+                ttl_ms: None,
+            };
+            send(
+                client(),
+                ClientOp {
+                    or_record: Some(Some(or_record)),
+                    ..op(Some("o"), "o")
+                },
+            )
+            .await;
+            assert_eq!(
+                lanes.queued_confirms("m", "o"),
+                [None],
+                "an OR op confirms nothing"
+            );
+
+            send(client(), op(Some("e"), "e")).await;
+            assert!(
+                lanes.queued_confirms("m", "e").iter().all(Option::is_none),
+                "a PUT without a record confirms nothing"
+            );
+
+            send(
+                make_http_ctx_for_key("h"),
+                ClientOp {
+                    record: record(),
+                    ..op(Some("h1"), "h")
+                },
+            )
+            .await;
+            send(
+                make_http_ctx_for_key("h"),
+                ClientOp {
+                    record: Some(None),
+                    ..op(Some("h2"), "h")
+                },
+            )
+            .await;
+            assert_eq!(
+                lanes.queued_confirms("m", "h"),
+                [None, None],
+                "an HTTP /sync write has no connection to confirm to"
+            );
+
+            rig.put("m", "x", Some("v".into()), &stamp, Some(DAY)).await;
+            rig.clock.set(expired_now());
+            rig.expire("m", "x", lww(&stamp)).await;
+            assert_eq!(rig.stored("m", "x").await, None, "precondition: expired");
+            assert_eq!(
+                lanes.queued_confirms("m", "x"),
+                [None, None],
+                "a trusted write and an expiry removal confirm nothing"
+            );
+
             rig.query_registry.release_fanout_lanes();
             rig.query_registry.fence_lanes().await;
         }
