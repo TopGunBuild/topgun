@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::base::Query;
+use crate::hlc::{serde_number, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -136,6 +137,51 @@ pub struct QueryRespPayload {
     /// human-readable message.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub code: Option<String>,
+    /// Snapshot watermark of a successful live snapshot: a stamp minted from
+    /// the node clock before the snapshot's lane fence, so the snapshot
+    /// contains every write whose server-minted stamp is below it
+    /// (TG-LIVE-008). Absent on one-shot answers and on every answer that sets
+    /// `code`; `None` is not written, so a frame without it is byte-identical
+    /// to one encoded before the field existed, and a frame of an older sender
+    /// decodes to `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub watermark: Option<Timestamp>,
+    /// The connection's own writes the snapshot captured while it was being
+    /// built, one entry per key with the highest own stamp captured, sorted by
+    /// key (TG-LIVE-008). Absent when there is none; not written when `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub own_stamps: Option<Vec<KeyStamp>>,
+}
+
+/// The highest own write stamp a live snapshot captured for one key.
+///
+/// Flat like `OpStamp`, keyed by the record key instead of the op id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyStamp {
+    /// The record key the own write wrote.
+    pub key: String,
+    /// Physical milliseconds of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u64")]
+    pub millis: u64,
+    /// Logical counter of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u32")]
+    pub counter: u32,
+    /// Node that minted the stamp.
+    pub node_id: String,
+}
+
+impl KeyStamp {
+    /// The entry for `key` stamped `ts`.
+    #[must_use]
+    pub fn new(key: String, ts: Timestamp) -> Self {
+        Self {
+            key,
+            millis: ts.millis,
+            counter: ts.counter,
+            node_id: ts.node_id,
+        }
+    }
 }
 
 /// Query response message containing matching records.
@@ -353,6 +399,49 @@ mod tests {
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
+    }
+
+    /// A snapshot's watermark and own stamps round-trip under their
+    /// camelCase names, each own stamp as a flat `{key, millis, counter,
+    /// nodeId}` map.
+    #[test]
+    fn query_resp_with_watermark_and_own_stamps_roundtrip() {
+        let stamp = |millis, counter| Timestamp {
+            millis,
+            counter,
+            node_id: "node-1".to_string(),
+        };
+        let msg = QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-3".to_string(),
+                watermark: Some(stamp(1_700_000_000_000, 7)),
+                own_stamps: Some(vec![KeyStamp::new(
+                    "k".to_string(),
+                    stamp(1_700_000_000_001, 0),
+                )]),
+                ..Default::default()
+            },
+        };
+        assert_eq!(roundtrip_named(&msg), msg);
+
+        let bytes = rmp_serde::to_vec_named(&msg.payload).expect("serialize");
+        let val: rmpv::Value = rmp_serde::from_slice(&bytes).expect("deserialize");
+        let field = |name: &str| {
+            val.as_map()
+                .expect("payload is a map")
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert!(field("watermark").is_some());
+        let own = field("ownStamps").expect("ownStamps is written");
+        let entry = own.as_array().expect("an array")[0]
+            .as_map()
+            .expect("a map")
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(entry, ["key", "millis", "counter", "nodeId"]);
     }
 
     // ---- Optional field omission (byte inspection) ----
