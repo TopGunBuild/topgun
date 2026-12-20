@@ -1807,7 +1807,14 @@ async fn crash_image(wal_dir: &std::path::Path, store: &KeptStore) -> Arc<KeptSt
     // The WAL writer may rename or collect a segment between the listing and
     // its copy; a copy that meets a vanished file is not an image of any one
     // moment, so it is thrown away and taken again from a fresh listing.
+    // Segment names carry a strictly increasing number and are never reused,
+    // so a retaken listing cannot mix a file of one moment with a namesake of
+    // another. The attempts are bounded so a WAL that never holds still fails
+    // the test instead of hanging it.
+    let mut attempts = 0;
     let image_dir = loop {
+        attempts += 1;
+        assert!(attempts <= 100, "the WAL directory never held still for a copy");
         let dir = tempfile::tempdir().expect("tempdir");
         let complete = std::fs::read_dir(wal_dir)
             .expect("read the WAL directory")
@@ -1816,7 +1823,7 @@ async fn crash_image(wal_dir: &std::path::Path, store: &KeptStore) -> Arc<KeptSt
                 match std::fs::copy(file.path(), dir.path().join(file.file_name())) {
                     Ok(_) => true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(e) => panic!("copy a WAL file: {e}"),
+                    Err(e) => panic!("copy the WAL file {}: {e}", file.path().display()),
                 }
             });
         if complete {
