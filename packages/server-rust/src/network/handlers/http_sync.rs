@@ -2392,11 +2392,9 @@ mod tests {
         }
     }
 
-    /// A decimal op id's value; `None` for any other spelling.
+    /// A decimal op id's value in the sense of `numeric_max_op_id` (and the
+    /// WebSocket model's `is_decimal`); `None` for any other spelling.
     fn decimal_value(id: &str) -> Option<u64> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
         id.parse().ok()
     }
 

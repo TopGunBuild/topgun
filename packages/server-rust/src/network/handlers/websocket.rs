@@ -2076,9 +2076,10 @@ fn ack_stamps(resp: OperationResponse) -> Vec<OpStamp> {
 /// lexicographic, so a reader of an older prefix shape is not told less than was
 /// accepted (`"9"` would win over `"10"` lexicographically).
 ///
-/// `None` when no accepted id is decimal; the callers then send the last
-/// accepted id, because the client applies a partial acknowledgement by its
-/// `results` and never reads its `lastId` (TG-SYNC-004).
+/// `None` when no accepted id is decimal; the callers then send the id of the
+/// last entry of the accepted list (any accepted id would do), because the
+/// client applies a partial acknowledgement by its `results` and never reads
+/// its `lastId` (TG-SYNC-004).
 pub(crate) fn numeric_max_op_id(accepted: &[topgun_core::messages::OpResult]) -> Option<String> {
     accepted
         .iter()
@@ -2178,9 +2179,8 @@ async fn dispatch_op_batch(
 
     if ops.is_empty() {
         // No frame at all: an empty batch has no operation to acknowledge, and an
-        // acknowledgement that names no operation id is read by a client as
-        // "every pending write was applied" and durably retires writes the server
-        // never saw (TG-SYNC-004).
+        // acknowledgement naming none matches no batch the client sent, so it
+        // would be a frame without a verdict (TG-SYNC-004).
         return;
     }
 
@@ -4502,8 +4502,8 @@ mod tests {
         flipped
     }
 
-    /// Whether an op id is decimal in the sense the partial ack's `lastId`
-    /// rule uses; only the vacuity counters read it.
+    /// Whether an op id is decimal in the sense of `numeric_max_op_id`, which
+    /// picks the partial ack's `lastId`; only the vacuity counters read it.
     fn is_decimal(id: &str) -> bool {
         id.parse::<u64>().is_ok()
     }
@@ -5807,10 +5807,8 @@ mod tests {
 
     /// An `OP_BATCH` with no operations is answered with no frame.
     ///
-    /// An acknowledgement here names no operation, and a client reads a
-    /// non-numeric `lastId` as "every pending operation was accepted" — so the
-    /// one frame this exchange could send is the one that deletes writes the
-    /// server never saw.
+    /// An acknowledgement here would name no operation, so it would match no
+    /// batch the client sent and carry no verdict (TG-SYNC-004).
     #[tokio::test]
     async fn empty_op_batch_emits_no_frame() {
         let fx = build_fold_fixture(Vec::new(), None).await;

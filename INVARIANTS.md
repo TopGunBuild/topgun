@@ -3028,9 +3028,10 @@ weaker than a test.
   fixed seed; Shown red on the tree that acknowledges an unrefused batch by its largest decimal id
   instead of its last id, and on the tree that sets a partial acknowledgement beside a transient
   error), with its pinned examples
-  `http_sync_a_results_less_ack_names_the_batch_s_last_id_not_its_largest` (Shown red on the tree that acknowledges an unrefused batch by its largest decimal id)
-  and `http_sync_a_transient_failure_beside_a_partly_refused_batch_acknowledges_nothing` (Shown red on the tree that sets a partial acknowledgement beside a transient
-  error).
+  `http_sync_a_results_less_ack_names_the_batch_s_last_id_not_its_largest` (Shown red on the
+  tree that acknowledges an unrefused batch by its largest decimal id) and
+  `http_sync_a_transient_failure_beside_a_partly_refused_batch_acknowledges_nothing` (Shown red
+  on the tree that sets a partial acknowledgement beside a transient error).
 - **Violation consequence:** an op with **no** verdict wedges the client — it is neither retired nor
   acked, so it is re-sent on every flush and blocks the queue behind it, which is exactly the defect
   this row was written for. An op with **two** verdicts is worse: the client is told the same write
