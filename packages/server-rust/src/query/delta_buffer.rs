@@ -279,6 +279,31 @@ mod tests {
     }
 
     #[test]
+    fn a_key_keeps_the_highest_own_stamp_routed_while_active() {
+        let at = |millis| Timestamp {
+            millis,
+            counter: 0,
+            node_id: "n1".to_string(),
+        };
+        let buf = DeltaBuffer::new(16);
+        buf.activate();
+        assert!(buf.route("k", Some(&rec(1)), true, Some(&at(200))));
+        // A later arrival of another writer replaces the record, not the own
+        // stamp, and a lower own stamp does not lower it.
+        assert!(buf.route("k", Some(&rec(2)), true, None));
+        assert!(buf.route("k", Some(&rec(3)), true, Some(&at(150))));
+        assert!(buf.route("other", Some(&rec(4)), true, None));
+
+        let entries = close_live(&buf).expect("no overflow");
+        assert_eq!(entries["k"].own, Some(at(200)));
+        assert_eq!(
+            value_of(&entries["k"]),
+            Some(rmpv::Value::Integer(3.into()))
+        );
+        assert_eq!(entries["other"].own, None);
+    }
+
+    #[test]
     fn a_none_event_is_recorded_and_replaces_an_earlier_value() {
         let buf = DeltaBuffer::new(16);
         buf.activate();
