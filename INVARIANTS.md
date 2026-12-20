@@ -3011,7 +3011,26 @@ weaker than a test.
   `op_batch_transient_mid_fallback_emits_no_ack` (clause c), all in `websocket.rs`'s test module;
   the HTTP siblings are `http_sync_mixed_batch_names_the_refused_op_and_acks_the_rest`,
   `http_sync_all_refused_names_every_op_and_sends_no_ack` and
-  `http_sync_transient_reports_context_less_error_and_no_ack` in `http_sync.rs`.
+  `http_sync_transient_reports_context_less_error_and_no_ack` in `http_sync.rs`. Clause b'
+  beside accepted ops: `a_partial_ack_is_sent_when_no_accepted_id_is_decimal` (`websocket.rs`)
+  and `http_sync_partial_ack_is_sent_when_no_accepted_id_is_decimal` (`http_sync.rs`), each Shown
+  red on the tree that withheld the partial acknowledgement when no accepted id was decimal.
+  Clauses a, b, b' and c over generated batches:
+  `op_batch_verdicts_match_a_per_op_model_for_generated_batches` (`websocket.rs`, generated, fixed
+  seed; Shown red on the tree that acknowledges an unrefused batch by its largest decimal id
+  instead of its last id, and on the tree that sends a partial acknowledgement before a transient
+  `ERROR`), with its pinned examples
+  `a_results_less_ack_names_the_batch_s_last_id_not_its_largest` (Shown red on the tree that
+  acknowledges an unrefused batch by its largest decimal id) and
+  `a_transient_failure_beside_a_partly_refused_sub_batch_acknowledges_nothing` (Shown red on the
+  tree that sends a partial acknowledgement before a transient `ERROR`);
+  `http_sync_verdicts_match_a_per_op_model_for_generated_batches` (`http_sync.rs`, generated,
+  fixed seed; Shown red on the tree that acknowledges an unrefused batch by its largest decimal id
+  instead of its last id, and on the tree that sets a partial acknowledgement beside a transient
+  error), with its pinned examples
+  `http_sync_a_results_less_ack_names_the_batch_s_last_id_not_its_largest` (Shown red on the tree that acknowledges an unrefused batch by its largest decimal id)
+  and `http_sync_a_transient_failure_beside_a_partly_refused_batch_acknowledges_nothing` (Shown red on the tree that sets a partial acknowledgement beside a transient
+  error).
 - **Violation consequence:** an op with **no** verdict wedges the client — it is neither retired nor
   acked, so it is re-sent on every flush and blocks the queue behind it, which is exactly the defect
   this row was written for. An op with **two** verdicts is worse: the client is told the same write
@@ -3034,7 +3053,12 @@ weaker than a test.
 - **Enforcing test:** `op_rejected_precedes_ack_and_ack_excludes_refused_op`, with
   `transient_mid_fallback_yields_429_after_earlier_rejections` and
   `fallback_redispatches_in_original_order` covering the ordering under the fallback path — all in
-  `websocket.rs`'s test module.
+  `websocket.rs`'s test module. Over generated batches, the rejections' order before the ack and
+  their disjointness from what a client applying its accept rule marks synced:
+  `op_batch_verdicts_match_a_per_op_model_for_generated_batches` (`websocket.rs`, generated, fixed
+  seed) and, for disjointness, `http_sync_verdicts_match_a_per_op_model_for_generated_batches`
+  (`http_sync.rs`, generated, fixed seed); each Shown red on the trees named for it under
+  TG-SYNC-001 and TG-SYNC-003.
 - **Violation consequence:** the client sees the ack first, marks the op synced, and the refusal
   that follows contradicts a state the application has already rendered. Ordering is what lets the
   client treat a refusal as terminal without re-checking every ack against it.
@@ -3069,7 +3093,13 @@ weaker than a test.
   `permanent_subbatch_failure_applied_nothing_before_fallback_schema_case` companion — journal-count
   assertions over the two Permanent classes that reach the apply layer — plus
   `transient_subbatch_yields_429_error_and_no_fallback`, which pins that a Transient failure enters
-  no fallback at all; all in `websocket.rs`'s test module.
+  no fallback at all; all in `websocket.rs`'s test module. Over generated batches, the journal and
+  the store hold exactly the ops the per-op model applies, each once and in batch order per
+  partition: `op_batch_verdicts_match_a_per_op_model_for_generated_batches` (`websocket.rs`,
+  generated, fixed seed; Shown red on the tree that validates a sub-batch's last op against its
+  schema only just before applying it), with its pinned example
+  `a_schema_refusal_last_in_its_sub_batch_applies_the_ops_before_it_once` (Shown red on the same
+  tree).
 - **Violation consequence:** double-apply on the fallback path. An OR add re-applied changes
   nothing while its tag is live or tombstoned (TG-OR-009), but an LWW op re-applied rewrites the
   key under a fresh server stamp and can undo a newer write another device made meanwhile, and a
