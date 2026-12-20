@@ -934,6 +934,10 @@ impl QueryRegistry {
     /// write its live queries confirm (TG-LIVE-008): on that connection's
     /// subscriptions the written key's deltas carry the ack stamp, a REMOVE's
     /// included.
+    // Kept whole: every subscription's apply, push and confirm reads the one
+    // candidate set and stamp of the delivery, in the order TG-LIVE-001(b)
+    // states, which split helpers would have to thread through.
+    #[allow(clippy::too_many_lines)]
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
@@ -1099,6 +1103,8 @@ impl QueryRegistry {
     /// can add it (TG-LIVE-005). The push runs inside an empty window apply,
     /// under the window lock, so it is ordered with the window's applies and
     /// re-snapshots like any delta (TG-LIVE-001(b)); the node shed runs after.
+    // `self` carries the test apply hold, so outside tests it is unused.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn confirm_non_candidates(
         &self,
         connections: &ConnectionRegistry,
