@@ -167,7 +167,8 @@ impl PartitionDispatcher {
     /// WebSocket dispatch awaits through `test_enqueue_seam` right before it
     /// enqueues; and a log, read by `test_enqueue_log`, to which this call
     /// appends the kind, query id and target worker of every operation it puts
-    /// into an inbox, in inbox order. Neither exists outside `cfg(test)`.
+    /// into an inbox, in inbox order while one task enqueues at a time (the
+    /// push follows the send). Neither exists outside `cfg(test)`.
     ///
     /// # Errors
     ///

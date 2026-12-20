@@ -5355,8 +5355,8 @@ weaker than a test.
   refused by it (`Overloaded`, closed), or failed its classification; a `QUERY_UNSUB` takes no slot
   and never waits for one. The global worker runs its inbox in order, one request at a time, so it
   runs one connection's `QUERY_SUB`s and `QUERY_UNSUB`s in the order the client sent them, and any
-  later frame's global-worker operation after them. So a burst of one connection
-  waits and is never refused by the node bound unless other connections hold more than 224
+  later frame's global-worker operation after them. Because a `QUERY_SUB` waits for a slot, a burst
+  of one connection waits and is never refused by the node bound unless other connections hold more than 224
   node permits. Re-snapshots take no slot. The waiting `QUERY_SUB`s are metered node-wide, summed
   over the connections, by depth (`topgun_query_subscribe_slot_waiters`) and by the age of the
   oldest (`topgun_query_subscribe_slot_oldest_wait_seconds`, refreshed at least every second while
@@ -5439,8 +5439,8 @@ weaker than a test.
   `service/operation.rs` — `SubscribeSlot`;
   `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms, the slot
   take and release, the single `handed_on` after `enqueue`), `InboundFrame::query_messages` and
-  `is_counted_query_message` (the frame admission), `dispatch_envelope` (the stop at a cancelled admission) and `handle_socket`
-  (the cancel at read-loop exit, the subscribe-slot wait). Lock order: as `TG-FAN-001` states it.
+  `is_counted_query_message` (the frame admission), `dispatch_envelope` (the stop at a cancelled
+  admission) and `handle_socket` (the cancel at read-loop exit, the subscribe-slot wait). Lock order: as `TG-FAN-001` states it.
   Citations are line-number-free.
 - **Enforcing test:** `a_held_subscribe_does_not_hold_the_global_worker`,
   `a_subscribe_slower_than_the_operation_timeout_delivers_its_snapshot`,
