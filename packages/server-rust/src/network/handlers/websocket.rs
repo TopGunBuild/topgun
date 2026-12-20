@@ -696,18 +696,20 @@ async fn handle_socket(
                 };
 
                 // No later frame is read until every `QUERY_SUB` of this one
-                // holds a subscribe slot and is handed to the dispatcher, so a
-                // later frame (a `QUERY_UNSUB` above all) cannot overtake a
-                // subscribe that waits for a slot (TG-LIVE-006).
-                let query_subs = frame.query_subs();
-                let (subscribes, admitted) = if query_subs == 0 {
+                // holds a subscribe slot and every `QUERY_SUB` and
+                // `QUERY_UNSUB` of it is in the global worker's inbox (or was
+                // refused there). The worker runs its inbox in order, so a
+                // connection's subscribes and unsubscribes take effect in the
+                // order the client sent them (TG-LIVE-006).
+                let query_messages = frame.query_messages();
+                let (subscribes, admitted) = if query_messages == 0 {
                     (None, None)
                 } else {
                     let (done, admitted) = oneshot::channel();
                     let subscribes = FrameSubscribes {
                         slots: subscribe_slots.clone(),
                         cancel: cancel.clone(),
-                        remaining: query_subs,
+                        remaining: query_messages,
                         done: Some(done),
                     };
                     (Some(subscribes), Some(admitted))
@@ -1287,30 +1289,44 @@ impl InboundFrame {
         }
     }
 
-    /// The `QUERY_SUB`s the frame carries, each of which takes a subscribe
-    /// slot when dispatched. An over-long envelope dispatches nothing.
-    fn query_subs(&self) -> usize {
-        let is_sub = |msg: &TopGunMessage| matches!(msg, TopGunMessage::QuerySub(_));
+    /// The `QUERY_SUB`s and `QUERY_UNSUB`s the frame carries: the read loop
+    /// reads no later frame until each is enqueued or refused. Only a
+    /// `QUERY_SUB` takes a subscribe slot. An over-long envelope dispatches
+    /// nothing.
+    fn query_messages(&self) -> usize {
         match self {
-            Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => {
-                messages.iter().filter(|msg| is_sub(msg)).count()
-            }
+            Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => messages
+                .iter()
+                .filter(|msg| is_counted_query_message(msg))
+                .count(),
             Self::Envelope(UnpackedEnvelope::OverCap { .. }) => 0,
-            Self::Message(msg) => usize::from(is_sub(msg)),
+            Self::Message(msg) => usize::from(is_counted_query_message(msg)),
         }
     }
 }
 
-/// The subscribe admission of one frame that carries a `QUERY_SUB`: each of its
-/// `QUERY_SUB`s takes one of the connection's subscribe slots, and the read
-/// loop, waiting on `done`, reads the next frame once the last of them is
-/// handed to the dispatcher (TG-LIVE-006).
+/// Whether the read loop waits for `msg` to be enqueued before it reads the
+/// next frame: the global worker then runs a connection's `QUERY_SUB`s and
+/// `QUERY_UNSUB`s in frame order (TG-LIVE-006).
+fn is_counted_query_message(msg: &TopGunMessage) -> bool {
+    matches!(
+        msg,
+        TopGunMessage::QuerySub(_) | TopGunMessage::QueryUnsub(_)
+    )
+}
+
+/// The admission of one frame that carries a `QUERY_SUB` or a `QUERY_UNSUB`:
+/// each of its `QUERY_SUB`s takes one of the connection's subscribe slots (a
+/// `QUERY_UNSUB` takes none and never waits for one), and the read loop,
+/// waiting on `done`, reads the next frame once the last of its `QUERY_SUB`s
+/// and `QUERY_UNSUB`s is enqueued or refused (TG-LIVE-006).
 struct FrameSubscribes {
     /// The connection's subscribe slots.
     slots: Arc<Semaphore>,
     /// The connection's token: a slot wait ends when it is cancelled.
     cancel: CancellationToken,
-    /// The frame's `QUERY_SUB`s not yet handed to the dispatcher.
+    /// The frame's `QUERY_SUB`s and `QUERY_UNSUB`s not yet enqueued or
+    /// refused.
     remaining: usize,
     /// Dropped once `remaining` reaches zero, which wakes the read loop.
     /// `None` signals no one.
@@ -1318,7 +1334,7 @@ struct FrameSubscribes {
 }
 
 impl FrameSubscribes {
-    /// Counts one of the frame's `QUERY_SUB`s as handed on.
+    /// Counts one of the frame's `QUERY_SUB`s or `QUERY_UNSUB`s as handed on.
     fn handed_on(&mut self) {
         self.remaining = self.remaining.saturating_sub(1);
         if self.remaining == 0 {
@@ -1443,19 +1459,16 @@ async fn dispatch_one_message(
         TopGunMessage::QuerySub(sub) => Some(sub.payload.query_id.clone()),
         _ => None,
     };
+    // Read before classification consumes the message.
+    let counted = is_counted_query_message(&tg_msg);
 
-    // Classify the message into a typed Operation
-    let classified = classify_svc.classify(tg_msg, None, CallerOrigin::Client);
-
-    // The read loop is woken only now, right before the dispatch, so a frame it
-    // reads next reaches the global worker after this subscribe as rarely as
-    // possible. A subscribe that fails classification is counted too.
-    if let (Some(frame), Some(_)) = (subscribes, &slot) {
-        frame.handed_on();
-    }
-
-    match classified {
-        Ok(mut op) => {
+    // Classify the message into a typed Operation, and route it into the
+    // inbox of its worker (an MPSC channel per worker) without waiting for
+    // the answer. Both results are folded into one value so that every
+    // outcome passes the single wake below.
+    let enqueued = classify_svc
+        .classify(tg_msg, None, CallerOrigin::Client)
+        .map(|mut op| {
             // Set connection_id for domain services (subscription tracking, heartbeat).
             // Set principal so the authorization middleware can evaluate RBAC without
             // a registry lookup.
@@ -1466,9 +1479,29 @@ async fn dispatch_one_message(
             if let Operation::QuerySubscribe { ctx, .. } = &mut op {
                 ctx.subscribe_slot.clone_from(&slot);
             }
+            op
+        });
+    #[cfg(test)]
+    if let Ok(op) = &enqueued {
+        dispatcher.test_enqueue_seam(op).await;
+    }
+    let enqueued = enqueued.map(|op| dispatcher.enqueue(op));
 
-            // Route through the partition dispatcher (MPSC channel per worker)
-            let result = dispatcher.dispatch(op).await;
+    // The read loop is woken only once this `QUERY_SUB` or `QUERY_UNSUB` is in
+    // the global worker's inbox, or was refused there or by classification:
+    // the worker runs its inbox in order, so nothing a later frame carries can
+    // overtake it, and a refusal still lets the next frame be read without
+    // waiting for this task's answers (TG-LIVE-006).
+    if let (true, Some(frame)) = (counted, subscribes) {
+        frame.handed_on();
+    }
+
+    match enqueued {
+        Ok(enqueued) => {
+            let result = match enqueued {
+                Ok(response) => response.await,
+                Err(e) => Err(e),
+            };
             // A slot the prefix did not take goes back before any answer is
             // sent, so a client that reads its answer finds the slot free.
             drop(slot.as_ref().and_then(SubscribeSlot::take));
@@ -3454,7 +3487,9 @@ mod tests {
     use crate::network::config::ConnectionConfig;
     use crate::network::connection::ConnectionRegistry;
     use crate::service::config::ServerConfig;
-    use crate::service::dispatch::DispatchConfig;
+    use crate::service::dispatch::{
+        DispatchConfig, DispatchRequest, EnqueueKind, EnqueueRecord, EnqueueTarget,
+    };
     use crate::service::domain::crdt::CrdtService;
     use crate::service::domain::schema::SchemaService;
     use crate::service::middleware::pipeline::build_operation_pipeline;
@@ -6761,6 +6796,10 @@ mod tests {
         conn: ConnectionId,
         client: SocketClient,
         render: metrics_exporter_prometheus::PrometheusHandle,
+        dispatcher: Arc<PartitionDispatcher>,
+        /// The undrained global inbox of a server built with its global worker
+        /// parked; dropping it closes that inbox.
+        parked_global: Option<mpsc::Receiver<DispatchRequest>>,
     }
 
     /// Runs `test` against a [`SocketServer`] whose query service `tune` sets,
@@ -6769,6 +6808,17 @@ mod tests {
     /// dispatches in flight, so it never sheds here.
     fn on_socket_server<T, F: std::future::Future<Output = T>>(
         tune: impl FnOnce(QueryService) -> QueryService,
+        test: impl FnOnce(SocketServer) -> F,
+    ) -> T {
+        on_socket_server_with(tune, false, test)
+    }
+
+    /// [`on_socket_server`], with the global worker parked when
+    /// `park_global`: nothing drains the global inbox, whose receiver the
+    /// test gets in `parked_global`.
+    fn on_socket_server_with<T, F: std::future::Future<Output = T>>(
+        tune: impl FnOnce(QueryService) -> QueryService,
+        park_global: bool,
         test: impl FnOnce(SocketServer) -> F,
     ) -> T {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -6796,18 +6846,24 @@ mod tests {
                         #[cfg(feature = "datafusion")]
                         None,
                     )));
-                    let dispatcher = Arc::new(PartitionDispatcher::new(
-                        &DispatchConfig {
-                            worker_count: 1,
-                            channel_buffer_size: 64,
-                        },
-                        || {
-                            let mut router = OperationRouter::new();
-                            router.register(service_names::QUERY, Arc::clone(&svc));
-                            router.register(service_names::COORDINATION, AnswersAtOnce);
-                            build_operation_pipeline(router, &server_config, None)
-                        },
-                    ));
+                    let dispatch_config = DispatchConfig {
+                        worker_count: 1,
+                        channel_buffer_size: 64,
+                    };
+                    let pipeline = || {
+                        let mut router = OperationRouter::new();
+                        router.register(service_names::QUERY, Arc::clone(&svc));
+                        router.register(service_names::COORDINATION, AnswersAtOnce);
+                        build_operation_pipeline(router, &server_config, None)
+                    };
+                    let (dispatcher, parked_global) = if park_global {
+                        let (dispatcher, global) =
+                            PartitionDispatcher::with_parked_global(&dispatch_config, pipeline);
+                        (dispatcher, Some(global))
+                    } else {
+                        (PartitionDispatcher::new(&dispatch_config, pipeline), None)
+                    };
+                    let dispatcher = Arc::new(dispatcher);
                     let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
                         "socket-test-node".to_string(),
                         Box::new(SystemClock),
@@ -6819,7 +6875,7 @@ mod tests {
                             hlc,
                             Arc::clone(&server_config),
                         ))),
-                        dispatcher: Some(dispatcher),
+                        dispatcher: Some(Arc::clone(&dispatcher)),
                         ..AppState::for_test()
                     };
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -6852,6 +6908,8 @@ mod tests {
                         conn,
                         client,
                         render,
+                        dispatcher,
+                        parked_global,
                     })
                     .await
                 })
@@ -6978,6 +7036,307 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    // -----------------------------------------------------------------------
+    // A connection's QUERY_SUB and QUERY_UNSUB reach the global worker in the
+    // order sent (TG-LIVE-006)
+    // -----------------------------------------------------------------------
+
+    fn query_unsub(query_id: &str) -> TopGunMessage {
+        TopGunMessage::QueryUnsub(topgun_core::messages::QueryUnsubMessage {
+            payload: topgun_core::messages::QueryUnsubPayload {
+                query_id: query_id.to_string(),
+            },
+        })
+    }
+
+    /// The log entry of a `kind` operation of `query_id` put into the global
+    /// worker's inbox.
+    fn global(kind: EnqueueKind, query_id: &str) -> EnqueueRecord {
+        EnqueueRecord {
+            kind,
+            query_id: Some(query_id.to_string()),
+            target: EnqueueTarget::Global,
+        }
+    }
+
+    /// How long a test lets the read loop go on while an operation is held at
+    /// the enqueue seam: once the frame behind the held one is in the inbox,
+    /// or after this, whichever comes first.
+    const OVERTAKE_WINDOW: Duration = Duration::from_millis(300);
+
+    /// TG-LIVE-006: a `QUERY_UNSUB` in the frame after its `QUERY_SUB` reaches
+    /// the global worker after it, both of one id routed to the global worker,
+    /// so the subscribe ends with nothing reserved or registered.
+    #[test]
+    fn a_query_unsub_in_the_next_frame_reaches_the_worker_after_its_subscribe() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    query_registry,
+                    conn,
+                    client,
+                    dispatcher,
+                    ..
+                } = server;
+                let (mut sink, _frames) = read_frames(client);
+                let end = svc.test_tail_end(conn, "q");
+                let hold = dispatcher.test_hold_enqueue(EnqueueKind::QuerySub, Some("q"));
+                send_frame(&mut sink, &query_sub("q", "m", false, None)).await;
+                send_frame(&mut sink, &query_unsub("q")).await;
+                eventually(OVERTAKE_WINDOW, || {
+                    dispatcher
+                        .test_enqueue_log()
+                        .iter()
+                        .any(|record| record.kind == EnqueueKind::QueryUnsub)
+                })
+                .await;
+                hold.release();
+                assert!(
+                    eventually(Duration::from_secs(2), || {
+                        dispatcher.test_enqueue_log().len() == 2
+                    })
+                    .await,
+                    "both messages are enqueued: {:?}",
+                    dispatcher.test_enqueue_log()
+                );
+                end.ended().await;
+
+                let log = dispatcher.test_enqueue_log();
+                let reserved = query_registry.is_reserved("m", conn, "q");
+                let registered = query_registry.get_subscription("m", conn, "q").is_some();
+                assert!(
+                    log == vec![
+                        global(EnqueueKind::QuerySub, "q"),
+                        global(EnqueueKind::QueryUnsub, "q"),
+                    ] && !reserved
+                        && !registered,
+                    "the subscribe reaches the global worker before its unsubscribe, which \
+                     leaves nothing behind: log {log:?}, reserved {reserved}, registered \
+                     {registered}"
+                );
+            },
+        );
+    }
+
+    /// TG-LIVE-006: a `QUERY_SUB` in the frame after a `QUERY_UNSUB` of the
+    /// same id reaches the global worker after it, so the unsubscribe cannot
+    /// remove the new subscription.
+    #[test]
+    fn a_query_sub_after_an_unsub_of_the_same_id_is_not_removed_by_it() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let SocketServer {
+                    svc,
+                    query_registry,
+                    conn,
+                    client,
+                    dispatcher,
+                    ..
+                } = server;
+                let (mut sink, mut rx) = read_frames(client);
+                let first = svc.test_tail_end(conn, "q");
+                send_frame(&mut sink, &query_sub("q", "m", false, None)).await;
+                let mut seen = Vec::new();
+                assert!(
+                    collect_until(&mut rx, &mut seen, Duration::from_secs(2), |seen| {
+                        answers(seen, "q", None) == 1
+                    })
+                    .await,
+                    "`q` gets its snapshot: {seen:?}"
+                );
+                first.ended().await;
+                assert!(
+                    query_registry.get_subscription("m", conn, "q").is_some(),
+                    "`q` is registered"
+                );
+                let before = dispatcher.test_enqueue_log().len();
+
+                let second = svc.test_tail_end(conn, "q");
+                let hold = dispatcher.test_hold_enqueue(EnqueueKind::QueryUnsub, Some("q"));
+                send_frame(&mut sink, &query_unsub("q")).await;
+                send_frame(&mut sink, &query_sub("q", "m", false, None)).await;
+                eventually(OVERTAKE_WINDOW, || {
+                    dispatcher.test_enqueue_log()[before..]
+                        .iter()
+                        .any(|record| record.kind == EnqueueKind::QuerySub)
+                })
+                .await;
+                hold.release();
+                assert!(
+                    eventually(Duration::from_secs(2), || {
+                        dispatcher.test_enqueue_log().len() == before + 2
+                    })
+                    .await,
+                    "both messages are enqueued: {:?}",
+                    dispatcher.test_enqueue_log()
+                );
+                second.ended().await;
+
+                let log = dispatcher.test_enqueue_log().split_off(before);
+                let registered = query_registry.get_subscription("m", conn, "q").is_some();
+                assert!(
+                    log == vec![
+                        global(EnqueueKind::QueryUnsub, "q"),
+                        global(EnqueueKind::QuerySub, "q"),
+                    ] && registered,
+                    "the unsubscribe reaches the global worker before the new subscribe, \
+                     which stays registered: log {log:?}, registered {registered}"
+                );
+            },
+        );
+    }
+
+    /// TG-LIVE-006: a frame's `QUERY_SUB` or `QUERY_UNSUB` wakes the read loop
+    /// once it is enqueued or refused, not when the frame's dispatch task ends,
+    /// and a `QUERY_UNSUB` takes no subscribe slot.
+    ///
+    /// (a) With the global inbox full, an envelope `[QUERY_SUB q, PING]` whose
+    /// `PING` is held at the enqueue seam: the refused `QUERY_SUB` lets the read
+    /// loop read the next frame, `QUERY_UNSUB r`, which is refused with the
+    /// generic 429 while the envelope's task still waits on the `PING`.
+    ///
+    /// (b) With every subscribe slot of the connection taken, a frame
+    /// `QUERY_UNSUB r` handed to `dispatch_message` directly (not through the
+    /// read loop) is enqueued and its frame admission ends.
+    #[test]
+    fn a_query_frame_wakes_the_read_loop_before_its_task_ends_and_an_unsub_takes_no_slot() {
+        let _serial = slot_gauge_lock();
+        a_refused_subscribe_wakes_the_read_loop_while_its_envelope_waits();
+        an_unsub_is_enqueued_with_every_slot_taken();
+    }
+
+    /// An operation service of its own, for a test that classifies outside
+    /// a fixture's.
+    fn fresh_operation_service() -> OperationService {
+        OperationService::new(
+            Arc::new(parking_lot::Mutex::new(HLC::new(
+                "seam-test-node".to_string(),
+                Box::new(SystemClock),
+            ))),
+            Arc::new(ServerConfig::default()),
+        )
+    }
+
+    /// Arm (a) of the test above.
+    fn a_refused_subscribe_wakes_the_read_loop_while_its_envelope_waits() {
+        on_socket_server_with(
+            |svc| svc,
+            true,
+            |server| async move {
+                let SocketServer {
+                    client,
+                    dispatcher,
+                    parked_global,
+                    ..
+                } = server;
+                let _parked_global = parked_global.expect("the global worker is parked");
+                let filler = fresh_operation_service();
+                let fill = || {
+                    dispatcher.enqueue(
+                        filler
+                            .classify(ping(), None, CallerOrigin::Client)
+                            .expect("a PING classifies"),
+                    )
+                };
+                for _ in 0..1024 {
+                    if fill().is_err() {
+                        break;
+                    }
+                }
+                assert!(
+                    matches!(fill(), Err(OperationError::Overloaded)),
+                    "the global inbox is full"
+                );
+
+                let (mut sink, mut rx) = read_frames(client);
+                let hold = dispatcher.test_hold_enqueue(EnqueueKind::Ping, None);
+                let envelope = TopGunMessage::Batch(envelope_declaring(
+                    2,
+                    &[
+                        inner_body(&query_sub("q", "m", false, None)),
+                        inner_body(&ping()),
+                    ],
+                ));
+                send_frame(&mut sink, &envelope).await;
+                send_frame(&mut sink, &query_unsub("r")).await;
+
+                let overloaded = |frame: &TopGunMessage| {
+                    matches!(frame, TopGunMessage::Error { payload }
+                        if payload.code == 429
+                            && payload.message == "server overloaded, try again later")
+                };
+                let mut seen = Vec::new();
+                let answered = collect_until(&mut rx, &mut seen, Duration::from_secs(2), |seen| {
+                    answers(seen, "q", None) == 1
+                        && answers(seen, "q", Some(QUERY_SNAPSHOT_OVERFLOW)) == 1
+                        && seen.iter().any(overloaded)
+                })
+                .await;
+                assert!(
+                    answered,
+                    "(a) with the PING held, `q` gets its empty snapshot and overflow and \
+                     `r` the 429: {seen:?}"
+                );
+                // The released PING meets the still-full inbox and gets a 429
+                // of its own, so nothing is asserted after this.
+                hold.release();
+            },
+        );
+    }
+
+    /// Arm (b) of the test above.
+    fn an_unsub_is_enqueued_with_every_slot_taken() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let fx = subscribe_fixture(ServerConfig::default(), |svc| svc, None);
+                let taken = Arc::clone(&fx.slots)
+                    .try_acquire_many_owned(
+                        u32::try_from(SUBSCRIBE_SLOTS_PER_CONNECTION).expect("fits"),
+                    )
+                    .expect("every slot is free");
+                let classify_svc = Arc::new(fresh_operation_service());
+                let (done, admitted) = oneshot::channel();
+                let dispatched = dispatch_message(
+                    InboundFrame::Message(query_unsub("r")),
+                    fx.conn.id,
+                    Some(fold_principal()),
+                    Some(classify_svc),
+                    Some(Arc::clone(&fx.dispatcher)),
+                    fx.conn.tx.clone(),
+                    Some(FrameSubscribes {
+                        slots: Arc::clone(&fx.slots),
+                        cancel: fx.conn.cancel.clone(),
+                        remaining: 1,
+                        done: Some(done),
+                    }),
+                );
+                // A sent value and a dropped sender both end the admission.
+                let ended = tokio::time::timeout(Duration::from_secs(2), async {
+                    let ((), _) = tokio::join!(dispatched, admitted);
+                })
+                .await;
+                assert!(
+                    ended.is_ok(),
+                    "(b) with every slot taken, the QUERY_UNSUB's admission ends and its \
+                     dispatch returns"
+                );
+                assert!(
+                    fx.dispatcher
+                        .test_enqueue_log()
+                        .contains(&global(EnqueueKind::QueryUnsub, "r")),
+                    "(b) the QUERY_UNSUB is in the global inbox: {:?}",
+                    fx.dispatcher.test_enqueue_log()
+                );
+                drop(taken);
+            });
+    }
+
     /// TG-LIVE-006: a client that closes its socket while its subscribe is held
     /// ends the subscribe's task: the connection is torn down and the task gauge
     /// is back to 0, without the hold being released.
@@ -6993,6 +7352,7 @@ mod tests {
                     conn,
                     mut client,
                     render,
+                    ..
                 } = server;
                 let mut hold = svc.test_hold_after_scan("held");
                 let end = svc.test_tail_end(conn, "held");
@@ -7331,6 +7691,7 @@ mod tests {
                     conn,
                     client,
                     render,
+                    ..
                 } = server;
                 let (mut sink, _frames) = read_frames(client);
                 let mut hold = svc.test_hold_after_scan("q0");
