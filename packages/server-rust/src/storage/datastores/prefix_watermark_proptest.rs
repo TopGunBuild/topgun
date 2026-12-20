@@ -1804,12 +1804,35 @@ fn queued_wal_sequences_of(
 /// rows are read after the copy, so they are at least as high as the
 /// collected-up-to record it holds.
 async fn crash_image(wal_dir: &std::path::Path, store: &KeptStore) -> Arc<KeptStore> {
-    let image_dir = tempfile::tempdir().expect("tempdir");
-    for file in std::fs::read_dir(wal_dir).expect("read the WAL directory") {
-        let file = file.expect("a WAL directory entry");
-        std::fs::copy(file.path(), image_dir.path().join(file.file_name()))
-            .expect("copy a WAL file");
-    }
+    // The WAL writer may rename or collect a segment between the listing and
+    // its copy; a copy that meets a vanished file is not an image of any one
+    // moment, so it is thrown away and taken again from a fresh listing.
+    // Segment names carry a strictly increasing number and are never reused,
+    // so a retaken listing cannot mix a file of one moment with a namesake of
+    // another. The attempts are bounded so a WAL that never holds still fails
+    // the test instead of hanging it.
+    let mut attempts = 0;
+    let image_dir = loop {
+        attempts += 1;
+        assert!(
+            attempts <= 100,
+            "the WAL directory never held still for a copy"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let complete = std::fs::read_dir(wal_dir)
+            .expect("read the WAL directory")
+            .all(|file| {
+                let file = file.expect("a WAL directory entry");
+                match std::fs::copy(file.path(), dir.path().join(file.file_name())) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => panic!("copy the WAL file {}: {e}", file.path().display()),
+                }
+            });
+        if complete {
+            break dir;
+        }
+    };
     let held = store
         .applied_watermarks()
         .expect("applied watermarks")
