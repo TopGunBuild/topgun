@@ -547,19 +547,19 @@ async fn sim_a_writer_subscribing_during_its_own_writes_ends_each_by_a_frame_or_
         registry.park_fanout_lanes();
         let applied = spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-a"));
         acks(applied, &mut own, &mut stamps).await;
-        let fences = registry.fanout_fences_begun();
+        let begun = registry.fanout_fences_begun();
         let subscribe = Service::call(
             &mut cluster.nodes[0].operation_router,
             subscribe_op(&node_id, &map, w.id, LIVE, Query::default()),
         );
-        let writes = async {
-            registry.wait_fanout_fences_begun(fences + 1).await;
-            let fenced = spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-b"));
-            acks(fenced, &mut own, &mut stamps).await;
+        let during = async {
+            registry.wait_fanout_fences_begun(begun + 1).await;
+            let after_fence = spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-b"));
+            acks(after_fence, &mut own, &mut stamps).await;
             registry.release_fanout_lanes();
             spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-c"))
         };
-        let (response, racing) = tokio::join!(subscribe, writes);
+        let (response, racing) = tokio::join!(subscribe, during);
         let response = response.expect("subscribe");
         assert!(matches!(response, OperationResponse::Empty), "{response:?}");
         acks(racing, &mut own, &mut stamps).await;
