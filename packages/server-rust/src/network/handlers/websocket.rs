@@ -696,18 +696,20 @@ async fn handle_socket(
                 };
 
                 // No later frame is read until every `QUERY_SUB` of this one
-                // holds a subscribe slot and is handed to the dispatcher, so a
-                // later frame (a `QUERY_UNSUB` above all) cannot overtake a
-                // subscribe that waits for a slot (TG-LIVE-006).
-                let query_subs = frame.query_subs();
-                let (subscribes, admitted) = if query_subs == 0 {
+                // holds a subscribe slot and every `QUERY_SUB` and
+                // `QUERY_UNSUB` of it is in the global worker's inbox (or was
+                // refused there). The worker runs its inbox in order, so a
+                // connection's subscribes and unsubscribes take effect in the
+                // order the client sent them (TG-LIVE-006).
+                let query_messages = frame.query_messages();
+                let (subscribes, admitted) = if query_messages == 0 {
                     (None, None)
                 } else {
                     let (done, admitted) = oneshot::channel();
                     let subscribes = FrameSubscribes {
                         slots: subscribe_slots.clone(),
                         cancel: cancel.clone(),
-                        remaining: query_subs,
+                        remaining: query_messages,
                         done: Some(done),
                     };
                     (Some(subscribes), Some(admitted))
@@ -1287,30 +1289,44 @@ impl InboundFrame {
         }
     }
 
-    /// The `QUERY_SUB`s the frame carries, each of which takes a subscribe
-    /// slot when dispatched. An over-long envelope dispatches nothing.
-    fn query_subs(&self) -> usize {
-        let is_sub = |msg: &TopGunMessage| matches!(msg, TopGunMessage::QuerySub(_));
+    /// The `QUERY_SUB`s and `QUERY_UNSUB`s the frame carries: the read loop
+    /// reads no later frame until each is enqueued or refused. Only a
+    /// `QUERY_SUB` takes a subscribe slot. An over-long envelope dispatches
+    /// nothing.
+    fn query_messages(&self) -> usize {
         match self {
-            Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => {
-                messages.iter().filter(|msg| is_sub(msg)).count()
-            }
+            Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => messages
+                .iter()
+                .filter(|msg| is_counted_query_message(msg))
+                .count(),
             Self::Envelope(UnpackedEnvelope::OverCap { .. }) => 0,
-            Self::Message(msg) => usize::from(is_sub(msg)),
+            Self::Message(msg) => usize::from(is_counted_query_message(msg)),
         }
     }
 }
 
-/// The subscribe admission of one frame that carries a `QUERY_SUB`: each of its
-/// `QUERY_SUB`s takes one of the connection's subscribe slots, and the read
-/// loop, waiting on `done`, reads the next frame once the last of them is
-/// handed to the dispatcher (TG-LIVE-006).
+/// Whether the read loop waits for `msg` to be enqueued before it reads the
+/// next frame: the global worker then runs a connection's `QUERY_SUB`s and
+/// `QUERY_UNSUB`s in frame order (TG-LIVE-006).
+fn is_counted_query_message(msg: &TopGunMessage) -> bool {
+    matches!(
+        msg,
+        TopGunMessage::QuerySub(_) | TopGunMessage::QueryUnsub(_)
+    )
+}
+
+/// The admission of one frame that carries a `QUERY_SUB` or a `QUERY_UNSUB`:
+/// each of its `QUERY_SUB`s takes one of the connection's subscribe slots (a
+/// `QUERY_UNSUB` takes none and never waits for one), and the read loop,
+/// waiting on `done`, reads the next frame once the last of its `QUERY_SUB`s
+/// and `QUERY_UNSUB`s is enqueued or refused (TG-LIVE-006).
 struct FrameSubscribes {
     /// The connection's subscribe slots.
     slots: Arc<Semaphore>,
     /// The connection's token: a slot wait ends when it is cancelled.
     cancel: CancellationToken,
-    /// The frame's `QUERY_SUB`s not yet handed to the dispatcher.
+    /// The frame's `QUERY_SUB`s and `QUERY_UNSUB`s not yet enqueued or
+    /// refused.
     remaining: usize,
     /// Dropped once `remaining` reaches zero, which wakes the read loop.
     /// `None` signals no one.
@@ -1318,7 +1334,7 @@ struct FrameSubscribes {
 }
 
 impl FrameSubscribes {
-    /// Counts one of the frame's `QUERY_SUB`s as handed on.
+    /// Counts one of the frame's `QUERY_SUB`s or `QUERY_UNSUB`s as handed on.
     fn handed_on(&mut self) {
         self.remaining = self.remaining.saturating_sub(1);
         if self.remaining == 0 {
@@ -1443,19 +1459,16 @@ async fn dispatch_one_message(
         TopGunMessage::QuerySub(sub) => Some(sub.payload.query_id.clone()),
         _ => None,
     };
+    // Read before classification consumes the message.
+    let counted = is_counted_query_message(&tg_msg);
 
-    // Classify the message into a typed Operation
-    let classified = classify_svc.classify(tg_msg, None, CallerOrigin::Client);
-
-    // The read loop is woken only now, right before the dispatch, so a frame it
-    // reads next reaches the global worker after this subscribe as rarely as
-    // possible. A subscribe that fails classification is counted too.
-    if let (Some(frame), Some(_)) = (subscribes, &slot) {
-        frame.handed_on();
-    }
-
-    match classified {
-        Ok(mut op) => {
+    // Classify the message into a typed Operation, and route it into the
+    // inbox of its worker (an MPSC channel per worker) without waiting for
+    // the answer. Both results are folded into one value so that every
+    // outcome passes the single wake below.
+    let enqueued = classify_svc
+        .classify(tg_msg, None, CallerOrigin::Client)
+        .map(|mut op| {
             // Set connection_id for domain services (subscription tracking, heartbeat).
             // Set principal so the authorization middleware can evaluate RBAC without
             // a registry lookup.
@@ -1466,12 +1479,29 @@ async fn dispatch_one_message(
             if let Operation::QuerySubscribe { ctx, .. } = &mut op {
                 ctx.subscribe_slot.clone_from(&slot);
             }
+            op
+        });
+    #[cfg(test)]
+    if let Ok(op) = &enqueued {
+        dispatcher.test_enqueue_seam(op).await;
+    }
+    let enqueued = enqueued.map(|op| dispatcher.enqueue(op));
 
-            #[cfg(test)]
-            dispatcher.test_enqueue_seam(&op).await;
+    // The read loop is woken only once this `QUERY_SUB` or `QUERY_UNSUB` is in
+    // the global worker's inbox, or was refused there or by classification:
+    // the worker runs its inbox in order, so nothing a later frame carries can
+    // overtake it, and a refusal still lets the next frame be read without
+    // waiting for this task's answers (TG-LIVE-006).
+    if let (true, Some(frame)) = (counted, subscribes) {
+        frame.handed_on();
+    }
 
-            // Route through the partition dispatcher (MPSC channel per worker)
-            let result = dispatcher.dispatch(op).await;
+    match enqueued {
+        Ok(enqueued) => {
+            let result = match enqueued {
+                Ok(response) => response.await,
+                Err(e) => Err(e),
+            };
             // A slot the prefix did not take goes back before any answer is
             // sent, so a client that reads its answer finds the slot free.
             drop(slot.as_ref().and_then(SubscribeSlot::take));
