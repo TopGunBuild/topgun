@@ -2743,6 +2743,69 @@ mod tests {
         }
     }
 
+    // ---- Pinned inputs of the generated verdict property ----
+
+    /// A pinned op of the generated property: the key is the `index`-th of key
+    /// pool `pool` of `keys_in_partitions(3, 12)`, as the property drew it.
+    fn pinned_op(id: &str, outcome: GenOutcome, pool: usize, index: usize) -> GenOp {
+        GenOp {
+            id: id.to_string(),
+            outcome,
+            pool,
+            key: keys_in_partitions(3, 12)[pool][index].clone(),
+        }
+    }
+
+    /// A batch nothing was refused in is acknowledged by the id of its last
+    /// operation, which is what a client matches against the batch it sent, not
+    /// by the largest id it holds (TG-SYNC-001 (b), read the TG-SYNC-004 (b) way).
+    #[tokio::test]
+    async fn http_sync_a_results_less_ack_names_the_batch_s_last_id_not_its_largest() {
+        let batch: Vec<GenOp> = ["10", "11", "8"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| pinned_op(id, GenOutcome::Accept, 0, index))
+            .collect();
+
+        let response =
+            http_dispatch(Shed::None, batch.iter().map(GenOp::client_op).collect()).await;
+
+        assert!(response.errors.is_none(), "nothing refused");
+        let ack = response.ack.as_ref().expect("the batch is acknowledged");
+        assert!(ack.results.is_none(), "nothing refused, no results");
+        assert_eq!(ack.last_id, "8", "lastId is the batch's last id");
+        assert_eq!(http_client_flips(&batch, &response), vec!["10", "11", "8"]);
+    }
+
+    /// A transient failure ends the exchange in a context-less error and no
+    /// `ack`, even when other ops of the batch were refused and the rest
+    /// applied: no op of such an exchange is marked synced (TG-SYNC-001 (c)).
+    #[tokio::test]
+    async fn http_sync_a_transient_failure_beside_a_partly_refused_batch_acknowledges_nothing() {
+        let batch = vec![
+            pinned_op("0", GenOutcome::Transient, 0, 0),
+            pinned_op("1", GenOutcome::Accept, 0, 1),
+            pinned_op("2", GenOutcome::Forbidden, 0, 2),
+            pinned_op("3", GenOutcome::Accept, 0, 3),
+        ];
+
+        let response = http_dispatch(
+            Shed::Key(batch[0].key.clone()),
+            batch.iter().map(GenOp::client_op).collect(),
+        )
+        .await;
+
+        let errors: Vec<(Option<&str>, u32)> = response
+            .errors
+            .iter()
+            .flatten()
+            .map(|error| (error.context.as_deref(), error.code))
+            .collect();
+        assert_eq!(errors, vec![(Some("2"), 403), (None, 429)]);
+        assert!(response.ack.is_none(), "no ack beside a transient error");
+        assert!(http_client_flips(&batch, &response).is_empty());
+    }
+
     /// Both halves of one `/sync` response write an id into `errors[].context`:
     /// the operations half an operation id, the queries half a query id. A
     /// caller that reads `context` as "an operation was refused" would retire a

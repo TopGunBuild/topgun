@@ -4659,6 +4659,16 @@ mod tests {
         batch: &[GenOp],
     ) -> Result<(), proptest::test_runner::TestCaseError> {
         let model = per_op_model(batch);
+        let (fx, msgs) = run_generated_batch(batch).await;
+
+        check_frames(batch, &model, &msgs)?;
+        check_client_reading(batch, &model, &msgs)?;
+        check_effects(&fx, batch, &model, &msgs).await
+    }
+
+    /// Dispatches a generated batch on a fresh fixture that sheds the batch's
+    /// transient op, if any, and returns the fixture and the decoded frames.
+    async fn run_generated_batch(batch: &[GenOp]) -> (FoldFixture, Vec<TopGunMessage>) {
         let shed_key = batch
             .iter()
             .find(|op| op.outcome == GenOutcome::Transient)
@@ -4681,10 +4691,7 @@ mod tests {
         .await;
         let ops = batch.iter().map(GenOp::client_op).collect();
         let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
-
-        check_frames(batch, &model, &msgs)?;
-        check_client_reading(batch, &model, &msgs)?;
-        check_effects(&fx, batch, &model, &msgs).await
+        (fx, msgs)
     }
 
     /// The frames of one exchange against the model: the rejections, the
@@ -5075,12 +5082,93 @@ mod tests {
         }
     }
 
+    // ---- Pinned inputs of the generated verdict property ----
+
+    /// A pinned op of the generated property: the key is the `index`-th of key
+    /// pool `pool` of `keys_in_partitions(3, 12)`, as the property drew it.
+    fn pinned_op(id: &str, outcome: GenOutcome, pool: usize, index: usize) -> GenOp {
+        GenOp {
+            id: id.to_string(),
+            outcome,
+            pool,
+            key: keys_in_partitions(3, 12)[pool][index].clone(),
+        }
+    }
+
+    /// A batch nothing was refused in is acknowledged by the id of its last
+    /// operation, which is what a client matches against the batch it sent, not
+    /// by the largest id it holds (TG-SYNC-001 (b), read the TG-SYNC-004 (b) way).
+    #[tokio::test]
+    async fn a_results_less_ack_names_the_batch_s_last_id_not_its_largest() {
+        let ids = ["0", "1", "2", "44112", "3"];
+        let batch: Vec<GenOp> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| pinned_op(id, GenOutcome::Accept, 0, index))
+            .collect();
+
+        let (_fx, msgs) = run_generated_batch(&batch).await;
+
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one acknowledgement: {msgs:?}");
+        assert!(acks[0].results.is_none(), "nothing refused, no results");
+        assert_eq!(acks[0].last_id, "3", "lastId is the batch's last id");
+        assert_eq!(client_rule_flipped(&msgs, &ids), id_set(&ids));
+    }
+
+    /// A transient failure ends the exchange in `ERROR` and nothing else, even
+    /// when another sub-batch was refused in part and its other ops were
+    /// applied: no op of an `ERROR` exchange is marked synced (TG-SYNC-001 (c)).
+    #[tokio::test]
+    async fn a_transient_failure_beside_a_partly_refused_sub_batch_acknowledges_nothing() {
+        let batch = vec![
+            pinned_op("0", GenOutcome::Accept, 0, 0),
+            pinned_op("1", GenOutcome::Accept, 0, 1),
+            pinned_op("2", GenOutcome::Accept, 0, 2),
+            pinned_op("3", GenOutcome::Accept, 0, 3),
+            pinned_op("4", GenOutcome::SchemaInvalid, 0, 4),
+            pinned_op("5", GenOutcome::Transient, 1, 0),
+        ];
+        let ids: Vec<&str> = batch.iter().map(|op| op.id.as_str()).collect();
+
+        let (_fx, msgs) = run_generated_batch(&batch).await;
+
+        assert_eq!(rejections(&msgs), vec![("4".to_string(), Some(422), true)]);
+        assert_eq!(error_payloads(&msgs).len(), 1, "one ERROR: {msgs:?}");
+        assert!(ack_payloads(&msgs).is_empty(), "no ack beside an ERROR");
+        assert!(client_rule_flipped(&msgs, &ids).is_empty());
+    }
+
+    /// A sub-batch whose last op fails schema validation applies none of its
+    /// ops in the batch pass, so the fallback applies each op before it exactly
+    /// once (TG-SYNC-003).
+    #[tokio::test]
+    async fn a_schema_refusal_last_in_its_sub_batch_applies_the_ops_before_it_once() {
+        let batch = vec![
+            pinned_op("0", GenOutcome::Accept, 0, 0),
+            pinned_op("1", GenOutcome::Accept, 0, 1),
+            pinned_op("2", GenOutcome::SchemaInvalid, 0, 2),
+        ];
+
+        let (fx, msgs) = run_generated_batch(&batch).await;
+
+        assert_eq!(rejections(&msgs), vec![("2".to_string(), Some(422), true)]);
+        assert_eq!(
+            fx.journalled_keys(),
+            vec![batch[0].key.clone(), batch[1].key.clone()],
+            "each accepted op is applied once, in batch order"
+        );
+        let acks = ack_payloads(&msgs);
+        assert_eq!(acks.len(), 1, "one partial acknowledgement: {msgs:?}");
+        assert_eq!(ack_coverage(acks[0], &["0", "1", "2"]), id_set(&["0", "1"]));
+    }
+
     /// Every operation of a mixed batch reaches exactly one terminal verdict, and
     /// the two channels partition the batch (TG-SYNC-001 clauses (a) and (b)).
     ///
-    /// Coverage is computed the client's way rather than read off the frames'
-    /// shape, so an acknowledgement that covered the refused operation by prefix
-    /// would fail here even though its `results` did not name it.
+    /// Coverage is computed by the TG-SYNC-001 (b) definition rather than read
+    /// off the frames' shape, so an acknowledgement without `results` covers the
+    /// whole batch, refused operation included, and fails here.
     #[tokio::test]
     async fn op_batch_every_op_gets_exactly_one_terminal_verdict() {
         let fx = build_fold_fixture(deny_blocked_records(), None).await;
@@ -5114,11 +5202,6 @@ mod tests {
         assert!(
             error_payloads(&msgs).is_empty(),
             "an attributed refusal is not also a batch error"
-        );
-        assert!(
-            acks[0].last_id.parse::<u64>().is_ok(),
-            "a partial ack's lastId must be numeric, got {:?}",
-            acks[0].last_id
         );
         assert_eq!(
             acks[0].last_id, "503",
