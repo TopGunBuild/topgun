@@ -119,17 +119,6 @@ pub struct Services {
     pub clocks: WiredClocks,
 }
 
-/// The clocks [`build_services`] handed to its consumers.
-#[cfg(test)]
-pub struct WiredClocks {
-    /// The clock passed to `OperationService::new`.
-    pub operation: Arc<parking_lot::Mutex<HLC>>,
-    /// The clock passed to `WriteAdmission::new`, which mints op stamps.
-    pub write_admission: Arc<parking_lot::Mutex<HLC>>,
-    /// The clock read back from the built `QueryService`.
-    pub query: Option<Arc<parking_lot::Mutex<HLC>>>,
-}
-
 /// The caller-specific inputs of [`into_router`].
 pub struct AppParams {
     pub shutdown: Arc<ShutdownController>,
@@ -1252,6 +1241,19 @@ pub async fn into_router(services: Services, params: AppParams) -> Built {
         reaper_registry,
         reaper_config,
     }
+}
+
+/// The clocks [`build_services`] handed to its consumers. Defined after
+/// the production code, which source-reading tests take to end at the first
+/// column-0 test attribute.
+#[cfg(test)]
+pub struct WiredClocks {
+    /// The clock passed to `OperationService::new`.
+    pub operation: Arc<parking_lot::Mutex<HLC>>,
+    /// The clock passed to `WriteAdmission::new`, which mints op stamps.
+    pub write_admission: Arc<parking_lot::Mutex<HLC>>,
+    /// The clock read back from the built `QueryService`.
+    pub query: Option<Arc<parking_lot::Mutex<HLC>>>,
 }
 
 #[cfg(test)]
