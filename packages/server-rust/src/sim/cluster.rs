@@ -273,21 +273,26 @@ impl SimNode {
                     Arc::clone(&query_registry),
                 )
                 .with_key_writer(Arc::clone(&key_writer))
-                .with_hlc(hlc),
+                .with_hlc(Arc::clone(&hlc)),
             ),
         );
 
         router.register(
             service_names::QUERY,
-            Arc::new(QueryService::new(
-                query_registry,
-                Arc::clone(&record_store_factory),
-                Arc::clone(&connection_registry),
-                10_000,
-                None,
-                #[cfg(feature = "datafusion")]
-                None,
-            )),
+            Arc::new(
+                QueryService::new(
+                    query_registry,
+                    Arc::clone(&record_store_factory),
+                    Arc::clone(&connection_registry),
+                    10_000,
+                    None,
+                    #[cfg(feature = "datafusion")]
+                    None,
+                )
+                // Watermarks order against op stamps only when minted from the
+                // write-admission clock (TG-LIVE-008).
+                .with_node_hlc(hlc),
+            ),
         );
 
         router.register(

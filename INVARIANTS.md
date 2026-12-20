@@ -5493,7 +5493,7 @@ weaker than a test.
   woken before a `QUERY_SUB` was enqueued, and `QUERY_UNSUB` frames not waited for).
 - **Status:** decided, **enforced**.
 
-### TG-LIVE-008: A client connection's own LWW write is confirmed on each of its live queries of the map
+### TG-LIVE-008: A client connection's own LWW write is confirmed on each of its live queries of the map, or covered by a snapshot
 
 - **Scope:** one node; an LWW write a client connection sends over WebSocket with an op id — a PUT
   carrying a record or a REMOVE, applied under `StampPolicy::Mint`, so its `OP_ACK.stamps` carries
@@ -5517,6 +5517,26 @@ weaker than a test.
   byte, with one exception — confirm entries are charged to the node stage budget like any delta,
   so under budget pressure the node shed (`TG-LIVE-004`) may pick another connection for
   re-snapshot where it otherwise would not.
+  (b) every live `QUERY_RESP` without `code` that a live subscribe or a re-snapshot sends as its
+  snapshot — empty or not, with or without a cursor — carries `watermark`, a stamp minted from the
+  node clock that mints op stamps, after the snapshot's scan and immediately before its lane fence;
+  the snapshot is the query's answer (its page, for a cursored query; clamped at
+  `max_query_records`, `TG-QRY-001`) over a state that holds every write whose server-minted stamp
+  is below `watermark`, and no write gets the watermark itself. It also carries `ownStamps`, one
+  `{key, millis, counter, nodeId}` per key, sorted by key, for each own LWW write of the connection
+  its buffer captured — the highest own stamp captured for the key, not lowered by a later capture
+  of the key by another writer — and omits it when there is none. The exceptions carry neither
+  field and are always followed, on the same query id, by the coded `QUERY_SNAPSHOT_OVERFLOW`, on
+  which the client resubscribes: the leading scan frame of a subscribe whose buffer overflowed, and
+  the leading empty frame of a live subscribe answered `Overloaded` / `Timeout` (the
+  `Err(e @ (OperationError::Overloaded | OperationError::Timeout { .. })) if
+  live_query_id.is_some()` arm of the WebSocket handler's dispatch result match, built from
+  `QueryRespPayload::default()`). Every answer that sets `code`, and every one-shot answer, carries
+  neither. Every own write of the connection with ack stamp `c` that a live subscription `S` of it
+  does not cover by a snapshot (`c < watermark`, or `ownStamps[key] >= c`) is confirmed after that
+  snapshot by a stamped frame of `S` (clause (a)), or covered by a later `QUERY_RESP` of `S` — the
+  re-snapshot of a marked stream, or the snapshot of the resubscribe after an overflow — or `S` or
+  its connection ends. Frames without the two fields encode byte for byte as before them.
 - **How it is enforced:** `apply_op_under_writer` (`crdt.rs`) gives the lane entry its confirm —
   the writing connection and `c` — exactly when the op's `ack_stamp` is `Some` and the op came over
   a connection; `deliver_mutation` (`query.rs`) stamps the written key's deltas with `c` on that
@@ -5545,6 +5565,26 @@ weaker than a test.
   reset and seed take, and inside a delivery whose lane ticket the re-snapshot's lane fence waits
   for before its close (`TG-LIVE-004`, `TG-FAN-001`); so it lands before the stream's mark
   (discarded with the stream) or between the mark and the close (dropped), never after the close.
+  (b): `QueryService` holds the node clock (`bootstrap.rs` passes `wv_hlc`, the clock
+  `WriteAdmission` mints op stamps with; a `SimNode` passes its write-admission clock) and mints the
+  watermark at the two sites, the live subscribe tail and the re-snapshot, after the scan permit is
+  dropped and before `fence_lanes`. The clock is one mutex-guarded monotone clock, so a stamp below
+  the watermark was minted before it; a client op is admitted to its lane before its stamp is minted,
+  with no await between (`TG-FAN-001`), so it holds a ticket taken before the fence call, and the
+  fence delivers it before the close — captured if delivered while the buffer was active, else
+  applied before the scan read its key; a write not enqueued saw no subscription after its apply, so
+  the scan ran after it (`TG-LIVE-001`). `deliver_mutation` passes the delivery's confirm stamp to
+  `DeltaBuffer::route` for the writer's own subscriptions, the buffer keeps the highest per key
+  under the lock that `activate` and the close also take, and the close puts them into the
+  snapshot. A marked writer stream: every push or confirm `DeltaStage::push` drops was decided
+  before the re-snapshot began capturing — `route` found the buffer inactive under that lock before
+  `activate`, or, for a non-candidate, its candidates were read before `mark_capturing`, after which
+  every write of the map is a candidate — and `activate` and `mark_capturing` precede the scan, which
+  precedes the mint, so the re-snapshot's `watermark > c`. A re-snapshot that overflows sends one
+  coded frame and removes the registration, and the resubscribe's watermark is minted later; one
+  abandoned for a replaced registration is covered by the replacing subscribe's later watermark; a
+  failed one disconnects. The subscribe overflow branch sends its leading frame with both fields
+  cleared; `QueryRespPayload::default()` leaves both `None` and both are skipped when `None`.
 - **Not claimed:**
   - Cluster: an op sent on another connection, or applied on another node, than the query's gets
     no confirm (TODO-276/277/471/494/850); the confirm target is a connection id of the applying
@@ -5562,13 +5602,24 @@ weaker than a test.
     comes at a confirm instead of at the next real change; a local pre-load that resolved after an
     empty server snapshot can hold a key the server window does not show, which a confirm `LEAVE`
     of it removes.
-  - What the client does with the confirm (the end of a latency-compensated overlay), the
-    snapshot's own-write facts and the replay cover stamp: not stated here.
+  - (b) in a cluster: a snapshot covers the writes the node holding the subscription applied.
+    Writes with a verbatim stamp: (b) is about server-minted stamps, and no production LWW PUT is
+    verbatim today.
+  - (b) on a snapshot clamped at `max_query_records` (`has_more: true`): its rows are the clamped
+    answer, so a write below `watermark` of a key past the clamp is covered as a non-row of that
+    answer, which is what the same query without the write answers too (`TG-QRY-001`).
+  - What the client does with the confirm and the snapshot fields (the end of a
+    latency-compensated overlay, on cursor-less handles) and the replay cover stamp: not stated
+    here.
 - **Maintaining code:** `service/domain/crdt.rs` — `apply_op_under_writer`, `ack_stamp`;
   `service/domain/fanout_lane.rs` — `LaneEntry`'s confirm; `service/domain/query.rs` —
   `QueryRegistry::enqueue_fanout`, `deliver_mutation`, `confirm_non_candidates`;
   `query/sub_index.rs` — `MapIndex::candidates`, `Structure.by_conn`; `network/delta_stage.rs` (the
-  fold, unchanged); `network/connection.rs` (`encode_query_update`, unchanged). Citations are
+  fold, unchanged); `network/connection.rs` (`encode_query_update`, unchanged). (b):
+  `service/domain/query.rs` — `QueryService::with_node_hlc`, `mint_watermark`, the live subscribe tail,
+  `resnapshot`, `deliver_live_snapshot`; `query/delta_buffer.rs` — `route`, `Captured::Entries`;
+  `core-rust/src/messages/query.rs` — `QueryRespPayload.watermark`, `own_stamps`, `KeyStamp`;
+  `bootstrap.rs` — `build_services`; `sim/cluster.rs` — `SimNode::build`. Citations are
   line-number-free.
 - **Enforcing test:** `the_lane_carries_the_confirm_of_a_stamped_client_write` (`crdt.rs`),
   `the_written_keys_deltas_carry_the_write_stamp`,
@@ -5579,6 +5630,23 @@ weaker than a test.
   `a_non_candidate_confirm_is_ordered_with_a_reseed`,
   `a_confirm_entry_folds_as_a_stamped_leave`, `an_own_or_op_confirms_nothing` (`query.rs`);
   `sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_partition`
+  (`tests/sim_own_confirm.rs`). (b): `tg_live_008_query_service_mints_from_the_write_admission_clock`
+  (`bootstrap.rs`); `tg_live_008_a_subscribe_watermark_is_minted_before_its_fence`,
+  `tg_live_008_a_resnapshot_watermark_is_minted_before_its_fence`,
+  `tg_live_008_an_empty_live_snapshot_carries_a_watermark`,
+  `tg_live_008_a_cursored_live_snapshot_carries_a_watermark`,
+  `tg_live_008_a_one_shot_answer_carries_no_watermark`,
+  `tg_live_008_every_non_success_live_answer_sets_code_and_no_watermark`,
+  `tg_live_008_a_subscribe_overflow_pair_leads_without_a_watermark`,
+  `tg_live_008_an_own_write_captured_above_the_watermark_is_in_own_stamps`,
+  `tg_live_008_a_writer_stream_marked_by_a_failed_encode_is_covered_by_its_resnapshot`,
+  `tg_live_008_a_writer_stream_marked_by_a_stage_overflow_is_covered_by_its_resnapshot`,
+  `tg_live_008_a_marked_writer_stream_whose_resnapshot_overflows_is_covered_by_the_resubscribe`
+  (`query.rs`); `a_key_keeps_the_highest_own_stamp_routed_while_active` (`delta_buffer.rs`);
+  `query_resp_without_the_new_fields_is_byte_identical_to_the_older_encoding`,
+  `query_resp_payload_default_has_no_watermark_and_no_own_stamps` (`core-rust`);
+  `sim_a_writer_subscribing_during_its_own_writes_ends_each_by_a_frame_or_its_snapshot`,
+  `sim_a_marked_writer_stream_ends_each_own_op_by_a_frame_or_its_resnapshot`
   (`tests/sim_own_confirm.rs`). Against a running server: `tests/integration-rust/own-write-confirm.test.ts`.
   The current client's compatibility: `packages/client/src/__tests__/QueryManager.confirmCompat.test.ts`.
   Each was shown red on the mutant the table below names.
@@ -5588,7 +5656,8 @@ weaker than a test.
   overlay hides a later server change or shows a stale one; or another connection is sent a frame
   (a stamped remove, a confirm) it was not sent before.
 - **Discovered by:** latency compensation over a server-ordered stream needs a per-stream
-  acknowledgement of each own write; specified and catalogued by SPEC-452c (part 1, live confirm).
+  acknowledgement of each own write; specified and catalogued by SPEC-452c (part 1, live confirm;
+  part 2, SPEC-452c2, clause (b): the snapshot watermark and own stamps).
 - **Status:** decided, **enforced**.
 
 | Enforcer | What it covers | Where it runs |
@@ -5603,8 +5672,15 @@ weaker than a test.
 | `a_confirm_entry_folds_as_a_stamped_leave` (`query.rs`) | the fold of confirm entries from own writes: a lone confirm pumps as a LEAVE stamped `c`; a confirm then an ENTER before the pump as an UPDATE with the highest stamp; after a stamped ENTER+LEAVE it keeps the highest stamp; none is cancelled; it is charged exactly what an unstamped LEAVE of the key is. Shown red on the tree that builds the confirm without its stamp (M4) | CI (`cargo test`) |
 | `an_own_or_op_confirms_nothing` (`query.rs`) | Not claimed, OR ops: an own `OR_ADD` / `OR_REMOVE` with an id yields no confirm entry and no stamp on its LEAVE. Shown red on M1a | CI (`cargo test`) |
 | `sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_partition` (`tests/sim_own_confirm.rs`) | (a) under a fault: on node 0 of three, nodes 1–2 partitioned, lanes parked while the writer and another writer write and remove the same keys at once; for every own op of `k` with ack stamp `c`, the writer's field-index query no write matches and its limited query each received a frame of `k` stamped at least `c`, with no re-snapshot. Shown red on M3c | CI (`pnpm test:sim`) |
-| `own-write-confirm` (`tests/integration-rust`) | (a) on the wire, release binary, raw frames: the three queries of `each_live_query_of_the_writer_gets_one_frame_of_its_write`; an own REMOVE stamped on the writer's queries and unstamped, byte for byte, on the observer's; an HTTP `/sync` REMOVE confirms nothing, also to a WebSocket connection of its principal. Shown red on M2a, M2b, M3a–M3c and M3d′ built into the binary, and on the tree that finds the confirm target by principal (M9) | CI (`pnpm test:integration-rust`) |
-| `QueryManager.confirmCompat` (`packages/client`) | compatibility: on the current client, with the change tracker not reset, a confirm LEAVE of a key a handle does not hold and a confirm folded to an UPDATE of a deep-equal value change no row and emit nothing, and the shared schema parses a confirm frame and an own stamped REMOVE frame. Shown red with the confirm frame typed as a new change type (M10) | CI (`pnpm test`) |
+| `own-write-confirm` (`tests/integration-rust`) | (a) on the wire, release binary, raw frames: the three queries of `each_live_query_of_the_writer_gets_one_frame_of_its_write`; an own REMOVE stamped on the writer's queries and unstamped, byte for byte, on the observer's; an HTTP `/sync` REMOVE confirms nothing, also to a WebSocket connection of its principal; (b) a live snapshot of an empty map and of a filter matching nothing carries `watermark`, and 24 subscribes racing the writer's own writes and two other writers' end every own write at a stamped frame or a covering snapshot, on a row at least as new as the write. Shown red on M2a, M2b, M3a–M3c and M3d′ built into the binary, on the tree that finds the confirm target by principal (M9), on the binary built before the snapshot watermark, and, in one of five runs, on M5a; M6a is not caught on the wire (no snapshot captured an own write above its watermark in the runs measured) and is caught by `tg_live_008_an_own_write_captured_above_the_watermark_is_in_own_stamps` and the sim | CI (`pnpm test:integration-rust`) |
+| `QueryManager.confirmCompat` (`packages/client`) | compatibility: on the current client, with the change tracker not reset, a confirm LEAVE of a key a handle does not hold and a confirm folded to an UPDATE of a deep-equal value change no row and emit nothing, and the shared schema parses a confirm frame and an own stamped REMOVE frame; (b) a snapshot with `watermark` and `ownStamps` gives the rows, change events and listener calls of the same snapshot without them, and the schema parses it. Shown red with the confirm frame typed as a new change type (M10), with the schema made strict and with a client that drops the rows `ownStamps` names | CI (`pnpm test`) |
+| `tg_live_008_query_service_mints_from_the_write_admission_clock` (`bootstrap.rs`) | (b), the clock: `build_services` records the clocks it wires; the `QueryService` clock is `Arc::ptr_eq` to the `WriteAdmission` clock and not to the `OperationService` clock. Shown red on the tree that gives `QueryService` the `OperationService` clock (M5d) | CI (`cargo test`) |
+| `tg_live_008_a_subscribe_watermark_is_minted_before_its_fence`, `tg_live_008_a_resnapshot_watermark_is_minted_before_its_fence` (`query.rs`) | (b), the two mint-before-fence sites: the watermark is above every stamp the scan read and below every write admitted after the fence began, and every write below it is in the snapshot (a write parked between apply and enqueue included). Shown red on the trees that mint after the fence (M5a, at either site) and from the wall clock (M5b) | CI (`cargo test`) |
+| `tg_live_008_an_empty_live_snapshot_carries_a_watermark`, `tg_live_008_a_cursored_live_snapshot_carries_a_watermark`, `tg_live_008_a_one_shot_answer_carries_no_watermark`, `tg_live_008_every_non_success_live_answer_sets_code_and_no_watermark`, `tg_live_008_a_subscribe_overflow_pair_leads_without_a_watermark` (`query.rs`); `query_resp_payload_default_has_no_watermark_and_no_own_stamps` (`core-rust`) | (b), which answers carry the fields: an empty map and a filter matching nothing, a cursored page; not a one-shot answer, nor any coded live answer (failed, overflow of a subscribe and of a re-snapshot, live aggregate refusal), nor the leading frame of a subscribe overflow pair, nor the default payload the shed pair is built from. Shown red on M5c, M5e, M5f, M5g, M5h and M5i | CI (`cargo test`) |
+| `tg_live_008_an_own_write_captured_above_the_watermark_is_in_own_stamps` (`query.rs`), `a_key_keeps_the_highest_own_stamp_routed_while_active` (`delta_buffer.rs`) | (b), `ownStamps`: an own write captured above the watermark is named with its stamp; a later foreign capture of the key keeps it; a foreign capture is not named; an own write after the close gets its stamped frame. Shown red on the trees that record no own stamp at `route` (M6a) and let a later arrival replace it (M6b) | CI (`cargo test`) |
+| `tg_live_008_a_writer_stream_marked_by_a_failed_encode_is_covered_by_its_resnapshot`, `tg_live_008_a_writer_stream_marked_by_a_stage_overflow_is_covered_by_its_resnapshot`, `tg_live_008_a_marked_writer_stream_whose_resnapshot_overflows_is_covered_by_the_resubscribe` (`query.rs`) | (b), the marked stream: an own write delivered after the mark and before the re-snapshot's `activate` has its push dropped and the re-snapshot's `watermark > c`; a re-snapshot that overflows answers one coded frame without the fields and the resubscribe covers the write. Shown red on the trees with no watermark on the re-snapshot (M6c) and with the re-snapshot's watermark minted before its `activate` (M6d); M5a at the re-snapshot site is caught by `tg_live_008_a_resnapshot_watermark_is_minted_before_its_fence`, not here | CI (`cargo test`) |
+| `query_resp_without_the_new_fields_is_byte_identical_to_the_older_encoding` (`core-rust`) | (b), compatibility: a live snapshot with its optional fields and a coded overflow encode byte for byte as frames encoded before the fields existed, and those frames decode with both fields `None`. Shown red on the tree that writes an absent `watermark` as nil (M10b) | CI (`cargo test`) |
+| `sim_a_writer_subscribing_during_its_own_writes_ends_each_by_a_frame_or_its_snapshot`, `sim_a_marked_writer_stream_ends_each_own_op_by_a_frame_or_its_resnapshot` (`tests/sim_own_confirm.rs`) | (b) under a fault: on node 0 of three, nodes 1–2 partitioned, lanes parked; a writer subscribes while its own and another writer's writes are applied, made after its fence began and made racing its close; and a writer's stream is marked by a stage overflow during its own writes and re-snapshotted. Every own op ends at a stamped frame or a snapshot covering it, on a row at least as new as the op, some by the re-snapshot alone. Shown red on M6a, M5a and M6c | CI (`pnpm test:sim`) |
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 

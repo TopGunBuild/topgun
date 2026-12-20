@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server, protocol): a live query's snapshot says which writes it covers
+  (`TG-LIVE-008`).** Every live `QUERY_RESP` without `code` — a subscribe's snapshot or a
+  re-snapshot, empty or not, with or without a cursor — now carries `watermark` (`{ millis, counter,
+  nodeId }`), minted from the clock that stamps writes, after the snapshot's scan and before its
+  fence: the snapshot holds every write whose server timestamp is below it. It also carries
+  `ownStamps` (`[{ key, millis, counter, nodeId }]`, sorted by key), the highest timestamp of the
+  connection's own writes the snapshot captured per key while it was built, omitted when there is
+  none. An own write with an `OP_ACK.stamps` timestamp below `watermark`, or at most its key's
+  `ownStamps` entry, is in the snapshot; any other own write is followed by its stamped
+  `QUERY_UPDATE` or by a later snapshot of the query (the re-snapshot of a stream that overflowed,
+  or the resubscribe's snapshot after `QUERY_SNAPSHOT_OVERFLOW`). Neither field is sent on one-shot
+  answers, on answers that set `code`, or on the leading snapshot of a pair the coded overflow
+  follows (a subscribe whose live changes overflowed, a live subscribe shed under load). A
+  `QUERY_RESP` without the fields is byte for byte what earlier servers send, and older clients,
+  which do not read them, see the same rows. Cost: one clock read per live subscribe or
+  re-snapshot, and one timestamp plus one entry per captured own key in its snapshot.
+
 - **Changed (server, protocol): each of a connection's live queries confirms its own writes
   (`TG-LIVE-008`).** For every Last-Write-Wins write a client sends over WebSocket with an operation
   id — a `PUT` that carries a record, or a `REMOVE` — every live query of that connection on the map

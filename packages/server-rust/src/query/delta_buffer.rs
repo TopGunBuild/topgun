@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use parking_lot::Mutex;
+use topgun_core::hlc::Timestamp;
 use topgun_core::LWWRecord;
 
 // ---------------------------------------------------------------------------
@@ -52,6 +53,11 @@ pub(crate) struct DeltaEntry {
     pub(crate) record: Option<LWWRecord<rmpv::Value>>,
     /// Whether the routed value matched the subscription's predicate.
     pub(crate) matches: bool,
+    /// The highest own stamp routed for the key while active: the confirm
+    /// stamp of a write of the subscription's own connection (TG-LIVE-008).
+    /// A later arrival of the key, own or not, never lowers it, so the
+    /// snapshot still names the own write it captured.
+    pub(crate) own: Option<Timestamp>,
 }
 
 /// What the buffer holds when it is closed.
@@ -138,10 +144,19 @@ impl DeltaBuffer {
     /// before it.
     ///
     /// `record` is cloned only when it is recorded. The last arrival of a key
-    /// replaces what was recorded for it. A key not yet recorded that would
-    /// make the distinct keys exceed `capacity` overflows the buffer; an
-    /// overflowed buffer records nothing more but still owns every write.
-    pub fn route(&self, key: &str, record: Option<&LWWRecord<rmpv::Value>>, matches: bool) -> bool {
+    /// replaces what was recorded for it, except its own stamp: `own` is the
+    /// delivery's confirm stamp when the write is the subscription's own
+    /// connection's, and the key keeps the highest own stamp routed. A key not
+    /// yet recorded that would make the distinct keys exceed `capacity`
+    /// overflows the buffer; an overflowed buffer records nothing more but
+    /// still owns every write.
+    pub fn route(
+        &self,
+        key: &str,
+        record: Option<&LWWRecord<rmpv::Value>>,
+        matches: bool,
+        own: Option<&Timestamp>,
+    ) -> bool {
         let mut inner = self.inner.lock();
         if !inner.active {
             return false;
@@ -154,11 +169,18 @@ impl DeltaBuffer {
             inner.entries.clear();
             return true;
         }
+        let own = inner
+            .entries
+            .get(key)
+            .and_then(|prev| prev.own.as_ref())
+            .max(own)
+            .cloned();
         inner.entries.insert(
             key.to_string(),
             DeltaEntry {
                 record: record.cloned(),
                 matches,
+                own,
             },
         );
         true
@@ -242,10 +264,10 @@ mod tests {
         buf.activate();
         let mut newer = rec(1);
         newer.timestamp.millis = 500;
-        assert!(buf.route("k", Some(&newer), true));
+        assert!(buf.route("k", Some(&newer), true, None));
         // A later arrival with a lower stamp still replaces it: under the key
         // writer the store keeps the last arrival.
-        assert!(buf.route("k", Some(&rec(2)), false));
+        assert!(buf.route("k", Some(&rec(2)), false, None));
 
         let entries = close_live(&buf).expect("no overflow");
         assert_eq!(entries.len(), 1);
@@ -257,11 +279,36 @@ mod tests {
     }
 
     #[test]
+    fn a_key_keeps_the_highest_own_stamp_routed_while_active() {
+        let at = |millis| Timestamp {
+            millis,
+            counter: 0,
+            node_id: "n1".to_string(),
+        };
+        let buf = DeltaBuffer::new(16);
+        buf.activate();
+        assert!(buf.route("k", Some(&rec(1)), true, Some(&at(200))));
+        // A later arrival of another writer replaces the record, not the own
+        // stamp, and a lower own stamp does not lower it.
+        assert!(buf.route("k", Some(&rec(2)), true, None));
+        assert!(buf.route("k", Some(&rec(3)), true, Some(&at(150))));
+        assert!(buf.route("other", Some(&rec(4)), true, None));
+
+        let entries = close_live(&buf).expect("no overflow");
+        assert_eq!(entries["k"].own, Some(at(200)));
+        assert_eq!(
+            value_of(&entries["k"]),
+            Some(rmpv::Value::Integer(3.into()))
+        );
+        assert_eq!(entries["other"].own, None);
+    }
+
+    #[test]
     fn a_none_event_is_recorded_and_replaces_an_earlier_value() {
         let buf = DeltaBuffer::new(16);
         buf.activate();
-        assert!(buf.route("k", Some(&rec(1)), true));
-        assert!(buf.route("k", None, false));
+        assert!(buf.route("k", Some(&rec(1)), true, None));
+        assert!(buf.route("k", None, false, None));
 
         let entries = close_live(&buf).expect("no overflow");
         assert!(entries["k"].record.is_none());
@@ -275,7 +322,7 @@ mod tests {
         one.activate();
         for i in 0..10 {
             let record = rec(i);
-            assert!(one.route("k", (i % 2 == 0).then_some(&record), i % 2 == 0));
+            assert!(one.route("k", (i % 2 == 0).then_some(&record), i % 2 == 0, None));
         }
         assert!(
             close_live(&one).is_some(),
@@ -285,9 +332,9 @@ mod tests {
         // Capacity + 1 distinct keys overflow, removes and values alike.
         let two = DeltaBuffer::new(2);
         two.activate();
-        assert!(two.route("a", Some(&rec(1)), true));
-        assert!(two.route("b", None, false));
-        assert!(two.route("c", None, false));
+        assert!(two.route("a", Some(&rec(1)), true, None));
+        assert!(two.route("b", None, false, None));
+        assert!(two.route("c", None, false, None));
         let mut overflowed = false;
         two.close(|captured| {
             overflowed = matches!(captured, Captured::Overflowed);
@@ -300,9 +347,9 @@ mod tests {
     fn a_sealed_buffer_owns_every_write_and_records_none() {
         let buf = DeltaBuffer::new(16);
         buf.activate();
-        assert!(buf.route("a", Some(&rec(1)), true));
+        assert!(buf.route("a", Some(&rec(1)), true, None));
         buf.seal();
-        assert!(buf.route("b", Some(&rec(2)), true));
+        assert!(buf.route("b", Some(&rec(2)), true, None));
         assert!(buf.is_active());
         let mut overflowed = false;
         buf.close(|captured| {
@@ -310,20 +357,23 @@ mod tests {
             Closing::Sealed
         });
         assert!(overflowed, "a sealed buffer holds nothing to fold");
-        assert!(buf.route("c", None, false), "it still owns later writes");
+        assert!(
+            buf.route("c", None, false, None),
+            "it still owns later writes"
+        );
     }
 
     #[test]
     fn close_with_live_reopens_the_live_path() {
         let buf = DeltaBuffer::new(16);
         // Inactive: the caller sends live.
-        assert!(!buf.route("k", Some(&rec(1)), true));
+        assert!(!buf.route("k", Some(&rec(1)), true, None));
         buf.activate();
-        assert!(buf.route("k", Some(&rec(2)), true));
+        assert!(buf.route("k", Some(&rec(2)), true, None));
         let entries = close_live(&buf).expect("no overflow");
         assert_eq!(entries.len(), 1);
         assert!(!buf.is_active());
-        assert!(!buf.route("k", Some(&rec(3)), true));
+        assert!(!buf.route("k", Some(&rec(3)), true, None));
         assert!(close_live(&buf).expect("no overflow").is_empty());
     }
 }

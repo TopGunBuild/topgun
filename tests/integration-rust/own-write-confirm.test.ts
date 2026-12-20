@@ -7,6 +7,13 @@
  * WebSocket connection authenticated as the same principal, which is sent the
  * unstamped LEAVE every other subscriber is sent, byte for byte.
  *
+ * A live snapshot says which writes it covers: `watermark`, below which it
+ * holds every write, and `ownStamps`, the connection's own writes it captured
+ * while it was being built. A subscribe that races the writer's own writes ends each of them by
+ * the client end rule — a stamped frame, or a snapshot that covers it — on a
+ * row at least as new as the write, and an empty snapshot carries `watermark`
+ * too.
+ *
  * Runs the binary named by RUST_SERVER_BINARY. Waits poll with a ceiling.
  */
 
@@ -164,6 +171,79 @@ async function postSync(port: number, token: string, operations: unknown[]) {
   expect(resp.status).toBe(200);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the HTTP sync response
   return deserialize<any>(new Uint8Array(await resp.arrayBuffer()));
+}
+
+/** `a` before `b` in the server's stamp order: millis, counter, node id by code point. */
+function stampCmp(a: Stamp, b: Stamp): number {
+  if (a.millis !== b.millis) return a.millis < b.millis ? -1 : 1;
+  if (a.counter !== b.counter) return a.counter < b.counter ? -1 : 1;
+  return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0;
+}
+
+/** The op stamps every OP_ACK on `conn` names, by op id. */
+function ackedStamps(conn: RawConn): Map<string, Stamp> {
+  const stamps = new Map<string, Stamp>();
+  for (const f of conn.frames) {
+    if (f.msg?.type !== 'OP_ACK') continue;
+    for (const s of f.msg.payload.stamps ?? []) {
+      stamps.set(s.opId, { millis: s.millis, counter: s.counter, nodeId: s.nodeId });
+    }
+  }
+  return stamps;
+}
+
+/**
+ * The client end rule of TG-LIVE-008 on `queryId`'s frames of `conn`: each own
+ * op `[key, id]` with ack stamp `c` must end at a QUERY_UPDATE of `key` stamped
+ * at least `c`, or at a code-less QUERY_RESP with `watermark > c` or
+ * `ownStamps[key] >= c`; the row it ends on must be a write stamped at least
+ * `c` (`stamps`, by op id; every row value names its op id). Returns the
+ * problems found, empty when every op ends so.
+ */
+function endRuleProblems(
+  conn: RawConn,
+  queryId: string,
+  own: Array<[string, string]>,
+  stamps: Map<string, Stamp>,
+): string[] {
+  const problems: string[] = [];
+  for (const [key, id] of own) {
+    const c = stamps.get(id)!;
+    let view = new Map<string, string>();
+    let ended: string | null = null;
+    for (const f of conn.frames) {
+      const payload = f.msg?.payload;
+      if (payload?.queryId !== queryId) continue;
+      let ends = false;
+      if (f.msg.type === 'QUERY_RESP') {
+        if (payload.code !== undefined) {
+          problems.push(`${queryId}: a coded answer ${payload.code}`);
+          continue;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a snapshot row
+        view = new Map(payload.results.map((r: any) => [r.key, r.value.id]));
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- an ownStamps entry
+        const mine = (payload.ownStamps ?? []).find((s: any) => s.key === key);
+        ends =
+          (payload.watermark !== undefined && stampCmp(payload.watermark, c) > 0) ||
+          (mine !== undefined && stampCmp(mine, c) >= 0);
+      } else if (f.msg.type === 'QUERY_UPDATE') {
+        if (payload.changeType === 'LEAVE') view.delete(payload.key);
+        else view.set(payload.key, payload.value.id);
+        ends = payload.key === key && payload.stamp && stampCmp(payload.stamp, c) >= 0;
+      }
+      if (ends) {
+        const row = view.get(key);
+        ended = row ?? 'no row';
+        if (row === undefined || stampCmp(stamps.get(row)!, c) < 0) {
+          problems.push(`${queryId}: own op ${id} of ${key} ends on ${ended}`);
+        }
+        break;
+      }
+    }
+    if (ended === null) problems.push(`${queryId}: nothing ends own op ${id} of ${key}`);
+  }
+  return problems;
 }
 
 describe('Integration: own-write confirm (TG-LIVE-008)', () => {
@@ -338,4 +418,83 @@ describe('Integration: own-write confirm (TG-LIVE-008)', () => {
       pHides: [],
     });
   });
+  test('a live snapshot of an empty map, and one a filter leaves empty, carries a watermark', async () => {
+    const port = server!.port;
+    const mapName = 'confirm-empty';
+    const w = await RawConn.open(port, createTestToken('confirm-empty', ['ADMIN']));
+    conns.push(w);
+    expect(await w.subscribe('none', mapName, {})).toEqual([]);
+    await w.write(put('seed', mapName, 'a', row('a', 1)));
+    expect(await w.subscribe('miss', mapName, { where: { t: 'never' } })).toEqual([]);
+
+    for (const queryId of ['none', 'miss']) {
+      const resp = w.frames.find(
+        (f) => f.msg?.type === 'QUERY_RESP' && f.msg.payload.queryId === queryId,
+      )!.msg.payload;
+      expect(resp.code).toBeUndefined();
+      expect(resp.watermark).toEqual({
+        millis: expect.any(Number),
+        counter: expect.any(Number),
+        nodeId: expect.any(String),
+      });
+      expect(resp.ownStamps).toBeUndefined();
+    }
+  });
+
+  test("subscribes racing the writer's own writes end each own write by a stamped frame or a covering snapshot", async () => {
+    const port = server!.port;
+    const mapName = 'confirm-race';
+    const KEYS = 40;
+    const SUBSCRIBES = 24;
+    const ROUNDS_PER_SUBSCRIBE = 6;
+    const BATCH = 4;
+    const w = await RawConn.open(port, createTestToken('confirm-race-w', ['ADMIN']));
+    const writers = [w];
+    for (let i = 0; i < 2; i++) {
+      writers.push(await RawConn.open(port, createTestToken(`confirm-race-x${i}`, ['ADMIN'])));
+    }
+    conns.push(...writers);
+
+    // Every connection streams batches of ops with ids to the same keys; the
+    // writer also subscribes a new live query every few rounds, so each
+    // subscribe's scan, fence and close race its own writes and the others'.
+    const own: Array<[string, string]> = [];
+    const sent = new Map<RawConn, number>();
+    const queryIds: string[] = [];
+    let n = 0;
+    for (let round = 0; round < SUBSCRIBES * ROUNDS_PER_SUBSCRIBE; round++) {
+      if (round % ROUNDS_PER_SUBSCRIBE === 0) {
+        const queryId = `race-${queryIds.length}`;
+        queryIds.push(queryId);
+        w.send({ type: 'QUERY_SUB', payload: { queryId, mapName, query: {} } });
+      }
+      writers.forEach((conn, who) => {
+        const ops = [];
+        for (let b = 0; b < BATCH; b++) {
+          const id = `${who}-${n++}`;
+          const key = `k${(round * BATCH + b + who * 7) % KEYS}`;
+          ops.push(put(id, mapName, key, { id, v: n }));
+          if (conn === w) own.push([key, id]);
+        }
+        conn.send({ type: 'OP_BATCH', payload: { ops } });
+        sent.set(conn, (sent.get(conn) ?? 0) + BATCH);
+      });
+      await sleep(1);
+    }
+    await until(
+      'every OP_ACK and every snapshot',
+      () =>
+        writers.every((conn) => ackedStamps(conn).size === sent.get(conn)) &&
+        queryIds.every((q) =>
+          w.frames.some((f) => f.msg?.type === 'QUERY_RESP' && f.msg.payload.queryId === q),
+        ),
+      30_000,
+    );
+    await sleep(QUIET_MS);
+
+    const stamps = new Map<string, Stamp>();
+    for (const conn of writers) for (const [id, s] of ackedStamps(conn)) stamps.set(id, s);
+    const problems = queryIds.flatMap((q) => endRuleProblems(w, q, own, stamps));
+    expect(problems.slice(0, 10)).toEqual([]);
+  }, 60_000);
 });

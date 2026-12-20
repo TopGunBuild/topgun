@@ -123,8 +123,25 @@ impl LoadScenario for ThroughputScenario {
             } else {
                 Query::default()
             };
+            // Each setup subscribe is timed from its `QUERY_SUB` to its
+            // `QUERY_RESP`: they run one at a time before the writes, so this
+            // is the subscribe path's own cost.
+            let mut micros = Vec::with_capacity(self.config.num_connections);
             for conn_idx in 0..self.config.num_connections {
+                let started = std::time::Instant::now();
                 subscribe_own_map(&pool, conn_idx, query.clone()).await?;
+                micros.push(started.elapsed().as_micros() as u64);
+            }
+            micros.sort_unstable();
+            let at = |q: usize| micros[(micros.len() * q / 100).min(micros.len() - 1)];
+            if !micros.is_empty() {
+                println!(
+                    "setup subscribe latency (QUERY_SUB to QUERY_RESP, {} subscribes): \
+                     p50 {} us, p99 {} us",
+                    micros.len(),
+                    at(50),
+                    at(99)
+                );
             }
         }
         // Store via OnceCell — setup() takes &self so interior mutability is required.

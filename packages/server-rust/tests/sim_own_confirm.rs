@@ -3,7 +3,11 @@
 //! fan-out lanes parked while two writers write at once: for every own op of a
 //! key, each of the writer's queries has received a frame of that key stamped
 //! with at least the op's ack stamp — also the query no write of the run
-//! matches, which no frame of a written key reaches but a confirm.
+//! matches, which no frame of a written key reaches but a confirm. A writer
+//! that subscribes during its own in-flight writes, and a writer whose stream
+//! is marked by a stage overflow during them and re-snapshotted, end every own
+//! op by a stamped frame or by a snapshot that covers it — by its `watermark`
+//! or its `ownStamps` — and the row is then at that op or a later write.
 
 #![cfg(feature = "simulation")]
 
@@ -11,11 +15,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use topgun_core::messages::base::{ChangeEventType, ClientOp, Query, SortDirection, SortField};
+use topgun_core::messages::base::{
+    ChangeEventType, ClientOp, PredicateNode, PredicateOp, Query, SortDirection, SortField,
+};
 use topgun_core::messages::query::{QuerySubMessage, QuerySubPayload};
 use topgun_core::messages::sync::ClientOpMessage;
 use topgun_core::messages::Message;
 use topgun_core::{LWWRecord, Timestamp};
+use topgun_server::network::delta_stage::STAGE_MAX_ENTRIES;
 use topgun_server::network::{ConnectionConfig, ConnectionId, ConnectionKind, OutboundMessage};
 use topgun_server::service::domain::CrdtService;
 use topgun_server::service::operation::{
@@ -87,7 +94,7 @@ fn subscribe_op(
 }
 
 /// A client op with id `id` from `connection`: `Some(n)` puts
-/// `{t: "w", v: n}`, `None` removes the key. Returns the ack stamp.
+/// `{t: "w", v: n, id}`, `None` removes the key. Returns the ack stamp.
 async fn client_write(
     crdt: Arc<CrdtService>,
     map: String,
@@ -100,13 +107,14 @@ async fn client_write(
     ctx.partition_id = Some(topgun_core::hash_to_partition(&key));
     ctx.connection_id = Some(connection);
     let op = ClientOp {
-        id: Some(id),
+        id: Some(id.clone()),
         map_name: map,
         key,
         record: Some(n.map(|n| LWWRecord {
             value: Some(rmpv::Value::Map(vec![
                 (rmpv::Value::from("t"), rmpv::Value::from("w")),
                 (rmpv::Value::from("v"), rmpv::Value::from(n)),
+                (rmpv::Value::from("id"), rmpv::Value::from(id.as_str())),
             ])),
             timestamp: stamp("client"),
             ttl_ms: None,
@@ -283,4 +291,402 @@ async fn sim_each_live_query_of_a_writer_receives_its_own_writes_stamp_under_a_p
         let _ = connections.remove(w.id);
         let _ = connections.remove(x.id);
     }
+}
+
+/// The unfiltered live query of the end-rule arms.
+const LIVE: &str = "live";
+/// The marked arm writes a stage's worth of keys per round, so it runs fewer.
+const MARKED_ITERATIONS: usize = 2;
+const MARKED_ROUNDS: usize = 2;
+/// The marked arm's query matches the writes with `v` below this.
+const MARKED_ROWS: usize = 10_000;
+
+/// A live query of the writes with `v` below `bound`.
+fn rows_below(bound: usize) -> Query {
+    Query {
+        predicate: Some(PredicateNode {
+            op: PredicateOp::Lt,
+            attribute: Some("v".to_string()),
+            value: Some(rmpv::Value::from(u64::try_from(bound).expect("small"))),
+            ..PredicateNode::default()
+        }),
+        ..Query::default()
+    }
+}
+
+/// An own op: its key, its id and its ack stamp.
+type Own = (String, String, Timestamp);
+
+/// The op id a row's value names.
+fn row_id(value: &rmpv::Value) -> Option<String> {
+    value
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("id"))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::to_string)
+}
+
+/// Every frame already waiting on `rx`, read as the connection's writer reads
+/// it: the delta stage is pumped behind each frame, and a re-snapshot taken
+/// off counts as written, which ends it (TG-LIVE-004).
+fn drain_pumped(
+    handle: &topgun_server::network::ConnectionHandle,
+    rx: &mut mpsc::Receiver<OutboundMessage>,
+    frames: &mut Vec<Message>,
+) {
+    loop {
+        handle.pump();
+        let Ok(frame) = rx.try_recv() else {
+            return;
+        };
+        if let OutboundMessage::Resnapshot { registration, .. } = &frame {
+            handle.stage.release(*registration);
+        }
+        if let Some(bytes) = frame.payload() {
+            frames.push(rmp_serde::from_slice::<Message>(bytes).expect("decodes"));
+        }
+    }
+}
+
+/// Applies the client end rule of TG-LIVE-008 to `query_id`'s frames: for
+/// each own op `(key, c)`, the first frame that ends its overlay is a
+/// `QUERY_UPDATE` of `key` stamped at least `c` (1) or a code-less
+/// `QUERY_RESP` with `watermark > c` or `ownStamps[key] >= c` (2). Asserts
+/// that one exists and that the row it leaves is the write of an op stamped
+/// at least `c` (`stamps`: every op's ack stamp by op id), so ending there
+/// shows no older row — or no row, when the op's write is not a row of the
+/// query (`is_row`; every write of a key in these arms is a row, or none is).
+/// Returns how many ops a `QUERY_RESP` after the first ended — a
+/// re-snapshot's.
+fn assert_end_rule(
+    frames: &[Message],
+    query_id: &str,
+    own: &[Own],
+    stamps: &HashMap<String, Timestamp>,
+    is_row: &dyn Fn(&str) -> bool,
+    context: &str,
+) -> usize {
+    let ends_on_row = |view: &HashMap<String, String>, (key, id, c): &Own| {
+        let Some(row) = view.get(key) else {
+            assert!(
+                !is_row(id),
+                "{context}: the own op {id} of {key} stamped {c:?} ends with no row"
+            );
+            return;
+        };
+        assert!(
+            stamps[row] >= *c,
+            "{context}: the own op {id} of {key} stamped {c:?} ends on the older row {row} \
+             stamped {:?}",
+            stamps[row]
+        );
+    };
+    let mut open: Vec<&Own> = own.iter().collect();
+    let mut view: HashMap<String, String> = HashMap::new();
+    let mut snapshots = 0;
+    let mut by_resnapshot = 0;
+    for frame in frames {
+        match frame {
+            Message::QueryResp(r) if r.payload.query_id == query_id => {
+                let r = &r.payload;
+                assert_eq!(r.code, None, "{context}: a coded answer {r:?}");
+                snapshots += 1;
+                view = r
+                    .results
+                    .iter()
+                    .filter_map(|e| Some((e.key.clone(), row_id(&e.value)?)))
+                    .collect();
+                let own_stamps: HashMap<&str, Timestamp> = r
+                    .own_stamps
+                    .iter()
+                    .flatten()
+                    .map(|s| {
+                        let stamp = Timestamp {
+                            millis: s.millis,
+                            counter: s.counter,
+                            node_id: s.node_id.clone(),
+                        };
+                        (s.key.as_str(), stamp)
+                    })
+                    .collect();
+                open.retain(|op| {
+                    let (key, _, c) = op;
+                    let ends = r.watermark.as_ref().is_some_and(|wm| wm > c)
+                        || own_stamps.get(key.as_str()).is_some_and(|s| s >= c);
+                    if ends {
+                        ends_on_row(&view, op);
+                        by_resnapshot += usize::from(snapshots > 1);
+                    }
+                    !ends
+                });
+            }
+            Message::QueryUpdate { payload } if payload.query_id == query_id => {
+                match row_id(&payload.value) {
+                    Some(id) if payload.change_type != ChangeEventType::LEAVE => {
+                        view.insert(payload.key.clone(), id);
+                    }
+                    _ => {
+                        view.remove(&payload.key);
+                    }
+                }
+                open.retain(|op| {
+                    let (key, _, c) = op;
+                    let ends =
+                        payload.key == *key && payload.stamp.as_ref().is_some_and(|s| s >= c);
+                    if ends {
+                        ends_on_row(&view, op);
+                    }
+                    !ends
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some((key, id, c)) = open.first() {
+        panic!(
+            "{context}: no frame of {query_id} ends the own op {id} of {key} stamped {c:?} \
+             ({} ops not ended)",
+            open.len()
+        );
+    }
+    by_resnapshot
+}
+
+/// Writes `Some(n)` to every key from each of `writers`, every op with
+/// an id, and records the ack stamps: the writer's in `own`, all in `stamps`.
+fn spawn_writes(
+    crdt: &Arc<CrdtService>,
+    map: &str,
+    keys: &[String],
+    writers: &[(ConnectionId, &str)],
+    tag: &str,
+) -> Vec<(
+    String,
+    String,
+    String,
+    tokio::task::JoinHandle<Option<Timestamp>>,
+)> {
+    let mut tasks = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        for (n, (writer, who)) in writers.iter().enumerate() {
+            let id = format!("{who}-{tag}-{i}");
+            let task = tokio::spawn(client_write(
+                Arc::clone(crdt),
+                map.to_string(),
+                *writer,
+                id.clone(),
+                key.clone(),
+                Some(i64::try_from(i * 2 + n).expect("small")),
+            ));
+            tasks.push(((*who).to_string(), id, key.clone(), task));
+        }
+    }
+    tasks
+}
+
+async fn acks(
+    tasks: Vec<(
+        String,
+        String,
+        String,
+        tokio::task::JoinHandle<Option<Timestamp>>,
+    )>,
+    own: &mut Vec<Own>,
+    stamps: &mut HashMap<String, Timestamp>,
+) {
+    for (who, id, key, task) in tasks {
+        let c = task
+            .await
+            .expect("the write task")
+            .expect("an op with an id has an ack stamp");
+        if who == "w" {
+            own.push((key, id.clone(), c.clone()));
+        }
+        stamps.insert(id, c);
+    }
+}
+
+/// On node 0, with nodes 1 and 2 partitioned and the fan-out lanes parked,
+/// writer `w` subscribes an unfiltered live query while its own writes and a
+/// second writer's are in flight: writes applied before the subscribe's scan,
+/// writes made once its lane fence has begun (above its watermark, delivered
+/// while its buffer captures or after its close), and writes made once the
+/// lanes are released, racing the close. Every own op ends by rule (1) or (2)
+/// of the client end rule, on a row at least as new as the op (TG-LIVE-008).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_a_writer_subscribing_during_its_own_writes_ends_each_by_a_frame_or_its_snapshot() {
+    let mut cluster = SimCluster::new(3, 29);
+    cluster.start().expect("cluster starts");
+    let crdt = Arc::clone(&cluster.nodes[0].crdt_service);
+    let registry = Arc::clone(crdt.query_registry());
+    let connections = Arc::clone(&cluster.nodes[0].connection_registry);
+    let node_id = cluster.nodes[0].node_id.clone();
+    cluster.inject_partition(&[1], &[2]);
+
+    for iteration in 0..ITERATIONS {
+        let context = format!("iteration {iteration}");
+        let map = format!("own-snapshot-{iteration}");
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("k{i}")).collect();
+        let (w, mut w_rx) =
+            connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        let (x, _x_rx) = connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        // x's subscription makes the map's writes take fan-out tickets, which
+        // the subscribe's fence then waits for.
+        let response = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, x.id, MISS, miss_query()),
+        )
+        .await
+        .expect("subscribe");
+        assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        let writers = [(w.id, "w"), (x.id, "x")];
+        let mut own = Vec::new();
+        let mut stamps = HashMap::new();
+
+        registry.park_fanout_lanes();
+        let applied = spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-a"));
+        acks(applied, &mut own, &mut stamps).await;
+        let begun = registry.fanout_fences_begun();
+        let subscribe = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, w.id, LIVE, Query::default()),
+        );
+        let during = async {
+            registry.wait_fanout_fences_begun(begun + 1).await;
+            let after_fence = spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-b"));
+            acks(after_fence, &mut own, &mut stamps).await;
+            registry.release_fanout_lanes();
+            spawn_writes(&crdt, &map, &keys, &writers, &format!("{iteration}-c"))
+        };
+        let (response, racing) = tokio::join!(subscribe, during);
+        let response = response.expect("subscribe");
+        assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        acks(racing, &mut own, &mut stamps).await;
+        // The subscribe's answer is sent once its tail closes, which may be
+        // after the call returned.
+        let mut frames = snapshots(&mut w_rx, &[LIVE]).await;
+        registry.fence_lanes().await;
+        drain(&mut w_rx, &mut frames);
+
+        let snapshots = frames
+            .iter()
+            .filter(|f| matches!(f, Message::QueryResp(r) if r.payload.query_id == LIVE))
+            .count();
+        assert_eq!(snapshots, 1, "{context}: one snapshot, no re-snapshot");
+        assert_end_rule(&frames, LIVE, &own, &stamps, &|_| true, &context);
+        let _ = connections.remove(w.id);
+        let _ = connections.remove(x.id);
+    }
+    cluster.heal_partition();
+}
+
+/// On node 0, with nodes 1 and 2 partitioned, writer `w` holds an unfiltered
+/// live query of a quarter of its keys on a four-slot channel. With the lanes parked,
+/// `w` writes more
+/// distinct keys than a stage holds entries; once released, its own
+/// deliveries overflow its stage, which marks its stream: the staged pushes
+/// are discarded and the later ones dropped (TG-LIVE-004). The re-snapshot
+/// covers those ops by its watermark, so every own op still ends by rule (1)
+/// or (2), on a row at least as new as the op, and some by the re-snapshot
+/// (TG-LIVE-008).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_a_marked_writer_stream_ends_each_own_op_by_a_frame_or_its_resnapshot() {
+    let mut cluster = SimCluster::new(3, 31);
+    cluster.start().expect("cluster starts");
+    let crdt = Arc::clone(&cluster.nodes[0].crdt_service);
+    let registry = Arc::clone(crdt.query_registry());
+    let connections = Arc::clone(&cluster.nodes[0].connection_registry);
+    let node_id = cluster.nodes[0].node_id.clone();
+    cluster.inject_partition(&[1], &[2]);
+
+    // More distinct keys than a stage holds entries: each own write stages
+    // the query an entry, a row or a confirm, so the deliveries of one round
+    // overflow it, and the deliveries after the mark are dropped. The query
+    // matches fewer keys than a snapshot holds rows (`max_query_records`), so
+    // the re-snapshot is the query's whole answer.
+    let marked_keys = usize::try_from(STAGE_MAX_ENTRIES).expect("small") + 64;
+    // `w` writes `v = 2 i` to key `k{i}`.
+    let is_row = |id: &str| {
+        let i: usize = id
+            .rsplit('-')
+            .next()
+            .and_then(|i| i.parse().ok())
+            .expect("an op id");
+        i * 2 < MARKED_ROWS
+    };
+    let mut by_resnapshot = 0;
+    for iteration in 0..MARKED_ITERATIONS {
+        let context = format!("iteration {iteration}");
+        let map = format!("own-marked-{iteration}");
+        let keys: Vec<String> = (0..marked_keys).map(|i| format!("k{i}")).collect();
+        let config = ConnectionConfig {
+            outbound_channel_capacity: 4,
+            ..ConnectionConfig::default()
+        };
+        let (w, mut w_rx) = connections.register(ConnectionKind::Client, &config);
+        let handle = connections.get(w.id).expect("w");
+        let response = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, w.id, LIVE, rows_below(MARKED_ROWS)),
+        )
+        .await
+        .expect("subscribe");
+        assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        let mut frames = snapshots(&mut w_rx, &[LIVE]).await;
+        let sub = registry
+            .get_subscription(&map, w.id, LIVE)
+            .expect("the registration");
+        let mut own = Vec::new();
+        let mut stamps = HashMap::new();
+
+        for round in 0..MARKED_ROUNDS {
+            registry.park_fanout_lanes();
+            let writes = spawn_writes(
+                &crdt,
+                &map,
+                &keys,
+                &[(w.id, "w")],
+                &format!("{iteration}-{round}"),
+            );
+            acks(writes, &mut own, &mut stamps).await;
+            registry.release_fanout_lanes();
+            registry.fence_lanes().await;
+            // Read until no re-snapshot is owed: a stream seen marked waits
+            // for its next QUERY_RESP.
+            let mut owed = false;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    owed |= handle.stage.is_marked(&sub);
+                    let before = frames.len();
+                    drain_pumped(&handle, &mut w_rx, &mut frames);
+                    if frames[before..]
+                        .iter()
+                        .any(|f| matches!(f, Message::QueryResp(r) if r.payload.query_id == LIVE))
+                    {
+                        owed = false;
+                    }
+                    if !owed && !handle.stage.is_marked(&sub) && handle.stage.entries() == 0 {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{context}: the re-snapshot within 10 s"));
+        }
+
+        let snapshots = frames
+            .iter()
+            .filter(|f| matches!(f, Message::QueryResp(r) if r.payload.query_id == LIVE))
+            .count();
+        assert!(snapshots > 1, "{context}: the stream is re-snapshotted");
+        by_resnapshot += assert_end_rule(&frames, LIVE, &own, &stamps, &is_row, &context);
+        let _ = connections.remove(w.id);
+    }
+    assert!(
+        by_resnapshot > 0,
+        "some own op is ended by a re-snapshot alone"
+    );
+    cluster.heal_partition();
 }

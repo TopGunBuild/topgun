@@ -26,7 +26,9 @@ use topgun_core::LWWRecord;
 use tower::Service;
 
 use topgun_core::messages::base::{ChangeEventType, Query};
-use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload, QueryResultEntry};
+use topgun_core::messages::query::{
+    KeyStamp, QueryRespMessage, QueryRespPayload, QueryResultEntry,
+};
 use topgun_core::messages::vector::{
     VectorSearchPayload, VectorSearchRespPayload, VectorSearchResult,
 };
@@ -913,7 +915,9 @@ impl QueryRegistry {
     ///
     /// Per candidate the write is first offered to its snapshot buffer: a
     /// subscription whose snapshot is still being built captures it, the
-    /// writer's own included, and the snapshot carries it. Otherwise the
+    /// writer's own included, and the snapshot carries it — a write of the
+    /// subscription's own connection with its confirm stamp, which the
+    /// snapshot names in `ownStamps` (TG-LIVE-008). Otherwise the
     /// window applies it and its deltas are sent as `QUERY_UPDATE`s, to the
     /// writing connection as to every other: the writer's window follows its
     /// own writes and the writer learns from the stream that its write reached
@@ -986,7 +990,10 @@ impl QueryRegistry {
                 _ => None,
             };
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
-            if sub.delta_buffer.route(key, new_record, matches) {
+            if sub
+                .delta_buffer
+                .route(key, new_record, matches, own.as_deref())
+            {
                 continue;
             }
             #[cfg(test)]
@@ -1481,7 +1488,8 @@ impl OverflowReason {
 }
 
 /// The frame a subscriber is sent for `snapshot` with the `entries` captured
-/// during its scan folded in. Runs under the snapshot buffer's lock.
+/// during its scan folded in, and the captured own stamps in `ownStamps`,
+/// sorted by key. Runs under the snapshot buffer's lock.
 fn folded_snapshot_frame(
     mut snapshot: QueryRespPayload,
     page_cursor: &PageCursor,
@@ -1490,6 +1498,14 @@ fn folded_snapshot_frame(
     now: u64,
 ) -> Result<Vec<u8>, rmp_serde::encode::Error> {
     fold_captured(&mut snapshot.results, sub, entries, now);
+    // The own writes the buffer captured, which the watermark may not cover:
+    // the snapshot names each by its highest own stamp (TG-LIVE-008).
+    let mut own: Vec<KeyStamp> = entries
+        .iter()
+        .filter_map(|(key, e)| e.own.clone().map(|ts| KeyStamp::new(key.clone(), ts)))
+        .collect();
+    own.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    snapshot.own_stamps = (!own.is_empty()).then_some(own);
     // Also when no row of the page changed: a capture past the page means
     // more rows follow it.
     page_cursor.repaginate(&mut snapshot, &sub.live_window);
@@ -1711,6 +1727,10 @@ pub struct QueryService {
     /// the DAG. Set via `with_linear_engine_for_tests()` only where a unit test
     /// must exercise the linear path.
     linear_engine_for_tests: bool,
+    /// The node clock its `WriteAdmission` mints op stamps with, from which a
+    /// live snapshot's watermark is minted before its lane fence
+    /// (TG-LIVE-008). `None` (tests) sends every snapshot without one.
+    node_hlc: Option<Arc<parking_lot::Mutex<topgun_core::HLC>>>,
     /// Set once the re-snapshot request drain is spawned (TG-LIVE-004).
     resnapshot_drain: std::sync::OnceLock<()>,
     /// The subscribe tasks admitted and not yet ended, at most
@@ -1892,6 +1912,7 @@ impl QueryService {
             sql_query_backend,
             coordinator: None,
             linear_engine_for_tests: false,
+            node_hlc: None,
             resnapshot_drain: std::sync::OnceLock::new(),
             subscribe_tasks: Arc::new(Semaphore::new(SUBSCRIBE_TASKS_MAX)),
             subscribe_task_waiters: Arc::new(Waiters::new(
@@ -1923,6 +1944,15 @@ impl QueryService {
     #[must_use]
     pub fn with_coordinator(mut self, coordinator: Arc<ClusterQueryCoordinator>) -> Self {
         self.coordinator = Some(coordinator);
+        self
+    }
+
+    /// Gives the service the node clock, the one its `WriteAdmission` mints op
+    /// stamps with, so a live snapshot's watermark orders against those stamps
+    /// (TG-LIVE-008). Never a private clock or the wall clock.
+    #[must_use]
+    pub fn with_node_hlc(mut self, hlc: Arc<parking_lot::Mutex<topgun_core::HLC>>) -> Self {
+        self.node_hlc = Some(hlc);
         self
     }
 
@@ -2505,6 +2535,8 @@ impl QueryService {
             ))));
         };
 
+        let mut snapshot = snapshot;
+        snapshot.watermark = self.mint_watermark();
         // Every write the scan read took its lane ticket before its apply: once
         // the fence passes, each is delivered, and captured if its delivery ran
         // while the buffer was open, so no queued older value of a key can be
@@ -2525,6 +2557,21 @@ impl QueryService {
         // removes it by identity; after a close that ran, that is a no-op.
         guard.armed = closed.response.is_err();
         TailOutcome::Done(closed.response)
+    }
+
+    /// A live snapshot's watermark, minted from the node clock after its scan
+    /// and immediately before its lane fence (TG-LIVE-008): every write stamped
+    /// below it was admitted to its lane before this mint, so the fence
+    /// delivers it before the close; no write ever gets this stamp itself.
+    /// `None` without the node clock (tests).
+    fn mint_watermark(&self) -> Option<Timestamp> {
+        self.node_hlc.as_ref().map(|hlc| hlc.lock().now())
+    }
+
+    /// The node clock the service mints watermarks with, for the wiring test.
+    #[cfg(test)]
+    pub(crate) fn node_hlc(&self) -> Option<&Arc<parking_lot::Mutex<topgun_core::HLC>>> {
+        self.node_hlc.as_ref()
     }
 
     /// Waits for a scan permit, as a metered waiter (TG-LIVE-006). `None` only
@@ -2626,6 +2673,14 @@ impl QueryService {
                         }
                         closed.resnapshot = ResnapshotOutcome::Overflow;
                     } else {
+                        // The captured writes are dropped, so the scan rows
+                        // cover no write by the watermark: the leading frame
+                        // goes without it (TG-LIVE-008).
+                        let snapshot = QueryRespPayload {
+                            watermark: None,
+                            own_stamps: None,
+                            ..snapshot
+                        };
                         closed.response = Ok(OperationResponse::Messages(vec![
                             Message::QueryResp(QueryRespMessage { payload: snapshot }),
                             overflow_frame(OverflowReason::Buffer),
@@ -2800,6 +2855,8 @@ impl QueryService {
             Some(&sub.live_window),
         );
         drop(scan_permit);
+        let mut snapshot = snapshot;
+        snapshot.watermark = self.mint_watermark();
         // 7. Every write the scan read is delivered, or captured.
         self.query_registry.fence_lanes().await;
         // 8. The close.
@@ -6370,6 +6427,34 @@ mod tests {
     }
 
     fn live_over(factory: Arc<RecordStoreFactory>, s_capacity: usize) -> Live {
+        live_built(factory, s_capacity, false)
+    }
+
+    /// The physical time of [`live_clocked`]'s node clock, fixed far ahead of
+    /// the wall clock, so a watermark read from the wall clock instead orders
+    /// below every op stamp.
+    const NODE_CLOCK_MS: u64 = 4_000_000_000_000;
+
+    struct AheadClock;
+
+    impl topgun_core::ClockSource for AheadClock {
+        fn now(&self) -> u64 {
+            NODE_CLOCK_MS
+        }
+    }
+
+    /// [`live`], with the query service given the clock the CRDT service's
+    /// `WriteAdmission` mints op stamps with, as the production wiring does,
+    /// fixed at [`NODE_CLOCK_MS`].
+    fn live_clocked_over(s_capacity: usize) -> Live {
+        live_built(make_factory(), s_capacity, true)
+    }
+
+    fn live_clocked() -> Live {
+        live_clocked_over(test_config().outbound_channel_capacity)
+    }
+
+    fn live_built(factory: Arc<RecordStoreFactory>, s_capacity: usize, clocked: bool) -> Live {
         let registry = Arc::new(QueryRegistry::new());
         let conns = Arc::new(ConnectionRegistry::new());
         let s_config = ConnectionConfig {
@@ -6379,7 +6464,16 @@ mod tests {
         let (s, s_rx) = conns.register(ConnectionKind::Client, &s_config);
         let (w, w_rx) = conns.register(ConnectionKind::Client, &test_config());
         let (f, f_rx) = conns.register(ConnectionKind::Client, &test_config());
-        let svc = Arc::new(QueryService::new(
+        let clock: Box<dyn topgun_core::ClockSource> = if clocked {
+            Box::new(AheadClock)
+        } else {
+            Box::new(topgun_core::SystemClock)
+        };
+        let hlc = Arc::new(parking_lot::Mutex::new(topgun_core::HLC::new(
+            "test-node".to_string(),
+            clock,
+        )));
+        let svc = QueryService::new(
             Arc::clone(&registry),
             Arc::clone(&factory),
             Arc::clone(&conns),
@@ -6387,11 +6481,12 @@ mod tests {
             None,
             #[cfg(feature = "datafusion")]
             None,
-        ));
-        let hlc = Arc::new(parking_lot::Mutex::new(topgun_core::HLC::new(
-            "test-node".to_string(),
-            Box::new(topgun_core::SystemClock),
-        )));
+        );
+        let svc = Arc::new(if clocked {
+            svc.with_node_hlc(Arc::clone(&hlc))
+        } else {
+            svc
+        });
         let crdt = Arc::new(CrdtService::new(
             Arc::clone(&factory),
             Arc::clone(&conns),
@@ -10242,7 +10337,7 @@ mod tests {
                 };
                 assert!(sub
                     .delta_buffer
-                    .route(&key, record.as_ref(), record.is_some()));
+                    .route(&key, record.as_ref(), record.is_some(), None));
             }
             let page_cursor = PageCursor {
                 limit: Some(10_000),
@@ -10731,6 +10826,571 @@ mod tests {
     async fn a_write_parked_between_apply_and_enqueue_holds_the_fence_for_the_subscribers_own_write(
     ) {
         a_write_parked_between_apply_and_enqueue(true).await;
+    }
+
+    // --- TG-LIVE-008: the snapshot watermark ---
+
+    impl Live {
+        /// The stamp the store holds for `key`'s LWW record.
+        async fn stamp_of(&self, key: &str) -> Timestamp {
+            match self.stored(key).await {
+                Some(RecordValue::Lww { timestamp, .. }) => timestamp,
+                other => panic!("expected an LWW record of {key}, got {other:?}"),
+            }
+        }
+    }
+
+    /// The first frame, which must be a `QUERY_RESP`, and the frames after it.
+    fn first_resp(frames: Vec<Message>) -> (QueryRespPayload, Vec<Message>) {
+        let mut frames = frames.into_iter();
+        match frames.next() {
+            Some(Message::QueryResp(resp)) => (resp.payload, frames.collect()),
+            other => panic!("the first frame of the query is not a QUERY_RESP: {other:?}"),
+        }
+    }
+
+    /// Asserts that `snapshot` carries a watermark above the stamp of every
+    /// write in `covered`, each of which is a row of it, and below the stamp of
+    /// every write in `after`; and that every write stamped below it is a row.
+    fn assert_watermark_covers(
+        snapshot: &QueryRespPayload,
+        covered: &[(&str, Timestamp)],
+        after: &[(&str, Timestamp)],
+    ) {
+        assert_eq!(snapshot.code, None, "a delivered snapshot");
+        let wm = snapshot
+            .watermark
+            .as_ref()
+            .expect("a live snapshot carries a watermark");
+        let rows: HashSet<&str> = snapshot.results.iter().map(|e| e.key.as_str()).collect();
+        for (key, stamp) in covered {
+            assert!(
+                stamp < wm,
+                "{key} stamped {stamp} is below the watermark {wm}"
+            );
+        }
+        for (key, stamp) in after {
+            assert!(
+                stamp > wm,
+                "{key}, admitted after the fence began, stamped {stamp}, is above the \
+                 watermark {wm}"
+            );
+        }
+        for (key, stamp) in covered.iter().chain(after) {
+            if stamp < wm {
+                assert!(
+                    rows.contains(key),
+                    "{key} is stamped below the watermark and is a row"
+                );
+            }
+        }
+    }
+
+    /// A subscribe's watermark is above the stamps of the writes its scan read
+    /// — a parked write between its apply and its enqueue, which holds the
+    /// fence, and a queued one among them — and below the stamp of a write
+    /// admitted after its fence began; every write stamped below it is in the
+    /// snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_subscribe_watermark_is_minted_before_its_fence() {
+        let mut fx = live_clocked();
+        let c1 = fx.client_acked(fx.w, put("k1", v(1)), "1").await;
+        let c2 = fx.client_acked(fx.w, put("k2", v(2)), "2").await;
+        fx.watch_map().await;
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k3", v(3))).await;
+        let mut park = fx.crdt.test_park_after_apply(LIVE_MAP, "p");
+        let parked = fx.spawn_client(fx.w, "p", v(4));
+        park.wait_parked().await;
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, mut task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        hold.release();
+        let early = fx.fence_or_return(begun, &mut task).await;
+        assert!(early.is_none(), "the subscribe fences: {early:?}");
+        assert!(!task.is_finished(), "the fence waits for the parked write");
+        fx.client_queued(fx.w, put("late", v(5))).await;
+        park.release();
+        parked.await.expect("the parked write");
+        fx.registry.release_fanout_lanes();
+        let returned = task.await.expect("join").expect("subscribe");
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        fx.registry.fence_lanes().await;
+
+        let (snapshot, _) = first_resp(query_frames(&mut fx.s_rx, LIVE_ID));
+        let covered = [
+            ("k1", c1),
+            ("k2", c2),
+            ("k3", fx.stamp_of("k3").await),
+            ("p", fx.stamp_of("p").await),
+        ];
+        let after = [("late", fx.stamp_of("late").await)];
+        assert_watermark_covers(&snapshot, &covered, &after);
+    }
+
+    /// A re-snapshot's watermark has the subscribe's property: above the
+    /// stamps of the writes before it, of one captured during its scan and of
+    /// one queued when its fence began, below the stamp of a write admitted
+    /// after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_resnapshot_watermark_is_minted_before_its_fence() {
+        let mut fx = live_clocked();
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let c1 = fx.client_acked(fx.w, put("k1", v(1)), "1").await;
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(&fx, LIVE_ID);
+        hold.wait_reached().await;
+        let c2 = fx.client_acked(fx.w, put("k2", v(2)), "2").await;
+        fx.registry.park_fanout_lanes();
+        fx.client_queued(fx.w, put("k3", v(3))).await;
+        let begun = fx.lanes().fences_begun();
+        hold.release();
+        fx.lanes().wait_fences_begun(begun + 1).await;
+        fx.client_queued(fx.w, put("late", v(5))).await;
+        fx.registry.release_fanout_lanes();
+
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let Some(Message::QueryResp(snapshot)) = frames.last() else {
+            panic!("the re-snapshot ends with its QUERY_RESP: {frames:?}");
+        };
+        let covered = [("k1", c1), ("k2", c2), ("k3", fx.stamp_of("k3").await)];
+        let after = [("late", fx.stamp_of("late").await)];
+        assert_watermark_covers(&snapshot.payload, &covered, &after);
+    }
+
+    /// The snapshot of a live subscribe of `query` on the clocked fixture.
+    async fn clocked_snapshot(fx: &mut Live, query: Query) -> QueryRespPayload {
+        let returned = fx
+            .spawn_subscribe_query(query)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+        first_resp(query_frames(&mut fx.s_rx, LIVE_ID)).0
+    }
+
+    /// An empty successful live snapshot carries a watermark like any other:
+    /// over an empty map, and for a filter that matches nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_an_empty_live_snapshot_carries_a_watermark() {
+        let mut fx = live_clocked();
+        let empty_map = clocked_snapshot(&mut fx, Query::default()).await;
+        assert!(empty_map.results.is_empty());
+        assert_eq!(empty_map.code, None);
+        assert!(empty_map.watermark.is_some(), "an empty map: {empty_map:?}");
+
+        let mut fx = live_clocked();
+        let c = fx.client_acked(fx.w, put("k", v(1)), "1").await;
+        let nothing = clocked_snapshot(&mut fx, matches_nothing()).await;
+        assert!(nothing.results.is_empty());
+        assert_eq!(nothing.code, None);
+        let wm = nothing.watermark.expect("a filter matching nothing");
+        assert!(c < wm, "it covers the write it leaves out");
+    }
+
+    /// A cursored live snapshot carries a watermark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_cursored_live_snapshot_carries_a_watermark() {
+        let mut fx = live_clocked();
+        let query = second_page(&fx).await;
+        let page = clocked_snapshot(&mut fx, query).await;
+        let keys: Vec<&str> = page.results.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["c", "d"], "the second page");
+        assert!(page.watermark.is_some(), "{page:?}");
+    }
+
+    /// A one-shot query carries no watermark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_one_shot_answer_carries_no_watermark() {
+        let fx = live_clocked();
+        fx.client(fx.w, put("k", v(1))).await;
+        let answer = fx.fresh(Query::default()).await;
+        assert_eq!(answer.results.len(), 1);
+        assert_eq!(answer.watermark, None);
+        assert_eq!(answer.own_stamps, None);
+    }
+
+    /// A live subscribe of `LIVE_ID` from S whose buffer overflows, with one
+    /// row scanned and S's own write captured: the answered pair.
+    async fn subscribe_overflow_pair(fx: &mut Live) -> (QueryRespPayload, QueryRespPayload) {
+        fx.client(fx.w, put("seed", v(0))).await;
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let task = fx.spawn_subscribe(None);
+        hold.wait_reached().await;
+        fx.client_acked(fx.s, put("own", v(0)), "1").await;
+        for i in 0..=4096 {
+            fx.client(fx.w, put(&format!("w-{i}"), v(i))).await;
+        }
+        let returned = release(hold, task).await;
+        let OperationResponse::Messages(frames) = returned else {
+            panic!("expected [snapshot, overflow], got {returned:?}");
+        };
+        let [Message::QueryResp(lead), Message::QueryResp(overflow)] = &frames[..] else {
+            panic!("expected [snapshot, overflow], got {frames:?}");
+        };
+        (lead.payload.clone(), overflow.payload.clone())
+    }
+
+    /// The coded frame of a re-snapshot of S's live query whose buffer
+    /// overflows.
+    async fn resnapshot_overflow_frame(fx: &mut Live) -> QueryRespPayload {
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(fx, LIVE_ID);
+        hold.wait_reached().await;
+        for i in 0..=4096 {
+            fx.client(fx.w, put(&format!("w-{i}"), v(i))).await;
+        }
+        hold.release();
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        let Some(Message::QueryResp(resp)) = frames.last() else {
+            panic!("the re-snapshot answers a QUERY_RESP: {frames:?}");
+        };
+        assert_eq!(
+            resp.payload.code.as_deref(),
+            Some(QUERY_SNAPSHOT_OVERFLOW),
+            "the re-snapshot overflows"
+        );
+        resp.payload.clone()
+    }
+
+    /// Every answer built in this file for a non-success live answer sets
+    /// `code` and carries no watermark and no own stamps, also from a service
+    /// that has the node clock (TG-LIVE-008, TG-LIVE-001 (c), TG-LIVE-006).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_every_non_success_live_answer_sets_code_and_no_watermark() {
+        let mut table: Vec<(&str, QueryRespPayload)> = Vec::new();
+        for (name, error) in [
+            (
+                "QUERY_FAILED (internal)",
+                OperationError::Internal(anyhow::anyhow!("x")),
+            ),
+            ("QUERY_FAILED (overloaded)", OperationError::Overloaded),
+            (
+                "QUERY_FAILED (timeout)",
+                OperationError::Timeout { timeout_ms: 1 },
+            ),
+        ] {
+            let Message::QueryResp(resp) = query_sub_failed_frame(LIVE_ID, &error) else {
+                panic!("a QUERY_RESP");
+            };
+            table.push((name, resp.payload));
+        }
+
+        let fx = live_clocked();
+        let mut op = fx.subscribe_op(LIVE_ID, LIVE_MAP, None);
+        if let Operation::QuerySubscribe { payload, .. } = &mut op {
+            payload.payload.query = group_by_category();
+        }
+        let OperationResponse::Message(msg) = subscribe(&fx.svc, op).await.expect("answered")
+        else {
+            panic!("a live aggregate is refused with one QUERY_RESP");
+        };
+        let Message::QueryResp(resp) = *msg else {
+            panic!("a QUERY_RESP");
+        };
+        assert_eq!(
+            resp.payload.code.as_deref(),
+            Some(QUERY_LIVE_AGGREGATE_UNSUPPORTED)
+        );
+        table.push(("QUERY_LIVE_AGGREGATE_UNSUPPORTED", resp.payload));
+
+        let mut fx = live_clocked_over(8192);
+        let (_, overflow) = subscribe_overflow_pair(&mut fx).await;
+        table.push(("subscribe overflow", overflow));
+
+        let mut fx = live_clocked_over(8192);
+        table.push((
+            "re-snapshot overflow",
+            resnapshot_overflow_frame(&mut fx).await,
+        ));
+
+        for (name, resp) in &table {
+            assert!(resp.code.is_some(), "{name} sets code");
+            assert_eq!(resp.watermark, None, "{name} carries no watermark");
+            assert_eq!(resp.own_stamps, None, "{name} carries no own stamps");
+        }
+    }
+
+    /// A subscribe whose buffer overflows with S's own write captured leads
+    /// with the scan snapshot without code, watermark or own stamps, then the
+    /// coded overflow: the captured writes are dropped, so the leading frame
+    /// covers none of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_subscribe_overflow_pair_leads_without_a_watermark() {
+        let mut fx = live_clocked_over(8192);
+        let (lead, overflow) = subscribe_overflow_pair(&mut fx).await;
+        assert_eq!(lead.code, None, "the leading frame has no code");
+        let keys: Vec<&str> = lead.results.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["seed"], "the scan rows");
+        assert_eq!(lead.watermark, None, "the leading frame has no watermark");
+        assert_eq!(lead.own_stamps, None, "the leading frame has no own stamps");
+        assert_eq!(overflow.code.as_deref(), Some(QUERY_SNAPSHOT_OVERFLOW));
+        assert_eq!(overflow.watermark, None);
+    }
+
+    // --- TG-LIVE-008: own writes the snapshot captured, and marked streams ---
+
+    /// `op` under op id `id`: only an op with an id gets a confirm.
+    fn with_id(op: ClientOp, id: &str) -> ClientOp {
+        ClientOp {
+            id: Some(id.to_string()),
+            ..op
+        }
+    }
+
+    impl Live {
+        /// Applies `op` as a client op of `conn` and waits until its lane has
+        /// delivered it, without a fence, so a write parked elsewhere does not
+        /// hold it.
+        async fn client_delivered(&self, conn: ConnectionId, op: ClientOp) {
+            let lane = self.lane(&op.key);
+            self.client_queued(conn, op).await;
+            self.lanes().wait_entries_at_most(lane, 0).await;
+        }
+
+        /// Takes every scan permit, so the next scan waits for one.
+        fn hold_scan_permits(&self) -> OwnedSemaphorePermit {
+            let n = u32::try_from(self.svc.scan_permits.available_permits()).expect("fits u32");
+            Arc::clone(&self.svc.scan_permits)
+                .try_acquire_many_owned(n)
+                .expect("every scan permit is free")
+        }
+
+        /// Waits until a re-snapshot of S's live query waits for a scan
+        /// permit: it holds its frame slot and has not activated its buffer.
+        async fn wait_resnapshot_at_scan_permit(&self) {
+            eventually(
+                "the re-snapshot waits for a scan permit",
+                std::time::Duration::from_secs(5),
+                || self.svc.scan_waiters.waiting.lock().1.len() == 1,
+            )
+            .await;
+            assert!(
+                !self.buffer().is_active(),
+                "the re-snapshot has not activated its buffer"
+            );
+        }
+    }
+
+    /// An own write delivered after the snapshot's watermark was minted and
+    /// before its close is captured with a stamp above the watermark, and the
+    /// snapshot names it in `ownStamps` with that stamp; a later capture of the
+    /// key by another writer keeps it; a foreign captured write is not named;
+    /// an own write delivered after the close gets its stamped frame instead
+    /// (TG-LIVE-008).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_an_own_write_captured_above_the_watermark_is_in_own_stamps() {
+        let mut fx = live_clocked();
+        let own = fx.key_off_lane("p", "own-");
+        let foreign = fx.key_off_lane("p", "foreign-");
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        let (begun, mut task) = fx.spawn_counted();
+        hold.wait_reached().await;
+        // A write parked between its apply and its enqueue holds the fence,
+        // so the buffer stays open after the watermark is minted.
+        let mut park = fx.crdt.test_park_after_apply(LIVE_MAP, "p");
+        let parked = fx.spawn_client(fx.w, "p", v(0));
+        park.wait_parked().await;
+        hold.release();
+        let early = fx.fence_or_return(begun, &mut task).await;
+        assert!(early.is_none(), "the subscribe fences: {early:?}");
+
+        fx.client_delivered(fx.s, with_id(put(&own, v(1)), "1"))
+            .await;
+        let c = fx.stamp_of(&own).await;
+        fx.client_delivered(fx.w, put(&own, v(2))).await;
+        fx.client_delivered(fx.w, put(&foreign, v(3))).await;
+        assert!(
+            !task.is_finished(),
+            "the fence still waits for the parked write"
+        );
+        park.release();
+        parked.await.expect("the parked write");
+        let returned = task.await.expect("join").expect("subscribe");
+        assert!(matches!(returned, OperationResponse::Empty), "{returned:?}");
+
+        let (snapshot, after) = first_resp(query_frames(&mut fx.s_rx, LIVE_ID));
+        assert!(after.is_empty(), "every write is captured: {after:?}");
+        let wm = snapshot.watermark.clone().expect("a watermark");
+        assert!(
+            c > wm,
+            "the own write, stamped {c}, is above the watermark {wm}"
+        );
+        assert_eq!(
+            snapshot.own_stamps,
+            Some(vec![KeyStamp::new(own.clone(), c)]),
+            "only the own write, at its own stamp"
+        );
+        let rows: BTreeMap<&str, &rmpv::Value> = snapshot
+            .results
+            .iter()
+            .map(|e| (e.key.as_str(), &e.value))
+            .collect();
+        assert_eq!(rows.get(own.as_str()), Some(&&v(2)), "the last arrival");
+        assert_eq!(rows.get(foreign.as_str()), Some(&&v(3)));
+
+        let c2 = fx.client_acked(fx.s, put(&own, v(4)), "2").await;
+        let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+        assert!(
+            matches!(&frames[..], [Message::QueryUpdate { payload }]
+                if payload.key == own && payload.stamp.as_ref() == Some(&c2)),
+            "an own write after the close is confirmed by its frame: {frames:?}"
+        );
+    }
+
+    /// How a test marks the writer's own stream.
+    #[derive(Clone, Copy, Debug)]
+    enum WriterMark {
+        /// A delta of the writer's subscription fails to encode.
+        EncodeFailure,
+        /// The writer's stage overflows (TG-LIVE-004).
+        StageOverflow,
+    }
+
+    /// S's stream is marked; its re-snapshot waits for a scan permit, before
+    /// its `activate`. S's own write delivered then has its push dropped, and
+    /// the re-snapshot `QUERY_RESP` covers it by its watermark (TG-LIVE-008).
+    async fn a_marked_writer_stream_is_covered_by_its_resnapshot(mark: WriterMark) {
+        let mut fx = match mark {
+            WriterMark::EncodeFailure => live_clocked(),
+            WriterMark::StageOverflow => live_clocked_over(8),
+        };
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let permits = fx.hold_scan_permits();
+        match mark {
+            WriterMark::EncodeFailure => {
+                // The lane's thread only: the encode of "bad" fails there.
+                fx.registry.set_route_hold(Some(Arc::new(|key: &str| {
+                    VALUE_ENCODE_FAILS.with(|fails| fails.set(key == "bad"));
+                })));
+                fx.client(fx.w, put("bad", v(1))).await;
+            }
+            WriterMark::StageOverflow => {
+                // Each write stages S a SERVER_EVENT, then an update: the
+                // second write's update overflows three entries.
+                fx.conns.stage_budget().set_limits(
+                    3,
+                    crate::network::delta_stage::STAGE_MAX_BYTES,
+                    crate::network::delta_stage::NODE_STAGE_BUDGET,
+                );
+                for _ in 0..6 {
+                    assert!(s.try_send(OutboundMessage::Close(None)));
+                }
+                fx.client(fx.w, put("k1", v(1))).await;
+                fx.client(fx.w, put("k2", v(2))).await;
+            }
+        }
+        fx.wait_resnapshot_at_scan_permit().await;
+        let c = fx.client_acked(fx.s, put("own", v(7)), "1").await;
+        drop(permits);
+
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, Message::QueryUpdate { payload } if payload.key == "own")),
+            "{mark:?}: the own push is dropped on the marked stream: {frames:?}"
+        );
+        let Some(Message::QueryResp(resp)) = frames.last() else {
+            panic!("{mark:?}: the re-snapshot ends with its QUERY_RESP: {frames:?}");
+        };
+        let resp = &resp.payload;
+        assert_eq!(resp.code, None, "{mark:?}: a delivered re-snapshot");
+        let wm = resp
+            .watermark
+            .as_ref()
+            .expect("the re-snapshot carries a watermark");
+        assert!(
+            &c < wm,
+            "{mark:?}: the own write, stamped {c}, is below the watermark {wm}"
+        );
+        assert!(
+            resp.results.iter().any(|e| e.key == "own"),
+            "{mark:?}: the re-snapshot's scan read the own write"
+        );
+        assert_eq!(resp.own_stamps, None, "{mark:?}: nothing was captured");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_writer_stream_marked_by_a_failed_encode_is_covered_by_its_resnapshot() {
+        a_marked_writer_stream_is_covered_by_its_resnapshot(WriterMark::EncodeFailure).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_writer_stream_marked_by_a_stage_overflow_is_covered_by_its_resnapshot() {
+        a_marked_writer_stream_is_covered_by_its_resnapshot(WriterMark::StageOverflow).await;
+    }
+
+    /// S's stream is marked and S's own write is dropped before the
+    /// re-snapshot's `activate`; the re-snapshot overflows, answering one coded
+    /// frame without a watermark, and the resubscribe's snapshot covers the own
+    /// write by its watermark (TG-LIVE-008).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_a_marked_writer_stream_whose_resnapshot_overflows_is_covered_by_the_resubscribe(
+    ) {
+        let mut fx = live_clocked_over(8192);
+        fx.spawn_subscribe(None)
+            .await
+            .expect("join")
+            .expect("subscribe");
+        let _ = binary_frames(&mut fx.s_rx);
+        let s = fx.conns.get(fx.s).expect("s");
+        let permits = fx.hold_scan_permits();
+        let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
+        mark_for_resnapshot(&fx, LIVE_ID);
+        fx.wait_resnapshot_at_scan_permit().await;
+        let c = fx.client_acked(fx.s, put("own", v(7)), "1").await;
+        drop(permits);
+        hold.wait_reached().await;
+        for i in 0..=4096 {
+            fx.client(fx.w, put(&format!("w-{i}"), v(i))).await;
+        }
+        hold.release();
+
+        let frames = read_until_snapshot(&s, &mut fx.s_rx, LIVE_ID).await;
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, Message::QueryUpdate { payload } if payload.key == "own")),
+            "the own push is dropped on the marked stream: {frames:?}"
+        );
+        let Some(Message::QueryResp(resp)) = frames.last() else {
+            panic!("the re-snapshot answers a QUERY_RESP: {frames:?}");
+        };
+        assert_eq!(
+            resp.payload.code.as_deref(),
+            Some(QUERY_SNAPSHOT_OVERFLOW),
+            "the re-snapshot overflows"
+        );
+        assert_eq!(resp.payload.watermark, None);
+        assert_eq!(resp.payload.own_stamps, None);
+
+        let resubscribed = clocked_snapshot(&mut fx, Query::default()).await;
+        assert_eq!(resubscribed.code, None);
+        let wm = resubscribed
+            .watermark
+            .expect("the resubscribe's snapshot carries a watermark");
+        assert!(
+            c < wm,
+            "the own write, stamped {c}, is below the watermark {wm}"
+        );
+        assert!(resubscribed.results.iter().any(|e| e.key == "own"));
     }
 
     /// The subscriber's own write lands while its buffer is open, after its

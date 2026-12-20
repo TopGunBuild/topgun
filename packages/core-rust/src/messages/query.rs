@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::base::Query;
+use crate::hlc::{serde_number, Timestamp};
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -136,6 +137,51 @@ pub struct QueryRespPayload {
     /// human-readable message.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub code: Option<String>,
+    /// Snapshot watermark of a successful live snapshot: a stamp minted from
+    /// the node clock before the snapshot's lane fence, so the snapshot
+    /// contains every write whose server-minted stamp is below it
+    /// (TG-LIVE-008). Absent on one-shot answers and on every answer that sets
+    /// `code`; `None` is not written, so a frame without it is byte-identical
+    /// to one encoded before the field existed, and a frame of an older sender
+    /// decodes to `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub watermark: Option<Timestamp>,
+    /// The connection's own writes the snapshot captured while it was being
+    /// built, one entry per key with the highest own stamp captured, sorted by
+    /// key (TG-LIVE-008). Absent when there is none; not written when `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub own_stamps: Option<Vec<KeyStamp>>,
+}
+
+/// The highest own write stamp a live snapshot captured for one key.
+///
+/// Flat like `OpStamp`, keyed by the record key instead of the op id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyStamp {
+    /// The record key the own write wrote.
+    pub key: String,
+    /// Physical milliseconds of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u64")]
+    pub millis: u64,
+    /// Logical counter of the stamp.
+    #[serde(deserialize_with = "serde_number::deserialize_u32")]
+    pub counter: u32,
+    /// Node that minted the stamp.
+    pub node_id: String,
+}
+
+impl KeyStamp {
+    /// The entry for `key` stamped `ts`.
+    #[must_use]
+    pub fn new(key: String, ts: Timestamp) -> Self {
+        Self {
+            key,
+            millis: ts.millis,
+            counter: ts.counter,
+            node_id: ts.node_id,
+        }
+    }
 }
 
 /// Query response message containing matching records.
@@ -355,6 +401,49 @@ mod tests {
         assert_eq!(roundtrip_named(&msg), msg);
     }
 
+    /// A snapshot's watermark and own stamps round-trip under their
+    /// camelCase names, each own stamp as a flat `{key, millis, counter,
+    /// nodeId}` map.
+    #[test]
+    fn query_resp_with_watermark_and_own_stamps_roundtrip() {
+        let stamp = |millis, counter| Timestamp {
+            millis,
+            counter,
+            node_id: "node-1".to_string(),
+        };
+        let msg = QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-3".to_string(),
+                watermark: Some(stamp(1_700_000_000_000, 7)),
+                own_stamps: Some(vec![KeyStamp::new(
+                    "k".to_string(),
+                    stamp(1_700_000_000_001, 0),
+                )]),
+                ..Default::default()
+            },
+        };
+        assert_eq!(roundtrip_named(&msg), msg);
+
+        let bytes = rmp_serde::to_vec_named(&msg.payload).expect("serialize");
+        let val: rmpv::Value = rmp_serde::from_slice(&bytes).expect("deserialize");
+        let field = |name: &str| {
+            val.as_map()
+                .expect("payload is a map")
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert!(field("watermark").is_some());
+        let own = field("ownStamps").expect("ownStamps is written");
+        let entry = own.as_array().expect("an array")[0]
+            .as_map()
+            .expect("a map")
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(entry, ["key", "millis", "counter", "nodeId"]);
+    }
+
     // ---- Optional field omission (byte inspection) ----
 
     #[test]
@@ -448,6 +537,72 @@ mod tests {
         assert_eq!(p.has_more, None);
         assert_eq!(p.cursor_status, None);
         assert_eq!(p.merkle_root_hash, None);
+    }
+
+    /// A `QUERY_RESP` without a watermark or own stamps encodes byte for byte
+    /// as before the fields existed — a live snapshot with its optional fields
+    /// and a coded overflow, against frames encoded by the release before them
+    /// — and those frames decode with both fields `None`.
+    #[test]
+    fn query_resp_without_the_new_fields_is_byte_identical_to_the_older_encoding() {
+        use crate::messages::Message;
+
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+                .collect()
+        };
+        let snapshot = Message::QueryResp(QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-1".to_string(),
+                results: vec![QueryResultEntry {
+                    key: "k".to_string(),
+                    value: rmpv::Value::Map(vec![(rmpv::Value::from("v"), rmpv::Value::from(1))]),
+                }],
+                next_cursor: Some("c".to_string()),
+                has_more: Some(true),
+                merkle_root_hash: Some(7),
+                ..Default::default()
+            },
+        });
+        let coded = Message::QueryResp(QueryRespMessage {
+            payload: QueryRespPayload {
+                query_id: "q-2".to_string(),
+                error: Some("overflow".to_string()),
+                code: Some("QUERY_SNAPSHOT_OVERFLOW".to_string()),
+                ..Default::default()
+            },
+        });
+        let older = [
+            "82a474797065aa51554552595f52455350a77061796c6f616485a771756572794964a3712d31a772\
+             6573756c74739182a36b6579a16ba576616c756581a17601aa6e657874437572736f72a163a76861\
+             734d6f7265c3ae6d65726b6c65526f6f744861736807",
+            "82a474797065aa51554552595f52455350a77061796c6f616484a771756572794964a3712d32a772\
+             6573756c747390a56572726f72a86f766572666c6f77a4636f6465b751554552595f534e41505348\
+             4f545f4f564552464c4f57",
+        ];
+        for (msg, older) in [snapshot, coded].into_iter().zip(older) {
+            let older = hex(older);
+            assert_eq!(rmp_serde::to_vec_named(&msg).expect("serialize"), older);
+            let decoded: Message = rmp_serde::from_slice(&older).expect("deserialize");
+            let Message::QueryResp(resp) = &decoded else {
+                panic!("a QUERY_RESP: {decoded:?}");
+            };
+            assert_eq!(resp.payload.watermark, None);
+            assert_eq!(resp.payload.own_stamps, None);
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    /// The default payload carries no watermark and no own stamps: the
+    /// WebSocket handler builds the leading empty frame of a shed live
+    /// subscribe from it, and that frame covers no write (TG-LIVE-008).
+    #[test]
+    fn query_resp_payload_default_has_no_watermark_and_no_own_stamps() {
+        let p = QueryRespPayload::default();
+        assert_eq!(p.watermark, None);
+        assert_eq!(p.own_stamps, None);
     }
 
     // ---- QuerySubPayload fields extension tests ----
