@@ -113,6 +113,21 @@ pub struct Services {
     pub hybrid_search_registry: Arc<HybridSearchRegistry>,
     pub journal_store: Arc<JournalStore>,
     pub frontier: Arc<TombstoneFrontier>,
+    /// The clocks [`build_services`] wired, so a test can check which clock
+    /// each consumer holds (TG-LIVE-008).
+    #[cfg(test)]
+    pub clocks: WiredClocks,
+}
+
+/// The clocks [`build_services`] handed to its consumers.
+#[cfg(test)]
+pub struct WiredClocks {
+    /// The clock passed to `OperationService::new`.
+    pub operation: Arc<parking_lot::Mutex<HLC>>,
+    /// The clock passed to `WriteAdmission::new`, which mints op stamps.
+    pub write_admission: Arc<parking_lot::Mutex<HLC>>,
+    /// The clock read back from the built `QueryService`.
+    pub query: Option<Arc<parking_lot::Mutex<HLC>>>,
 }
 
 /// The caller-specific inputs of [`into_router`].
@@ -883,7 +898,7 @@ pub fn build_services(
     // reads the epoch counter CrdtService stamps, and the SYNC-leaf prune
     // serializes against OR writes on the shared writer.
     .with_frontier(Arc::clone(&frontier), Arc::clone(&key_writer))
-    .with_hlc(wv_hlc);
+    .with_hlc(Arc::clone(&wv_hlc));
     let sync_svc = Arc::new(if datastore_for_merkle_seed.is_null() {
         sync_base
     } else {
@@ -922,7 +937,10 @@ pub fn build_services(
         Some(Arc::clone(&index_observer_factory)),
         #[cfg(feature = "datafusion")]
         None,
-    );
+    )
+    // A live snapshot's watermark orders against op stamps only when minted
+    // from the clock that mints them (TG-LIVE-008).
+    .with_node_hlc(Arc::clone(&wv_hlc));
     // In cluster mode, construct a ClusterQueryCoordinator using the real
     // connection_registry and record_store_factory available here, and wire it
     // into QueryService.  Single-node startup passes None and leaves query_svc
@@ -944,6 +962,12 @@ pub fn build_services(
     } else {
         query_svc_base
     });
+    #[cfg(test)]
+    let wired_clocks = WiredClocks {
+        operation: Arc::clone(&hlc),
+        write_admission: Arc::clone(&wv_hlc),
+        query: query_svc.node_hlc().cloned(),
+    };
     // Capture Arc<QueryRegistry> before query_svc is moved into the closure.
     let query_registry_arc = query_svc.query_registry_arc();
     let messaging_svc = Arc::new(MessagingService::new(Arc::clone(&connection_registry)));
@@ -1027,6 +1051,8 @@ pub fn build_services(
         hybrid_search_registry: hybrid_search_registry_arc,
         journal_store: journal_store_arc,
         frontier,
+        #[cfg(test)]
+        clocks: wired_clocks,
     })
 }
 
@@ -1310,5 +1336,39 @@ mod tests {
         let index = registry.get_index("name").expect("the index");
         let found = index.lookup_eq(&rmpv::Value::from("ada"));
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["k"]);
+    }
+
+    /// The production wiring gives `QueryService` the clock `WriteAdmission`
+    /// mints op stamps with, not the operation service's clock of the same
+    /// node id, so a snapshot watermark orders against op stamps
+    /// (TG-LIVE-008).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_query_service_mints_from_the_write_admission_clock() {
+        let (cluster_state, _changes) =
+            ClusterState::new(Arc::new(ClusterConfig::default()), "n".to_string());
+        let services = build_services(
+            "n".to_string(),
+            Arc::new(cluster_state),
+            None,
+            Arc::new(NullDataStore),
+            None,
+            EphemeralConfig {
+                classes: StorageClassResolver::parse("presence", false).expect("a valid list"),
+            },
+        )
+        .expect("the services are built");
+        let clocks = &services.clocks;
+        let query = clocks
+            .query
+            .as_ref()
+            .expect("QueryService has a node clock");
+        assert!(
+            Arc::ptr_eq(query, &clocks.write_admission),
+            "QueryService mints from the WriteAdmission clock"
+        );
+        assert!(
+            !Arc::ptr_eq(query, &clocks.operation),
+            "QueryService does not mint from the OperationService clock"
+        );
     }
 }
