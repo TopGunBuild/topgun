@@ -9,7 +9,7 @@
  *
  * A live snapshot says which writes it covers: `watermark`, below which it
  * holds every write, and `ownStamps`, the connection's own writes it captured
- * above it. A subscribe that races the writer's own writes ends each of them by
+ * while it was being built. A subscribe that races the writer's own writes ends each of them by
  * the client end rule — a stamped frame, or a snapshot that covers it — on a
  * row at least as new as the write, and an empty snapshot carries `watermark`
  * too.

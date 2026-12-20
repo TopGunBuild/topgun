@@ -5616,7 +5616,7 @@ weaker than a test.
   `QueryRegistry::enqueue_fanout`, `deliver_mutation`, `confirm_non_candidates`;
   `query/sub_index.rs` — `MapIndex::candidates`, `Structure.by_conn`; `network/delta_stage.rs` (the
   fold, unchanged); `network/connection.rs` (`encode_query_update`, unchanged). (b):
-  `service/domain/query.rs` — `QueryService::with_hlc`, `mint_watermark`, the live subscribe tail,
+  `service/domain/query.rs` — `QueryService::with_node_hlc`, `mint_watermark`, the live subscribe tail,
   `resnapshot`, `deliver_live_snapshot`; `query/delta_buffer.rs` — `route`, `Captured::Entries`;
   `core-rust/src/messages/query.rs` — `QueryRespPayload.watermark`, `own_stamps`, `KeyStamp`;
   `bootstrap.rs` — `build_services`; `sim/cluster.rs` — `SimNode::build`. Citations are

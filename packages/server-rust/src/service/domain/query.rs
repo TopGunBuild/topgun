@@ -11022,7 +11022,7 @@ mod tests {
         let mut hold = fx.svc.test_hold_after_scan(LIVE_ID);
         let task = fx.spawn_subscribe(None);
         hold.wait_reached().await;
-        fx.client(fx.s, put("own", v(0))).await;
+        fx.client_acked(fx.s, put("own", v(0)), "1").await;
         for i in 0..=4096 {
             fx.client(fx.w, put(&format!("w-{i}"), v(i))).await;
         }
