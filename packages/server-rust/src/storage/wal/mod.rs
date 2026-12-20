@@ -3496,9 +3496,9 @@ impl WalRecovery {
                 // bearing condition: a partial or live-set-only OR snapshot
                 // would make this replace UNSAFE, because the tombstones it
                 // omitted would come back from the store's older value. That
-                // completeness is TG-WAL-012, and it holds by the payload TYPE
-                // — `WalEntry` is per-key and carries a whole `RecordValue`,
-                // whose `OrMap` shape has no partial form to frame.
+                // completeness is TG-WAL-012: the one snapshot site frames a
+                // clone of the slot the write stores, and the producer
+                // properties check it on every snapshot path.
                 //
                 // A naive union/merge here would be a correctness trap in the
                 // other direction: the store's pre-crash value may still hold a
