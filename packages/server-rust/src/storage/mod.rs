@@ -24,6 +24,11 @@ mod eviction_cost_test;
 #[cfg(test)]
 mod or_inplace_mutate_proptest;
 
+/// Producer properties for TG-WAL-012: every OR snapshot frame holds the whole
+/// slot it stands for, on each path that reaches the snapshot site.
+#[cfg(test)]
+mod or_snapshot_frame_proptest;
+
 /// An ephemeral map over the RocksDB store, the WAL and the write-behind store
 /// across a restart.
 #[cfg(all(test, feature = "redb", feature = "rocksdb"))]
