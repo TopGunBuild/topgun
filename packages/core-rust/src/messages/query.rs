@@ -539,6 +539,16 @@ mod tests {
         assert_eq!(p.merkle_root_hash, None);
     }
 
+    /// The default payload carries no watermark and no own stamps: the
+    /// WebSocket handler builds the leading empty frame of a shed live
+    /// subscribe from it, and that frame covers no write (TG-LIVE-008).
+    #[test]
+    fn query_resp_payload_default_has_no_watermark_and_no_own_stamps() {
+        let p = QueryRespPayload::default();
+        assert_eq!(p.watermark, None);
+        assert_eq!(p.own_stamps, None);
+    }
+
     // ---- QuerySubPayload fields extension tests ----
 
     #[test]
