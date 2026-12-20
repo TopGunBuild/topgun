@@ -338,8 +338,14 @@ impl Harness {
         let harness = Arc::new(Self::new(or_delta_wal));
         let outcome = body(Arc::clone(&harness)).await;
         let shutdown = harness.write_behind.hard_flush().await;
-        outcome?;
-        shutdown.map_err(|e| format!("harness: write-behind shutdown failed: {e}"))
+        match (outcome, shutdown) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(e)) => Err(format!("harness: write-behind shutdown failed: {e}")),
+            (Err(body), Ok(())) => Err(body),
+            (Err(body), Err(e)) => {
+                Err(format!("{body}; and the write-behind shutdown failed: {e}"))
+            }
+        }
     }
 
     async fn crdt_op(&self, op: Operation) -> Result<(), String> {
@@ -689,6 +695,8 @@ proptest! {
                 Arc::new(QueryRegistry::new()),
             ));
             let push = Operation::ORMapPushDiff {
+                // No partition or caller origin on this context: push-diff picks each
+                // entry's store by `hash_to_partition(&entry.key)` itself.
                 ctx: OperationContext::new(1, service_names::SYNC, base_stamp(), 5000),
                 payload: ORMapPushDiff {
                     payload: ORMapPushDiffPayload {

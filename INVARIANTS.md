@@ -406,17 +406,19 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
 ### TG-WAL-012: A `WalOp::Store` OR frame is a COMPLETE post-state snapshot of one key
 
 - **Scope:** `WalOp::Store` frames carrying `WalStorePayload::Record(RecordValue::OrMap { .. })`
-  — produced today by push-diff, by OR writes that carry no witness, by every OR write under the
-  kill-switch (`TOPGUN_OR_DELTA_WAL=false`), and by OR `put`/`add`; also held, decode-only, by WALs
-  that older binaries wrote — as read by `WalRecovery::prepare_entry`'s absolute-set write.
+  — produced today by push-diff, by an OR op that changed nothing under armed delta framing, by
+  every OR write under the kill-switch (`TOPGUN_OR_DELTA_WAL=false`), and by a plain `put` of an OR
+  value (`MapDataStore::add` takes the same arm; no property drives it); also held, decode-only,
+  by WALs that older binaries wrote — as read by `WalRecovery::prepare_entry`'s absolute-set write.
 - **Statement:** such a frame carries the key's WHOLE post-state as of its own sequence: the live
   record set AND the tombstone set. Every effect at or below that sequence, removes included, is
   therefore already inside it. No partial, live-set-only or field-projected OR snapshot is framed.
 - **Maintaining code:** the single snapshot emission site, `WriteBehindDataStore::add_marked`'s
   fallback arm. It frames `src.to_value()`, a clone of the slot the write itself stores: for an
   in-place write the engine's cell (`update_in_place`'s write-through), for a plain put the value
-  the engine just made resident. The payload type guarantees only that `records` and `tombstones`
-  are present, not that they are complete.
+  the engine just made resident (for `MapDataStore::add`, the value its caller passed). The
+  payload type guarantees only that `records` and `tombstones` are present, not that they are
+  complete.
 - **Enforcing test:** `or_snapshot_frame_proptest::tg_wal_012_push_diff_snapshot_frames_the_whole_slot`
   and its three siblings, one property per producer path (below). Each compares the frame a
   capturing WAL receives with the key's resident slot read inside that `append`, as multisets of
