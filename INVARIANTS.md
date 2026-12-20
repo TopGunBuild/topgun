@@ -406,21 +406,37 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
 ### TG-WAL-012: A `WalOp::Store` OR frame is a COMPLETE post-state snapshot of one key
 
 - **Scope:** `WalOp::Store` frames carrying `WalStorePayload::Record(RecordValue::OrMap { .. })`
-  — the frame kind legacy WALs hold and bulk/SYNC ingestion still produces — as read by
-  `WalRecovery::prepare_entry`'s absolute-set write.
+  — produced today by push-diff, by an OR op that changed nothing under armed delta framing, by
+  every OR write under the kill-switch (`TOPGUN_OR_DELTA_WAL=false`), and by a plain `put` of an OR
+  value (`MapDataStore::add` takes the same arm; no property drives it); also held, decode-only,
+  by WALs that older binaries wrote — as read by `WalRecovery::prepare_entry`'s absolute-set write.
 - **Statement:** such a frame carries the key's WHOLE post-state as of its own sequence: the live
   record set AND the tombstone set. Every effect at or below that sequence, removes included, is
   therefore already inside it. No partial, live-set-only or field-projected OR snapshot is framed.
-- **Maintaining code:** the payload TYPE, not a runtime check. `WalEntry` is per-key and its
-  `value` is a `WalStorePayload::Record(RecordValue)` — one whole value — and `RecordValue::OrMap`
-  carries `records` and `tombstones` as non-optional fields. A partial OR snapshot is
-  unrepresentable, not merely unwritten.
-- **Enforcing test:** `wal_harness::cases::tg_or_003_ac3c_snapshot_frame_is_an_absolute_set_not_a_union`
-  enforces the CONSEQUENCE — a snapshot tombstoning a live durable tag must REPLACE the slot, not
-  union with it. The property ITSELF is COMPILER/TYPE-backed, the two-kinds-of-backing precedent of
-  `TG-WAL-009`'s premise (b): it holds by construction of the payload type, so there is no mutation
-  that could redden a behavioural test without failing to compile first, and it needs no test of
-  its own for the same reason premise (b) cites none.
+- **Maintaining code:** the single snapshot emission site, `WriteBehindDataStore::add_marked`'s
+  fallback arm. It frames `src.to_value()`, a clone of the slot the write itself stores: for an
+  in-place write the engine's cell (`update_in_place`'s write-through), for a plain put the value
+  the engine just made resident (for `MapDataStore::add`, the value its caller passed). The
+  payload type guarantees only that `records` and `tombstones` are present, not that they are
+  complete.
+- **Enforcing test:** `or_snapshot_frame_proptest::tg_wal_012_push_diff_snapshot_frames_the_whole_slot`
+  and its three siblings, one property per producer path (below). Each compares the frame a
+  capturing WAL receives with the key's resident slot read inside that `append`, as multisets of
+  records and tombstones, over random live and tombstone sets, and each is reddened by a mutant that
+  strips its path's framed tombstones or records at the emission site.
+  `wal_harness::cases::tg_or_003_ac3c_snapshot_frame_is_an_absolute_set_not_a_union` enforces the
+  CONSEQUENCE — a snapshot tombstoning a live durable tag must REPLACE the slot, not union with it.
+  `a_no_effect_or_write_frames_a_full_record_that_cannot_resurrect_it` is supporting evidence for
+  two fixed no-effect writes. The four properties:
+  - `tg_wal_012_push_diff_snapshot_frames_the_whole_slot` — push-diff (SYNC OR ingest);
+  - `tg_wal_012_no_witness_or_op_snapshot_frames_the_whole_slot` — an OR op that changed nothing
+    under armed delta framing (re-delivery, remove-wins-suppressed add, duplicate remove);
+  - `tg_wal_012_kill_switch_off_snapshot_frames_the_whole_slot` — every OR op and the tombstone
+    prune under the kill-switch;
+  - `tg_wal_012_value_put_snapshot_frames_the_whole_slot` — a plain `put` of an OR value.
+- **Producer scope:** frames written by older binaries (legacy WALs) are not produced by this tree
+  and cannot be covered by a producer property; their completeness rests on those binaries. Delta
+  frames (`TG-OR-003`) and `Remove` frames are not snapshots.
 - **Violation consequence:** the absolute-set write in `prepare_entry` becomes UNSAFE. Completeness,
   not recency, is what licenses that replace: tombstones a partial snapshot omitted would come back
   from the store's older value, resurrecting deleted tags after a crash. It is the load-bearing
@@ -429,7 +445,7 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   key's stored record version; one at or below it is discarded before the replace. Completeness is
   still what licenses the replace of every snapshot the gate admits.
 - **Discovered by:** SPEC-349b Review v1 — the one precondition of that warrant left uncatalogued.
-- **Status:** decided, **enforced (type-backed)**.
+- **Status:** decided, **enforced**.
 
 ### TG-WAL-013: The data directory is never older than the WAL directory it is opened with
 
