@@ -95,9 +95,19 @@ const checks: Check[] = [
     },
   },
   {
-    name: `Port ${process.env.PORT || '8080'}`,
+    name: 'Port',
     check: () => {
       const port = process.env.PORT || '8080';
+      // PORT can come from a .env in the current directory, which may belong to an
+      // untrusted checkout; it is interpolated into a shell command below, so only a
+      // plain port number may reach the shell.
+      if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+        return {
+          pass: false,
+          message: 'Invalid PORT value',
+          fix: 'Set PORT= in .env to a number from 1 to 65535',
+        };
+      }
       try {
         if (process.platform === 'win32') {
           execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8' });
@@ -108,13 +118,13 @@ const checks: Check[] = [
         }
         return {
           pass: false,
-          message: 'In use',
+          message: `${port} in use`,
           fix: `Stop the process using port ${port} or set PORT= in .env`,
         };
       } catch {
         return {
           pass: true,
-          message: 'Available',
+          message: `${port} available`,
         };
       }
     },
