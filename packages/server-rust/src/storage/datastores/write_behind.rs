@@ -15750,6 +15750,12 @@ mod durability_tests {
 #[path = "prefix_watermark_proptest.rs"]
 mod prefix_watermark_proptest;
 
+/// Searches the interleavings of the sequence fence (`TG-WB-001`) with
+/// shuttle, over the kernel instantiated on shuttle's primitives.
+#[cfg(test)]
+#[path = "seq_fence_interleavings.rs"]
+mod seq_fence_interleavings;
+
 /// The deterministic write-behind + WAL crash/recovery harness's vocabulary
 /// (op alphabet, incarnation shape, defect modes, reference-model trait,
 /// typed violations).

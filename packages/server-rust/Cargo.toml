@@ -152,6 +152,9 @@ static_assertions = "1"
 # Counting allocator for the test binaries that assert on live bytes; unlike the
 # optional dependency above, these run in the default test build.
 stats_alloc = "0.1"
+# Schedule explorer for the interleaving searches; pinned exactly because a
+# seeded PCT search's schedules can change between versions.
+shuttle = "=0.9.12"
 
 [[bench]]
 name = "load_harness"
