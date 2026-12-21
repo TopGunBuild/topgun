@@ -3269,7 +3269,8 @@ weaker than a test.
 
 - **Scope:** the replay check and mark of a client operation under its key's writer
   (`service/domain/crdt.rs`), the evidence they read and write (`service/domain/crdt/applied_ops.rs`),
-  and the floors operation both transports dispatch before a frame's or request's operations
+  a replay's own-only lane entry (`service/domain/fanout_lane.rs`) and its delivery
+  (`service/domain/query.rs`), and the floors operation both transports dispatch before a frame's or request's operations
   (`network/handlers/websocket.rs`, `network/handlers/http_sync.rs`). The fields it reads are the
   ones `TG-SYNC-004` (e) defines: `opOrigin` on an op and `opOriginFloors` on a floors frame or an
   HTTP request.
@@ -3291,10 +3292,18 @@ weaker than a test.
   (d) *Check.* Under the key's writer, after every admission step (middleware and in-service) and
   before the fan-out admission, the stamp and the apply, an op with an identity and a scope is a
   replay iff `id < F(s, o)` or its partition holds a mark for that id with the op's fingerprint. A
-  mark with another fingerprint is not a replay. A replay is answered as an accepted op in every
-  respect (`TG-SYNC-001` (b)) and changes nothing: no stamp, no store or WAL write, no event, no
-  journal entry, no TTL re-anchor. An op that no longer passes admission is refused as any op, and
-  the first application's effect stays.
+  mark with another fingerprint is not a replay. A replay changes no record: no store or WAL write,
+  no `SERVER_EVENT`, no journal entry, no TTL re-anchor, no `stamps` entry. A replay that came over
+  a WebSocket connection, has an id and is an LWW PUT with a record or a REMOVE is then given a
+  cover stamp under the same writer (`TG-LIVE-008` (c)): the key's stored record is read, a lane
+  ticket admitted, a stamp `r` minted and an own-only lane entry enqueued, and the op is answered
+  as an accepted op (`TG-SYNC-001` (b)) with `r` in `replayStamps`; when the read fails (transient
+  `Internal`) or the lane refuses (transient `Overloaded`) it is refused with that error, nothing is
+  minted or enqueued, and the client resends it. Every other replay is answered as an accepted op
+  in every respect, with no stamp and no event. Every copy that reaches the check counts once in
+  `topgun_op_replay_skipped_total`, a refused one included (the check counts it before the
+  refusal). An op that no longer passes admission is refused as any op, and the first
+  application's effect stays.
   (e) *Mark.* An op whose apply returned `Ok` — also one that changed no entry — is marked after its
   fan-out enqueue and journal record and before its writer is dropped, with no `.await` in production
   code between the apply's return and the mark. Not marked: an apply that returned an error, an op
@@ -3378,7 +3387,10 @@ weaker than a test.
     and counted nowhere — the safe direction.
 - **Maintaining code:** the identity, scope, check, mark, floor raise, eviction and series of
   `AppliedOps` (`service/domain/crdt/applied_ops.rs`); the check and mark around the apply in
-  `apply_op_under_writer` and the floors arm of the batch handler (`service/domain/crdt.rs`); the
+  `apply_op_under_writer`, the cover stamp of `cover_replay` and the floors arm of the batch handler
+  (`service/domain/crdt.rs`); `LaneEntry`'s own-only flag and `deliver`
+  (`service/domain/fanout_lane.rs`); `enqueue_own_confirm` and `deliver_own_confirm`
+  (`service/domain/query.rs`); the
   shared helper that builds the floors operation from the original frame and routes it by its first
   origin, and its awaited dispatch before the ops (`network/handlers/websocket.rs`,
   `network/handlers/http_sync.rs`). Citations are kept line-number-free on purpose, per `TG-OR-004`.
@@ -3396,6 +3408,10 @@ weaker than a test.
   `a_batch_carrying_floors_and_ops_raises_the_floors_before_its_ops`,
   `no_log_of_the_floors_and_replay_scenarios_names_the_origin` and
   `a_replay_the_maps_schema_now_refuses_is_rejected_and_the_first_value_kept` (clauses a, b, d, e, f);
+  in `crdt.rs`'s `tests::op_replay::replay_cover`, clause (d)'s cover stamp:
+  `tg_sync_005_a_replay_refused_at_the_lane_is_resent_and_counted_again`,
+  `tg_sync_005_a_replay_whose_read_fails_holds_no_ticket` and
+  `tg_sync_005_http_and_or_replays_get_no_cover_stamp`;
   in `applied_ops.rs`: `decimal_ids_have_identity_and_other_texts_do_not`,
   `marks_are_not_consulted_across_scopes`, `principals_differing_only_in_roles_share_one_scope`,
   `a_mark_with_another_fingerprint_is_not_a_replay`, `an_id_below_a_raised_floor_is_a_replay_by_floor`,
@@ -5515,7 +5531,9 @@ weaker than a test.
   carrying a record or a REMOVE, applied under `StampPolicy::Mint`, so its `OP_ACK.stamps` carries
   the stamp `c` minted for it (`TG-LWW-002` 1, `TG-KEY-001`) — and the live query subscriptions of
   that same connection on the written map (`TG-LIVE-001`), delivered from the write's fan-out lane
-  entry (`TG-FAN-001`).
+  entry (`TG-FAN-001`). (c): a replayed own LWW op with an op id of that class (`TG-SYNC-005` (d)),
+  sent over WebSocket, and the live query subscriptions of the replaying connection on the map,
+  delivered from the replay's own-only lane entry.
 - **Statement:** (a) every live subscription `S` of the writing connection on the map, as
   registered when the write's delivery reads its candidates, is staged exactly one frame of the
   written key `k` stamped `c`, in `S`'s apply→push order (`TG-LIVE-001`(b)): either the delta of
@@ -5553,6 +5571,13 @@ weaker than a test.
   snapshot by a stamped frame of `S` (clause (a)), or covered by a later `QUERY_RESP` of `S` — the
   re-snapshot of a marked stream, or the snapshot of the resubscribe after an overflow — or `S` or
   its connection ends. Frames without the two fields encode byte for byte as before them.
+  (c) a replayed own LWW op with an id (`TG-SYNC-005` (d)), sent over WebSocket, is acknowledged
+  with a `replayStamps` entry `r` (and no `stamps` entry); every live subscription `S` of that
+  connection on the map, as registered when the own-only entry's delivery reads its candidates, is
+  staged exactly one frame of the key stamped `r`, as clause (a) states at `r`; no other connection
+  is staged any frame for it, and no `SERVER_EVENT` or journal record is made. Every snapshot
+  minted after `r` has `watermark > r` and is over a state that holds the replayed op's applied
+  copy (applied before `r` was minted).
 - **How it is enforced:** `apply_op_under_writer` (`crdt.rs`) gives the lane entry its confirm —
   the writing connection and `c` — exactly when the op's `ack_stamp` is `Some` and the op came over
   a connection; `deliver_mutation` (`query.rs`) stamps the written key's deltas with `c` on that
@@ -5601,6 +5626,21 @@ weaker than a test.
   abandoned for a replaced registration is covered by the replacing subscribe's later watermark; a
   failed one disconnects. The subscribe overflow branch sends its leading frame with both fields
   cleared; `QueryRespPayload::default()` leaves both `None` and both are skipped when `None`.
+  (c): the replay branch of `apply_op_under_writer` (`cover_replay`), under the key's writer and
+  after the check that found the mark (set after the earlier copy's apply) or the floor (raised
+  only after the client received the earlier copy's ack, sent after its apply), reads the stored
+  record (`RecordStore::get` without touch; a failed read refuses the op with `Internal` before
+  anything is taken), admits a lane ticket, mints `r` from the node clock with no await between,
+  and enqueues an own-only entry through `enqueue_own_confirm` with the key's current record and
+  the confirm `(connection, r)`. `deliver` makes no `broadcast_server_event` call for it and calls
+  `deliver_own_confirm`, the body of `deliver_mutation` with `own_only`: every candidate not of the
+  confirm's connection is skipped before its `route`, so the connection's candidates are applied,
+  stamped and captured as in (a)/(b) at `r` (the window apply of the current record re-yields only
+  what the window shows, since every earlier write of the key was delivered before it on the lane),
+  and `confirm_non_candidates` stages the confirm entry in its non-candidates. The replay branch
+  calls no `record_journal`. `r` comes from the clock that mints watermarks after the earlier
+  copy's apply, so a watermark above `r` was minted after it; an earlier copy applied before a
+  restart is in the store before the node listens, so before `r` and every later watermark.
 - **Not claimed:**
   - Cluster: an op sent on another connection, or applied on another node, than the query's gets
     no confirm (TODO-276/277/471/494/850); the confirm target is a connection id of the applying
@@ -5625,8 +5665,9 @@ weaker than a test.
     answer, so a write below `watermark` of a key past the clamp is covered as a non-row of that
     answer, which is what the same query without the write answers too (`TG-QRY-001`).
   - What the client does with the confirm and the snapshot fields (the end of a
-    latency-compensated overlay, on cursor-less handles) and the replay cover stamp: not stated
-    here.
+    latency-compensated overlay, on cursor-less handles): not stated here.
+  - (c) for a replay over HTTP `/sync`, of an OR op, of an id-less op, or one that reaches another
+    node; a replay refused with a transient error is confirmed only once its resend is answered.
 - **Maintaining code:** `service/domain/crdt.rs` — `apply_op_under_writer`, `ack_stamp`;
   `service/domain/fanout_lane.rs` — `LaneEntry`'s confirm; `service/domain/query.rs` —
   `QueryRegistry::enqueue_fanout`, `deliver_mutation`, `confirm_non_candidates`;
@@ -5635,8 +5676,13 @@ weaker than a test.
   `service/domain/query.rs` — `QueryService::with_node_hlc`, `mint_watermark`, the live subscribe tail,
   `resnapshot`, `deliver_live_snapshot`; `query/delta_buffer.rs` — `route`, `Captured::Entries`;
   `core-rust/src/messages/query.rs` — `QueryRespPayload.watermark`, `own_stamps`, `KeyStamp`;
-  `bootstrap.rs` — `build_services`; `sim/cluster.rs` — `SimNode::build`. Citations are
-  line-number-free.
+  `bootstrap.rs` — `build_services`; `sim/cluster.rs` — `SimNode::build`. (c):
+  `service/domain/crdt.rs` — the replay branch of `apply_op_under_writer` (`cover_replay`),
+  `WriterOutcome`, `AckStamps`; `service/domain/fanout_lane.rs` — `LaneEntry`'s own-only flag,
+  `deliver`; `service/domain/query.rs` — `enqueue_own_confirm`, `deliver_own_confirm` (the own-only
+  branch of `deliver_mutation`'s body); `network/handlers/websocket.rs` — `ack_stamps` and the
+  `OP_ACK` fold; `service/operation.rs` — `OpOutcome.replay_stamps`; `core-rust/src/messages/sync.rs`
+  — `OpAckPayload.replay_stamps`. Citations are line-number-free.
 - **Enforcing test:** `the_lane_carries_the_confirm_of_a_stamped_client_write` (`crdt.rs`),
   `the_written_keys_deltas_carry_the_write_stamp`,
   `each_live_query_of_the_writer_gets_one_frame_of_its_write`,
@@ -5663,7 +5709,13 @@ weaker than a test.
   `query_resp_payload_default_has_no_watermark_and_no_own_stamps` (`core-rust`);
   `sim_a_writer_subscribing_during_its_own_writes_ends_each_by_a_frame_or_its_snapshot`,
   `sim_a_marked_writer_stream_ends_each_own_op_by_a_frame_or_its_resnapshot`
-  (`tests/sim_own_confirm.rs`). Against a running server: `tests/integration-rust/own-write-confirm.test.ts`.
+  (`tests/sim_own_confirm.rs`). (c): `tg_live_008_a_replay_over_a_connection_is_confirmed_at_its_cover_stamp`,
+  `tg_live_008_a_replay_is_neither_broadcast_nor_journaled`,
+  `tg_live_008_a_snapshot_after_a_cover_stamp_holds_the_replayed_op` (`crdt.rs`);
+  `tg_live_008_an_own_confirm_entry_visits_only_its_connection` (`query.rs`);
+  `tg_live_008_a_replay_ack_carries_replay_stamps_through_the_fold` (`websocket.rs`);
+  `sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition` (`tests/sim_own_confirm.rs`).
+  Against a running server: `tests/integration-rust/own-write-confirm.test.ts`.
   The current client's compatibility: `packages/client/src/__tests__/QueryManager.confirmCompat.test.ts`.
   Each was shown red on the mutant the table below names.
 - **Violation consequence:** a client that waits for its own write to come back on each of its
@@ -7247,7 +7299,9 @@ weaker than a test.
   acknowledged nor refused, or a `recordOperation` of the key that has not reached the op log.
   1. *Stamp.* The server acknowledges each accepted LWW PUT with a record and each REMOVE with the
      stamp it minted for that apply (for a PUT the one it stored and broadcast); a replayed operation
-     (`TG-SYNC-005`) gets none.
+     (`TG-SYNC-005`) gets no `stamps` entry. One sent over WebSocket with an id, of the class this
+     rule stamps, gets a `replayStamps` entry `r` (`TG-LIVE-008` (c)), which is not a record stamp
+     and is not settled.
   2. *One path, pending keys hold.* Every stamped server record of a key goes through one decision
      path. While the key is pending, memory and storage are not touched: the record is held, the
      highest stamp kept, over server records and over the key's own acknowledged-op records
@@ -7338,10 +7392,14 @@ weaker than a test.
   `recordOperation` and back-pressure drop release paths, the connection-generation reset);
   `packages/client/src/sync/MerkleSyncHandler.ts` (walk leaves through the engine);
   `packages/client/src/sync/BackpressureController.ts` (`onOpDropped` gets the dropped entry);
-  `packages/server-rust/src/network/handlers/websocket.rs` (`ack_stamps`).
+  `packages/server-rust/src/network/handlers/websocket.rs` (`ack_stamps`);
+  `packages/server-rust/src/service/domain/crdt.rs` (`AckStamps`);
+  `packages/core-rust/src/messages/sync.rs` (`OpAckPayload.replay_stamps`).
 - **Enforcing test:**
   `the_aggregated_ack_names_the_stamp_each_lww_write_was_broadcast_with` and
-  `a_replayed_op_is_acked_with_no_stamp` (`network/handlers/websocket.rs`; item 1); on the client,
+  `a_replayed_op_is_acked_with_no_stamp` (`network/handlers/websocket.rs`; item 1);
+  `op_ack_replay_stamps_round_trip` and `op_ack_without_replay_stamps_matches_the_main_fixtures`
+  (`core-rust/src/messages/sync.rs`; item 1's `replayStamps`); on the client,
   `packages/client/src/__tests__/LwwClockAhead.test.ts` (the device an hour ahead and its control,
   and the arms at +1 h and −1 h: "pending write not overwritten by an older event", "event of a
   write applied after the pending op wins at its ack", "older event after the ack does not win",
@@ -7362,7 +7420,8 @@ weaker than a test.
   not opened is stored under the server's stamp at its ack", and under "a pending op dropped by
   back-pressure settles its key": "on the server record held while it was pending", "unconfirmed
   with nothing held: the next server record is adopted", "not while a newer op of the key is still
-  pending: it ends on that op at its ack"); and the
+  pending: it ends on that op at its ack"); `packages/client/src/__tests__/QueryManager.confirmCompat.test.ts`
+  (an `OP_ACK` with `replayStamps` settles the map as one without it); and the
   `adopt` tests of `packages/core/src/__tests__/LWWMap.test.ts` and `IndexedLWWMap.test.ts`.
 - **Integration tests:** `tests/integration-rust/clock-skew.test.ts` — three clients at +1 h,
   −1 h and 0: S1 LWW put conflict in every write order (red with the previous client on its arm

@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (server, protocol): a replayed operation is confirmed on the replaying connection's
+  live queries (`TG-LIVE-008`, `TG-SYNC-005`).** When a client resends over WebSocket a
+  Last-Write-Wins write with an operation id that the server has already applied — a `PUT` that
+  carries a record, or a `REMOVE` — typically after a dropped connection, its `OP_ACK` now carries
+  `replayStamps` (`[{ opId, millis, counter, nodeId }]`), a timestamp the server minted for the
+  replay, and every live query of that connection on the map receives one `QUERY_UPDATE` of the key
+  stamped with it (the key's current row, or a `LEAVE` of a key the query does not show). It is not
+  the record's timestamp and never appears in `stamps`; nothing is applied again, no `SERVER_EVENT`
+  or journal entry is made, and no other connection receives anything. Such a replay may now be
+  refused with a transient error (`Overloaded` when its key's fan-out is at a bound, `Internal`
+  when its record cannot be read), and the client resends it. An `OP_ACK` without the field is byte
+  for byte what earlier servers send, and older clients, which do not read it, settle as before.
+  Replays over HTTP `/sync`, of OR operations or without an id are answered as before.
+
 - **Changed (server, protocol): a live query's snapshot says which writes it covers
   (`TG-LIVE-008`).** Every live `QUERY_RESP` without `code` — a subscribe's snapshot or a
   re-snapshot, empty or not, with or without a cursor — now carries `watermark` (`{ millis, counter,
