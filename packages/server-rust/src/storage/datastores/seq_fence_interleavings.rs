@@ -424,12 +424,23 @@ fn config() -> Config {
 }
 
 /// Runs `search` in each mode, so a red mode does not hide the other one.
+/// The first failure is re-raised with `resume_unwind`, which skips the panic
+/// hook: a panic outside an execution would make shuttle's hook print the last
+/// execution's schedule, which need not be a failing one.
 fn search_each_mode(search: impl Fn(Mode)) {
-    let red: Vec<Mode> = [Mode::Counters, Mode::NoCounters]
+    let mut red: Vec<_> = [Mode::Counters, Mode::NoCounters]
         .into_iter()
-        .filter(|&mode| catch_unwind(AssertUnwindSafe(|| search(mode))).is_err())
+        .filter_map(|mode| {
+            catch_unwind(AssertUnwindSafe(|| search(mode)))
+                .err()
+                .map(|panic| (mode, panic))
+        })
         .collect();
-    assert!(red.is_empty(), "the search went red in {red:?}");
+    if !red.is_empty() {
+        let modes: Vec<Mode> = red.iter().map(|(mode, _)| *mode).collect();
+        eprintln!("the search went red in {modes:?}");
+        resume_unwind(red.swap_remove(0).1);
+    }
 }
 
 #[test]
