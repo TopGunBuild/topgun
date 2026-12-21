@@ -1,6 +1,7 @@
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
+import fs from 'fs';
 import path from 'path';
-import { runCli } from './test-utils';
+import { runCli, withTempDir } from './test-utils';
 
 const CLI_PATH = path.join(__dirname, '../../dist/topgun.js');
 // Run from the repo root so doctor finds the server binary + .env
@@ -33,6 +34,52 @@ describe('topgun doctor', () => {
     const out = stdout + stderr;
 
     expect(out).toContain('Dependencies');
+  });
+});
+
+describe('topgun doctor PORT handling', () => {
+  // doctor loads .env from the current directory, which may belong to a checkout
+  // the user does not control, and uses PORT in a shell command.
+  function runDoctorIn(cwd: string): string {
+    const env = { ...process.env };
+    delete env.PORT;
+    try {
+      return execFileSync('node', [CLI_PATH, 'doctor'], {
+        cwd,
+        env,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error: unknown) {
+      const err = error as { stdout?: string; stderr?: string };
+      return (err.stdout ?? '') + (err.stderr ?? '');
+    }
+  }
+
+  it('does not run shell syntax smuggled in through PORT', () => {
+    withTempDir({}, (dir) => {
+      const marker = path.join(dir, 'injected');
+      fs.writeFileSync(path.join(dir, '.env'), `PORT=1; touch ${marker}\n`);
+
+      const out = runDoctorIn(dir);
+
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(out).toContain('Invalid PORT value');
+    });
+  });
+
+  it('rejects a port outside 1..65535', () => {
+    withTempDir({ '.env': 'PORT=70000\n' }, (dir) => {
+      expect(runDoctorIn(dir)).toContain('Invalid PORT value');
+    });
+  });
+
+  it('checks a valid PORT from .env', () => {
+    withTempDir({ '.env': 'PORT=45123\n' }, (dir) => {
+      const out = runDoctorIn(dir);
+      expect(out).toMatch(/Port: 45123 (available|in use)/);
+      expect(out).not.toContain('Invalid PORT value');
+    });
   });
 });
 
