@@ -14,6 +14,11 @@
  * row at least as new as the write, and an empty snapshot carries `watermark`
  * too.
  *
+ * A client that replays an op the server already applied, on a new connection
+ * after a drop, is acknowledged with a cover stamp in `replayStamps` and gets
+ * one frame of the key stamped with it on each of its live queries; another
+ * connection whose query shows the key gets nothing.
+ *
  * Runs the binary named by RUST_SERVER_BINARY. Waits poll with a ceiling.
  */
 
@@ -439,6 +444,52 @@ describe('Integration: own-write confirm (TG-LIVE-008)', () => {
       });
       expect(resp.ownStamps).toBeUndefined();
     }
+  });
+
+  test('a replay on a new connection is acknowledged with replayStamps and confirmed at that stamp on its queries only', async () => {
+    const port = server!.port;
+    const mapName = 'confirm-replay';
+    const token = createTestToken('confirm-replayer', ['ADMIN']);
+    const op = {
+      ...put('41', mapName, 'k', row('b', 4)),
+      opOrigin: '0123456789abcdef0123456789abcdef',
+    };
+    const before = await RawConn.open(port, token);
+    conns.push(before);
+    const c = await before.write(op);
+    before.close();
+
+    const h = await RawConn.open(port, token);
+    const o = await RawConn.open(port, createTestToken('confirm-replay-o', ['ADMIN']));
+    conns.push(h, o);
+    expect(await h.subscribe('all', mapName, {})).toEqual(['k']);
+    expect(await h.subscribe('miss', mapName, { where: { t: 'never' } })).toEqual([]);
+    expect(await o.subscribe('all', mapName, {})).toEqual(['k']);
+    const observed = o.frames.length;
+
+    h.send({ type: 'OP_BATCH', payload: { ops: [op] } });
+    await until("the replay's OP_ACK", () => h.has('OP_ACK'));
+    const ack = h.frames.find((f) => f.msg?.type === 'OP_ACK')!.msg.payload;
+    expect(ack.stamps).toBeUndefined();
+    expect(ack.replayStamps).toHaveLength(1);
+    const { opId, ...r } = ack.replayStamps[0];
+    expect(opId).toBe('41');
+    expect(stampCmp(r, c)).toBeGreaterThan(0);
+
+    await until("the replayer's two frames", () =>
+      ['all', 'miss'].every((q) => h.updates(q).length > 0),
+    );
+    await sleep(QUIET_MS);
+    expect({
+      all: changes(h.updates('all')),
+      miss: changes(h.updates('miss')),
+      observer: o.frames.slice(observed).map((f) => f.msg?.type),
+    }).toEqual({
+      all: [['UPDATE', 'k', r]],
+      miss: [['LEAVE', 'k', r]],
+      observer: [],
+    });
+    expect(h.updates('all')[0].msg.payload.value).toEqual(row('b', 4));
   });
 
   test("subscribes racing the writer's own writes end each own write by a stamped frame or a covering snapshot", async () => {
