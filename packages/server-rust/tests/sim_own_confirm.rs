@@ -690,3 +690,236 @@ async fn sim_a_marked_writer_stream_ends_each_own_op_by_a_frame_or_its_resnapsho
     );
     cluster.heal_partition();
 }
+
+/// The replay arm's principal: a replay is recognised within one principal's
+/// scope (TG-SYNC-005), so both of its connections act for it.
+fn replayer() -> topgun_core::Principal {
+    topgun_core::Principal {
+        id: "replayer".to_string(),
+        roles: vec!["user".to_string()],
+        tenant: None,
+        kind: topgun_core::types::PrincipalKind::User,
+    }
+}
+
+/// An LWW put of `key` = `{t: "w", v: n, id}` with op id `id` from origin
+/// `REPLAY_ORIGIN`, sent by `replayer()` over `connection`. Returns its
+/// `OP_ACK`'s `stamps` and `replayStamps` entries of `id`.
+async fn replayable_write(
+    crdt: Arc<CrdtService>,
+    map: String,
+    connection: ConnectionId,
+    id: String,
+    key: String,
+    n: i64,
+) -> (Option<Timestamp>, Option<Timestamp>) {
+    let mut ctx = OperationContext::new(0, service_names::CRDT, stamp(""), 5000);
+    ctx.partition_id = Some(topgun_core::hash_to_partition(&key));
+    ctx.connection_id = Some(connection);
+    ctx.principal = Some(replayer());
+    let op = ClientOp {
+        id: Some(id.clone()),
+        map_name: map,
+        key,
+        op_origin: Some(
+            topgun_core::messages::base::OpOrigin::from_hex(REPLAY_ORIGIN).expect("an origin"),
+        ),
+        record: Some(Some(LWWRecord {
+            value: Some(rmpv::Value::Map(vec![
+                (rmpv::Value::from("t"), rmpv::Value::from("w")),
+                (rmpv::Value::from("v"), rmpv::Value::from(n)),
+                (rmpv::Value::from("id"), rmpv::Value::from(id.as_str())),
+            ])),
+            timestamp: stamp("client"),
+            ttl_ms: None,
+        })),
+        ..ClientOp::default()
+    };
+    let mut svc = crdt;
+    let response = Service::call(
+        &mut svc,
+        Operation::ClientOp {
+            ctx,
+            payload: ClientOpMessage { payload: op },
+        },
+    )
+    .await
+    .expect("write");
+    let OperationResponse::Message(msg) = response else {
+        panic!("expected OP_ACK, got {response:?}");
+    };
+    let Message::OpAck(ack) = *msg else {
+        panic!("expected OP_ACK, got {msg:?}");
+    };
+    let of = |list: Option<Vec<topgun_core::messages::sync::OpStamp>>| {
+        list.into_iter()
+            .flatten()
+            .find(|s| s.op_id == id)
+            .map(|s| Timestamp {
+                millis: s.millis,
+                counter: s.counter,
+                node_id: s.node_id,
+            })
+    };
+    (of(ack.payload.stamps), of(ack.payload.replay_stamps))
+}
+
+/// Spawns one [`replayable_write`] of each key over `connection`; a second
+/// call with the same `iteration` re-sends the same ops.
+fn spawn_replayable_writes(
+    crdt: &Arc<CrdtService>,
+    map: &str,
+    connection: ConnectionId,
+    keys: &[String],
+    iteration: usize,
+) -> Vec<tokio::task::JoinHandle<(Option<Timestamp>, Option<Timestamp>)>> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            tokio::spawn(replayable_write(
+                Arc::clone(crdt),
+                map.to_string(),
+                connection,
+                format!("{}", iteration * 100 + i + 1),
+                key.clone(),
+                i64::try_from(i).expect("small"),
+            ))
+        })
+        .collect()
+}
+
+/// Rule (1) of the client end rule at each replay's cover stamp `r`, on both
+/// queries of the replaying connection: a `QUERY_UPDATE` of the key stamped
+/// at least `r`, and one stamped exactly `r`.
+fn assert_confirmed_at_cover(
+    frames: &[Message],
+    covered: &[(String, Timestamp)],
+    iteration: usize,
+) {
+    for id in [LIVE, MISS] {
+        for (key, r) in covered {
+            let of_key = |exact: bool| {
+                frames.iter().any(|f| {
+                    matches!(
+                        f,
+                        Message::QueryUpdate { payload }
+                            if payload.query_id == id
+                                && payload.key == *key
+                                && payload.stamp.as_ref().is_some_and(|s| {
+                                    if exact { s == r } else { s >= r }
+                                })
+                    )
+                })
+            };
+            assert!(
+                of_key(false),
+                "iteration {iteration}: {id} has no frame of {key} stamped at least {r:?}"
+            );
+            assert!(
+                of_key(true),
+                "iteration {iteration}: {id} has no frame of {key} stamped exactly {r:?}"
+            );
+        }
+    }
+}
+
+const REPLAY_ORIGIN: &str = "0123456789abcdef0123456789abcdef";
+
+/// On node 0, with nodes 1 and 2 partitioned, a writer `w` and a second
+/// writer `x` write the same keys at once; then `w`'s connection drops and
+/// its client, on a new connection `h` holding an unfiltered live query and
+/// the query no write matches, replays every op of `w` with the lanes parked.
+/// Each replay is acknowledged with a cover stamp `r` and no record stamp, and
+/// ends confirmed at `r` by rule (1) of the client end rule — a `QUERY_UPDATE`
+/// of `h`'s subscription for the key stamped at least `r` — on each query;
+/// each also receives a frame of the key stamped exactly `r`. No write of a
+/// replayed key follows its replay, so only its own frame can meet the rule
+/// (TG-LIVE-008 (c)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
+    let mut cluster = SimCluster::new(3, 31);
+    cluster.start().expect("cluster starts");
+    let crdt = Arc::clone(&cluster.nodes[0].crdt_service);
+    let registry = Arc::clone(crdt.query_registry());
+    let connections = Arc::clone(&cluster.nodes[0].connection_registry);
+    let node_id = cluster.nodes[0].node_id.clone();
+    cluster.inject_partition(&[1], &[2]);
+
+    for iteration in 0..ITERATIONS {
+        let map = format!("own-replay-{iteration}");
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("k{i}")).collect();
+        let (w, _w_rx) = connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        let (x, _x_rx) = connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        let response = Service::call(
+            &mut cluster.nodes[0].operation_router,
+            subscribe_op(&node_id, &map, x.id, MISS, miss_query()),
+        )
+        .await
+        .expect("subscribe");
+        assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+
+        registry.park_fanout_lanes();
+        let own = spawn_replayable_writes(&crdt, &map, w.id, &keys, iteration);
+        let mut other = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let n = i64::try_from(i).expect("small");
+            other.push(tokio::spawn(client_write(
+                Arc::clone(&crdt),
+                map.clone(),
+                x.id,
+                format!("x-{iteration}-{i}"),
+                key.clone(),
+                Some(n + 100),
+            )));
+        }
+        for task in own {
+            let (stamped, _) = task.await.expect("the write task");
+            assert!(
+                stamped.is_some(),
+                "iteration {iteration}: the first copy is stamped"
+            );
+        }
+        for task in other {
+            let _ = task.await.expect("the write task");
+        }
+        registry.release_fanout_lanes();
+        registry.fence_lanes().await;
+        let _ = connections.remove(w.id);
+
+        let (h, mut h_rx) =
+            connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        for (id, query) in [(LIVE, Query::default()), (MISS, miss_query())] {
+            let response = Service::call(
+                &mut cluster.nodes[0].operation_router,
+                subscribe_op(&node_id, &map, h.id, id, query),
+            )
+            .await
+            .expect("subscribe");
+            assert!(matches!(response, OperationResponse::Empty), "{response:?}");
+        }
+        let mut frames = snapshots(&mut h_rx, &[LIVE, MISS]).await;
+
+        registry.park_fanout_lanes();
+        let replays = spawn_replayable_writes(&crdt, &map, h.id, &keys, iteration);
+        let mut covered = Vec::new();
+        for (key, task) in keys.iter().zip(replays) {
+            let (stamped, cover) = task.await.expect("the replay task");
+            assert_eq!(
+                stamped, None,
+                "iteration {iteration}: a replay has no record stamp"
+            );
+            covered.push((
+                key.clone(),
+                cover.expect("a replay over a connection has a cover stamp"),
+            ));
+        }
+        registry.release_fanout_lanes();
+        registry.fence_lanes().await;
+        drain(&mut h_rx, &mut frames);
+
+        assert_confirmed_at_cover(&frames, &covered, iteration);
+        let _ = connections.remove(h.id);
+        let _ = connections.remove(x.id);
+    }
+    cluster.heal_partition();
+}
