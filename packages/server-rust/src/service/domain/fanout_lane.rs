@@ -117,6 +117,9 @@ pub(crate) struct LaneEntry {
     /// The writing connection and the write's ack stamp, for a write its live
     /// queries confirm (TG-LIVE-008).
     confirm: Option<(ConnectionId, Timestamp)>,
+    /// A replayed op's own-only entry (TG-LIVE-008 (c)): no `SERVER_EVENT`,
+    /// and only `confirm`'s connection's live queries are visited.
+    own_only: bool,
     connections: Arc<ConnectionRegistry>,
     /// Read at delivery, so a value whose TTL passes while it is queued is not
     /// delivered as live (TG-TTL-001).
@@ -517,6 +520,7 @@ impl FanoutLanes {
         payload: Arc<ServerEventPayload>,
         exclude: Option<ConnectionId>,
         confirm: Option<(ConnectionId, Timestamp)>,
+        own_only: bool,
         connections: Arc<ConnectionRegistry>,
         clock: Arc<RecordStoreFactory>,
         subscribed: impl FnOnce() -> bool,
@@ -556,6 +560,7 @@ impl FanoutLanes {
             payload,
             exclude,
             confirm,
+            own_only,
             connections,
             clock,
             charge,
@@ -708,8 +713,9 @@ fn consume(shared: &Shared, index: usize, registry: &Weak<QueryRegistry>) {
 
 /// Delivers one entry as the writer used to: `SERVER_EVENT`, then the live
 /// queries. A `SERVER_EVENT` that cannot be encoded has already disconnected its
-/// targets, and the live queries are still delivered. A panic is contained to
-/// the entry.
+/// targets, and the live queries are still delivered. A replay's own-only entry
+/// sends no `SERVER_EVENT` and reaches its connection's live queries only
+/// (TG-LIVE-008 (c)). A panic is contained to the entry.
 fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneEntry) {
     #[cfg(not(test))]
     let _ = shared;
@@ -727,15 +733,28 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
                 panic!("injected fan-out panic");
             }
         }
-        let _ = broadcast_server_event(registry, &entry.connections, payload, entry.exclude);
-        registry.deliver_mutation(
-            &entry.connections,
-            &payload.map_name,
-            &payload.key,
-            payload.record.as_ref(),
-            entry.confirm.as_ref().map(|(conn, stamp)| (*conn, stamp)),
-            || entry.clock.now_ms(),
-        );
+        let confirm = entry.confirm.as_ref().map(|(conn, stamp)| (*conn, stamp));
+        let now = || entry.clock.now_ms();
+        if let Some(confirm) = confirm.filter(|_| entry.own_only) {
+            registry.deliver_own_confirm(
+                &entry.connections,
+                &payload.map_name,
+                &payload.key,
+                payload.record.as_ref(),
+                confirm,
+                now,
+            );
+        } else {
+            let _ = broadcast_server_event(registry, &entry.connections, payload, entry.exclude);
+            registry.deliver_mutation(
+                &entry.connections,
+                &payload.map_name,
+                &payload.key,
+                payload.record.as_ref(),
+                confirm,
+                now,
+            );
+        }
     }));
     if outcome.is_err() {
         lane.panics.fetch_add(1, Ordering::Relaxed);

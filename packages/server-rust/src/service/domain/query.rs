@@ -597,6 +597,36 @@ impl QueryRegistry {
             payload,
             exclude,
             confirm,
+            false,
+            connections,
+            clock,
+            || self.holds_subscription(&map_name),
+        )
+    }
+
+    /// Enqueues a replayed op's own-only entry on its key's lane, spending
+    /// `ticket`, as [`enqueue_fanout`](Self::enqueue_fanout) enqueues a write
+    /// (TG-LIVE-008 (c)): `payload` is the key's current record and `confirm`
+    /// the replaying connection and the replay's cover stamp. Its delivery
+    /// sends no `SERVER_EVENT` and visits only `confirm`'s connection
+    /// ([`deliver_own_confirm`](Self::deliver_own_confirm)). Returns whether it
+    /// enqueued.
+    pub(crate) fn enqueue_own_confirm(
+        self: &Arc<Self>,
+        ticket: LaneTicket,
+        payload: Arc<ServerEventPayload>,
+        confirm: (ConnectionId, Timestamp),
+        connections: Arc<ConnectionRegistry>,
+        clock: Arc<RecordStoreFactory>,
+    ) -> bool {
+        let map_name = payload.map_name.clone();
+        self.lanes.enqueue(
+            self,
+            ticket,
+            payload,
+            Some(confirm.0),
+            Some(confirm),
+            true,
             connections,
             clock,
             || self.holds_subscription(&map_name),
@@ -938,10 +968,6 @@ impl QueryRegistry {
     /// write its live queries confirm (TG-LIVE-008): on that connection's
     /// subscriptions the written key's deltas carry the ack stamp, a REMOVE's
     /// included.
-    // Kept whole: every subscription's apply, push and confirm reads the one
-    // candidate set and stamp of the delivery, in the order TG-LIVE-001(b)
-    // states, which split helpers would have to thread through.
-    #[allow(clippy::too_many_lines)]
     pub fn deliver_mutation(
         &self,
         connections: &ConnectionRegistry,
@@ -949,6 +975,53 @@ impl QueryRegistry {
         key: &str,
         new_record: Option<&LWWRecord<rmpv::Value>>,
         confirm: Option<(ConnectionId, &Timestamp)>,
+        now: impl FnOnce() -> u64,
+    ) {
+        self.deliver_entry(connections, map_name, key, new_record, confirm, false, now);
+    }
+
+    /// Delivers a replayed op's own-only entry (TG-LIVE-008 (c)) as
+    /// [`deliver_mutation`](Self::deliver_mutation) delivers a write of the
+    /// replaying connection `confirm.0`, to that connection's live queries of
+    /// the map only: every other candidate is skipped before its `route`.
+    /// `new_record` is the key's current record, which every earlier write of
+    /// the key, delivered before it on the lane, already brought to each
+    /// window, so the apply only re-yields what a window shows; the written
+    /// key's frames carry `confirm.1`, the cover stamp.
+    pub(crate) fn deliver_own_confirm(
+        &self,
+        connections: &ConnectionRegistry,
+        map_name: &str,
+        key: &str,
+        new_record: Option<&LWWRecord<rmpv::Value>>,
+        confirm: (ConnectionId, &Timestamp),
+        now: impl FnOnce() -> u64,
+    ) {
+        self.deliver_entry(
+            connections,
+            map_name,
+            key,
+            new_record,
+            Some(confirm),
+            true,
+            now,
+        );
+    }
+
+    /// The body of [`deliver_mutation`](Self::deliver_mutation); `own_only`
+    /// visits only `confirm`'s connection's candidates.
+    // Kept whole: every subscription's apply, push and confirm reads the one
+    // candidate set and stamp of the delivery, in the order TG-LIVE-001(b)
+    // states, which split helpers would have to thread through.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn deliver_entry(
+        &self,
+        connections: &ConnectionRegistry,
+        map_name: &str,
+        key: &str,
+        new_record: Option<&LWWRecord<rmpv::Value>>,
+        confirm: Option<(ConnectionId, &Timestamp)>,
+        own_only: bool,
         now: impl FnOnce() -> u64,
     ) {
         let Some(index) = self.index(map_name).filter(|index| index.len() > 0) else {
@@ -989,6 +1062,11 @@ impl QueryRegistry {
                 }
                 _ => None,
             };
+            // A replay's own-only entry reaches the replaying connection alone
+            // (TG-LIVE-008 (c)).
+            if own_only && own.is_none() {
+                continue;
+            }
             let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
             if sub
                 .delta_buffer
@@ -12678,6 +12756,55 @@ mod tests {
         );
         assert!(of(&o, "o2").is_empty(), "{o:?}");
         assert!(of(&o, "o3").is_empty(), "{o:?}");
+    }
+
+    /// A replay's own-only entry (TG-LIVE-008 (c)) is delivered to the
+    /// replaying connection's live query alone, stamped with the cover stamp
+    /// `r` and not the record's: an observer whose identical query shows the
+    /// key, as the replayer's does, is sent nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tg_live_008_an_own_confirm_entry_visits_only_its_connection() {
+        let mut fx = live();
+        fx.client(fx.w, put("k", v(1))).await;
+        let (o, mut o_rx) = fx.connect();
+        for (conn, id) in [(fx.s, "s1"), (o, "o1")] {
+            let op = fx.subscribe_from(conn, id, LIVE_MAP, Query::default());
+            subscribe(&fx.svc, op).await.expect("subscribes");
+        }
+        let s = fx.conns.get(fx.s).expect("s");
+        let observer = fx.conns.get(o).expect("o");
+        let _ = read_rest(&s, &mut fx.s_rx, "s1");
+        let _ = read_rest(&observer, &mut o_rx, "o1");
+        let c = fx.stored_stamp("k").await;
+        let r = Timestamp {
+            millis: c.millis + 1,
+            counter: 0,
+            node_id: c.node_id.clone(),
+        };
+        let record = LWWRecord {
+            value: Some(v(1)),
+            timestamp: c,
+            ttl_ms: None,
+        };
+
+        fx.registry.deliver_own_confirm(
+            &fx.conns,
+            LIVE_MAP,
+            "k",
+            Some(&record),
+            (fx.s, &r),
+            || fx.factory.now_ms(),
+        );
+
+        assert_eq!(
+            updates(&read_rest(&s, &mut fx.s_rx, "s1")),
+            [(ChangeEventType::UPDATE, "k".to_string(), Some(r))],
+            "the replaying connection's query gets one UPDATE of k stamped r"
+        );
+        assert!(
+            updates(&read_rest(&observer, &mut o_rx, "o1")).is_empty(),
+            "the observer's query is not visited"
+        );
     }
 
     /// An own remove of a key the writer's query does not show is confirmed

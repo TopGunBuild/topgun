@@ -552,6 +552,7 @@ mod prototype_tests {
                 achieved_level: None,
                 results: None,
                 stamps: None,
+                replay_stamps: None,
             },
         };
 
@@ -612,6 +613,7 @@ mod prototype_tests {
                         achieved_level: None,
                         results: None,
                         stamps: None,
+                        replay_stamps: None,
                     },
                 },
                 "OP_ACK",

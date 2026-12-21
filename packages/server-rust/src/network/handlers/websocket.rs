@@ -1984,7 +1984,7 @@ pub(crate) async fn attribute_permanent_failure_per_op(
         });
     }
 
-    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, Vec<OpStamp>)> = Vec::new();
+    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, AckStampLists)> = Vec::new();
     let mut permanent_failures: Vec<(u32, Vec<ClientOp>, OperationError)> = Vec::new();
 
     while let Some(joined) = join_set.join_next().await {
@@ -2016,8 +2016,9 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     // a task-completion race.
     permanent_failures.sort_by_key(|(partition_id, _, _)| *partition_id);
     accepted_groups.sort_by_key(|(partition_id, _, _)| *partition_id);
-    for (_, _, stamps) in &mut accepted_groups {
+    for (_, _, (stamps, replay_stamps)) in &mut accepted_groups {
         outcome.stamps.append(stamps);
+        outcome.replay_stamps.append(replay_stamps);
     }
 
     let mut singleton_accepted: Vec<String> = Vec::new();
@@ -2046,7 +2047,9 @@ pub(crate) async fn attribute_permanent_failure_per_op(
             match cx.dispatcher.dispatch(singleton).await {
                 Ok(resp) => {
                     singleton_accepted.push(op_id);
-                    outcome.stamps.extend(ack_stamps(resp));
+                    let (stamps, replay_stamps) = ack_stamps(resp);
+                    outcome.stamps.extend(stamps);
+                    outcome.replay_stamps.extend(replay_stamps);
                 }
                 Err(e) => match e.disposition() {
                     ErrorDisposition::Permanent => {
@@ -2088,19 +2091,25 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     outcome
 }
 
-/// The stamps the `OP_ACK` of an accepted sub-batch names; none for any other
-/// answer.
-fn ack_stamps(resp: OperationResponse) -> Vec<OpStamp> {
+/// The `stamps` and the `replayStamps` of an accepted sub-batch's `OP_ACK`.
+type AckStampLists = (Vec<OpStamp>, Vec<OpStamp>);
+
+/// The stamps and the replay cover stamps the `OP_ACK` of an accepted
+/// sub-batch names; none for any other answer.
+fn ack_stamps(resp: OperationResponse) -> AckStampLists {
     match resp {
         OperationResponse::Message(msg) => match *msg {
-            TopGunMessage::OpAck(ack) => ack.payload.stamps.unwrap_or_default(),
+            TopGunMessage::OpAck(ack) => (
+                ack.payload.stamps.unwrap_or_default(),
+                ack.payload.replay_stamps.unwrap_or_default(),
+            ),
             // A message other than `OP_ACK` acknowledges no write.
-            _ => Vec::new(),
+            _ => AckStampLists::default(),
         },
         // `Empty`, `Messages`, `NotImplemented` and the other non-message
         // shapes are not the CRDT service's acknowledgement of a batch, so
         // they carry no stamps.
-        _ => Vec::new(),
+        _ => AckStampLists::default(),
     }
 }
 
@@ -2292,6 +2301,8 @@ async fn dispatch_op_batch(
                 achieved_level: Some(WriteConcern::APPLIED),
                 results: None,
                 stamps: Some(std::mem::take(&mut outcome.stamps)).filter(|s| !s.is_empty()),
+                replay_stamps: Some(std::mem::take(&mut outcome.replay_stamps))
+                    .filter(|s| !s.is_empty()),
             },
         });
         send_frame(&ack, tx).await;
@@ -2318,6 +2329,8 @@ async fn dispatch_op_batch(
             achieved_level: Some(WriteConcern::APPLIED),
             results: Some(std::mem::take(&mut outcome.accepted)),
             stamps: Some(std::mem::take(&mut outcome.stamps)).filter(|s| !s.is_empty()),
+            replay_stamps: Some(std::mem::take(&mut outcome.replay_stamps))
+                .filter(|s| !s.is_empty()),
         },
     });
     send_frame(&ack, tx).await;
@@ -5460,6 +5473,7 @@ mod tests {
                 achieved_level: Some(WriteConcern::APPLIED),
                 results: None,
                 stamps: Some(stamps),
+                replay_stamps: None,
             },
         });
         assert_eq!(
@@ -5471,6 +5485,48 @@ mod tests {
         let msgs = decode_frames(&frames);
         assert!(rejections(&msgs).is_empty());
         assert!(ack_payloads(&msgs)[0].results.is_none(), "no results field");
+    }
+
+    /// A replayed op's cover stamp (TG-LIVE-008 (c)) reaches the WebSocket
+    /// `OP_ACK` in `replayStamps`, not in `stamps`: through the aggregated
+    /// acknowledgement, and through the partial one when another op of the
+    /// batch is refused permanently.
+    #[tokio::test]
+    async fn tg_live_008_a_replay_ack_carries_replay_stamps_through_the_fold() {
+        let fx = build_fold_fixture(deny_blocked_records(), None).await;
+        let keys = keys_in_one_partition(2);
+        let replayed = ClientOp {
+            op_origin: Some(
+                OpOrigin::from_hex("0123456789abcdef0123456789abcdef").expect("an origin"),
+            ),
+            ..put_op("901", FOLD_MAP, &keys[0], allowed_fields("first"))
+        };
+        let first = decode_frames(&dispatch_batch_frames(&fx, vec![replayed.clone()]).await);
+        assert!(
+            ack_payloads(&first)[0].stamps.is_some(),
+            "the first copy is applied and stamped"
+        );
+
+        let replay_ids = |ack: &OpAckPayload| -> Vec<String> {
+            ack.replay_stamps
+                .iter()
+                .flatten()
+                .map(|s| s.op_id.clone())
+                .collect()
+        };
+        let aggregated = decode_frames(&dispatch_batch_frames(&fx, vec![replayed.clone()]).await);
+        let ack = ack_payloads(&aggregated)[0];
+        assert!(ack.results.is_none(), "the aggregated acknowledgement");
+        assert_eq!(replay_ids(ack), ["901"], "{ack:?}");
+        assert_eq!(ack.stamps, None, "a replay has no record stamp");
+
+        let blocked = put_op("902", FOLD_MAP, &keys[1], blocked_fields());
+        let partial = decode_frames(&dispatch_batch_frames(&fx, vec![replayed, blocked]).await);
+        assert_eq!(rejections(&partial).len(), 1, "902 is refused");
+        let ack = ack_payloads(&partial)[0];
+        assert!(ack.results.is_some(), "the partial acknowledgement");
+        assert_eq!(replay_ids(ack), ["901"], "{ack:?}");
+        assert_eq!(ack.stamps, None, "a replay has no record stamp");
     }
 
     /// A second connection subscribed to `map_names`, as a reader of their
