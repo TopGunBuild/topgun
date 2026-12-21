@@ -830,7 +830,7 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
 
 ### TG-WB-001: The flushed watermark is prefix-complete — no mid-range hole
 
-- **Scope:** entry-ordering-space `pending_seqs` / `flushed_watermark()` (tombstone fence
+- **Scope:** entry-ordering-space pending set / `flushed_watermark()` (tombstone fence
   consumer; INDEPENDENT of TG-WAL-005's wal_seq-space tracker).
 - **Statement:** `flushed_watermark()` never returns a value above a still-buffered sequence;
   assign+track is atomic under one lock (the mid-range-hole guard); and over an inner store that
@@ -841,8 +841,8 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   earlier durable point already covers that count, else after the sync that does; over any other inner store it is the
   prefix-complete value itself. With unsynced pass commits pruning may lag by up to two
   collection ticks plus one frontier refresh.
-- **Maintaining code:** `write_behind.rs` `assign_tracked_sequence` + `resolve_pending` +
-  `flushed_watermark`; `engine_store.rs` `commit_durability` and the counters `commit` and
+- **Maintaining code:** `seq_fence.rs` `SequenceFence::{assign, resolve, watermark}`;
+  `engine_store.rs` `commit_durability` and the counters `commit` and
   `durable_applied_watermarks` raise.
 - **Enforcing test:** `write_behind.rs::ac3c_flushed_watermark_prefix_complete_never_exposes_hole`
   + surrounding block (coalesce-resolves-a-hole, prune-frontier-stall regression), and
@@ -854,6 +854,19 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   `ac7_over_a_store_without_counters_the_fence_is_the_raw_value`,
   `ac7_the_fence_does_not_wait_on_a_pass_inside_its_engine_write`. Additionally
   exercised by the `wal_harness` frame oracle (O2) via `ac3_ac14_baseline_coverage_and_timing`.
+  The kernel's interleavings are searched with shuttle in `seq_fence_interleavings.rs`:
+  `seq_fence_exhaustive_one_writer_one_reader` (every interleaving of one writer and one reader),
+  `seq_fence_pct_coalescer_two_readers` and `seq_fence_pct_writers_readers_syncer` (seeded random
+  schedules of larger task sets, not exhaustive). Mutant evidence: these searches went red on a
+  counter bumped outside the pending lock (a value above an unresolved sequence, and a published
+  value over an uncovered commit), on a publication that may go down, and on commit counters read
+  before the raw value (a published value over an uncovered commit);
+  `write_behind.rs::hard_flush_completes_with_a_poisoned_pending_seqs_lock` went red on a kernel
+  lock that does not recover from poison, and
+  `ac7_the_fence_moves_only_after_a_sync_and_never_back` on a `flushed_watermark` that ignores the
+  inner store's counters. Scope of the searches: the kernel's interleavings under sequential
+  consistency, not memory orderings; the callers' order around it (assign before enqueue, commit
+  counted before resolve) is modelled, not searched.
 - **Violation consequence:** a tombstone pruned while its bytes are still RAM-only → resurrection
   after crash.
 - **Discovered by:** SPEC-330.
@@ -1065,7 +1078,7 @@ measured; do not read it as reported.
 ### TG-WB-005: Every write-behind entry that leaves a queue or a flush batch is accounted
 
 - **Scope:** `WriteBehindDataStore` — the pending counter (`pending_count`), the buffered-bytes
-  counter (`buffered_bytes`), the entry-sequence set (`pending_seqs`) and the per-partition
+  counter (`buffered_bytes`), the entry-sequence set (`SequenceFence`'s `pending`) and the per-partition
   WAL-sequence tracker, on a node that is not shutting
   down and whose flush task is alive.
 - **Precondition — upheld by `TG-KEY-001`:** the predicate below is proven for one writer per
