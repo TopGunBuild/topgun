@@ -1796,6 +1796,8 @@ It resolves once the storage is open and rejects with the storage's own error wh
 
 If the storage cannot be opened, the app goes on working for as long as the page is open: what the user enters is shown, and data from the server too. But nothing is stored, and what the user enters is not sent to the server either. The client logs this once as an error. Where there is no IndexedDB at all, as in a server-side render, it is a warning.
 
+While the storage is still opening, what the user enters is shown at once, but not all that the server sends: the rest appears once the storage has opened or failed to open.
+
 ### `getMap(name)`
 
 ```typescript
