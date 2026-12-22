@@ -1,6 +1,5 @@
 import { hashString } from '@topgunbuild/core';
 import type { ORMap } from '@topgunbuild/core';
-import type { IStorageAdapter } from '../IStorageAdapter';
 import { logger } from './logger';
 
 /**
@@ -87,209 +86,30 @@ export function orMapKeyTombstonesBucketKeys(
  * writes it, with no `await` in between: a value built earlier can be
  * overtaken by another writer of the same bucket and would then overwrite the
  * newer one.
- *
- * `removed` names a key of this bucket and the tags a local remove took from
- * it, for the commit that makes that remove durable. They are listed under the
- * key whether or not the map still attributes them to it. The commit can wait,
- * and a server response handled during the wait finds no pending remove in the
- * op log yet, so it may replace the key's attribution with a set that lacks
- * these tags; the bucket written with the op must still carry them, or a
- * reload would hold the remove without its attribution.
  */
 export function serializeOrMapKeyTombstonesBucket(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the persisted form only needs the key as a string and the tags; the map's value type is irrelevant here
   map: ORMap<any, any>,
   bucket: string,
-  removed?: { key: string; tags: readonly string[] },
 ): PersistedKeyTombstones {
   const pairs: PersistedKeyTombstones = [];
-  let removedPair: [string, string[]] | undefined;
   for (const [key, tags] of map.getSnapshot().keyTombstones) {
     const name = String(key);
-    if (orMapKeyTombstonesBucketOf(name) === bucket) {
-      const pair: [string, string[]] = [name, Array.from(tags)];
-      if (removed !== undefined && name === removed.key) removedPair = pair;
-      pairs.push(pair);
-    }
-  }
-  if (removed !== undefined && removed.tags.length > 0) {
-    if (removedPair === undefined) {
-      pairs.push([removed.key, Array.from(removed.tags)]);
-    } else {
-      const listed = new Set(removedPair[1]);
-      for (const tag of removed.tags) {
-        if (!listed.has(tag)) removedPair[1].push(tag);
-      }
-    }
+    if (orMapKeyTombstonesBucketOf(name) === bucket) pairs.push([name, Array.from(tags)]);
   }
   return pairs;
-}
-
-/**
- * Tracks, per map, the periods in which an attribution bucket must not be
- * written from the map in memory, because memory does not describe what the
- * bucket should hold:
- *
- * - While the map is loading. Until the persisted attribution has been applied,
- *   the map holds only what this session added, and a bucket written from it
- *   would replace the persisted one with that fragment.
- * - While the map is being reset. The reset empties the buckets one write at a
- *   time and only then clears the map, so a bucket written in between would be
- *   refilled from attribution that is about to be discarded, and stay on disk
- *   after the clear.
- *
- * A writer that can wait does so (`whenReleased`) and writes afterwards. One
- * that cannot, because its value must be built synchronously for a commit,
- * leaves the bucket out and records it (`defer`); whoever ends the last hold
- * gets those buckets back and decides whether they are still worth writing.
- *
- * Holds on one map can overlap (a reset can start while the map is loading), so
- * they are counted.
- */
-export class OrMapKeyTombstonesWriteHolds {
-  private readonly holds = new Map<
-    string,
-    { count: number; deferred: Set<string>; released: Promise<void>; release: () => void }
-  >();
-
-  /** Starts a hold on `mapName`. Every call must be matched by one `end`. */
-  begin(mapName: string): void {
-    const hold = this.holds.get(mapName);
-    if (hold) {
-      hold.count++;
-      return;
-    }
-    let release: () => void = () => undefined;
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.holds.set(mapName, { count: 1, deferred: new Set(), released, release });
-  }
-
-  isHeld(mapName: string): boolean {
-    return this.holds.has(mapName);
-  }
-
-  /** Records a bucket of a held map that a writer left out. */
-  defer(mapName: string, bucket: string): void {
-    this.holds.get(mapName)?.deferred.add(bucket);
-  }
-
-  /**
-   * Resolves when the hold that is on `mapName` now has ended. A new hold can
-   * begin before the waiter runs again, so a writer re-checks `isHeld` after
-   * the wait and builds its value only once that check passes, with no `await`
-   * in between.
-   */
-  whenReleased(mapName: string): Promise<void> {
-    return this.holds.get(mapName)?.released ?? Promise.resolve();
-  }
-
-  /**
-   * Ends one hold on `mapName`.
-   *
-   * `keepDeferred` false discards the buckets deferred so far: the holder knows
-   * that writing them from memory would be wrong or pointless.
-   *
-   * @returns the deferred buckets to write now, once the last hold has ended;
-   * empty while another hold is still on the map
-   */
-  end(mapName: string, keepDeferred: boolean): string[] {
-    const hold = this.holds.get(mapName);
-    if (!hold) return [];
-    if (!keepDeferred) hold.deferred.clear();
-    if (--hold.count > 0) return [];
-    this.holds.delete(mapName);
-    hold.release();
-    return Array.from(hold.deferred);
-  }
-}
-
-/** The part of a storage adapter that loading and resetting the attribution need. */
-type AttributionStorage = Pick<IStorageAdapter, 'getAllMetaKeys' | 'getMeta' | 'setMeta'>;
-
-/**
- * Loads a map's persisted attribution from storage and re-applies it. Shared by
- * both OR-Map restore seams (`TopGunClient.restoreORMap` and
- * `SyncEngine.instantiateAndRestoreOrMap`) so they cannot diverge.
- *
- * The meta keys are listed once to find the buckets that exist (the adapter has
- * no way to read several entries by prefix), and all buckets are then applied
- * together.
- *
- * A failed listing rejects: nothing is known about the buckets then. A failed
- * read of one bucket (a storage or decryption error) does not: that bucket is
- * reported and left out, and the others are applied. What is lost with it is
- * what `restoreOrMapKeyTombstones` describes for unreadable content, and it is
- * confined to the keys of that bucket instead of costing the map all of its
- * attribution.
- */
-export async function loadOrMapKeyTombstones(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- restore runs at the registry level where the map's key and value types are erased
-  map: ORMap<any, any>,
-  mapName: string,
-  storage: AttributionStorage,
-): Promise<void> {
-  const bucketKeys = orMapKeyTombstonesBucketKeys(mapName, await storage.getAllMetaKeys());
-  if (bucketKeys.length === 0) return;
-  const reads = await Promise.allSettled(bucketKeys.map((bucketKey) => storage.getMeta(bucketKey)));
-  const buckets: unknown[] = [];
-  for (const [i, read] of reads.entries()) {
-    if (read.status === 'fulfilled') {
-      buckets.push(read.value);
-    } else {
-      logger.warn(
-        { mapName, bucketKey: bucketKeys[i], err: read.reason },
-        'Could not read a persisted OR-Map tombstone attribution bucket; its tags are not attributed, and those listed only there are not suppressed, until the next sync walk rewrites it',
-      );
-    }
-  }
-  restoreOrMapKeyTombstones(map, buckets);
-}
-
-/**
- * Durably empties every attribution bucket the store holds for `mapName`.
- *
- * The buckets are found by listing the store, not derived from the map in
- * memory: storage can hold a bucket the map no longer has a key for, and one
- * left non-empty would come back on the next load as tombstones the server
- * does not attribute to anything.
- *
- * Call it BEFORE the in-memory map is cleared, and with attribution writes of
- * the map held (`OrMapKeyTombstonesWriteHolds`) until the clear has run: the
- * buckets are emptied over many awaited writes, and a bucket written from the
- * not-yet-cleared map in between would be refilled and outlive the clear. A
- * rejection propagates, and the caller must then leave the map as it is. Buckets are written one at a time,
- * so a failure part-way leaves some of them empty on disk while memory still
- * holds the full attribution. That is the safe direction: a reload sees less
- * attribution than the server has, the Merkle roots differ, and one sync walk
- * restores it. The opposite (memory cleared, disk still attributing) would
- * re-attribute tags after a reload that the wiped map no longer accounts for.
- *
- * Entries are emptied, not deleted: the adapter can delete a meta entry only
- * as part of an op commit.
- */
-export async function resetPersistedOrMapKeyTombstones(
-  mapName: string,
-  storage: AttributionStorage,
-): Promise<void> {
-  const bucketKeys = orMapKeyTombstonesBucketKeys(mapName, await storage.getAllMetaKeys());
-  for (const bucketKey of bucketKeys) {
-    await storage.setMeta(bucketKey, []);
-  }
 }
 
 /**
  * Re-applies a persisted attribution, given as the values of its buckets, to a
  * map being loaded from storage.
  *
- * Call it AFTER the map's records are loaded. Storage can hold a record whose
+ * Call it BEFORE the map's records are loaded. Storage can hold a record whose
  * tag is listed only here: a server-reported attribution purges the record in
  * memory and persists this entry, but re-persists the records of the reported
  * key only, not of another key the record happened to live under. Attributing
- * the tag again on load purges that record again and puts the tag back into the
- * map-wide tombstone set, so "attributed implies tombstoned" holds after a
- * reload.
+ * the tag puts it into the map-wide tombstone set, so such a record is refused
+ * when it is read and is never shown.
  *
  * Never throws, and skips whatever it cannot read: a bucket that is not a list,
  * a pair that is not `[key, tags[]]`, a tag that is not a string. A store
@@ -300,10 +120,10 @@ export async function resetPersistedOrMapKeyTombstones(
  * - The key's Merkle leaf no longer matches the server's. That alone costs one
  *   sync walk, which mirrors the server's set and rewrites the entry. It can
  *   never make two different states compare equal.
- * - For some tags, the map-wide suppression itself. The `:tombstones` entry is
- *   rewritten only when a server response adds or updates a record, so a tag
- *   learned from a response that changed no record is durable in this entry and
- *   nowhere else. Skip it and the tag is not suppressed after the load: a
+ * - For some tags, the map-wide suppression itself. A store that version 2 wrote
+ *   can hold a tag here and not in the `:tombstones` entry, which it rewrote only
+ *   when a server response added or updated a record.
+ *   Skip it and the tag is not suppressed after the load: a
  *   record carrying it that storage still holds under another key is visible
  *   again, and one that arrives later is admitted, until a sync walk reports
  *   the tag once more. The leaf mismatch above is what triggers that walk, so

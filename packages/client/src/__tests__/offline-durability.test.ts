@@ -268,7 +268,7 @@ describe('Offline durability (SPEC-321 — F3/F4/F5/F6)', () => {
           {
             key: 'list1',
             records: [{ value: 'work', tag: 't9', timestamp: new HLC('n1').now() }],
-            tombstones: [],
+            tombstones: ['t8'],
           },
         ],
       });

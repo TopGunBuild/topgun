@@ -68,7 +68,7 @@ function makeHarness() {
   const persistKeyTombstones = jest
     .fn<Promise<void>, [string, Iterable<string>]>()
     .mockResolvedValue(undefined);
-  const onFullResync = jest.fn<Promise<void>, [string, unknown]>().mockResolvedValue(undefined);
+  const onFullResync = jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined);
   const onCoveringEpochApplied = jest.fn<void, [string, number]>();
   const handler = new ORMapSyncHandler({
     getMap: () => map,

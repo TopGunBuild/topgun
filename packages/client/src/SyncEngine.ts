@@ -26,15 +26,15 @@ import { logger } from './utils/logger';
 import { deleteOpRows } from './utils/deleteOpRows';
 import { unrefTimer } from './utils/unrefTimer';
 import { decodeJwtExp } from './utils/jwtExp';
-import { isRestorableOpMapName, keyBelongsToLongerHeldName } from './utils/mapName';
+import { isRestorableOpMapName } from './utils/mapName';
 import {
-  loadOrMapKeyTombstones,
-  orMapKeyTombstonesBucketKey,
-  orMapKeyTombstonesBucketOf,
-  OrMapKeyTombstonesWriteHolds,
-  resetPersistedOrMapKeyTombstones,
-  serializeOrMapKeyTombstonesBucket,
-} from './utils/orMapKeyTombstones';
+  bucketEntry,
+  listEntry,
+  OrMapStorage,
+  storedOrMapNames,
+  TOMBSTONES,
+} from './utils/orMapStorage';
+import type { Entry, StoreListing } from './utils/orMapStorage';
 import { SyncStateMachine, StateChangeEvent } from './SyncStateMachine';
 import { SyncState } from './SyncState';
 import type {
@@ -245,14 +245,6 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const AUTH_FAIL_TOKEN_EXPIRED = 4401;
 /** `AUTH_FAIL.code` of an in-band token that names another principal than the socket's. */
 const AUTH_FAIL_PRINCIPAL_CHANGED = 4409;
-// Discovers a held OR-Map name from either meta-marker: the eager `:ormap`
-// existence marker (post-fix + backfilled stores) OR the legacy `:tombstones`
-// key (belt-and-suspenders — a pre-fix store that HAS a tombstone but somehow
-// escaped backfill is still discoverable). The per-key attribution buckets
-// (`:keyTombstones:{bucket}`) are deliberately NOT matched — see
-// `orMapKeyTombstonesBucketKey`.
-const HELD_ORMAP_META_RE = /^__sys__:(.+):(?:ormap|tombstones)$/;
-
 export class SyncEngine {
   private readonly nodeId: string;
   private readonly storageAdapter: IStorageAdapter;
@@ -428,9 +420,8 @@ export class SyncEngine {
   private failedRetireAttempts = 0;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- maps registry holds heterogeneous LWWMap and ORMap instances; value types differ per map name
   private maps: Map<string, LWWMap<any, any> | ORMap<any, any>> = new Map();
-  // Periods in which an OR-Map's attribution buckets must not be written from
-  // the map in memory (it is still loading, or is being reset).
-  private readonly orMapKeyTombstonesHolds = new OrMapKeyTombstonesWriteHolds();
+  /** The one writer of OR-Map storage entries (TG-SYNC-004 (g)). */
+  private readonly orMapStorage: OrMapStorage;
   /**
    * LWW PUTs and REMOVEs whose `recordOperation` has started but whose op is
    * not in the op log yet, one entry per call (with the record stamp), keyed by
@@ -616,6 +607,13 @@ export class SyncEngine {
     this.storageAdapter = config.storageAdapter;
     this.onAuthRequired = config.onAuthRequired ?? null;
     this.hlc = new HLC(this.nodeId);
+    this.orMapStorage = new OrMapStorage({
+      storage: this.storageAdapter,
+      getMap: (name) => this.maps.get(name),
+      pendingOps: (name) => this.pendingOrOps(name),
+      ensureMarker: (name) => this.ensureOrMapMarker(name),
+      onStored: (name, epoch) => this.applyMapCoverage(name, epoch),
+    });
 
     // Initialize state machine
     this.stateMachine = new SyncStateMachine();
@@ -764,11 +762,11 @@ export class SyncEngine {
         await this.saveOpLog();
       },
       // Persist server-origin ORMap merges (merkle leaf + diff) so they survive offline
-      // reload — same canonical helpers as the local-write + applyServerEvent paths.
-      persistKey: (name, key) => this.persistORMapKey(name, key),
-      persistTombstones: (name) => this.persistORMapTombstones(name),
+      // reload.
+      persistKey: (name, key) => this.persistOrMap(name, [listEntry(key)]),
+      persistTombstones: (name) => this.persistOrMap(name, [TOMBSTONES]),
       getPendingRemoveTagsByKey: (name) => this.getPendingRemoveTagsByKey(name),
-      persistKeyTombstones: (name, keys) => this.persistORMapKeyTombstones(name, keys),
+      persistKeyTombstones: (name, keys) => this.persistOrMap(name, Array.from(keys, bucketEntry)),
       // Fold this map's covering epoch into the device-wide MIN across every
       // held OR-Map (see applyMapCoverage) AFTER its data is durably applied
       // (including on an empty diff), so the server's per-device cursor advances
@@ -776,9 +774,9 @@ export class SyncEngine {
       // sync completion.
       onCoveringEpochApplied: (mapName, epoch) => this.applyMapCoverage(mapName, epoch),
       // Authoritative full-snapshot REPLACE resync for a forgotten/regressed client:
-      // discard local OR-Map state + subsumed pending ops before pulling the snapshot.
-      onFullResync: (mapName, snapshotBoundary) =>
-        this.replaceOrMapFromSnapshot(mapName, snapshotBoundary),
+      // drop the local OR-Map state from before the init, then pull the snapshot.
+      onFullResync: (mapName) => this.replaceOrMapFromSnapshot(mapName),
+      onIncrementalRoot: (mapName) => this.orMapStorage.endNote(mapName),
       // Report the confirmed-apply cursor on ORMAP_SYNC_INIT (regressed-replica detection).
       getClaimedEpoch: () => this.lastAckedEpoch,
     });
@@ -934,6 +932,7 @@ export class SyncEngine {
     this.authOptionalOwed = false;
     this.handshakeToken = null;
     this.orMapSyncHandler.onConnectionLost();
+    this.orMapStorage.connectionLost();
     this.queryManager.onConnectionLost();
   }
 
@@ -1164,7 +1163,8 @@ export class SyncEngine {
   private async loadOpLog(): Promise<void> {
     this.watchOpLogRead();
     try {
-      this.mergeStoredOps(await this.storageAdapter.getPendingOps());
+      const loaded = this.mergeStoredOps(await this.storageAdapter.getPendingOps());
+      this.applyLoadedOrOps(loaded);
     } catch (err) {
       logger.error(
         { err },
@@ -1211,8 +1211,12 @@ export class SyncEngine {
    * A row of this engine is skipped: its op is in memory, or its own
    * `recordOperation` is about to put it there, or it was retired. Every other row
    * goes before the first op of this session with a larger row id.
+   *
+   * @returns the ops it added
    */
-  private mergeStoredOps(rows: Awaited<ReturnType<IStorageAdapter['getPendingOps']>>): void {
+  private mergeStoredOps(
+    rows: Awaited<ReturnType<IStorageAdapter['getPendingOps']>>,
+  ): OpLogEntry[] {
     // The OP_BATCH flush is held-set-independent, so a persisted op under a
     // non-injective map name (empty, or holding ":") is the one path that could
     // reach the server despite map-creation being forbidden for such names. Shed
@@ -1236,7 +1240,7 @@ export class SyncEngine {
     const ownSlots = new Set(own.map((op) => inFlightPutSlot(op.mapName, op.key)));
     // The loaded ops by the own op they go before; under `undefined`, those after all.
     const before = new Map<OpLogEntry | undefined, OpLogEntry[]>();
-    let loaded = 0;
+    const loaded: OpLogEntry[] = [];
     // Among the loaded ops of a key the one with the largest row id is the latest,
     // whatever order the adapter returns them in. Ids that cannot be ordered leave
     // the key with no mark: none of its ops is latest.
@@ -1263,7 +1267,7 @@ export class SyncEngine {
         }
         continue;
       }
-      loaded++;
+      loaded.push(restored);
       // An id that cannot be compared is after none, so its row goes first.
       const next = own.find((op) => !opIdAfter(restored.id, op.id));
       const group = before.get(next);
@@ -1300,8 +1304,29 @@ export class SyncEngine {
       );
     }
 
-    if (loaded > 0) {
-      logger.info({ count: loaded }, 'Loaded pending operations from local storage');
+    if (loaded.length > 0) {
+      logger.info({ count: loaded.length }, 'Loaded pending operations from local storage');
+    }
+    return loaded;
+  }
+
+  /**
+   * Puts the loaded OR ops into their maps, in the step in which the op log settles and
+   * before any op can be sent: an op acknowledged and gone before its map is opened
+   * would be in no map (TG-SYNC-004 (g)). It waits for no map's load. Removes go first,
+   * so that a value added and removed offline is not shown in between.
+   */
+  private applyLoadedOrOps(loaded: OpLogEntry[]): void {
+    const ops = loaded.filter(
+      (op) =>
+        (op.opType === 'OR_ADD' || op.opType === 'OR_REMOVE') &&
+        // The name is in use for an LWW map: replacing it would cut that map off from
+        // its server events. The rows are sent all the same.
+        !(this.maps.get(op.mapName) instanceof LWWMap),
+    );
+    this.openORMaps(new Set(ops.map((op) => op.mapName)));
+    for (const opType of ['OR_REMOVE', 'OR_ADD']) {
+      for (const op of ops) if (op.opType === opType) this.orMapStorage.opEntered(op, true);
     }
   }
 
@@ -1376,35 +1401,11 @@ export class SyncEngine {
    * close. The caller (startMerkleSync) converts the throw into a
    * connection-wide ACK suppression (heldSetIncomplete) instead.
    */
-  /**
-   * The current connection's held-OR-Map snapshot (or `null` before the first
-   * sync of a connection). Exposed so the `TopGunClient` primary OR-Map restore
-   * path shares the SAME longest-held-name discriminator used by
-   * `instantiateAndRestoreOrMap` — both restore seams must skip a matched key
-   * that belongs to a LONGER held name.
-   *
-   * Returns a defensive copy: this is a public accessor and the discriminator's
-   * correctness depends on the held-set, so callers must never mutate internal
-   * sync state in place.
-   */
-  public getHeldOrMapNames(): Set<string> | null {
-    return this.heldOrMapNames ? new Set(this.heldOrMapNames) : null;
-  }
-
   private async computeHeldOrMapNames(): Promise<Set<string>> {
     await this.backfillLegacyOrMapMarkers();
-    const held = new Set<string>();
+    const held = storedOrMapNames(await this.storageAdapter.getAllMetaKeys());
     for (const [mapName, map] of this.maps) {
-      if (map instanceof ORMap) {
-        held.add(mapName);
-      }
-    }
-    const metaKeys = await this.storageAdapter.getAllMetaKeys();
-    for (const key of metaKeys) {
-      const match = HELD_ORMAP_META_RE.exec(key);
-      if (match) {
-        held.add(match[1]);
-      }
+      if (map instanceof ORMap) held.add(mapName);
     }
     return held;
   }
@@ -1441,8 +1442,8 @@ export class SyncEngine {
    *     `a`, never `a:b`), and therefore unheld and never instantiated — so no ACK
    *     path ever runs under `a:b`.
    *   - Marked legacy `a:b` (durable `:tombstones` OR a pre-forbid `:ormap` marker):
-   *     surfaced-as-held by the greedy `HELD_ORMAP_META_RE` capture and instantiated
-   *     internally via `instantiateAndRestoreOrMap` (which bypasses the creation
+   *     surfaced-as-held by the greedy capture of `storedOrMapNames` and instantiated
+   *     internally via `openORMaps` (which bypasses the creation
    *     guard), but safely gated — it enters the snapshot at coverage 0, applies its
    *     tombstones on restore, is ACK-gated, and the loadOpLog name-filter plus the
    *     longest-held-name restore-guard block push pollution. Held and gated, NOT
@@ -1487,72 +1488,28 @@ export class SyncEngine {
   }
 
   /**
-   * Instantiate + restore a persisted-but-not-yet-opened OR-Map by name so
-   * `startMerkleSync` can sync it even though the application has not called
-   * `getORMap()` on it this session. Registers the instance in `this.maps`
-   * (mirrors `TopGunClient.getORMap`'s restore path via `registerMap`) so a
-   * later `getORMap()` call finds live, already-synced state. Liveness fix:
-   * without this, an abandoned local store would permanently stall the
-   * covering-epoch min-barrier for every OTHER held map on this device.
+   * The OR-Map `mapName`, opened if it is not: created, registered and its load started
+   * in one step. Whoever asks first opens it, the application, the sync start or a loaded
+   * op, and everyone gets this one instance; a second one would lack what the server
+   * gave the first.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap generic params are erased at the registry level; restored instance is later re-typed by TopGunClient.getORMap's overload
-  private async instantiateAndRestoreOrMap(mapName: string): Promise<ORMap<any, any>> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the registry erases the key and value types; TopGunClient.getORMap types the instance again
+  public openORMap(mapName: string, listing?: StoreListing): ORMap<any, any> {
     const existing = this.maps.get(mapName);
-    if (existing instanceof ORMap) {
-      return existing;
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap generic params are erased at the registry level; actual types are supplied by the caller's later getORMap() overload
+    if (existing instanceof ORMap) return existing;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as above
     const map = new ORMap<any, any>(this.hlc);
     this.registerMap(mapName, map);
-
-    // The map is reachable from here on, before its persisted attribution is
-    // read back: see `beginOrMapRestore`.
-    this.beginOrMapRestore(mapName);
-    let attributionRestored = false;
-    try {
-      const tombstoneKey = `__sys__:${mapName}:tombstones`;
-      const tombstones = await this.storageAdapter.getMeta(tombstoneKey);
-      if (Array.isArray(tombstones)) {
-        for (const tag of tombstones) {
-          map.applyTombstone(tag);
-        }
-      }
-
-      const keys = await this.storageAdapter.getAllKeys();
-      const prefix = `${mapName}:`;
-      for (const fullKey of keys) {
-        if (!fullKey.startsWith(prefix)) continue;
-        const keyPart = fullKey.substring(prefix.length);
-        // Skip a prefix-matched key that actually belongs to a LONGER held name
-        // (the flat scheme is not injective for legacy colon-named stores). The
-        // held-set is the discriminator, shared with TopGunClient.restoreORMap.
-        if (keyBelongsToLongerHeldName(mapName, keyPart, this.heldOrMapNames)) {
-          continue;
-        }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- restored KV value shape is validated by the Array.isArray guard below; ORMapRecord value type is erased at the storage layer
-        const data = await this.storageAdapter.get<any>(fullKey);
-        if (Array.isArray(data)) {
-          for (const record of data as ORMapRecord<unknown>[]) {
-            map.apply(keyPart, record);
-          }
-        }
-      }
-
-      // Attribution last, after the records: see `restoreOrMapKeyTombstones`.
-      // The map-wide set restored above stays unattributed — a tombstone whose
-      // key was never recorded suppresses its tag but belongs to no key's leaf.
-      await loadOrMapKeyTombstones(map, mapName, this.storageAdapter);
-      attributionRestored = true;
-    } catch (err) {
-      logger.error(
-        { mapName, err },
-        'Failed to restore a persisted-but-not-instantiated ORMap for covering-epoch sync',
-      );
-    }
-    await this.endOrMapRestore(mapName, attributionRestored);
-
+    this.orMapStorage.load(mapName, listing ?? this.orMapStorage.list());
     return map;
+  }
+
+  /** Opens those of the maps that no map is open for, over one listing of the store. */
+  private openORMaps(mapNames: Iterable<string>): void {
+    const missing = Array.from(mapNames).filter((name) => !this.maps.has(name));
+    if (missing.length === 0) return;
+    const listing = this.orMapStorage.list();
+    for (const mapName of missing) this.openORMap(mapName, listing);
   }
 
   /**
@@ -1567,6 +1524,8 @@ export class SyncEngine {
    */
   private applyMapCoverage(mapName: string, epoch: number): void {
     if (!(epoch > 0)) return;
+    // Applied is not stored yet: the epoch is reported again once it is (TG-MRK-002).
+    if (this.orMapStorage.holdsEpoch(mapName, epoch)) return;
     const current = this.orMapCoverage.get(mapName) ?? 0;
     if (epoch > current) {
       this.orMapCoverage.set(mapName, epoch);
@@ -1662,6 +1621,7 @@ export class SyncEngine {
       if (entries) entries.push(inFlight);
       else this.inFlightLww.set(slot, [inFlight]);
     }
+    this.orMapStorage.note(mapName, data.orRecord?.tag ?? data.orTag, key);
     // Before anything is awaited, so the live queries of the map show the write in
     // the step that made it (TG-LIVE-008). They never show OR entries.
     let ownWrite =
@@ -1706,7 +1666,6 @@ export class SyncEngine {
       const stampingOrMapMarker =
         (opType === 'OR_ADD' || opType === 'OR_REMOVE') &&
         mutations !== undefined &&
-        mutations.length > 0 &&
         !this.markedOrMaps.has(mapName);
       if (stampingOrMapMarker && mutations) {
         mutations.unshift({ store: 'meta', type: 'put', key: orMapMarkerKey(mapName), value: 1 });
@@ -1749,6 +1708,7 @@ export class SyncEngine {
       this.queryManager.ownWriteLogged(ownWrite, opLogEntry.id);
       ownWrite = undefined;
       if (inFlight) this.lwwLatestOp.set(slot, opLogEntry.id);
+      this.orMapStorage.opEntered(opLogEntry as OpLogEntry, false);
       // Notify per-record sync-state tracker on fresh local write.
       this.recordSyncStateTracker.onAppend(opLogEntry as OpLogEntry);
 
@@ -2075,11 +2035,11 @@ export class SyncEngine {
 
   private async startMerkleSync(): Promise<void> {
     // Snapshot semantics are MANDATORY: fix the held-map set (and therefore the
-    // covering-epoch ACK min-barrier) once, before the first sync round-trip on
-    // this connection sends anything — no message goes out before this resolves,
-    // so no covering-epoch ACK can fire against a stale or partial snapshot. A
-    // map discovered later (registerMap) joins with coverage 0 and can only
-    // narrow, never retroactively widen, an already-computed barrier.
+    // covering-epoch ACK min-barrier) once, before the first OR round-trip on this
+    // connection. No OR-Map init goes out before this resolves, so no covering-epoch
+    // ACK can fire against a stale or partial snapshot. A map discovered later
+    // (registerMap) joins with coverage 0 and can only narrow, never retroactively
+    // widen, an already-computed barrier. LWW inits do not wait: they carry no epoch.
     this.orMapCoverage = new Map();
     this.heldOrMapNames = null;
     this.heldSetIncomplete = false;
@@ -2089,6 +2049,11 @@ export class SyncEngine {
     // runs its own sync start, and an init sent from here would open a second
     // round for the map while that one's walk is in flight (TG-MRK-002).
     const connection = this.connectionGeneration;
+    for (const [mapName, map] of this.maps) {
+      if (map instanceof LWWMap) {
+        this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
+      }
+    }
     try {
       const held = await this.computeHeldOrMapNames();
       if (this.connectionGeneration !== connection) return;
@@ -2112,23 +2077,31 @@ export class SyncEngine {
         this.orMapCoverage.set(mapName, 0);
       }
 
-      // Instantiate + restore every persisted-but-not-yet-opened OR-Map so it can
-      // be synced (liveness — otherwise an abandoned local store permanently
-      // stalls the min-barrier for every OTHER held map on this device).
-      for (const mapName of this.heldOrMapNames) {
-        if (!(this.maps.get(mapName) instanceof ORMap)) {
-          await this.instantiateAndRestoreOrMap(mapName);
-          if (this.connectionGeneration !== connection) return;
-        }
-      }
+      // Open every persisted-but-not-yet-opened OR-Map so it can be synced (liveness —
+      // otherwise an abandoned local store permanently stalls the min-barrier for every
+      // OTHER held map on this device). A held name that is in use for an LWW map is
+      // left to it, and the barrier stays where it is.
+      this.openORMaps(this.heldOrMapNames);
     }
 
     for (const [mapName, map] of this.maps) {
-      if (map instanceof LWWMap) {
-        this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
-      } else if (map instanceof ORMap) {
-        this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
-      }
+      if (map instanceof ORMap) void this.syncOrMap(mapName, connection);
+    }
+  }
+
+  /**
+   * Sends the one sync init of an OR-Map on this connection, once the map is loaded and
+   * no reset runs, each map for itself. The server's answer describes the map as it was
+   * when the server handled the init, so from the step that hands it over the engine
+   * notes what a full resync must keep (TG-MRK-002). Where no root can come, no note is
+   * begun: over HTTP, which drops the init, and when it could not be handed over.
+   */
+  private async syncOrMap(mapName: string, connection: number): Promise<void> {
+    for (let busy; (busy = this.orMapStorage.busy(mapName)); ) await busy;
+    if (this.connectionGeneration !== connection) return;
+    const sent = this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
+    if (sent && this.webSocketManager.getConnectionProvider().transport !== 'http') {
+      this.orMapStorage.beginNote(mapName);
     }
   }
 
@@ -3400,228 +3373,42 @@ export class SyncEngine {
           logger.warn({ err, mapName, key }, 'Failed to remove a deleted record from storage');
         }
       } else if (localMap instanceof ORMap) {
+        // The entries are named before the change, whose listeners may throw.
         if (eventType === 'OR_ADD' && orRecord) {
+          // A tag removed here is not applied, so there is nothing a resync could keep.
+          if (!localMap.isTombstoned(orRecord.tag)) {
+            this.orMapStorage.note(mapName, orRecord.tag, key);
+          }
+          const entries = [listEntry(key)];
+          this.orMapStorage.owe(mapName, entries);
           localMap.apply(key, orRecord);
-          // Persist server-origin ORMap state so it survives an offline reload — symmetric
-          // with the LWW path above. Uses the same storage convention as local ORMap writes.
-          await this.persistORMapKey(mapName, key);
+          await this.orMapStorage.paid(mapName, entries);
         } else if (eventType === 'OR_REMOVE' && orTag) {
+          this.orMapStorage.note(mapName, orTag, key);
+          const entries = [TOMBSTONES, bucketEntry(key), listEntry(key)];
+          this.orMapStorage.owe(mapName, entries);
           // Keyed, so the tombstone is attributed to the key it was removed from
           // and enters that key's Merkle leaf, as it does on the server (TG-MRK-001).
           localMap.applyTombstone(orTag, key);
-          // The removed key's record list changed and the tombstone set grew — persist both,
-          // then the key's attribution, which also changed.
-          await this.persistORMapKey(mapName, key);
-          await this.persistORMapTombstones(mapName);
-          await this.persistORMapKeyTombstones(mapName, [key]);
+          await this.orMapStorage.paid(mapName, entries);
         }
       }
     }
   }
 
   /**
-   * Canonical ORMap key persistence. Writes the full record list for `key` under the
-   * `mapName:key` convention (or removes the entry when empty). Single source of truth for
-   * both local-write (TopGunClient) and server-origin (applyServerEvent / ORMapSyncHandler)
-   * ORMap persistence so the two paths cannot diverge.
+   * Stores OR-Map entries a server change touched. Rejects if one could not be written,
+   * and then the caller must not count the change as stored; while the map loads or is
+   * being reset they are owed and this returns at once.
    */
-  public async persistORMapKey(mapName: string, key: string): Promise<void> {
-    const map = this.maps.get(mapName);
-    if (!(map instanceof ORMap)) return;
-    // Marker BEFORE data: the server-origin persist path writes marker and data as
-    // two separate storage calls (no transaction here). Writing the marker first
-    // means a crash in between leaves the map DISCOVERABLE (marker present, coverage
-    // 0, ACKs stalled until it syncs) — over-conservative but safe. The reverse order
-    // would leave durable records with no marker, reopening the invisible-store hole.
-    await this.ensureOrMapMarker(mapName);
-    const records = map.getRecords(key);
-    if (records.length > 0) {
-      await this.storageAdapter.put(`${mapName}:${key}`, records);
-    } else {
-      await this.storageAdapter.remove(`${mapName}:${key}`);
-    }
+  private async persistOrMap(mapName: string, entries: Entry[]): Promise<void> {
+    this.orMapStorage.owe(mapName, entries);
+    await this.orMapStorage.paid(mapName, entries);
   }
 
-  /** Canonical ORMap tombstone persistence (the `__sys__:mapName:tombstones` meta key). */
-  public async persistORMapTombstones(mapName: string): Promise<void> {
-    const map = this.maps.get(mapName);
-    if (!(map instanceof ORMap)) return;
-    await this.ensureOrMapMarker(mapName);
-    await this.storageAdapter.setMeta(`__sys__:${mapName}:tombstones`, map.getTombstones());
-  }
-
-  /**
-   * Canonical persistence of an ORMap's per-key tombstone attribution after it
-   * changed for `keys`: rewrites the storage bucket of each of those keys, and
-   * no other. A bucket is written with the attribution of every key in it, so
-   * a key whose attribution became empty simply drops out of its bucket.
-   *
-   * Each bucket's value is built immediately before its own write. The writes
-   * are awaited one by one, and a local remove can commit the same bucket in
-   * between; a value built up front for all buckets would then overwrite that
-   * commit with an older state.
-   *
-   * While the map is still loading or is being reset, the writes wait: see
-   * `OrMapKeyTombstonesWriteHolds`. They are not skipped, because the caller
-   * relies on the attribution being on disk when this resolves (a sync response
-   * confirms its covering epoch only after it).
-   *
-   * A rejection propagates. Buckets already written stay written, which leaves
-   * disk with a mix of old and new buckets while memory holds the new state:
-   * a reload then computes a root from what disk holds, so it can differ from
-   * the server's and cost a walk, but it cannot equal the server's unless the
-   * sets really are equal.
-   */
-  public async persistORMapKeyTombstones(mapName: string, keys: Iterable<string>): Promise<void> {
-    const buckets = new Set<string>();
-    for (const key of keys) {
-      buckets.add(orMapKeyTombstonesBucketOf(key));
-    }
-    await this.writeOrMapKeyTombstonesBuckets(mapName, buckets);
-  }
-
-  private async writeOrMapKeyTombstonesBuckets(
-    mapName: string,
-    buckets: Iterable<string>,
-  ): Promise<void> {
-    const map = this.maps.get(mapName);
-    if (!(map instanceof ORMap)) return;
-    let markerEnsured = false;
-    for (const bucket of buckets) {
-      if (!markerEnsured) {
-        await this.ensureOrMapMarker(mapName);
-        markerEnsured = true;
-      }
-      // Checked before every bucket, and again after each wait: a hold can
-      // begin while an earlier bucket is being written, or in the gap between
-      // one hold ending and this code running again. From the passing check to
-      // the storage call there is no `await`.
-      while (this.orMapKeyTombstonesHolds.isHeld(mapName)) {
-        await this.orMapKeyTombstonesHolds.whenReleased(mapName);
-      }
-      await this.storageAdapter.setMeta(
-        orMapKeyTombstonesBucketKey(mapName, bucket),
-        serializeOrMapKeyTombstonesBucket(map, bucket),
-      );
-    }
-  }
-
-  /**
-   * The storage mutation that writes the attribution bucket of `key` as part of
-   * the commit of a local remove, listing the remove's own `tags` under the key
-   * (see `serializeOrMapKeyTombstonesBucket`).
-   *
-   * Call it when the commit is issued, not earlier. Returns `undefined` while
-   * the map is still loading or is being reset: the bucket cannot be written
-   * from the map then (`OrMapKeyTombstonesWriteHolds`), and a commit cannot
-   * wait. The remove itself still commits at once. Its bucket is written when
-   * the load has finished, from a map that by then holds what storage held;
-   * after a reset there is nothing left to write.
-   *
-   * In that window the remove is durable before its attribution is. A crash
-   * there reloads the op without it: the op is still unacknowledged, so the
-   * next sync response for the key attributes the tag again.
-   */
-  public orMapKeyTombstonesCommitMutation(
-    mapName: string,
-    key: string,
-    tags: readonly string[],
-  ): StorageMutation | undefined {
-    const map = this.maps.get(mapName);
-    if (!(map instanceof ORMap)) return undefined;
-    const bucket = orMapKeyTombstonesBucketOf(key);
-    if (this.orMapKeyTombstonesHolds.isHeld(mapName)) {
-      this.orMapKeyTombstonesHolds.defer(mapName, bucket);
-      return undefined;
-    }
-    return {
-      store: 'meta',
-      type: 'put',
-      key: orMapKeyTombstonesBucketKey(mapName, bucket),
-      value: serializeOrMapKeyTombstonesBucket(map, bucket, { key, tags }),
-    };
-  }
-
-  /**
-   * Marks `mapName` as loading from storage. Call it synchronously when the map
-   * becomes reachable (registered, or handed to the application), and match it
-   * with `endOrMapRestore`. Until then no attribution bucket of the map is
-   * written: the map does not hold the persisted attribution yet, and a bucket
-   * written from it would replace what storage holds with only what this
-   * session has added so far.
-   */
-  public beginOrMapRestore(mapName: string): void {
-    this.orMapKeyTombstonesHolds.begin(mapName);
-  }
-
-  /**
-   * Ends the load started by `beginOrMapRestore` and writes, once, every bucket
-   * a local remove had to leave out of its commit meanwhile.
-   *
-   * `attributionRestored` false (the load failed) drops those buckets instead:
-   * the map never received what they hold on disk, so writing them would do
-   * exactly what the hold exists to prevent.
-   *
-   * Never rejects. A failed write is logged and leaves a bucket on disk
-   * without this session's changes to it, which is the safe direction: less
-   * attribution after a reload means unequal Merkle roots and one walk.
-   */
-  public async endOrMapRestore(mapName: string, attributionRestored: boolean): Promise<void> {
-    await this.writeDeferredOrMapKeyTombstonesBuckets(
-      mapName,
-      this.orMapKeyTombstonesHolds.end(mapName, attributionRestored),
-    );
-  }
-
-  private async writeDeferredOrMapKeyTombstonesBuckets(
-    mapName: string,
-    buckets: string[],
-  ): Promise<void> {
-    if (buckets.length === 0) return;
-    try {
-      await this.writeOrMapKeyTombstonesBuckets(mapName, buckets);
-    } catch (err) {
-      logger.error(
-        { mapName, err },
-        'Failed to persist OR-Map tombstone attribution left out of a local remove commit',
-      );
-    }
-  }
-
-  /**
-   * Durably empties the persisted attribution of `mapName` and then clears
-   * `map`, with attribution writes of the map held from the first bucket write
-   * until the clear has run.
-   *
-   * Without the hold, a bucket write that lands between two of the reset's own
-   * writes is built from the map that is not cleared yet, refills a bucket the
-   * reset has already emptied, and stays on disk after the clear.
-   *
-   * Fail-closed: if a bucket write rejects, the map is NOT cleared and the
-   * rejection propagates. Buckets a local remove left out of its commit during
-   * the reset are then written after all (memory still holds what they
-   * describe); after a successful reset they are dropped, since the map they
-   * would be built from is empty and so are the buckets.
-   */
-  private async resetOrMapKeyTombstonesAndClear(
-    mapName: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap generic params are erased at the registry level
-    map: ORMap<any, any> | undefined,
-  ): Promise<void> {
-    this.orMapKeyTombstonesHolds.begin(mapName);
-    let cleared = false;
-    try {
-      await resetPersistedOrMapKeyTombstones(mapName, this.storageAdapter);
-      // No await separates the last successful write from `clear()`, so disk
-      // never claims attribution that memory has lost.
-      map?.clear();
-      cleared = true;
-    } finally {
-      await this.writeDeferredOrMapKeyTombstonesBuckets(
-        mapName,
-        this.orMapKeyTombstonesHolds.end(mapName, !cleared),
-      );
-    }
+  /** The storage mutations of a local OR write, for the step that issues its commit. */
+  public orMapCommitMutations(mapName: string, key: string, isRemove: boolean): StorageMutation[] {
+    return this.orMapStorage.commitMutations(mapName, key, isRemove);
   }
 
   private startPruneTimer(): void {
@@ -3780,19 +3567,12 @@ export class SyncEngine {
    * costs one scan, not one per key.
    *
    * Read from the op log on every call and never stored: an op that is
-   * acknowledged, refused or discarded stops contributing at once, and one that
-   * a full resync retains keeps contributing after the map's own state is wiped.
+   * acknowledged or refused stops contributing at once.
    */
   private getPendingRemoveTagsByKey(mapName: string): Map<string, string[]> {
     const tagsByKey = new Map<string, string[]>();
-    for (const op of this.opLog) {
-      if (
-        op.mapName === mapName &&
-        op.opType === 'OR_REMOVE' &&
-        !op.synced &&
-        op.rejected !== true &&
-        op.orTag !== undefined
-      ) {
+    for (const op of this.pendingOrOps(mapName)) {
+      if (op.opType === 'OR_REMOVE' && op.orTag !== undefined) {
         const tags = tagsByKey.get(op.key);
         if (tags) tags.push(op.orTag);
         else tagsByKey.set(op.key, [op.orTag]);
@@ -3801,125 +3581,46 @@ export class SyncEngine {
     return tagsByKey;
   }
 
-  /**
-   * Authoritative full-snapshot REPLACE resync for `mapName`. The
-   * server has FORGOTTEN or found this client REGRESSED, so an additive merge could
-   * re-admit a record whose tombstone was already pruned. DISCARD the materialized
-   * local OR-Map state (in memory AND durable per-key records + tombstone set) and
-   * every pending-oplog OR op for this map whose HLC PRECEDES the snapshot boundary
-   * — those are subsumed by the server snapshot and replaying them through the write
-   * path would resurrect the removed value. Pending ops AT-OR-AFTER the boundary are
-   * KEPT and re-driven through the normal gated push path (the server admits them
-   * once the client is re-tracked at the snapshot epoch).
-   *
-   * The comparable is the pending op's own HLC timestamp (stamped at op-creation)
-   * vs the snapshot's HLC boundary returned on the REPLACE root — REPLACE discards
-   * the materialized map where tag→add-epoch metadata lived, and un-acked pending
-   * ops carry no server-assigned epoch, so the HLC boundary is the client-side
-   * comparable. Trade-off: a regressed client's legitimate un-synced local writes
-   * preceding the boundary are silently discarded — a deliberate data-loss trade-off
-   * (the no-resurrection invariant dominates), not an invariant violation.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- snapshotBoundary is an HLC Timestamp forwarded from the sync root; compared via HLC.compare
-  private async replaceOrMapFromSnapshot(mapName: string, snapshotBoundary?: any): Promise<void> {
-    const map = this.maps.get(mapName);
-    // Capture the persisted keys BEFORE clearing so their durable records can be
-    // removed too — otherwise a reload would re-materialize the discarded state.
-    let persistedKeys: string[] = [];
-    if (map instanceof ORMap) {
-      persistedKeys = map.allKeys().map((k) => String(k));
-    }
-    // Fail-closed durable removal, and BEFORE discarding the in-memory state.
-    // `remove` is the ONLY durable deletion of a materialized OR-Map record, so
-    // this must be atomic-or-abort for the SAME reason as the pending-op discard
-    // below: a swallowed failure would strand an orphan record on disk while its
-    // tombstone is cleared → on restart the orphan re-materializes with no
-    // suppressing tombstone → merkle re-push → resurrection once the server prunes
-    // the tombstone. The removal runs BEFORE `map.clear()` so an abort leaves BOTH
-    // memory and disk intact (the resync retries next round and re-discovers the
-    // keys from the still-populated in-memory map); clearing memory first would
-    // erase the record of WHICH keys to re-remove, stranding the orphan
-    // un-removable on retry. Do NOT swallow the rejection — it propagates out of
-    // REPLACE, aborting it, so the snapshot pull never proceeds on inconsistent
-    // durable state.
-    for (const key of persistedKeys) {
-      await this.storageAdapter.remove(`${mapName}:${key}`);
-    }
-    if (map instanceof ORMap) {
-      // Reset the persisted per-key attribution BEFORE discarding it in memory,
-      // for the same reason as the record removals above: if a write fails,
-      // REPLACE aborts with memory still holding the old attribution, and the
-      // resync retries. Emptied directly rather than through the persist helper,
-      // which would write back the attribution the map still holds at this
-      // point, and for every bucket storage holds rather than only those of the
-      // keys in memory. The attribution is spread over several entries, so a
-      // failure part-way leaves some of them already empty on disk: less
-      // attribution on disk than in memory, which after a reload means unequal
-      // Merkle roots and one walk, never a false match. The helper clears the
-      // map (discarding the materialized local OR-Map state, as an authoritative
-      // REPLACE must) right after the last successful write.
-      await this.resetOrMapKeyTombstonesAndClear(mapName, map);
-      // Reset the persisted (now-empty) tombstone set; the snapshot pull that
-      // follows re-persists the server-authoritative records + tombstones.
-      await this.persistORMapTombstones(mapName);
-    }
-    // Discard pending pre-snapshot OR ops (subsumed by the authoritative snapshot);
-    // keep at-or-after ops so they re-drive through the gated write path.
-    //
-    // Fail-closed / atomic discard. `saveOpLog()` does NOT persist the opLog — it only
-    // writes the lastSyncTimestamp meta — so `storageAdapter.deleteOp(id)` is the ONLY
-    // durable removal of a subsumed op. Delete DURABLY FIRST, then splice from memory
-    // (never the reverse): a delete failure must never drop an op from memory while it
-    // survives on disk, because on restart that op reloads and re-drives through the
-    // gated write path, resurrecting the removed value once the server prunes its
-    // tombstone. If ANY subsumed op fails to delete durably, ABORT the whole REPLACE
-    // (throw) so the snapshot pull does not proceed on an inconsistent durable state;
-    // the resync is retried on the next sync round.
-    let discardedOps = 0;
-    for (let i = this.opLog.length - 1; i >= 0; i--) {
-      const op = this.opLog[i];
-      if (op.mapName !== mapName) continue;
-      if (op.opType !== 'OR_ADD' && op.opType !== 'OR_REMOVE') continue;
-      const precedesSnapshot = snapshotBoundary
-        ? HLC.compare(op.timestamp, snapshotBoundary) < 0
-        : true;
-      if (!precedesSnapshot) continue;
-
-      // Op ids are always numeric: appendOpLog/commitWrite return a number
-      // (IndexedDB autoincrement) that recordOperation stores as `String(id)`. A
-      // non-numeric subsumed id therefore cannot be addressed for a durable delete;
-      // treat it as a HARD failure (abort), never a silent skip that would leave the
-      // op recoverable-and-forgotten on disk.
-      const numericId = parseInt(op.id, 10);
-      if (isNaN(numericId)) {
-        logger.error(
-          { mapName, opId: op.id },
-          'REPLACE resync: subsumed pending op has a non-numeric id; aborting rather than leaving it durably retained',
-        );
-        throw new Error(
-          `REPLACE resync aborted: subsumed pending op ${op.id} has a non-numeric id (cannot durably delete)`,
-        );
+  /** The OR ops of `mapName` in the op log that the server has neither acknowledged nor refused. */
+  private pendingOrOps(mapName: string): OpLogEntry[] {
+    const pending: OpLogEntry[] = [];
+    for (const op of this.opLog) {
+      if (
+        op.mapName === mapName &&
+        (op.opType === 'OR_ADD' || op.opType === 'OR_REMOVE') &&
+        !op.synced &&
+        op.rejected !== true
+      ) {
+        pending.push(op);
       }
-      this.opOrigins.notAccepted(op.id);
-      // Durable delete FIRST; do NOT swallow failure — an unresolved rejection
-      // propagates out of REPLACE (aborting it), leaving this op in BOTH memory and
-      // disk so state never diverges.
-      await this.storageAdapter.deleteOp(numericId);
-      this.removeFromOpLog((each) => each === op);
-      discardedOps++;
     }
-    logger.info(
-      { mapName, discardedKeys: persistedKeys.length, discardedOps },
-      'ORMap REPLACE resync: discarded local state + subsumed pending ops, pulling snapshot',
-    );
+    return pending;
+  }
+
+  /**
+   * Authoritative full-snapshot REPLACE resync for `mapName`. The server has FORGOTTEN
+   * or found this client REGRESSED, so an additive merge could re-admit a record whose
+   * tombstone was already pruned. Everything the map held before its sync init was sent
+   * is dropped, in memory and on disk; what changed since stays, because the server's
+   * snapshot may lack it and no later walk of this connection brings it.
+   *
+   * No pending op is discarded, whatever its stamp: it was sent before the snapshot was
+   * asked for or is still owed to the server, and comparing clocks does not show that
+   * the server has it. A write made offline goes before the risk that an op the server
+   * has forgotten brings a removed value back (TG-OR-009).
+   *
+   * A storage call that rejects aborts the resync with memory whole.
+   */
+  private async replaceOrMapFromSnapshot(mapName: string): Promise<void> {
+    await this.orMapStorage.reset(mapName);
+    logger.info({ mapName }, 'ORMap REPLACE resync: dropped the local state from before the init');
   }
 
   /**
    * Idempotently write the eager `:ormap` existence marker for `mapName` (once per
-   * session). Shared by the server-origin persist helpers; the local-write seam
-   * stamps the marker transactionally inside `recordOperation` instead. Keeping BOTH
-   * durable-write seams marked is what makes the held-set snapshot complete for the
-   * add-only class — the local path does NOT flow through these helpers.
+   * session) before owed entries are written; the local-write seam stamps the marker
+   * transactionally inside `recordOperation` instead. Keeping BOTH durable-write seams
+   * marked is what makes the held-set snapshot complete for the add-only class.
    */
   private async ensureOrMapMarker(mapName: string): Promise<void> {
     if (this.markedOrMaps.has(mapName)) return;
@@ -3984,6 +3685,7 @@ export class SyncEngine {
 
     this.clearResendTimer();
     this.stopOpLogReadWatch();
+    this.orMapStorage.stopWatches();
     this.clearRefresh();
     this.stopExpiryRecovery();
     if (this.floorsTimer) clearTimeout(this.floorsTimer);
@@ -4018,6 +3720,7 @@ export class SyncEngine {
     // The engine stays in use after a reset, and so do its open maps.
     this.closed = false;
     this.watchOpLogRead();
+    this.orMapStorage.watchLoads();
     if ([...this.maps.values()].some((map) => map instanceof LWWMap)) {
       this.startPruneTimer();
     }
@@ -4135,20 +3838,13 @@ export class SyncEngine {
 
   private async resetMap(mapName: string): Promise<void> {
     const map = this.maps.get(mapName);
-    // Empty the persisted per-key tombstone attribution BEFORE the map is cleared
-    // in memory. Left on disk, it would come back on the next load as tombstones
-    // of a map that no longer holds anything; and cleared in memory first, a
-    // failed write would leave disk claiming attribution memory has already
-    // lost. A rejection aborts the reset with the map untouched. A failure
-    // part-way leaves some buckets already empty on disk, which is the safe
-    // direction: less attribution after a reload means unequal Merkle roots and
-    // one walk, never a false match. An LWW map has no attribution; a name with
-    // no map in memory may still have buckets on disk, so only LWW is skipped.
-    if (map instanceof LWWMap) {
-      map.clear();
-    } else {
-      await this.resetOrMapKeyTombstonesAndClear(mapName, map);
-    }
+    // A name with no map in memory may still have OR entries on disk, so only an LWW
+    // map is left out.
+    if (map instanceof LWWMap) map.clear();
+    else await this.orMapStorage.reset(mapName);
+    this.markedOrMaps.delete(mapName);
+    // What an OR-Map holds after its reset is stored again by the storage of the map.
+    if (map instanceof ORMap) return;
 
     // Clear storage
     const allKeys = await this.storageAdapter.getAllKeys();
@@ -4156,7 +3852,7 @@ export class SyncEngine {
     for (const key of mapKeys) {
       await this.storageAdapter.remove(key);
     }
-    // Drop the session guard so a later write re-stamps the durable marker. The
+    // The session guard was dropped above so a later write re-stamps the marker. The
     // reserved OR-Map meta (`:ormap` existence marker + `:tombstones` set, and the
     // attribution buckets emptied above) is left in place: the meta interface has no delete primitive (only setMeta, which
     // stores undefined rather than removing the key), and a lingering marker only
@@ -4165,7 +3861,6 @@ export class SyncEngine {
     // a covering epoch that advances coverage. Over-conservative, never incorrect,
     // and pre-existing for `:tombstones`. A real meta-delete (`removeMeta`) is
     // tracked as a follow-up rather than paid for with an adapter-wide cascade here.
-    this.markedOrMaps.delete(mapName);
     logger.info(
       { mapName, removedStorageCount: mapKeys.length },
       'Reset map: Cleared memory and storage',
@@ -4254,11 +3949,10 @@ export class SyncEngine {
     //     compacting it out of the array, so the captured reference observes the
     //     ack even after the splice.
     //   - When an op leaves opLog UNACKED — backpressure drop-oldest evicting an
-    //     unsynced op, or a full resync discarding it — its `synced` flag stays
-    //     false on this captured object. So we correctly report timeout/offline,
-    //     never a false 'synced'. A re-find-by-id would instead see the op ABSENT and wrongly
-    //     conclude it was acked — reporting a write as durable that the server
-    //     never confirmed.
+    //     unsynced op — its `synced` flag stays false on this captured object. So
+    //     we correctly report timeout/offline, never a false 'synced'. A
+    //     re-find-by-id would instead see the op ABSENT and wrongly conclude it
+    //     was acked — reporting a write as durable that the server never confirmed.
     //
     // If the op is already absent at this first lookup, it was acked + compacted
     // in the brief gap since recordOperation appended it (the fast-ack path — the
@@ -4690,7 +4384,7 @@ export class SyncEngine {
       op.rejected = true;
     } else {
       // A legitimate race, not an anomaly: the op may have been evicted by
-      // drop-oldest backpressure or discarded by a full resync.
+      // drop-oldest backpressure.
       // The refusal is still true, so it is recorded rather than swallowed —
       // otherwise a later confirmWrite would answer for a write nobody refused.
       logger.debug({ opId, reason, code }, 'Refusal names an op the client no longer holds');

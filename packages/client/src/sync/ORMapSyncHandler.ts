@@ -41,26 +41,26 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         // Authoritative REPLACE resync: the server has FORGOTTEN or found this
         // client REGRESSED, so an incremental delta could re-admit a record whose
         // tombstone was already pruned (the server no longer holds the per-tag
-        // epoch to suppress it). DISCARD the materialized local OR-Map AND every
-        // pending pre-snapshot op, then pull the full server snapshot: the now-empty
-        // local tree makes the merkle walk transfer the server's entire state. The
+        // epoch to suppress it). Drop what the map held before its sync init, then
+        // pull the full server snapshot: the walk of the now almost empty local tree
+        // transfers the server's entire state. Pending ops all stay: they are in the
+        // server's hands or still owed to it, and the snapshot does not say which. The
         // covering epoch is deliberately NOT confirmed here — it is confirmed only
         // after the snapshot leaves are durably applied, which is what re-enables
         // this client's ACKs server-side (delivered_conn set on resync completion).
-        await this.config.onFullResync(mapName, timestamp);
+        await this.config.onFullResync(mapName);
         if (this.outlivedItsConnection(mapName, generationAtEntry)) {
           // The connection this root arrived on was replaced while the local
-          // state was being discarded. A request sent now would reach the next
+          // state was being dropped. A request sent now would reach the next
           // connection outside the walk its own root opens, and its answer
           // would be taken for one of that walk's, ending the count one
-          // response early (TG-MRK-002). The next root finds the map empty and
-          // pulls the snapshot itself.
+          // response early (TG-MRK-002). The next connection syncs the map anew.
           logger.info({ mapName }, 'ORMap full-resync root outlived its connection; not pulling');
           return;
         }
         logger.info(
           { mapName },
-          'ORMap full-resync REPLACE: discarded local state, pulling snapshot',
+          'ORMap full-resync REPLACE: dropped local state, pulling snapshot',
         );
         this.openWalk(mapName, coveringEpoch);
         this.config.sendMessage({
@@ -72,6 +72,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         }
         return;
       }
+      this.config.onIncrementalRoot?.(mapName);
       const localTree = map.getMerkleTree();
       if (rootHash === 0) {
         // A zero root means the server holds no leaf for this map at all, so it
@@ -443,8 +444,6 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
 
       if (totalAdded > 0 || totalUpdated > 0) {
-        await this.config.persistTombstones(mapName);
-        if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
         logger.info(
           { mapName, added: totalAdded, updated: totalUpdated },
           'Synced ORMap records from server',
@@ -504,8 +503,6 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
 
       if (totalAdded > 0 || totalUpdated > 0) {
-        await this.config.persistTombstones(mapName);
-        if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
         logger.info(
           { mapName, added: totalAdded, updated: totalUpdated },
           'Merged ORMap diff from server',
@@ -631,13 +628,22 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * at all. Only the changed keys are handed over, so that storage is rewritten
    * for them and not for the whole map.
    *
+   * The map-wide tombstone set always goes with it, named first: a response brings a
+   * tombstone only as part of a key's attribution, and the attribution goes again once
+   * the server has pruned the tombstone. Held by the bucket alone, the tag would then
+   * leave the disk, and after a restart a pending add of it would show the removed
+   * value and push it back to everyone (TG-OR-009).
+   *
    * A rejection is not caught here: it propagates out of the handler exactly as
    * a failed record or tombstone persist does, so the covering epoch that
    * follows is not confirmed on top of attribution that never reached disk.
    */
   private async persistAttributionIfChanged(mapName: string, changedKeys: string[]): Promise<void> {
     if (changedKeys.length > 0) {
-      await this.config.persistKeyTombstones(mapName, changedKeys);
+      await Promise.all([
+        this.config.persistTombstones(mapName),
+        this.config.persistKeyTombstones(mapName, changedKeys),
+      ]);
     }
   }
 
@@ -698,32 +704,32 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
   /**
    * Send ORMAP_SYNC_INIT message to server to start sync.
    * Encapsulates sync init message construction.
+   * @returns whether an init was handed to the transport
    */
-  public sendSyncInit(mapName: string, lastSyncTimestamp: number): void {
+  public sendSyncInit(mapName: string, lastSyncTimestamp: number): boolean {
     this.lastSyncTimestamp = lastSyncTimestamp;
     // A sync init starts a new walk: nothing of an earlier connection or round
     // survives it, and a response still being handled from before it is stale.
     this.walks.set(mapName, newWalkState((this.walks.get(mapName)?.generation ?? 0) + 1));
     const map = this.config.getMap(mapName);
-    if (map instanceof ORMap) {
-      logger.info({ mapName }, 'Starting Merkle sync for ORMap');
-      const tree = map.getMerkleTree();
-      const rootHash = tree.getRootHash();
+    if (!(map instanceof ORMap)) return false;
+    logger.info({ mapName }, 'Starting Merkle sync for ORMap');
+    const tree = map.getMerkleTree();
+    const rootHash = tree.getRootHash();
 
-      // Build bucket hashes for all non-empty buckets at depth 0
-      const bucketHashes: Record<string, number> = tree.getBuckets('');
+    // Build bucket hashes for all non-empty buckets at depth 0
+    const bucketHashes: Record<string, number> = tree.getBuckets('');
 
-      this.config.sendMessage({
-        type: 'ORMAP_SYNC_INIT',
-        mapName,
-        rootHash,
-        bucketHashes,
-        lastSyncTimestamp,
-        // Report the client's confirmed-apply cursor so the server can detect a
-        // REGRESSED replica (claim < stored cursor) and route it to a full resync.
-        claimedEpoch: this.config.getClaimedEpoch(),
-      });
-    }
+    return this.config.sendMessage({
+      type: 'ORMAP_SYNC_INIT',
+      mapName,
+      rootHash,
+      bucketHashes,
+      lastSyncTimestamp,
+      // Report the client's confirmed-apply cursor so the server can detect a
+      // REGRESSED replica (claim < stored cursor) and route it to a full resync.
+      claimedEpoch: this.config.getClaimedEpoch(),
+    });
   }
 
   /**

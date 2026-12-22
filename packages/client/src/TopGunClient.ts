@@ -1,6 +1,5 @@
 import { HLC, LWWMap, ORMap } from '@topgunbuild/core';
 import type {
-  ORMapRecord,
   LWWRecord,
   EntryProcessorDef,
   EntryProcessorResult,
@@ -47,12 +46,7 @@ import type { HybridSearchSubscribeOptions } from './HybridSearchHandle';
 import { HybridQueryHandle } from './HybridQueryHandle';
 import type { HybridQueryFilter } from './HybridQueryHandle';
 import { logger } from './utils/logger';
-import {
-  assertStorableMapName,
-  assertValidMapName,
-  keyBelongsToLongerHeldName,
-} from './utils/mapName';
-import { loadOrMapKeyTombstones } from './utils/orMapKeyTombstones';
+import { assertStorableMapName, assertValidMapName } from './utils/mapName';
 import { SyncState } from './SyncState';
 import type { StateChangeEvent } from './SyncStateMachine';
 import type {
@@ -815,13 +809,10 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       throw new Error(`Map ${name} exists but is not an ORMap`);
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap generic params erased at the registry level; actual type provided by the caller's overload
-    const orMap = new ORMap<any, any>(this.syncEngine.getHLC());
+    // The engine's instance: the sync start may have opened the map already, and what
+    // the server gave it since is in no other.
+    const orMap = this.syncEngine.openORMap(name);
     this.maps.set(name, orMap);
-    this.syncEngine.registerMap(name, orMap);
-
-    // Restore state from storage
-    this.restoreORMap(name, orMap);
 
     // Wrap ORMap methods to record operations
     const originalAdd = orMap.add.bind(orMap);
@@ -829,17 +820,16 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     orMap.add = (key: any, value: any, ttlMs?: number) => {
       const record = originalAdd(key, value, ttlMs);
 
-      // Atomic durable write: the records-array KV put + its op-log entry in ONE transaction.
-      const mutations: StorageMutation[] = [
-        { store: 'kv', type: 'put', key: `${name}:${key}`, value: orMap.getRecords(key) },
-      ];
+      // The op row and the key's list of records commit in ONE transaction, except while
+      // the map loads or is being reset: the row then commits alone, and the list follows
+      // once memory holds what storage does (TG-SYNC-004 (g)).
       this.syncEngine
         .recordOperation(
           name,
           'OR_ADD',
           String(key),
           { orRecord: record, timestamp: record.timestamp },
-          mutations,
+          () => this.syncEngine.orMapCommitMutations(name, String(key), false),
         )
         .catch((err) => logger.error({ err }, 'Failed to commit OR_ADD op'));
       return record;
@@ -852,51 +842,16 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       const timestamp = this.syncEngine.getHLC().now();
 
       // The removed key's record list shrank, the tombstone set grew and the removed tags
-      // were attributed to this key — commit the KV records-array (or delete when empty),
-      // the tombstone meta and the per-key attribution meta atomically with the FIRST
-      // OR_REMOVE op. Subsequent tombstone tags for this remove are op-only appends; the
-      // durable KV/meta state is already captured by the first commit. The attribution
-      // travels with the op because it feeds this key's Merkle leaf: a reload that kept the
-      // remove but lost its attribution would compute a different root than before it.
+      // were attributed to this key: the three entries commit atomically with the FIRST
+      // OR_REMOVE op, and the further tags of this remove are op-only appends. The
+      // attribution travels with them because it feeds this key's Merkle leaf: a reload
+      // that kept the remove but lost its attribution would compute a different root.
       //
-      // Only the attribution bucket this key belongs to is written, with the attribution
-      // of every key in that bucket as the map holds it when the commit is issued, plus
-      // the tags of this remove under this key. Those are added by name rather than read
-      // back from the map: until the op is in the op log nothing marks them as pending,
-      // so a server response handled while the commit waits can replace the key's
-      // attribution with a set that lacks them.
-      //
-      // The three values are built when the commit is issued, not here. Each is a
-      // full rewrite of a storage entry that server responses also rewrite, and the
-      // commit can wait behind backpressure: a value captured now would then replace
-      // whatever a response wrote during the wait with an older state.
-      //
-      // The bucket is left out while the map is still loading or is being reset; the
-      // engine then writes it itself, see `orMapKeyTombstonesCommitMutation`.
-      const buildMutations = (): StorageMutation[] => {
-        const records = orMap.getRecords(key);
-        const mutations: StorageMutation[] = [
-          {
-            store: 'kv',
-            type: records.length > 0 ? 'put' : 'remove',
-            key: `${name}:${key}`,
-            value: records,
-          },
-          {
-            store: 'meta',
-            type: 'put',
-            key: `__sys__:${name}:tombstones`,
-            value: orMap.getTombstones(),
-          },
-        ];
-        const attribution = this.syncEngine.orMapKeyTombstonesCommitMutation(
-          name,
-          String(key),
-          tombstones,
-        );
-        if (attribution) mutations.push(attribution);
-        return mutations;
-      };
+      // The values are built when the commit is issued, not here. Each is a full rewrite
+      // of an entry that server responses also rewrite, and the commit can wait behind
+      // backpressure: a value captured now would then replace whatever a response wrote
+      // during the wait with an older state.
+      const buildMutations = () => this.syncEngine.orMapCommitMutations(name, String(key), true);
 
       let first = true;
       for (const tag of tombstones) {
@@ -915,62 +870,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     };
 
     return orMap;
-  }
-
-  private async restoreORMap<K, V>(name: string, orMap: ORMap<K, V>) {
-    // Runs synchronously inside `getORMap`, before the map is handed out: see
-    // `SyncEngine.beginOrMapRestore`.
-    this.syncEngine.beginOrMapRestore(name);
-    let attributionRestored = false;
-    try {
-      // 1. Restore Tombstones. Kept map-wide only: a store written before per-key
-      // attribution existed never recorded which key a tombstone belongs to, so these
-      // suppress their tags without entering any key's Merkle leaf.
-      const tombstoneKey = `__sys__:${name}:tombstones`;
-      const tombstones = await this.storageAdapter.getMeta(tombstoneKey);
-      if (Array.isArray(tombstones)) {
-        for (const tag of tombstones) {
-          orMap.applyTombstone(tag);
-        }
-      }
-
-      // 2. Restore Items
-      const keys = await this.storageAdapter.getAllKeys();
-      const mapPrefix = `${name}:`;
-      // Longest-held-name discriminator: the flat key scheme is not injective
-      // for legacy colon-named stores, so a key matched by prefix `name:` may
-      // actually belong to a LONGER held name (e.g. `a:b:k` belongs to `a:b`,
-      // not `a`). Share the held-set from the SyncEngine so this seam and
-      // instantiateAndRestoreOrMap skip the same keys.
-      const heldNames = this.syncEngine.getHeldOrMapNames();
-      for (const fullKey of keys) {
-        if (fullKey.startsWith(mapPrefix)) {
-          const keyPart = fullKey.substring(mapPrefix.length);
-          if (keyBelongsToLongerHeldName(name, keyPart, heldNames)) {
-            continue;
-          }
-
-          const data = await this.storageAdapter.get(fullKey);
-          if (Array.isArray(data)) {
-            // It's likely an ORMap value list (Array of ORMapRecord)
-            const records = data as ORMapRecord<V>[];
-            const key = keyPart as unknown as K;
-
-            for (const record of records) {
-              orMap.apply(key, record);
-            }
-          }
-        }
-      }
-
-      // 3. Restore per-key tombstone attribution, after the items: see
-      // `restoreOrMapKeyTombstones`.
-      await loadOrMapKeyTombstones(orMap, name, this.storageAdapter);
-      attributionRestored = true;
-    } catch (e) {
-      logger.error({ mapName: name, err: e }, 'Failed to restore ORMap');
-    }
-    await this.syncEngine.endOrMapRestore(name, attributionRestored);
   }
 
   /**

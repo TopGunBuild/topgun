@@ -1080,8 +1080,8 @@ export interface IORMapSyncHandler {
     rootHash: number;
     coveringEpoch?: number;
     // When true, the server has FORGOTTEN/REGRESSED this client: perform an
-    // authoritative full-snapshot REPLACE resync (discard local + pending
-    // pre-snapshot ops, adopt the server snapshot) instead of an incremental delta.
+    // authoritative full-snapshot REPLACE resync (drop what the map held before its
+    // sync init, adopt the server snapshot) instead of an incremental delta.
     fullResync?: boolean;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- sync timestamp is an HLC-encoded value whose exact shape is validated in the sync handler, not at the interface boundary
     timestamp?: any;
@@ -1193,12 +1193,12 @@ export interface ORMapSyncHandlerConfig {
 
   /**
    * Persist the full record list for an ORMap key (server-origin merge durability).
-   * Wired by SyncEngine to its canonical `persistORMapKey` helper.
+   * Wired by SyncEngine to its OR-Map storage, like the two below.
    */
   persistKey: (mapName: string, key: string) => Promise<void>;
 
   /**
-   * Persist an ORMap's tombstone set. Wired by SyncEngine to `persistORMapTombstones`.
+   * Persist an ORMap's tombstone set.
    */
   persistTombstones: (mapName: string) => Promise<void>;
 
@@ -1226,7 +1226,6 @@ export interface ORMapSyncHandlerConfig {
    * when it changed at least one key, including responses that add or update
    * no record. The keys are what lets the engine rewrite only the storage
    * buckets that hold them instead of the map's whole attribution.
-   * Wired by SyncEngine to `persistORMapKeyTombstones`.
    */
   persistKeyTombstones: (mapName: string, keys: Iterable<string>) => Promise<void>;
 
@@ -1245,17 +1244,20 @@ export interface ORMapSyncHandlerConfig {
   onCoveringEpochApplied: (mapName: string, epoch: number) => void;
 
   /**
-   * Perform an authoritative full-snapshot REPLACE resync for `mapName`: DISCARD
-   * the materialized local OR-Map state AND every pending-oplog op for this map
-   * whose HLC precedes `snapshotBoundary` (those are subsumed by the server
-   * snapshot — replaying them after the tombstone was pruned would resurrect via
-   * the write path). Ops at-or-after the boundary are KEPT and re-driven through
-   * the normal gated push path. Wired by SyncEngine to `replaceOrMapFromSnapshot`.
-   * Invoked BEFORE the client pulls the server snapshot (its now-empty tree makes
-   * the merkle walk transfer the full server state).
+   * Perform an authoritative full-snapshot REPLACE resync for `mapName`: drop, in
+   * memory and on disk, what the map held before its sync init was sent, and keep what
+   * changed since and every pending op. Wired by SyncEngine to
+   * `replaceOrMapFromSnapshot`. Invoked BEFORE the client pulls the server snapshot (the
+   * walk of its then almost empty tree transfers the full server state).
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- snapshotBoundary is an HLC Timestamp; typed as any here to avoid a hard cross-package import in this types file
-  onFullResync: (mapName: string, snapshotBoundary: any) => Promise<void>;
+  onFullResync: (mapName: string) => Promise<void>;
+
+  /**
+   * The server answered the map's sync init with a root that is no full resync, so
+   * nothing will ask any more what changed since that init. Absent in a host that keeps
+   * no such note.
+   */
+  onIncrementalRoot?: (mapName: string) => void;
 
   /**
    * The client's locally-persisted confirmed-apply cursor (its `lastAckedEpoch`),

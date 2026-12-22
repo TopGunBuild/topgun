@@ -13,7 +13,7 @@ describe('ORMapSyncHandler covering-epoch ACK', () => {
     const ackedForMap: Array<{ mapName: string; epoch: number }> = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- captured sent messages have no fixed shape at the test boundary
     const sent: any[] = [];
-    const fullResyncs: Array<{ mapName: string; boundary: unknown }> = [];
+    const fullResyncs: string[] = [];
     const handler = new ORMapSyncHandler({
       getMap: () => map,
       sendMessage: (msg) => {
@@ -30,8 +30,8 @@ describe('ORMapSyncHandler covering-epoch ACK', () => {
         acked.push(epoch);
         ackedForMap.push({ mapName, epoch });
       },
-      onFullResync: async (mapName, boundary) => {
-        fullResyncs.push({ mapName, boundary });
+      onFullResync: async (mapName) => {
+        fullResyncs.push(mapName);
       },
       getClaimedEpoch: () => 42,
     });
@@ -131,7 +131,7 @@ describe('ORMapSyncHandler covering-epoch ACK', () => {
     });
 
     expect(acked).toEqual([]); // no covering-epoch ACK on a REPLACE root
-    expect(fullResyncs).toEqual([{ mapName: 'tags', boundary }]);
+    expect(fullResyncs).toEqual(['tags']);
     // Pulls the full snapshot via a merkle bucket request at the root path.
     expect(sent).toContainEqual({
       type: 'ORMAP_MERKLE_REQ_BUCKET',

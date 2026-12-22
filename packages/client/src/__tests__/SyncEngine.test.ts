@@ -4,6 +4,7 @@ import { serialize, deserialize, LWWMap, ORMap, HLC } from '@topgunbuild/core';
 import { SingleServerProvider } from '../connection/SingleServerProvider';
 import { QueryHandle } from '../QueryHandle';
 import { logger } from '../utils/logger';
+import { listEntry } from '../utils/orMapStorage';
 
 // --- Mock WebSocket ---
 class MockWebSocket {
@@ -1864,7 +1865,7 @@ describe('SyncEngine', () => {
       orMap.apply('k', rec(1) as any);
       syncEngine.registerMap('recv', orMap);
 
-      await syncEngine.persistORMapKey('recv', 'k');
+      await (syncEngine as any).persistOrMap('recv', [listEntry('k')]);
 
       const markerCallIdx = storage.setMeta.mock.calls.findIndex(
         (c) => c[0] === '__sys__:recv:ormap',

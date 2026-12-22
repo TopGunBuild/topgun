@@ -626,7 +626,7 @@ describe('the load of the op log', () => {
       expect(ids()).toEqual([...upTo(6, 10), await b]);
     });
 
-    it('REPLACE of every pending op lets the paused writes go', async () => {
+    it('REPLACE takes no op out of the op log; a paused write goes on at the acks of those kept', async () => {
       await boot({ backpressure: { maxPendingOps: 3, strategy: 'pause' } });
       engine.registerMap('tags', new ORMap<string, string>(engine.getHLC()));
       const add = (key: string) => {
@@ -649,6 +649,11 @@ describe('the load of the op log', () => {
       await settle();
       const next = write('k', 'b');
       await settle();
+      expect(store.commits).toEqual(['x', 'y', 'z']);
+      expect(ids()).toEqual(['1', '2', '3']);
+      expect(engine.isBackpressurePaused()).toBe(true);
+
+      await accept('1', '2', '3');
       expect(store.commits).toEqual(['x', 'y', 'z', 'k', 'k']);
       expect(ids()).toEqual([await waiting, await next]);
       expect(engine.isBackpressurePaused()).toBe(false);
