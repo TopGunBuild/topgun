@@ -53,7 +53,10 @@ Use one auth server process, with a storage that survives a restart.
 
 - The adapter answers from its own client's memory and storage. With an empty storage, or in a
   second instance with a storage of its own, it does not see the users and sessions the first one
-  wrote, even when both are connected to the same TopGun server.
+  wrote until its maps have synced with the TopGun server. A map syncs only once it is open, so
+  after a start this can take until after the first requests.
+- A second instance also learns of a change late: it can still accept a session that the first one
+  has just signed out.
 - TopGun ships a storage for browsers only (`IDBAdapter`). For a server, write an `IStorageAdapter`
   over a file or a database; an in-memory one loses every user and session at a restart.
 - When the storage cannot be read, a request fails instead of saying that there is no such user. When
@@ -68,8 +71,8 @@ Use one auth server process, with a storage that survives a restart.
 - A code that was used is gone for every later request to the same process, also when the storage is
   slow.
 - Two requests at the same moment: magic links and authorization codes work once, with
-  better-auth 1.6 or later. For e-mail and phone codes better-auth itself first reads the code and then deletes it, so both requests can
-  succeed, as with other databases.
+  better-auth 1.6 or later. For e-mail and phone codes better-auth itself first reads the code and
+  then deletes it, so both requests can succeed, as with other databases.
 - Two auth server processes can each accept the same code once.
 
 ### No transactions, no unique keys

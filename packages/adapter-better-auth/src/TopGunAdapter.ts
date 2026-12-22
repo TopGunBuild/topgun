@@ -113,7 +113,10 @@ export const topGunAdapter = (
 
       const toPredicate = (w: Where): PredicateNode => {
         const field = w.field;
-        const value = w.value;
+        // BetterAuth makes text of a single date, but not of the dates in a list.
+        const value = Array.isArray(w.value)
+          ? (w.value as unknown[]).map((v) => (v instanceof Date ? v.toISOString() : v))
+          : w.value;
         // A value the caller does not have must not select the rows that lack it too.
         if (value === undefined) return Predicates.or();
 
@@ -283,7 +286,7 @@ export const topGunAdapter = (
       const updateWith =
         (model: string, changes: (row: AuthRecord) => object) =>
         (map: LWWMap<string, AuthRecord>, row: AuthRecord) => {
-          const updated = { ...row, ...changes(row) };
+          const updated = { ...withDates(model, row), ...changes(row), id: row.id };
           map.set(row.id, updated);
           return withDates(model, updated);
         };

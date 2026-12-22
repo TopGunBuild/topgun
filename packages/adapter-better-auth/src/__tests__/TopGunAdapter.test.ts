@@ -5,6 +5,21 @@ import { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import type { BetterAuthOptions } from 'better-auth';
 import type { Where } from 'better-auth/adapters';
 
+// The installed better-auth has no `incrementOne` in its factory yet; later ones hand the call to
+// the adapter as this does.
+jest.mock('better-auth/adapters', () => {
+  const actual = jest.requireActual('better-auth/adapters');
+  return {
+    ...actual,
+    createAdapterFactory: (config: any) => (options: unknown) => {
+      let custom: any;
+      const adapter = (helpers: unknown) => (custom = config.adapter(helpers));
+      const inner = actual.createAdapterFactory({ ...config, adapter })(options);
+      return { incrementOne: (args: unknown) => custom.incrementOne(args), ...inner };
+    },
+  };
+});
+
 /**
  * Mock TopGunClient type for testing.
  * Contains only the methods required by the adapter.
@@ -1198,5 +1213,82 @@ describe('the contract of a BetterAuth adapter', () => {
       adapter.update({ model: 'user', where, update: { image: 'e.png' } }),
     ]);
     expect(client.getMap('auth_user').get('u1')).toMatchObject({ name: 'Eve', image: 'e.png' });
+  });
+
+  it('counts up a row that still matches, sets the other fields, and stops at the guard', async () => {
+    const adapter = adapterWith({}) as TopGunDBAdapter & {
+      incrementOne(args: object): Promise<Record<string, unknown> | null>;
+    };
+    const row = { id: 'r1', key: 'ip', count: 3, name: 'before' };
+    client.getMap<string, object>('auth_user').set('r1', row);
+    const clause = (field: string, operator: string, value: unknown) => ({
+      field,
+      operator,
+      value,
+      connector: 'AND',
+    });
+    const hit = () =>
+      adapter.incrementOne({
+        model: 'user',
+        where: [clause('key', 'eq', 'ip'), clause('count', 'lt', 10)],
+        increment: { count: 2, misses: 1 },
+        set: { name: 'after' },
+      });
+
+    expect(await hit()).toMatchObject({ id: 'r1', count: 5, misses: 1, name: 'after' });
+    const more = await Promise.all(Array.from({ length: 10 }, hit));
+
+    expect(more.filter(Boolean).map((r) => r!.count)).toEqual([7, 9, 11]);
+    expect(client.getMap('auth_user').get('r1')).toEqual({
+      ...row,
+      count: 11,
+      misses: 4,
+      name: 'after',
+    });
+  });
+
+  it('keeps the id of a row when an update carries another one', async () => {
+    const adapter = await threeUsers();
+
+    await adapter.updateMany({
+      model: 'user',
+      where: [{ field: 'id', value: 'u1' }],
+      update: { id: 'u9', name: 'Eve' },
+    });
+
+    expect(client.getMap('auth_user').get('u1')).toMatchObject({ id: 'u1', name: 'Eve' });
+    expect(await idsOf(adapter)).toEqual(['u1', 'u2', 'u3']);
+  });
+
+  it('writes a Date left by an earlier version back as text with any update', async () => {
+    const adapter = adapterWith({});
+    const createdAt = new Date('2024-01-01T00:00:00.000Z');
+    client.getMap<string, object>('auth_user').set('u1', { id: 'u1', name: 'Ada', createdAt });
+
+    await adapter.update({
+      model: 'user',
+      where: [{ field: 'id', value: 'u1' }],
+      update: { name: 'Eve' },
+    });
+
+    expect(client.getMap('auth_user').get('u1')).toMatchObject({
+      name: 'Eve',
+      createdAt: createdAt.toISOString(),
+    });
+  });
+
+  it('finds rows by a list of dates', async () => {
+    const adapter = adapterWith({});
+    const day = (n: number) => new Date(Date.UTC(2024, 0, n));
+    for (const n of [1, 2, 3]) {
+      client
+        .getMap<string, object>('auth_user')
+        .set(`u${n}`, { id: `u${n}`, createdAt: day(n).toISOString() });
+    }
+    const among = (operator: 'in' | 'not_in') =>
+      idsOf(adapter, [{ field: 'createdAt', operator, value: [day(1), day(2)] as never }]);
+
+    expect(await among('in')).toEqual(['u1', 'u2']);
+    expect(await among('not_in')).toEqual(['u3']);
   });
 });
