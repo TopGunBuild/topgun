@@ -3194,9 +3194,9 @@ weaker than a test.
   floor was accepted by the server on an ack this engine received. An issued id settles only when an
   ack of this engine flipped its op and the adapter call that deleted its row resolved; a refused,
   dropped or discarded id never settles, and retiring an op of the current origin that way replaces
-  the origin, as does a rejected commit of a row of the current origin. While a commit of an origin is unreturned its floor is at most `M₀ + 1`, `M₀` the
-  largest id issued to the engine before the oldest such commit started; a commit that rejects
-  freezes its origin's floor for the engine's life, because the adapter may have written the row all
+  the origin, as does a rejected commit of a row of the current origin. While a commit of an origin
+  is unreturned its floor is at most `M₀ + 1`, `M₀` the largest id issued to the engine before the
+  oldest such commit started; a commit that rejects freezes its origin's floor for the engine's life, because the adapter may have written the row all
   the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
   reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
   meaning is fixed for every client that sends it.
@@ -3210,20 +3210,29 @@ weaker than a test.
   session sent before an older one of its key would lose to it on every device. A read that rejects
   is one `ERROR`, this session's ops are then sent, and the unread rows stay stored for the next
   start; one that has not answered after 30 s is one `ERROR` per engine and nothing else, and its
-  late answer is loaded and sent as usual. *Store:* within one client, writes reach the storage in
+  late answer is loaded and sent as usual. The read may be made before the application opens the
+  storage: `IDBAdapter` answers it once `initialize()` was called and the database is open, and
+  rejects it when the open failed. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
   order, in the synchronous step that makes it ready; `EncryptedStorageAdapter` hands `put`,
   `remove`, `setMeta`, `batchPut`, `appendOpLog` and `commitWrite` to the wrapped adapter in call
   order, each waiting for the encryption of the calls before it and never for their storage; and
   writes paused by back-pressure form one line, in which the next may go only once the one before
-  has issued its commit or ended without one, and which a new write joins while anyone is in it.
+  has issued its commit or ended without one, and which a new write joins while anyone is in it. The
+  line keeps the order, not the bound: a write leaves it when its commit is issued and counts as
+  pending when the commit returns, so one low mark can let the whole line go and the count exceed
+  `maxPendingOps`.
   Whatever takes an op out of the op log checks the low mark, so a paused write goes on once room is
   made, whatever made it. **Not claimed:** the order after an op log that could not be read: an
   older stored write is sent in a later session, after a newer one of its key, and wins (TODO-1159);
   that a read that never answers lets anything be sent before a next start; that the server applies
   quick writes of one key, sent in separate frames, in the order they were sent (TODO-478); two tabs
-  that both load a row (TODO-1096); an application that opens its storage in a later step than the
-  one that builds the client, whose `IDBAdapter` answers the read with no rows.
+  that both load a row (TODO-1096); a third-party adapter that answers the read with no rows before
+  it is opened; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
+  which can reach the storage before the write that caused the drop; a row without an origin (no
+  `crypto.getRandomValues`, or an adapter that drops the field), which only its id tells apart: one
+  whose commit is still running when the read answers can be in the op log twice, and one dropped
+  during the read whose delete has already finished comes back with it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always
@@ -3305,7 +3314,9 @@ weaker than a test.
   mark (M9b)), by `packages/adapters/src/__tests__/commitOrder.test.ts` over the real `IDBAdapter`
   (a write in every step from the open on, and the encrypting adapter; shown red with the replay
   that awaited each write, with a `remove` that takes no turn (M8a) and with a turn that waits for
-  the storage (M8b)), and end to end by `tests/integration-rust/stored-writes.test.ts`, which without
+  the storage (M8b); an engine built up to a macrotask before its storage is opened, shown red with
+  a read that does not wait for `initialize()` (M10); an op entry changed after the call, shown red
+  with its plain fields read after the encryption (M11)), and end to end by `tests/integration-rust/stored-writes.test.ts`, which without
   the clause ends on the older value on the server. `check-invariants.sh` greps only
   `packages/server-rust/src` and `packages/server-rust/benches`, so a client citation cannot live
   in the field below.
