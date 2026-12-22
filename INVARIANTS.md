@@ -4353,20 +4353,20 @@ weaker than a test.
   `SERVER_EVENT` (`QueryRegistry::deliver_own_confirm`, `TG-LIVE-008` (c)); and
   `QueryRegistry::fence_lanes`. The journal entry stays under the writer and is not in scope.
 - **Statement:** for one `(map, key)`, fan-out entries are consumed in the order their writes were
-  applied, a replay's own-only entry after every write of the key applied before the replay's
-  check and before every later one. An applied write is enqueued for fan-out, under its key's writer, when after its apply
-  its key has a pending lane entry (one enqueued whose delivery has not returned) or its map holds
-  a query subscription; the pending entry is read first; a replay's
-  own-only entry is enqueued on the same condition. No such write is left without fan-out,
-  except by a lane-consumer panic, which disconnects the map's query holders (`fanout_failed`). A
-  write, or a replay due a cover stamp, is refused with the transient `429 Overloaded` before it
-  changes anything when its key has
-  at least 1024 pending entries, or when, at its admission, its key has a pending entry or its map
-  holds a query subscription and its lane is at its entries or bytes bound (16 384 entries,
+  applied, a replay's own-only entry after every write of the key applied before the replay's check
+  and before every later one. An applied write is enqueued for fan-out, under its key's writer, when
+  after its apply its key has a pending lane entry (one enqueued whose delivery has not returned) or
+  its map holds a query subscription; the pending entry is read first; a replay's own-only entry is
+  enqueued on the same condition. No such write is left without fan-out, except by a lane-consumer
+  panic, which disconnects the map's query holders (`fanout_failed`). A write, or a replay due a
+  cover stamp, is refused with the transient `429 Overloaded` before it changes anything when its
+  key has at least 1024 pending entries, or when, at its admission, its key has a pending entry or
+  its map holds a query subscription and its lane is at its entries or bytes bound (16 384 entries,
   64 MiB). Every client write and expiry removal takes a lane ticket under its key's writer before
-  its stamp and its apply, and such a replay before its cover stamp, and gives it back when its entry is consumed or when it is not enqueued.
-  `fence_lanes` resolves once every ticket taken before its call has been given back, and does not
-  wait for tickets taken after it. The expiry removals of one key are admitted or refused together.
+  its stamp and its apply, and such a replay before its cover stamp, and gives it back when its
+  entry is consumed or when it is not enqueued. `fence_lanes` resolves once every ticket taken
+  before its call has been given back, and does not wait for tickets taken after it. The expiry
+  removals of one key are admitted or refused together.
 - **How it is enforced:** there are `clamp(available_parallelism, 1, 16)` lanes; the lane of a key
   is its key-writer stripe (`storage/key_writer.rs::stripe_of`) modulo the lane count, so one key
   always lands on one lane, and each lane is a FIFO with one consumer thread (`topgun-fanout-{i}`).
@@ -4500,8 +4500,8 @@ weaker than a test.
 
 - **Scope:** a live (`snapshot_only = false`) query subscription served by one node: its
   snapshot `QUERY_RESP`, the `QUERY_UPDATE`s of that registration, and the writes whose fan-out
-  entry is enqueued on the fan-out lane (`TG-FAN-001`) from `CrdtService`'s two
-  write fan-out sites, and a replay's own-only entry (`TG-LIVE-008` (c)).
+  entry is enqueued on the fan-out lane (`TG-FAN-001`) from `CrdtService`'s two write fan-out
+  sites, and a replay's own-only entry (`TG-LIVE-008` (c)).
 - **Statement:** for a live subscription served by one node:
   (a) its snapshot `QUERY_RESP` is enqueued on the connection before every `QUERY_UPDATE` of that
   registration;
@@ -4559,10 +4559,11 @@ weaker than a test.
   an OR event) carry none — except that an LWW remove's deltas of the written key carry, on the
   subscriptions of the writing connection of a client-origin remove with an id, its
   `OP_ACK.stamps` stamp, and on every other connection's subscriptions none (`TG-LIVE-008`); and
-  except the one frame a replayed op's own-only entry sends the replaying connection's
-  subscriptions, which carries the replay's cover stamp `r` whatever its change type
-  (`TG-LIVE-008` (c)): `r` is no record's timestamp and is in `OP_ACK.replayStamps`, not in
-  `OP_ACK.stamps`;
+  except the one frame a replayed op's own-only entry stages on each of the replaying connection's
+  subscriptions, which is staged with the replay's cover stamp `r` whatever its change type
+  (`TG-LIVE-008` (c)) and which, folded with a later delta of the key as any staged entry, reaches
+  the wire stamped `r` or higher, with the later row: `r` is no record's timestamp and is in
+  `OP_ACK.replayStamps`, not in `OP_ACK.stamps`.
   The writing connection is a subscriber like any other: its window applies its own writes and it
   is sent their `QUERY_UPDATE`s, so its window follows its own writes (a promotion or a
   displacement its own write causes is sent to it); only the `SERVER_EVENT` of a write leaves the
@@ -5691,10 +5692,11 @@ weaker than a test.
     answered as a replay with `r`, and the frame at `r` and every later snapshot say what the store
     holds, which is without the copy (`TG-SYNC-005`, Not claimed; TODO-653).
   - (c), that a resend always gets further than the one before: a replay takes a place in its key's
-    lane, where a skipped op took none before, so a sub-batch with more than 1024 operations of one
-    key whose lane delivers more slowly than the replays arrive can be refused with `Overloaded` at
-    its replays again and again, before it reaches its new operations (read from the code, not
-    measured; the TypeScript client holds at most 1000 pending operations by default).
+    lane, where a skipped op took none before, so any refusal of the lane (`TG-FAN-001`) — the key at
+    1024 pending entries, other writers' of the key included, or the lane at its entries or bytes
+    bound, which entries of other keys and maps fill too — also refuses a replay with `Overloaded`.
+    While the lane stays at a bound, a resent sub-batch of any size can be refused at its replays
+    again and again, before it reaches its new operations (read from the code, not measured).
   - (c) for a replay over HTTP `/sync`, of an OR op, of an id-less op, or one that reaches another
     node; a replay refused with a transient error is confirmed only once its resend is answered.
 - **Maintaining code:** `service/domain/crdt.rs` — `apply_op_under_writer`, `ack_stamp`;
@@ -5741,6 +5743,7 @@ weaker than a test.
   (`tests/sim_own_confirm.rs`). (c): `tg_live_008_a_replay_over_a_connection_is_confirmed_at_its_cover_stamp`,
   `tg_live_008_an_overtaken_put_replay_carries_the_newer_value`,
   `tg_live_008_a_remove_replay_of_an_absent_key_is_a_stamped_leave`,
+  `tg_live_008_a_put_replay_of_a_removed_key_is_a_stamped_leave`,
   `tg_live_008_an_overtaken_remove_replay_carries_the_newer_value`,
   `tg_live_008_a_replay_is_neither_broadcast_nor_journaled`,
   `tg_live_008_a_snapshot_after_a_cover_stamp_holds_the_replayed_op` (`crdt.rs`);

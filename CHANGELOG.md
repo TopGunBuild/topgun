@@ -16,11 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries a record, or a `REMOVE` — typically after a dropped connection, its `OP_ACK` now carries
   `replayStamps` (`[{ opId, millis, counter, nodeId }]`), a timestamp the server minted for the
   replay, and every live query of that connection on the map passes it: with one `QUERY_UPDATE` of
-  the key stamped with it (the key's current row, or a `LEAVE` of a key the query does not show); in
-  `ownStamps`, for a query whose snapshot is still being built; or with a snapshot whose `watermark`
-  is above it, for one the server is resynchronizing. It is not
-  the record's timestamp and never appears in `stamps`; nothing is applied again, no `SERVER_EVENT`
-  or journal entry is made, and no other connection receives anything. Such a replay may now be
+  the key stamped with it, or higher when a later change of the key was merged into the frame (the
+  key's current row, or a `LEAVE` of a key the query does not show); in `ownStamps`, for a query
+  whose snapshot is still being built; or with a snapshot whose `watermark` is above it, for one the
+  server is resynchronizing. It is not the record's timestamp and never appears in `stamps`; nothing
+  is applied again, no `SERVER_EVENT` or journal entry is made, and no other connection receives anything. Such a replay may now be
   refused with a transient error (`Overloaded` when its key's fan-out is at a bound, `Internal`
   when its record cannot be read), and the client resends it. An `OP_ACK` without the field is byte
   for byte what earlier servers send, and older clients, which do not read it, settle as before.
