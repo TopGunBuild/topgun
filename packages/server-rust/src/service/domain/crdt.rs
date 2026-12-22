@@ -20133,6 +20133,119 @@ mod tests {
                 }
             }
 
+            /// A replay by `alice`, on another connection whose live query
+            /// matches every row, of an op of hers already applied by `ops`:
+            /// the writer and the op of each earlier write, in order, their
+            /// frames drained before the replay. Asserts one `replayStamps` entry
+            /// `r`, no `stamps` and an unchanged record, and returns the
+            /// frames the query got, each with whether it is stamped `r`.
+            async fn frames_of_a_replay_after(
+                ops: &[(&str, ClientOp)],
+                replayed: ClientOp,
+            ) -> Vec<(ChangeEventType, String, rmpv::Value, bool)> {
+                let rig = rig();
+                let (a, _a_rx) = rig.connect();
+                let (b, mut b_rx) = rig.connect();
+                rig.watch(b, "qb", MAP_LWW, Query::default());
+                for (who, op) in ops {
+                    let mut ctx = ws_ctx(a, &op.key);
+                    ctx.principal = Some(user(who));
+                    let resp = rig.send(single(ctx, op.clone())).await.expect("applied");
+                    assert!(ack_of(&resp).stamps.is_some(), "{who}'s op is applied");
+                }
+                let _ = rig.sent(b, &mut b_rx).await;
+                let key = replayed.key.clone();
+                let stored = rig.stored_lww(MAP_LWW, &key).await;
+
+                let resp = rig
+                    .send(single(ws_ctx(b, &key), replayed))
+                    .await
+                    .expect("a replay is accepted");
+                let ack = ack_of(&resp);
+                assert_eq!(ack.stamps, None, "a replay has no record stamp");
+                let replay = ack.replay_stamps.clone().expect("a cover stamp");
+                assert_eq!(replay.len(), 1, "{replay:?}");
+                let r = stamp_of(&replay[0]);
+                assert_eq!(
+                    rig.stored_lww(MAP_LWW, &key).await,
+                    stored,
+                    "the replay changed no record"
+                );
+                let (updates, _) = rig.sent(b, &mut b_rx).await;
+                updates
+                    .into_iter()
+                    .map(|u| (u.change_type, u.key, u.value, u.stamp.as_ref() == Some(&r)))
+                    .collect()
+            }
+
+            /// A put replayed after another writer's newer put of its key is
+            /// confirmed with the key's current value, not with its own: the
+            /// frame's stamp is above the newer put's, so its own value would
+            /// leave the query on the older row.
+            #[tokio::test]
+            async fn tg_live_008_an_overtaken_put_replay_carries_the_newer_value() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
+                let frames =
+                    frames_of_a_replay_after(&[("alice", put.clone()), ("bob", newer)], put).await;
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::UPDATE,
+                        "k".to_string(),
+                        rmpv::Value::from("newer"),
+                        true
+                    )],
+                    "one UPDATE with bob's value, stamped r"
+                );
+            }
+
+            /// A remove replayed while its key is absent is confirmed with a
+            /// `LEAVE` stamped with its cover stamp.
+            #[tokio::test]
+            async fn tg_live_008_a_remove_replay_of_an_absent_key_is_a_stamped_leave() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let frames =
+                    frames_of_a_replay_after(&[("alice", put), ("alice", remove.clone())], remove)
+                        .await;
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::LEAVE,
+                        "k".to_string(),
+                        rmpv::Value::Nil,
+                        true
+                    )],
+                    "one LEAVE stamped r"
+                );
+            }
+
+            /// A remove replayed after another writer put its key again is
+            /// confirmed with that put's value: a `LEAVE` would drop a row the
+            /// map holds.
+            #[tokio::test]
+            async fn tg_live_008_an_overtaken_remove_replay_carries_the_newer_value() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
+                let frames = frames_of_a_replay_after(
+                    &[("alice", put), ("alice", remove.clone()), ("bob", newer)],
+                    remove,
+                )
+                .await;
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::UPDATE,
+                        "k".to_string(),
+                        rmpv::Value::from("newer"),
+                        true
+                    )],
+                    "one UPDATE with bob's value, stamped r"
+                );
+            }
+
             /// A replay with a cover stamp sends no `SERVER_EVENT`, to a
             /// connection holding the map's events or to anyone, and is not
             /// journaled.

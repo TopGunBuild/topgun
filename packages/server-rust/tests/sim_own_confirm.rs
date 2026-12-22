@@ -21,7 +21,7 @@ use topgun_core::messages::base::{
 use topgun_core::messages::query::{QuerySubMessage, QuerySubPayload};
 use topgun_core::messages::sync::ClientOpMessage;
 use topgun_core::messages::Message;
-use topgun_core::{LWWRecord, Timestamp};
+use topgun_core::{LWWRecord, Timestamp, Value};
 use topgun_server::network::delta_stage::STAGE_MAX_ENTRIES;
 use topgun_server::network::{ConnectionConfig, ConnectionId, ConnectionKind, OutboundMessage};
 use topgun_server::service::domain::CrdtService;
@@ -29,6 +29,7 @@ use topgun_server::service::operation::{
     service_names, Operation, OperationContext, OperationResponse,
 };
 use topgun_server::sim::cluster::SimCluster;
+use topgun_server::storage::record::RecordValue;
 use tower::Service;
 
 const ITERATIONS: usize = 6;
@@ -788,37 +789,95 @@ fn spawn_replayable_writes(
         .collect()
 }
 
+/// The fields of a row, by name: the frame of a live write and one built from
+/// the stored record order them differently.
+fn fields(row: &rmpv::Value) -> Vec<(String, String)> {
+    let mut fields: Vec<_> = row
+        .as_map()
+        .expect("a row is a map")
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    fields.sort();
+    fields
+}
+
+/// The row node 0 stores for `key`.
+async fn stored_row(cluster: &SimCluster, map: &str, key: &str) -> rmpv::Value {
+    let stored = cluster.read(0, map, key).await.expect("a read");
+    let Some(RecordValue::Lww {
+        value: Value::Map(row),
+        ..
+    }) = stored
+    else {
+        panic!("{key} holds a row: {stored:?}");
+    };
+    rmpv::Value::Map(
+        row.into_iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    Value::Int(n) => rmpv::Value::from(n),
+                    Value::String(s) => rmpv::Value::from(s),
+                    other => panic!("no row of this run has {other:?}"),
+                };
+                (rmpv::Value::from(name), value)
+            })
+            .collect(),
+    )
+}
+
+/// One replayed op after its replay: its key, its cover stamp `r` and the row
+/// stored for the key.
+struct Covered {
+    key: String,
+    r: Timestamp,
+    row: rmpv::Value,
+}
+
 /// Rule (1) of the client end rule at each replay's cover stamp `r`, on both
 /// queries of the replaying connection: a `QUERY_UPDATE` of the key stamped
-/// at least `r`, and one stamped exactly `r`.
-fn assert_confirmed_at_cover(
-    frames: &[Message],
-    covered: &[(String, Timestamp)],
-    iteration: usize,
-) {
+/// at least `r`. Exactly one frame is stamped `r` itself, and it says what the
+/// map holds: on the query that shows every row an `UPDATE` with the stored
+/// row, on the one no row matches a `LEAVE`.
+fn assert_confirmed_at_cover(frames: &[Message], covered: &[Covered], iteration: usize) {
     for id in [LIVE, MISS] {
-        for (key, r) in covered {
-            let of_key = |exact: bool| {
-                frames.iter().any(|f| {
-                    matches!(
-                        f,
-                        Message::QueryUpdate { payload }
-                            if payload.query_id == id
-                                && payload.key == *key
-                                && payload.stamp.as_ref().is_some_and(|s| {
-                                    if exact { s == r } else { s >= r }
-                                })
-                    )
+        for Covered { key, r, row } in covered {
+            let stamped: Vec<_> = frames
+                .iter()
+                .filter_map(|f| match f {
+                    Message::QueryUpdate { payload }
+                        if payload.query_id == id && payload.key == *key =>
+                    {
+                        payload.stamp.as_ref().map(|s| (s, payload))
+                    }
+                    _ => None,
                 })
-            };
+                .collect();
             assert!(
-                of_key(false),
+                stamped.iter().any(|(s, _)| *s >= r),
                 "iteration {iteration}: {id} has no frame of {key} stamped at least {r:?}"
             );
-            assert!(
-                of_key(true),
-                "iteration {iteration}: {id} has no frame of {key} stamped exactly {r:?}"
-            );
+            let at_r: Vec<_> = stamped
+                .iter()
+                .filter(|(s, _)| *s == r)
+                .map(|(_, payload)| payload)
+                .collect();
+            let [frame] = at_r[..] else {
+                panic!("iteration {iteration}: {id}, one frame of {key} at {r:?}: {at_r:?}");
+            };
+            if id == LIVE {
+                assert_eq!(
+                    (&frame.change_type, fields(&frame.value)),
+                    (&ChangeEventType::UPDATE, fields(row)),
+                    "iteration {iteration}: {id} is told the stored row of {key}"
+                );
+            } else {
+                assert_eq!(
+                    (&frame.change_type, &frame.value),
+                    (&ChangeEventType::LEAVE, &rmpv::Value::Nil),
+                    "iteration {iteration}: {id} does not show {key}"
+                );
+            }
         }
     }
 }
@@ -826,13 +885,15 @@ fn assert_confirmed_at_cover(
 const REPLAY_ORIGIN: &str = "0123456789abcdef0123456789abcdef";
 
 /// On node 0, with nodes 1 and 2 partitioned, a writer `w` and a second
-/// writer `x` write the same keys at once; then `w`'s connection drops and
+/// writer `x` write the same keys, the odd ones at once and the even ones
+/// `x` after `w`, so some replays are always of an overtaken write; then `w`'s connection drops and
 /// its client, on a new connection `h` holding an unfiltered live query and
 /// the query no write matches, replays every op of `w` with the lanes parked.
 /// Each replay is acknowledged with a cover stamp `r` and no record stamp, and
 /// ends confirmed at `r` by rule (1) of the client end rule — a `QUERY_UPDATE`
 /// of `h`'s subscription for the key stamped at least `r` — on each query;
-/// each also receives a frame of the key stamped exactly `r`. No write of a
+/// each also receives one frame of the key stamped exactly `r`, which carries
+/// the row the map holds, `x`'s where `x` wrote last. No write of a
 /// replayed key follows its replay, so only its own frame can meet the rule
 /// (TG-LIVE-008 (c)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -860,18 +921,22 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
 
         registry.park_fanout_lanes();
         let own = spawn_replayable_writes(&crdt, &map, w.id, &keys, iteration);
-        let mut other = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            let n = i64::try_from(i).expect("small");
-            other.push(tokio::spawn(client_write(
-                Arc::clone(&crdt),
-                map.clone(),
-                x.id,
-                format!("x-{iteration}-{i}"),
-                key.clone(),
-                Some(n + 100),
-            )));
-        }
+        let spawn_other = |parity: usize| -> Vec<_> {
+            (parity..KEYS)
+                .step_by(2)
+                .map(|i| {
+                    tokio::spawn(client_write(
+                        Arc::clone(&crdt),
+                        map.clone(),
+                        x.id,
+                        format!("x-{iteration}-{i}"),
+                        keys[i].clone(),
+                        Some(i64::try_from(i).expect("small") + 100),
+                    ))
+                })
+                .collect()
+        };
+        let mut other = spawn_other(1);
         for task in own {
             let (stamped, _) = task.await.expect("the write task");
             assert!(
@@ -879,6 +944,7 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
                 "iteration {iteration}: the first copy is stamped"
             );
         }
+        other.extend(spawn_other(0));
         for task in other {
             let _ = task.await.expect("the write task");
         }
@@ -908,10 +974,11 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
                 stamped, None,
                 "iteration {iteration}: a replay has no record stamp"
             );
-            covered.push((
-                key.clone(),
-                cover.expect("a replay over a connection has a cover stamp"),
-            ));
+            covered.push(Covered {
+                key: key.clone(),
+                r: cover.expect("a replay over a connection has a cover stamp"),
+                row: stored_row(&cluster, &map, key).await,
+            });
         }
         registry.release_fanout_lanes();
         registry.fence_lanes().await;
