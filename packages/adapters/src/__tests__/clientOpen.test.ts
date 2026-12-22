@@ -262,6 +262,28 @@ describe('the name of the database', () => {
   });
 });
 
+describe('a client built on an adapter that is not open any more', () => {
+  it.each([
+    ['closed', false],
+    ['whose open failed', true],
+  ])('%s: the database the application chose is opened again', async (_name, fails) => {
+    if (fails) {
+      jest.spyOn(indexedDB, 'open').mockImplementationOnce(() => {
+        throw new Error('the open failed');
+      });
+    }
+    const adapter = newAdapter();
+    await adapter.initialize('mine');
+    if (fails) await adapter.waitForReady().catch(() => undefined);
+    else await adapter.close();
+    const { map } = start(adapter);
+    map.set('k', 'a');
+    await quiet();
+    expect((await indexedDB.databases()).map(({ name }) => name)).toEqual(['mine']);
+    expect((await stored('mine')).records).toEqual([`${MAP}:k`]);
+  });
+});
+
 describe('a closed adapter', () => {
   const op = { mapName: MAP, opType: 'PUT', key: 'k', synced: 0 } as unknown as OpLogEntry;
   const calls: Array<[string, (adapter: IDBAdapter) => Promise<unknown>]> = [
@@ -354,6 +376,77 @@ describe('a closed adapter', () => {
     const again = adapter.get('k');
     expect(['a', 'rejected']).toContain(await read);
     expect(await again).toBe('a');
+  });
+
+  it('a second close() ends with the first, and leaves no connection', async () => {
+    const adapter = newAdapter();
+    void adapter.initialize('mine');
+    const queued = adapter.put('k', 'a');
+    let isClosed = false;
+    void adapter.close().then(() => (isClosed = true));
+    await adapter.close();
+    expect(isClosed).toBe(true);
+    await queued;
+    const deleted = new Promise((resolve) => {
+      const request = indexedDB.deleteDatabase('mine');
+      request.onsuccess = () => resolve('deleted');
+      request.onblocked = () => resolve('blocked by an open connection');
+    });
+    expect(await deleted).toBe('deleted');
+  });
+
+  it('an open that was replaced does not become the current database when it ends', async () => {
+    // A connection of an earlier version holds back the second open.
+    const old = await new Promise<IDBDatabase>((resolve) => {
+      const request = indexedDB.open('second', 1);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const adapter = newAdapter();
+    void adapter.initialize('first');
+    const queued = adapter.put('k', 1);
+    const closed = adapter.close();
+    void adapter.initialize('second');
+    await queued;
+    await closed;
+    const write = adapter.put('k', 2);
+    write.catch(() => undefined);
+    await wait(20);
+    old.close();
+    await write;
+    expect(await adapter.get('k')).toBe(2);
+  });
+
+  it('an open that was replaced does not fail the current one when it fails', async () => {
+    await new Promise<void>((resolve) => {
+      const request = indexedDB.open('refused', 99);
+      request.onsuccess = () => {
+        request.result.close();
+        resolve();
+      };
+    });
+    const adapter = newAdapter();
+    void adapter.initialize('refused');
+    void adapter.close();
+    void adapter.initialize('good');
+    await wait(50);
+    await expectWorks(adapter, 1);
+  });
+
+  it('a read of the stored ops answers from the database it was made on', async () => {
+    const seed = newAdapter();
+    await seed.initialize('B');
+    await seed.appendOpLog(op);
+    await seed.close();
+    const adapter = newAdapter();
+    void adapter.initialize('A');
+    const read = adapter.getPendingOps().then(
+      (ops) => ops.length,
+      () => 'rejected',
+    );
+    void adapter.close();
+    void adapter.initialize('B');
+    expect([0, 'rejected']).toContain(await read);
+    expect(await adapter.getPendingOps()).toHaveLength(1);
   });
 
   it('opens again after an open that failed', async () => {

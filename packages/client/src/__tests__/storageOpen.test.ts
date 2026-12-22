@@ -203,7 +203,7 @@ describe('building the client opens the storage', () => {
     expect(errors).toHaveBeenCalledTimes(0);
     await jest.advanceTimersByTimeAsync(600_000);
     expect(errors).toHaveBeenCalledTimes(1);
-    // An OR-Map is synced only with the stored ops known (TG-MRK-002), an LWW map at once.
+    // The sync of an OR-Map starts only with the stored ops known (TG-MRK-002).
     expect(wire.of('SYNC_INIT').map((frame) => frame.mapName)).toEqual(['a', 'b']);
     expect(wire.inits()).toEqual([]);
 
@@ -237,6 +237,35 @@ describe('the storage does not open', () => {
     expect(map.get('k')).toBe('a');
     await expect(client.start()).rejects.toBe(boom);
     expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  it('a commit made later rejects with the error of the open', async () => {
+    const storage = new OpeningStorage(new Disk());
+    const { client } = start(storage);
+    storage.fail(boom);
+    await settle();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
+    const engine = (client as any).syncEngine;
+    const { timestamp } = record('a');
+    const put = { type: 'put', store: 'kv', key: 'k', value: 1 };
+    await expect(engine.recordOperation(MAP, 'PUT', 'k', { timestamp })).rejects.toBe(boom);
+    await expect(engine.recordOperation(MAP, 'PUT', 'k', { timestamp }, [put])).rejects.toBe(boom);
+  });
+
+  it('a client built without a storage works as after a failed open, and says what is missing', async () => {
+    const { client } = start(undefined as unknown as IStorageAdapter);
+    const map = client.getMap<string, string>(MAP);
+    const set = client.getORMap<string, string>('set');
+    let shown: string[] = [];
+    client.query(MAP, {}).subscribe((rows) => (shown = rows.map((row) => row._key)));
+    map.set('k', 'a');
+    set.add('k', 'a');
+    expect(await client.confirmWrite(MAP, 'k')).toBe('failed');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect([map.get('k'), set.get('k'), shown]).toEqual(['a', ['a'], ['k']]);
+    await expect(client.start()).rejects.toThrow('`storage`');
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(errors.mock.calls[0][0].err.message).toContain('`storage`');
   });
 
   /** Everything a server sends one client: a walk, a batch of events, a full resync, rows. */
@@ -375,6 +404,23 @@ describe('a storage call that fails for a reason of its own', () => {
     await jest.advanceTimersByTimeAsync(1);
     expect(confirmed.value).toEqual(['resolved', 'timeout']);
   });
+
+  it('a slow storage and then a silent server share the one timeout of confirmWrite', async () => {
+    jest.useFakeTimers();
+    const storage = new OpeningStorage(new Disk());
+    const { client, wire } = start(storage);
+    wire.admit();
+    client.getMap(MAP).set('k', 'a');
+    const confirmed = outcome(client.confirmWrite(MAP, 'k', 1_000));
+    await jest.advanceTimersByTimeAsync(600);
+    storage.open();
+    await settle();
+    await jest.advanceTimersByTimeAsync(350);
+    expect(wire.ops()).toHaveLength(1);
+    expect(confirmed.value).toBe('pending');
+    await jest.advanceTimersByTimeAsync(100);
+    expect(confirmed.value).toEqual(['resolved', 'timeout']);
+  });
 });
 
 describe('a storage that opens slowly does not hold back the login', () => {
@@ -476,6 +522,22 @@ describe('a storage that opens slowly does not hold back the login', () => {
       { type: 'DEVICE_HELLO', deviceToken: 'issued' },
     ]);
     expect(storage.disk.meta.get('deviceToken')).toBe('issued');
+  });
+
+  it('nor does a device id read late', async () => {
+    const storage = new OpeningStorage(usedDisk());
+    storage.disk.meta.set('deviceId', 'old');
+    const read = storage.hold((call) => call.op === 'getMeta' && call.key === 'deviceId');
+    const { client, wire } = start(storage);
+    storage.open();
+    wire.openSocket();
+    await pass(2_000);
+    wire.say({ type: 'DEVICE_ACK', deviceId: 'new', deviceToken: 'issued' });
+    await settle();
+    read.open();
+    await pass(10);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the id is on no frame of the client
+    expect((client as any).syncEngine.deviceId).toBe('new');
   });
 
   it('read in time, it leaves no timer', async () => {

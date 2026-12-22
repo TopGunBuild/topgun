@@ -26,9 +26,12 @@ export class IDBAdapter implements IStorageAdapter {
     reject: (error: unknown) => void;
   }> = [];
   private warnedOfName = false;
-  private markInitialized!: () => void;
-  /** Resolves when `initialize()` is called, not when the database is open. */
-  private readonly initialized = new Promise<void>((resolve) => (this.markInitialized = resolve));
+  private closing?: Promise<void>;
+  private settleFirstOpen!: (opening: Promise<IDBPDatabase>) => void;
+  /** Ends as the first open does, for a read made before `initialize()`. */
+  private readonly firstOpen = new Promise<IDBPDatabase>((resolve) => {
+    this.settleFirstOpen = resolve;
+  });
 
   /**
    * Opens the database in the background and returns immediately; await
@@ -37,7 +40,10 @@ export class IDBAdapter implements IStorageAdapter {
    * The first call decides the name. The client makes this call itself, so an
    * application that wants a name of its own calls it before it builds the client. A
    * call made while the database is open or opening has no effect; after `close()`, or
-   * after an open that failed, the database is opened again.
+   * after an open that failed, the database is opened again. The client's own name,
+   * `topgun_offline_db`, never replaces another one the adapter was given: it opens that
+   * one again, so an application that wants the default database after all needs a new
+   * adapter.
    */
   async initialize(dbName: string): Promise<void> {
     if (this.opening && !this.unavailable) {
@@ -52,13 +58,14 @@ export class IDBAdapter implements IStorageAdapter {
       }
       return;
     }
-    this.dbName = dbName;
+    this.dbName = dbName === CLIENT_DB_NAME ? (this.dbName ?? dbName) : dbName;
     this.db = undefined;
     this.unavailable = undefined;
-    this.opening = this.open(dbName, this.queuedWrites);
+    this.opening = this.open(this.dbName, this.queuedWrites);
     // Reported by whoever waits for the open.
     this.opening.catch(() => undefined);
-    this.markInitialized();
+    this.settleFirstOpen(this.opening);
+    this.firstOpen.catch(() => undefined);
   }
 
   /** Opens a database and issues the writes in `queued`, or rejects them. */
@@ -134,10 +141,16 @@ export class IDBAdapter implements IStorageAdapter {
 
   /**
    * Closes the database: from here on every call rejects until `initialize()` is called
-   * again. Writes queued behind an open that still runs are stored first.
+   * again. Writes queued behind an open that still runs are issued first, so the promise
+   * ends only after that open has, however long another connection blocks it. A second
+   * call ends with the first.
    */
   async close(): Promise<void> {
-    if (this.unavailable) return;
+    if (!this.unavailable) this.closing = this.closeOpen();
+    await this.closing;
+  }
+
+  private async closeOpen(): Promise<void> {
     const error = new Error('IDBAdapter: the database is closed');
     this.unavailable = { error };
     const queued = this.queuedWrites;
@@ -148,7 +161,8 @@ export class IDBAdapter implements IStorageAdapter {
       return;
     }
     for (const { reject } of queued) reject(error);
-    this.markInitialized();
+    this.settleFirstOpen(Promise.reject(error));
+    this.firstOpen.catch(() => undefined);
   }
 
   // ============================================
@@ -173,9 +187,9 @@ export class IDBAdapter implements IStorageAdapter {
     // An application may open the storage any time after it built the client. An empty
     // answer until then would say that no op is stored, and the client would send new
     // writes before the stored ones (TG-SYNC-004 (f)).
-    await this.initialized;
-    const db = await this.ready();
-    if (!db) return [];
+    if (this.unavailable) throw this.unavailable.error;
+    // The open that runs now, not the one a close() and a new initialize() put in its place.
+    const db = await (this.opening ?? this.firstOpen);
     const all = await db.getAll('op_log');
     // The published 2.0.0 kept acknowledged rows and marked them `synced: 1`. No load
     // returns such a row, so nothing else would ever delete it. This version writes only

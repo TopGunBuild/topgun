@@ -26,8 +26,16 @@ export class EngineStorage implements StorageCalls {
   private error: unknown;
 
   constructor(private readonly adapter: IStorageAdapter) {
+    // Only JavaScript can leave it out. Failed from the start, so nothing calls it.
+    if (!adapter) {
+      this.state = 'failed';
+      this.error = new Error(
+        'No storage was given to the client: pass the `storage` option, for example `storage: new IDBAdapter()`',
+      );
+    }
     // An adapter may throw instead of rejecting.
     this.opened = (async () => {
+      if (!adapter) throw this.error;
       await adapter.initialize('topgun_offline_db');
       await adapter.waitForReady?.();
     })();
@@ -46,7 +54,7 @@ export class EngineStorage implements StorageCalls {
         );
       },
     );
-    if (adapter.deleteOps) {
+    if (adapter?.deleteOps) {
       this.deleteOps = (ids) => this.work(() => adapter.deleteOps!(ids), undefined);
     }
   }
