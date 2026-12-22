@@ -1583,9 +1583,10 @@ export class SyncEngine {
       opType === 'REMOVE' || (opType === 'PUT' && data.record)
         ? this.queryManager.ownWriteMade(mapName, key, data.record?.value)
         : undefined;
+    let leaveLine: (() => void) | undefined;
     try {
       // Check backpressure before adding new operation (delegates to BackpressureController)
-      await this.backpressureController.checkBackpressure();
+      leaveLine = await this.backpressureController.checkBackpressure();
 
       // Everything from here to the commit call below is synchronous, so mutations built
       // now describe the state the commit is issued against.
@@ -1634,12 +1635,16 @@ export class SyncEngine {
       const commit = this.opOrigins.commitStarted(opOrigin);
       let id: number;
       try {
-        id =
+        const committed =
           mutations && mutations.length > 0
             ? // eslint-disable-next-line @typescript-eslint/no-explicit-any -- adapter OpLogEntry (numeric id/synced) differs from the engine's; the adapter stores it opaquely
-              await this.storageAdapter.commitWrite(mutations, opLogEntry as any)
+              this.storageAdapter.commitWrite(mutations, opLogEntry as any)
             : // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.appendOpLog accepts any; the op log entry is typed internally but the adapter interface is backend-agnostic
-              await this.storageAdapter.appendOpLog(opLogEntry as any);
+              this.storageAdapter.appendOpLog(opLogEntry as any);
+        // The adapter has the call, and stores writes in the order of the calls: the
+        // next paused write may go.
+        leaveLine?.();
+        id = await committed;
       } catch (err) {
         // A rejected commit may have written its row all the same.
         this.opOrigins.commitRejected(commit);
@@ -1671,6 +1676,8 @@ export class SyncEngine {
 
       return opLogEntry.id;
     } finally {
+      // A write that ended without a commit must not hold up the ones behind it.
+      leaveLine?.();
       this.queryManager.ownWriteFailed(ownWrite);
       // Runs in the same synchronous step as the op-log push (nothing is awaited
       // after it), so the PUT is never in neither place.
@@ -2928,18 +2935,23 @@ export class SyncEngine {
     // on every write. The tracker was already notified above; the durable KV record is the
     // source of truth, so a synced op has no further in-memory use.
     if (acceptedIds.length > 0) {
-      for (let i = this.opLog.length - 1; i >= 0; i--) {
-        if (this.opLog[i].synced) {
-          this.opLog.splice(i, 1);
-        }
-      }
-      // Check low water mark after ACKs reduce pending count (delegates to BackpressureController)
-      this.backpressureController.checkLowWaterMark();
+      this.removeFromOpLog((op) => op.synced);
     }
 
     // This ack may have retired the ops of other sent batches too (a newer batch
     // carries every op of an older one); their entries have nothing left to say.
     this.pruneInFlightBatches();
+  }
+
+  /**
+   * The one way an op leaves the op log: whatever makes room lets the paused
+   * writes go. (`drop-oldest` removes in the controller; under it nobody waits.)
+   */
+  private removeFromOpLog(gone: (op: OpLogEntry) => boolean): void {
+    for (let i = this.opLog.length - 1; i >= 0; i--) {
+      if (gone(this.opLog[i])) this.opLog.splice(i, 1);
+    }
+    this.backpressureController.checkLowWaterMark();
   }
 
   /** A frame that carried `opId` got its answer (an ack covering it, or a refusal). */
@@ -3084,12 +3096,9 @@ export class SyncEngine {
     const deleted = new Set(rowIds.map(String));
     for (const id of deleted) this.retiring.delete(id);
     this.opOrigins.deleted(deleted);
-    // A refused op leaves memory only now, after its row: the reverse would let it
-    // come back with the next load. An unflagged copy a load put back stays pending.
-    for (let i = this.opLog.length - 1; i >= 0; i--) {
-      if (this.opLog[i].rejected && deleted.has(this.opLog[i].id)) this.opLog.splice(i, 1);
-    }
-    this.backpressureController.checkLowWaterMark();
+    // A refused op leaves memory only now, after its row: until the row is gone the
+    // op is not settled, and the next start would load it again.
+    this.removeFromOpLog((op) => op.rejected === true && deleted.has(op.id));
     this.armResendTimer();
   }
 
@@ -3810,7 +3819,7 @@ export class SyncEngine {
       // propagates out of REPLACE (aborting it), leaving this op in BOTH memory and
       // disk so state never diverges.
       await this.storageAdapter.deleteOp(numericId);
-      this.opLog.splice(i, 1);
+      this.removeFromOpLog((each) => each === op);
       discardedOps++;
     }
     logger.info(

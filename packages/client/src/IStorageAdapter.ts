@@ -39,6 +39,13 @@ export interface StorageMutation {
   value?: any;
 }
 
+/**
+ * Writes take effect in the order of the calls: of two calls that write one entry the
+ * later one stays, and op rows get ascending ids in that order. The engine issues a
+ * write without waiting for the one before it, so an adapter that awaits anything
+ * before its store has the write (an encryption, a queue, a worker) keeps the order
+ * itself (TG-SYNC-004 (f)).
+ */
 export interface IStorageAdapter {
   initialize(dbName: string): Promise<void>;
   close(): Promise<void>;

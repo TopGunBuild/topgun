@@ -195,9 +195,11 @@ export interface IBackpressureController {
   isBackpressurePaused(): boolean;
 
   /**
-   * Check backpressure before adding operation (may pause/throw/drop).
+   * Check backpressure before adding operation (may pause/throw/drop). A write
+   * that had to wait gets a function to call once its commit is issued, or when
+   * it ends without one; the next waiting write goes only then.
    */
-  checkBackpressure(): Promise<void>;
+  checkBackpressure(): Promise<(() => void) | undefined>;
 
   /**
    * Check high water mark after adding operation.
@@ -205,7 +207,7 @@ export interface IBackpressureController {
   checkHighWaterMark(): void;
 
   /**
-   * Check low water mark after ACKs.
+   * Check low water mark after ops left the op log.
    */
   checkLowWaterMark(): void;
 

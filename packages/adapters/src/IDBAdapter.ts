@@ -4,31 +4,9 @@ import { openDB } from 'idb';
 import type { IDBPDatabase } from 'idb';
 
 /**
- * Represents an operation queued before IndexedDB is ready.
- */
-interface QueuedOperation {
-  type:
-    | 'put'
-    | 'remove'
-    | 'setMeta'
-    | 'appendOpLog'
-    | 'markOpsSynced'
-    | 'batchPut'
-    | 'commitWrite'
-    | 'deleteOp'
-    | 'deleteOps';
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- queued operation args are heterogeneous across operation types; a discriminated union would require one args type per op type
-  args: any[];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- resolve/reject carry the result of the eventual async operation whose type varies by op type
-  resolve: (value: any) => void;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- error can be any thrown value from IDB transactions
-  reject: (error: any) => void;
-}
-
-/**
  * Non-blocking IndexedDB adapter that allows immediate use before initialization completes.
  *
- * Operations are queued in memory and replayed once IndexedDB is ready.
+ * Writes made before the database is open are queued and issued, in order, once it is.
  * This enables true "memory-first" behavior where the UI can render immediately
  * without waiting for IndexedDB to initialize (which can take 50-500ms).
  */
@@ -36,7 +14,8 @@ export class IDBAdapter implements IStorageAdapter {
   private dbPromise?: Promise<IDBPDatabase>;
   private db?: IDBPDatabase;
   private isReady = false;
-  private operationQueue: QueuedOperation[] = [];
+  /** The writes made before the database is open, oldest first. */
+  private queuedWrites: Array<() => void> = [];
   private initPromise?: Promise<void>;
 
   /**
@@ -76,10 +55,12 @@ export class IDBAdapter implements IStorageAdapter {
       });
 
       this.db = await this.dbPromise;
+      // One synchronous step: every queued write has created its transaction before
+      // any later call can create one, and IndexedDB runs overlapping write
+      // transactions in creation order (TG-SYNC-004 (f)). Nothing is awaited in
+      // between, or a write made meanwhile would overtake the queued ones.
       this.isReady = true;
-
-      // Replay queued operations in the order they arrived
-      await this.flushQueue();
+      for (const issue of this.queuedWrites.splice(0)) issue();
     } catch (error) {
       // Re-throw to allow error handling
       throw error;
@@ -98,67 +79,12 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   /**
-   * Flushes all queued operations once IndexedDB is ready.
+   * Issues a write at once, or queues it while the database is not open yet.
    */
-  private async flushQueue(): Promise<void> {
-    const queue = this.operationQueue;
-    this.operationQueue = [];
-
-    for (const op of queue) {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- result type varies across the switch cases; collecting into a common typed variable requires a union
-        let result: any;
-        switch (op.type) {
-          case 'put':
-            result = await this.putInternal(op.args[0], op.args[1]);
-            break;
-          case 'remove':
-            result = await this.removeInternal(op.args[0]);
-            break;
-          case 'setMeta':
-            result = await this.setMetaInternal(op.args[0], op.args[1]);
-            break;
-          case 'appendOpLog':
-            result = await this.appendOpLogInternal(op.args[0]);
-            break;
-          case 'markOpsSynced':
-            result = await this.markOpsSyncedInternal(op.args[0]);
-            break;
-          case 'batchPut':
-            result = await this.batchPutInternal(op.args[0]);
-            break;
-          case 'commitWrite':
-            result = await this.commitWriteInternal(op.args[0], op.args[1]);
-            break;
-          case 'deleteOp':
-            result = await this.deleteOpInternal(op.args[0]);
-            break;
-          case 'deleteOps':
-            result = await this.deleteOpsInternal(op.args[0]);
-            break;
-        }
-        op.resolve(result);
-      } catch (error) {
-        op.reject(error);
-      }
-    }
-  }
-
-  /**
-   * Queues an operation if not ready, or executes immediately if ready.
-   */
-  private queueOrExecute<T>(
-    type: QueuedOperation['type'],
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- args are forwarded to the queued operation and replayed; their types vary by operation
-    args: any[],
-    executor: () => Promise<T>,
-  ): Promise<T> {
-    if (this.isReady) {
-      return executor();
-    }
-
+  private queueOrExecute<T>(write: () => Promise<T>): Promise<T> {
+    if (this.isReady) return write();
     return new Promise<T>((resolve, reject) => {
-      this.operationQueue.push({ type, args, resolve, reject });
+      this.queuedWrites.push(() => void write().then(resolve, reject));
     });
   }
 
@@ -239,7 +165,7 @@ export class IDBAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.put accepts any serialisable value; the adapter is storage-layer agnostic about value schema
   async put(key: string, value: any): Promise<void> {
-    return this.queueOrExecute('put', [key, value], () => this.putInternal(key, value));
+    return this.queueOrExecute(() => this.putInternal(key, value));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- internal put mirrors the public signature; IDB structured clone accepts any serialisable value
@@ -248,7 +174,7 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   async remove(key: string): Promise<void> {
-    return this.queueOrExecute('remove', [key], () => this.removeInternal(key));
+    return this.queueOrExecute(() => this.removeInternal(key));
   }
 
   private async removeInternal(key: string): Promise<void> {
@@ -257,7 +183,7 @@ export class IDBAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- meta values have no fixed schema; callers store arbitrary primitives (strings, numbers, booleans) under meta keys
   async setMeta(key: string, value: any): Promise<void> {
-    return this.queueOrExecute('setMeta', [key, value], () => this.setMetaInternal(key, value));
+    return this.queueOrExecute(() => this.setMetaInternal(key, value));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- internal setMeta mirrors the public signature; meta values are arbitrary primitives stored by the sync engine
@@ -267,7 +193,7 @@ export class IDBAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- batch put accepts a mixed-value map; values are serialised by IDB structured clone regardless of shape
   async batchPut(entries: Map<string, any>): Promise<void> {
-    return this.queueOrExecute('batchPut', [entries], () => this.batchPutInternal(entries));
+    return this.queueOrExecute(() => this.batchPutInternal(entries));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- internal batchPut mirrors the public signature; values are stored as-is by IDB structured clone
@@ -283,7 +209,7 @@ export class IDBAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- op log entries arrive as OpLogEntry but IStorageAdapter.appendOpLog signature uses any to stay storage-backend agnostic
   async appendOpLog(entry: any): Promise<number> {
-    return this.queueOrExecute('appendOpLog', [entry], () => this.appendOpLogInternal(entry));
+    return this.queueOrExecute(() => this.appendOpLogInternal(entry));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- internal appendOpLog mirrors public signature; IDB add returns the auto-incremented key
@@ -297,7 +223,7 @@ export class IDBAdapter implements IStorageAdapter {
    * older client: it deletes every row up to `lastId`, another tab's unsent ones included.
    */
   async markOpsSynced(lastId: number): Promise<void> {
-    return this.queueOrExecute('markOpsSynced', [lastId], () => this.markOpsSyncedInternal(lastId));
+    return this.queueOrExecute(() => this.markOpsSyncedInternal(lastId));
   }
 
   private async markOpsSyncedInternal(lastId: number): Promise<void> {
@@ -308,7 +234,7 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   async deleteOp(id: number): Promise<void> {
-    return this.queueOrExecute('deleteOp', [id], () => this.deleteOpInternal(id));
+    return this.queueOrExecute(() => this.deleteOpInternal(id));
   }
 
   private async deleteOpInternal(id: number): Promise<void> {
@@ -319,7 +245,7 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   async deleteOps(ids: number[]): Promise<void> {
-    return this.queueOrExecute('deleteOps', [ids], () => this.deleteOpsInternal(ids));
+    return this.queueOrExecute(() => this.deleteOpsInternal(ids));
   }
 
   // One transaction for all ids: every row goes, or none does and the promise rejects.
@@ -340,9 +266,7 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   async commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number> {
-    return this.queueOrExecute('commitWrite', [mutations, op], () =>
-      this.commitWriteInternal(mutations, op),
-    );
+    return this.queueOrExecute(() => this.commitWriteInternal(mutations, op));
   }
 
   // Crash-consistent local write: apply every KV/meta mutation AND append the op log entry
