@@ -39,10 +39,12 @@ const getDemoToken = (): string =>
 
 /**
  * Create a fresh TopGunClient representing one "device" in the demo.
- * Each device has its own MemoryStorageAdapter so state is fully isolated.
+ * Each device has a database of its own, so state is fully isolated.
  */
 export async function createDevice(deviceId: string, mapName: string): Promise<DeviceHandle> {
   const storage = new IDBAdapter();
+  // Before the client is built, which would open the one default database for all devices.
+  await storage.initialize(`sync-lab-${deviceId}`);
   const client = new TopGunClient({
     nodeId: deviceId,
     serverUrl: getServerUrl(),
