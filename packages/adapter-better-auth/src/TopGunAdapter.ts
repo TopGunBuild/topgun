@@ -94,18 +94,12 @@ export const topGunAdapter = (
 
     // Ready state tracking for cold start race condition fix
     const shouldWaitForReady = adapterOptions.waitForReady ?? true;
-    let isReady = false;
-    let readyPromise: Promise<void> | null = null;
+    let opened: Promise<void> | undefined;
+    /** Ends as the open of the client's storage does; one promise for all requests. */
+    const storageOpened = () => (opened ??= client.start());
 
     const ensureReady = async (): Promise<void> => {
-      if (!shouldWaitForReady || isReady) return;
-      if (!readyPromise) {
-        // client.start() ensures storage is initialized and loaded
-        readyPromise = client.start().then(() => {
-          isReady = true;
-        });
-      }
-      await readyPromise;
+      if (shouldWaitForReady) await storageOpened();
     };
 
     const whereToPredicate = (where: Where[] | undefined): PredicateNode | undefined => {
@@ -172,10 +166,13 @@ export const topGunAdapter = (
           unsubscribe();
           resolve(rows);
         });
-        handle.whenLocalRead().catch((error) => {
+        const fail = (error: unknown) => {
           unsubscribe();
           reject(error);
-        });
+        };
+        handle.whenLocalRead().catch(fail);
+        // A storage that never opened reads as an empty one: every account would seem absent.
+        storageOpened().catch(fail);
       });
 
     const customAdapter: AdapterFactoryCustomizeAdapterCreator = ({
