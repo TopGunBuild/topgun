@@ -736,6 +736,29 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
     });
   });
 
+  describe('a lost connection', () => {
+    test('the next snapshot resolves an accepted write whatever its stamps, and no other', () => {
+      const view = answered({ k: V0 }, {}, { watermark: at(100) });
+      const accepted = scene.write('k', W);
+      scene.ack(accepted, at(200));
+      const unanswered = scene.write('u', W);
+      view.frame('u', V0, at(150));
+      const shown = [view.watch('k'), view.watch('u')];
+
+      scene.manager.onConnectionLost();
+      scene.manager.resubscribeAll();
+      // The restarted server's clock is behind: this ack is below the old watermark
+      // and below the old frame.
+      scene.ack(unanswered, at(50));
+      expect(view.held()).toBe(2);
+      view.snapshot({ k: W, u: V0 }, { watermark: at(40) });
+      expect(view.held()).toBe(1);
+      view.frame('u', W, at(50));
+      expect(view.held()).toBe(0);
+      expect(shown.map((s) => s.everyRow())).toEqual([[W], [W]]);
+    });
+  });
+
   describe('events that must not resolve or replace', () => {
     test('a handle that lost its last listener keeps no write and no watermark', async () => {
       const view = answered({ k: V0 }, {}, { watermark: at(100) });
@@ -772,6 +795,7 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
       const op = scene.write('k', W);
       scene.ack(op, at(20));
       scene.ack(op, at(30), true);
+      expect(view.held()).toBe(1);
       view.frame('k', W, at(20));
       expect(view.held()).toBe(0);
     });
