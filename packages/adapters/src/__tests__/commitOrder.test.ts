@@ -281,7 +281,7 @@ describe('writes behind a slow encryption', () => {
   let inner: IDBAdapter;
   let sealed: EncryptedStorageAdapter;
   /** Encryptions that started and have not ended, oldest first. */
-  let started: Array<{ end: () => void; fail: (err: Error) => void }>;
+  let started: Array<{ end: () => void; fail: (err: Error) => void; ended: Promise<void> }>;
 
   beforeEach(async () => {
     inner = newAdapter();
@@ -290,8 +290,16 @@ describe('writes behind a slow encryption', () => {
     started = [];
     const encrypt = EncryptionManager.encrypt.bind(EncryptionManager);
     jest.spyOn(EncryptionManager, 'encrypt').mockImplementation(async (k, data) => {
-      await new Promise<void>((resolve, reject) => started.push({ end: resolve, fail: reject }));
-      return encrypt(k, data);
+      let markEnded!: () => void;
+      const ended = new Promise<void>((resolve) => (markEnded = resolve));
+      try {
+        await new Promise<void>((resolve, reject) =>
+          started.push({ end: resolve, fail: reject, ended }),
+        );
+        return await encrypt(k, data);
+      } finally {
+        markEnded();
+      }
     });
   });
 
@@ -299,7 +307,10 @@ describe('writes behind a slow encryption', () => {
   async function endInReverse(): Promise<void> {
     await settle(5);
     while (started.length > 0) {
-      started.pop()!.end();
+      const last = started.pop()!;
+      last.end();
+      // The real encryption runs on another thread and takes as long as the machine lets it.
+      await last.ended;
       await settle(5);
     }
   }
@@ -390,6 +401,7 @@ describe('writes behind a slow encryption', () => {
     started[1].fail(new Error('encryption failed'));
     // The next write is ready too, and must still wait for the slow one.
     started[2].end();
+    await started[2].ended;
     await settle(5);
     expect(unhandled).toEqual([]);
     expect(await inner.get('k')).toBeUndefined();
