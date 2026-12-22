@@ -855,12 +855,19 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   `ac7_the_fence_does_not_wait_on_a_pass_inside_its_engine_write`. Additionally
   exercised by the `wal_harness` frame oracle (O2) via `ac3_ac14_baseline_coverage_and_timing`.
   The kernel's interleavings are searched with shuttle in `seq_fence_interleavings.rs`:
-  `seq_fence_exhaustive_one_writer_one_reader` (every interleaving of one writer and one reader),
-  `seq_fence_pct_coalescer_two_readers` and `seq_fence_pct_writers_readers_syncer` (seeded random
-  schedules of larger task sets, not exhaustive). Mutant evidence: these searches went red on a
-  counter bumped outside the pending lock (a value above an unresolved sequence, and a published
-  value over an uncovered commit), on a publication that may go down, and on commit counters read
-  before the raw value (a published value over an uncovered commit);
+  `seq_fence_exhaustive_one_writer_one_reader` (every interleaving of one write and one read, with
+  no sync among them), `seq_fence_pct_coalescer_two_readers` and
+  `seq_fence_pct_writers_readers_syncer` (seeded random schedules of larger task sets, not
+  exhaustive). Every execution closes, once its tasks have ended, with one sync (over an inner store
+  with commit counters) and one read, which must return the number of assigned sequences. So a held
+  value is published while other tasks run only in the random schedules; the exhaustive search
+  publishes one only in that closing read. Mutant evidence: these searches went red on a counter
+  bumped outside the pending lock (a value above an unresolved sequence, and a published value over
+  an uncovered commit), on a publication that may go down, on commit counters read before the raw
+  value and on a held value published without its durable point (each a published value over an
+  uncovered commit), on a read that returns the raw value in place of the published one (a returned
+  value above every published one), and on a resolve that does nothing (the closing read stays
+  behind);
   `write_behind.rs::hard_flush_completes_with_a_poisoned_pending_seqs_lock` went red on a kernel
   lock that does not recover from poison, and
   `ac7_the_fence_moves_only_after_a_sync_and_never_back` on a `flushed_watermark` that ignores the
