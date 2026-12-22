@@ -430,29 +430,11 @@ describe('Integration: clients with skewed clocks converge on the server values'
     ];
     for (const [p, key, v] of writes) await put(p, MAP, key, v);
     const server: Record<string, string> = { a: 'on-time-a', b: 'ahead-b', c: 'behind-c' };
-    const lastWriter: Record<string, Participant> = { a: onTime, b: ahead, c: behind };
 
-    // The server now sends a writer the live deltas of its own writes too, but
-    // today's client shows its own write in a live query only at that echo
-    // (TODO-1117), so this compares the keys another client wrote last; those
-    // must carry the server's value on every client.
+    const keys = Object.keys(server);
     const liveView = () =>
-      Object.fromEntries(
-        all.map((p) => [
-          p.name,
-          Object.keys(server)
-            .filter((key) => lastWriter[key] !== p)
-            .map((key) => [key, live.get(p.name)?.get(key)]),
-        ]),
-      );
-    const wantLive = Object.fromEntries(
-      all.map((p) => [
-        p.name,
-        Object.keys(server)
-          .filter((key) => lastWriter[key] !== p)
-          .map((key) => [key, server[key]]),
-      ]),
-    );
+      Object.fromEntries(all.map((p) => [p.name, keys.map((key) => live.get(p.name)?.get(key))]));
+    const wantLive = Object.fromEntries(all.map((p) => [p.name, keys.map((key) => server[key])]));
     await settleOn(() => JSON.stringify(liveView()) === JSON.stringify(wantLive));
     expect(liveView()).toEqual(wantLive);
 
