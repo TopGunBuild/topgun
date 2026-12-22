@@ -395,60 +395,17 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     const { mapName, path, coveringEpoch, entries } = payload;
     const map = this.config.getMap(mapName);
     if (map instanceof ORMap) {
-      let totalAdded = 0;
-      let totalUpdated = 0;
-      const changedKeys: string[] = [];
-      const pendingFor = this.pendingRemoveLookup(mapName);
-      // Keys the server serves a record for under a tag this client has
-      // tombstoned: each is pushed below even if it holds no live record here.
-      const healedKeys = new Set<string>();
-
-      // The keys this client holds under the leaf's path, taken before the
-      // merge so that a key the response introduces is not mistaken for one
-      // the server left out. Without a path the response's scope is unknown and
-      // no absence can be inferred from it.
+      // The keys this client holds under the leaf's path. A leaf response lists every
+      // key the server holds there, so a local key it leaves out has no leaf on the
+      // server and therefore no server-attributed tombstone. Without a path the
+      // response's scope is unknown and no absence can be inferred from it.
       const localKeysInScope =
         typeof path === 'string' ? localKeysUnder(map.getMerkleTree(), path) : [];
-
-      // After every await below the generation is read again, and a leaf whose
-      // connection was replaced meanwhile stops there: it merges, attributes,
-      // persists and pushes nothing more. What it carries is the server's state
-      // as of the lost connection. The next connection may have been answered
-      // with a full resync and have discarded the map since, precisely so that
-      // a record whose tombstone the server has pruned is not held here; merged
-      // now, such a record would differ from the server and be pushed back to
-      // it (TG-MRK-002). Nothing is lost by dropping the rest: it came from the
-      // server, and the current walk fetches whatever still differs.
-
-      for (const entry of entries) {
-        const { key, records, tombstones } = entry;
-        const mirrored = this.mirrorKeyTombstones(map, key, tombstones, pendingFor, records);
-        if (mirrored.changed) changedKeys.push(key);
-        if (mirrored.healed) healedKeys.add(key);
-        const result = map.mergeKey(key, records, tombstones);
-        totalAdded += result.added;
-        totalUpdated += result.updated;
-        // Persist server-origin merge so it survives an offline reload (symmetric with LWW).
-        await this.config.persistKey(mapName, key);
-        if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
-      }
-
-      // A leaf response lists every key the server holds under its path, so a
-      // local key it leaves out has no leaf on the server and therefore no
-      // server-attributed tombstone.
-      const listed = new Set(entries.map((e: { key: string }) => e.key));
-      const omitted = localKeysInScope.filter((key) => !listed.has(key));
-      this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
-
-      await this.persistAttributionIfChanged(mapName, changedKeys);
+      const healedKeys = await this.mergeAndStore(map, mapName, entries, localKeysInScope);
+      // What was merged is the server's state as of a connection that is gone: it is
+      // stored, or dropped by the full resync that answered the next one, and this
+      // response pushes and confirms nothing more.
       if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
-
-      if (totalAdded > 0 || totalUpdated > 0) {
-        logger.info(
-          { mapName, added: totalAdded, updated: totalUpdated },
-          'Synced ORMap records from server',
-        );
-      }
 
       // The leaf entries (including their tombstone tags) are now durably
       // applied. Their epoch is not confirmed here: it only lowers the walk's
@@ -458,7 +415,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       // Now push any local records that server might not have. A healed key is
       // one of the response's keys, so it goes out in this same single push,
       // once, whether or not it holds a live record.
-      const keysToCheck = Array.from(listed);
+      const keysToCheck = Array.from(new Set(entries.map((entry) => entry.key)));
       await this.pushORMapDiff(mapName, keysToCheck, map, healedKeys);
     }
   }
@@ -478,36 +435,8 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     if (map instanceof ORMap) {
       // Read before the first await, as the bucket and leaf handlers do.
       const generationAtEntry = this.walkFor(mapName).generation;
-      let totalAdded = 0;
-      let totalUpdated = 0;
-      const changedKeys: string[] = [];
-      const pendingFor = this.pendingRemoveLookup(mapName);
-      const healedKeys = new Set<string>();
-
-      for (const entry of entries) {
-        const { key, records, tombstones } = entry;
-        const mirrored = this.mirrorKeyTombstones(map, key, tombstones, pendingFor, records);
-        if (mirrored.changed) changedKeys.push(key);
-        if (mirrored.healed) healedKeys.add(key);
-        const result = map.mergeKey(key, records, tombstones);
-        totalAdded += result.added;
-        totalUpdated += result.updated;
-        // Persist server-origin merge so it survives an offline reload (symmetric with LWW).
-        await this.config.persistKey(mapName, key);
-        // As in the leaf handler: once its connection was replaced, a response
-        // applies nothing more, confirms nothing and pushes nothing.
-        if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
-      }
-
-      await this.persistAttributionIfChanged(mapName, changedKeys);
+      const healedKeys = await this.mergeAndStore(map, mapName, entries);
       if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
-
-      if (totalAdded > 0 || totalUpdated > 0) {
-        logger.info(
-          { mapName, added: totalAdded, updated: totalUpdated },
-          'Merged ORMap diff from server',
-        );
-      }
 
       // The diff entries (including tombstone tags) are now durably applied —
       // confirm the covering epoch so the server's cursor advances.
@@ -521,6 +450,61 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         await this.pushORMapDiff(mapName, Array.from(healedKeys), map, healedKeys);
       }
     }
+  }
+
+  /**
+   * Merges the entries of one response, in one step, and stores what they changed.
+   *
+   * Every change is handed to the storage in that step too, before anything is awaited.
+   * Left for later it would be lost to it: once the connection is replaced a response
+   * stops, memory already equals the server, and the next root confirms an epoch whose
+   * tombstones no storage entry holds (TG-MRK-002). For the same reason a listener of the
+   * map that throws ends the merge, but not the storing of what was merged.
+   *
+   * @param covered the keys the response speaks for; one it has no entry for is held by
+   * the server in no form
+   * @returns the keys the server serves a record for under a tag this client has
+   * tombstoned: each is pushed even if it holds no live record here
+   */
+  private async mergeAndStore(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
+    map: ORMap<any, any>,
+    mapName: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as above, for the records of the response
+    entries: Array<{ key: string; records: any[]; tombstones: string[] }>,
+    covered: string[] = [],
+  ): Promise<Set<string>> {
+    const pendingFor = this.pendingRemoveLookup(mapName);
+    const healedKeys = new Set<string>();
+    const mergedKeys = new Set<string>();
+    const changedKeys: string[] = [];
+    let added = 0;
+    let updated = 0;
+    const thrown: unknown[] = [];
+    try {
+      for (const { key, records, tombstones } of entries) {
+        mergedKeys.add(key);
+        if (this.mirrorKeyTombstones(map, key, tombstones, pendingFor, changedKeys, records)) {
+          healedKeys.add(key);
+        }
+        const result = map.mergeKey(key, records, tombstones);
+        added += result.added;
+        updated += result.updated;
+      }
+      const omitted = covered.filter((key) => !mergedKeys.has(key));
+      this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
+    } catch (err) {
+      thrown.push(err);
+    }
+    await Promise.all([
+      this.persistAttributionIfChanged(mapName, changedKeys),
+      ...Array.from(mergedKeys, (key) => this.config.persistKey(mapName, key)),
+    ]);
+    if (thrown.length > 0) throw thrown[0];
+    if (added > 0 || updated > 0) {
+      logger.info({ mapName, added, updated }, 'Merged ORMap records from server');
+    }
+    return healedKeys;
   }
 
   /**
@@ -572,8 +556,10 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * the pending ones), and a remove the server simply has not received yet
    * would be mistaken for one it lost.
    *
-   * @returns `changed`: whether the key's attributed set changed; `healed`:
-   * whether a tag was kept because the server serves it live
+   * The key is appended to `changedKeys` if its attributed set changes, before the map's
+   * listeners hear of it: one that throws must not hide the change.
+   *
+   * @returns whether a tag was kept because the server serves it live
    */
   private mirrorKeyTombstones(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
@@ -581,8 +567,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     key: string,
     serverTombstones: Iterable<string>,
     pendingFor: PendingRemoveLookup,
+    changedKeys: string[],
     serverLiveRecords: ReadonlyArray<{ tag: string }> = [],
-  ): { changed: boolean; healed: boolean } {
+  ): boolean {
     const next = new Set(serverTombstones);
     for (const tag of pendingFor(key)) {
       next.add(tag);
@@ -594,9 +581,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         healed = true;
       }
     }
-    const previous = map.getKeyTombstones(key);
+    if (!sameTags(map.getKeyTombstones(key), next)) changedKeys.push(key);
     map.setKeyTombstones(key, next);
-    return { changed: !sameTags(previous, next), healed };
+    return healed;
   }
 
   /**
@@ -615,9 +602,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     changedKeys: string[],
   ): void {
     for (const key of keys) {
-      if (this.mirrorKeyTombstones(map, key, [], pendingFor).changed) {
-        changedKeys.push(key);
-      }
+      this.mirrorKeyTombstones(map, key, [], pendingFor, changedKeys);
     }
   }
 

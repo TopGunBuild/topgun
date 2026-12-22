@@ -33,6 +33,7 @@ import {
   OrMapStorage,
   storedOrMapNames,
   TOMBSTONES,
+  touchedEntries,
 } from './utils/orMapStorage';
 import type { Entry, StoreListing } from './utils/orMapStorage';
 import { SyncStateMachine, StateChangeEvent } from './SyncStateMachine';
@@ -473,6 +474,8 @@ export class SyncEngine {
    * earlier one of its key would lose to it on every device (TG-SYNC-004 (f)).
    */
   private opLogRead = false;
+  /** Ends with the read of the stored ops, answered or failed, and what follows it. */
+  private readonly opLogSettled: Promise<void>;
   private opLogReadTimer: ReturnType<typeof setTimeout> | null = null;
   /** Latch: a read of the stored ops that does not answer is reported once per engine. */
   private opLogReadReported = false;
@@ -836,7 +839,7 @@ export class SyncEngine {
     // Start connection
     this.webSocketManager.connect();
 
-    void this.loadOpLog();
+    this.opLogSettled = this.loadOpLog();
     void this.loadLastSyncTimestamp();
 
     // Kick off the device-credential read independently of loadOpLog, so neither
@@ -1720,6 +1723,14 @@ export class SyncEngine {
       }
 
       return opLogEntry.id;
+    } catch (err) {
+      // The change is in memory all the same, so its entries are owed like any other: a
+      // walk can hand it to the server, whose epoch must not be confirmed for a tombstone
+      // this device has not stored (TG-MRK-002).
+      if (opType === 'OR_ADD' || opType === 'OR_REMOVE') {
+        this.orMapStorage.owe(mapName, touchedEntries(key, opType === 'OR_REMOVE'));
+      }
+      throw err;
     } finally {
       // A write that ended without a commit must not hold up the ones behind it.
       leaveLine?.();
@@ -2090,13 +2101,16 @@ export class SyncEngine {
   }
 
   /**
-   * Sends the one sync init of an OR-Map on this connection, once the map is loaded and
-   * no reset runs, each map for itself. The server's answer describes the map as it was
+   * Sends the one sync init of an OR-Map on this connection, once the stored ops are read,
+   * the map is loaded and no reset runs, each map for itself. Before the ops are read a
+   * full resync would not know the pending ones, and would drop the tombstone that keeps
+   * an add of an earlier session removed. The server's answer describes the map as it was
    * when the server handled the init, so from the step that hands it over the engine
    * notes what a full resync must keep (TG-MRK-002). Where no root can come, no note is
    * begun: over HTTP, which drops the init, and when it could not be handed over.
    */
   private async syncOrMap(mapName: string, connection: number): Promise<void> {
+    await this.opLogSettled;
     for (let busy; (busy = this.orMapStorage.busy(mapName)); ) await busy;
     if (this.connectionGeneration !== connection) return;
     const sent = this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
@@ -3379,13 +3393,13 @@ export class SyncEngine {
           if (!localMap.isTombstoned(orRecord.tag)) {
             this.orMapStorage.note(mapName, orRecord.tag, key);
           }
-          const entries = [listEntry(key)];
+          const entries = touchedEntries(key, false);
           this.orMapStorage.owe(mapName, entries);
           localMap.apply(key, orRecord);
           await this.orMapStorage.paid(mapName, entries);
         } else if (eventType === 'OR_REMOVE' && orTag) {
           this.orMapStorage.note(mapName, orTag, key);
-          const entries = [TOMBSTONES, bucketEntry(key), listEntry(key)];
+          const entries = touchedEntries(key, true);
           this.orMapStorage.owe(mapName, entries);
           // Keyed, so the tombstone is attributed to the key it was removed from
           // and enters that key's Merkle leaf, as it does on the server (TG-MRK-001).

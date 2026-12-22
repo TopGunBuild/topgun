@@ -572,21 +572,20 @@ describe('ORMapSyncHandler confirms a covering epoch only for a drained walk', (
     });
   });
 
-  it('a leaf still being applied when the connection is lost applies nothing more once the next connection has replaced the map', async () => {
+  it('a leaf still being stored when the connection is lost leaves nothing in a map the next connection has replaced', async () => {
     const staged = stageClientBehindServer();
     const { map, handler, sent, persistKey, onFullResync, onCoveringEpochApplied } = staged;
 
-    // One leaf carries both keys, J last. K's entry is merged, and the leaf
-    // parks on the persist of K before it reaches J's.
+    // One leaf carries both keys. Both are merged and handed to the storage in one step,
+    // and the leaf parks on the storage.
     await handler.handleORMapSyncRespRoot(staged.rootFrame(2));
-    const frame = staged.leafFrameAt('', [K, J], 2);
-    frame.entries.sort((a: { key: string }, b: { key: string }) =>
-      a.key === J ? 1 : b.key === J ? -1 : 0,
-    );
     const parked = deferred();
     persistKey.mockImplementationOnce(() => parked.promise);
-    const leafOfTheLostConnection = handler.handleORMapSyncRespLeaf(frame);
-    expect(persistKey.mock.calls).toEqual([[MAP_NAME, K]]);
+    const leafOfTheLostConnection = handler.handleORMapSyncRespLeaf(
+      staged.leafFrameAt('', [K, J], 2),
+    );
+    expect(sorted(persistKey.mock.calls.map(([, key]) => key))).toEqual(sorted([K, J]));
+    expect(map.get(J)).not.toEqual([]);
 
     // The connection drops. The next one is answered with a full resync, which
     // discards the local map: the server no longer vouches for what this
@@ -597,50 +596,52 @@ describe('ORMapSyncHandler confirms a covering epoch only for a drained walk', (
       map.clear();
     });
     await handler.handleORMapSyncRespRoot({ ...staged.rootFrame(3), fullResync: true });
-    expect(map.get(J)).toEqual([]);
     const sentBeforeTheResume = sent.length;
 
-    // The old leaf resumes. J's record comes from a snapshot older than the
-    // replace; merged now, it would sit in the map as a record the server may
-    // have removed and pruned since, and a later push would hand it back.
+    // The old leaf resumes. Its records come from a snapshot older than the replace;
+    // merged now, one would sit in the map although the server may have removed and
+    // pruned it since, and a later push would hand it back.
     parked.resolve();
     await leafOfTheLostConnection;
 
     expect({
-      valuesOfJ: map.get(J),
-      attributionOfJ: sorted(map.getKeyTombstones(J)),
-      persistsAfterTheLoss: persistKey.mock.calls.slice(1),
+      keys: map.allKeys(),
+      attributionOfK: sorted(map.getKeyTombstones(K)),
+      persistsAfterTheLoss: persistKey.mock.calls.slice(2),
       sentAfterTheResume: sent.slice(sentBeforeTheResume).map((msg) => msg.type),
       confirms: onCoveringEpochApplied.mock.calls,
     }).toEqual({
-      valuesOfJ: [],
-      attributionOfJ: [],
+      keys: [],
+      attributionOfK: [],
       persistsAfterTheLoss: [],
       sentAfterTheResume: [],
       confirms: [],
     });
   });
 
-  it('a diff response still being applied when the connection is lost applies nothing more', async () => {
+  it('a diff response still being stored when the connection is lost pushes and confirms nothing', async () => {
     const staged = stageClientBehindServer();
-    const { map, handler, persistKey } = staged;
+    const { map, handler, sent, persistKey, persistTombstones, onCoveringEpochApplied, tK } =
+      staged;
 
-    const entries = staged.leafFrameAt('', [K, J], 2).entries;
-    entries.sort((a: { key: string }, b: { key: string }) =>
-      a.key === J ? 1 : b.key === J ? -1 : 0,
-    );
+    // The server serves J's record under a tag this client has tombstoned: a diff that
+    // ends on its connection pushes that tombstone back.
+    const { entries } = staged.leafFrameAt('', [K, J], 2);
+    const served = entries.find((entry: { key: string }) => entry.key === J)!.records[0];
+    map.applyTombstone(served.tag);
     const parked = deferred();
     persistKey.mockImplementationOnce(() => parked.promise);
     const diff = handler.handleORMapDiffResponse({ mapName: MAP_NAME, coveringEpoch: 2, entries });
 
+    // Everything it changed was handed to the storage before the first wait.
+    expect(map.isTombstoned(tK)).toBe(true);
+    expect(persistTombstones).toHaveBeenCalledTimes(1);
+    expect(sorted(persistKey.mock.calls.map(([, key]) => key))).toEqual(sorted([K, J]));
+
     handler.onConnectionLost();
     parked.resolve();
     await diff;
-
-    expect({
-      valuesOfJ: map.get(J),
-      attributionOfJ: sorted(map.getKeyTombstones(J)),
-      persistsAfterTheLoss: persistKey.mock.calls.slice(1),
-    }).toEqual({ valuesOfJ: [], attributionOfJ: [], persistsAfterTheLoss: [] });
+    expect(sent).toEqual([]);
+    expect(onCoveringEpochApplied).not.toHaveBeenCalled();
   });
 });

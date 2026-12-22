@@ -24,6 +24,9 @@ export type Entry = string;
 export const TOMBSTONES: Entry = 't';
 export const bucketEntry = (key: string): Entry => `b${orMapKeyTombstonesBucketOf(key)}`;
 export const listEntry = (key: string): Entry => `k${key}`;
+/** The entries an add or a remove of one key touches. */
+export const touchedEntries = (key: string, isRemove: boolean): Entry[] =>
+  isRemove ? [listEntry(key), TOMBSTONES, bucketEntry(key)] : [listEntry(key)];
 /** Every entry of a kind whose listing failed. No entry looks like it: a map key may be ''. */
 const ALL_BUCKETS: Entry = 'B';
 const ALL_LISTS: Entry = 'K';
@@ -159,9 +162,8 @@ export class OrMapStorage {
   commitMutations(mapName: string, key: string, isRemove: boolean): StorageMutation[] {
     const s = this.stateOf(mapName);
     if (!s) return [];
-    const entries = isRemove ? [listEntry(key), TOMBSTONES, bucketEntry(key)] : [listEntry(key)];
     const carried: StorageMutation[] = [];
-    for (const entry of entries) {
+    for (const entry of touchedEntries(key, isRemove)) {
       if (s.busy || isUnreadable(s.unreadable, entry)) this.oweEntry(s, entry);
       else carried.push(this.valueOf(s, entry));
     }
@@ -246,19 +248,21 @@ export class OrMapStorage {
    */
   async reset(mapName: string): Promise<void> {
     const s = this.stateOf(mapName);
-    if (!s) return this.removeStored(mapName, new Set(), []);
+    if (!s) return this.removeStored(mapName, new Set(), [], () => []);
     while (s.busy) await s.busy.ended;
     this.begin(s, 'reset');
     s.epoch = 0;
     s.since ??= new Map();
     const removed: Entry[] = [];
+    const kept = () => new Map([...(s.since ?? []), ...this.pendingTags(mapName)]);
     try {
       // The listing below must show what a running payment writes.
       await s.paying;
-      await this.removeStored(mapName, s.unreadable, removed);
-      const kept = new Map([...s.since, ...this.pendingTags(mapName)]);
+      await this.removeStored(mapName, s.unreadable, removed, () =>
+        [...kept().keys()].filter((tag) => s.map.isTombstoned(tag)),
+      );
       for (const kind of s.owed) kind.clear();
-      this.quietly(s, () => s.map.retain(kept));
+      this.quietly(s, () => s.map.retain(kept()));
       this.oweAll(s);
     } catch (err) {
       for (const entry of removed) this.oweEntry(s, entry);
@@ -528,6 +532,7 @@ export class OrMapStorage {
     mapName: string,
     unreadable: Set<Entry>,
     removed: Entry[],
+    keptTombstones: () => string[],
   ): Promise<void> {
     const { storage } = this.config;
     const { keys, metaKeys } = this.list();
@@ -535,20 +540,20 @@ export class OrMapStorage {
     const failed = new Set<Entry>();
     const read = (entry: Entry, storageKey: string, call: () => Promise<unknown>) =>
       this.read(mapName, entry, storageKey, failed, call);
-    const empty = async (entry: Entry, metaKey: string): Promise<void> => {
+    const replace = async (entry: Entry, metaKey: string, by: () => string[]): Promise<void> => {
       // Emptying needs no read, so only an entry that could not be read is read again.
       if (isUnreadable(unreadable, entry)) {
         await read(entry, metaKey, () => storage.getMeta(metaKey));
         if (failed.has(entry)) return;
       }
       removed.push(entry);
-      await storage.setMeta(metaKey, []);
+      await storage.setMeta(metaKey, by());
     };
 
     // The tombstone set goes last: a crash on the way must not leave a list whose
     // removed records nothing suppresses.
     for (const bucketKey of orMapKeyTombstonesBucketKeys(mapName, await metaKeys)) {
-      await empty(`b${bucketKey.slice(-2)}`, bucketKey);
+      await replace(`b${bucketKey.slice(-2)}`, bucketKey, () => []);
     }
     for (const storageKey of await keys) {
       const key = keyOf(mapName, storageKey, names);
@@ -560,10 +565,12 @@ export class OrMapStorage {
       removed.push(entry);
       await storage.remove(storageKey);
     }
-    // Such a list stays when it cannot be read, and then the set has to stay with it.
+    // It is replaced by the tombstones that stay, not emptied: it can hold the only stored
+    // copy of the one that keeps a pending add removed. A list of records that cannot be
+    // read stays, and then the set has to stay with it.
     const setKey = tombstonesKey(mapName);
     if ([...failed].some((entry) => entry[0] === 'k')) failed.add(TOMBSTONES);
-    else if ((await metaKeys).includes(setKey)) await empty(TOMBSTONES, setKey);
+    else if ((await metaKeys).includes(setKey)) await replace(TOMBSTONES, setKey, keptTombstones);
 
     unreadable.clear();
     for (const entry of failed) unreadable.add(entry);
@@ -640,7 +647,9 @@ function keyForms(key: string): unknown[] {
   const forms: unknown[] = [key, ...KEYWORD_KEYS.filter((form) => String(form) === key)];
   if (String(Number(key)) === key) forms.push(Number(key));
   // A runtime without BigInt has no such key.
-  if (typeof BigInt === 'function' && /^-?\d+$/.test(key)) forms.push(BigInt(key));
+  if (typeof BigInt === 'function' && /^-?\d+$/.test(key) && String(BigInt(key)) === key) {
+    forms.push(BigInt(key));
+  }
   return forms;
 }
 

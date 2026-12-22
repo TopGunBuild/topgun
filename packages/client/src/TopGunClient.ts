@@ -818,6 +818,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     const originalAdd = orMap.add.bind(orMap);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- key and value types are erased at the wrapper level; actual types flow from the caller's overload
     orMap.add = (key: any, value: any, ttlMs?: number) => {
+      if (Object(key) === key || typeof key === 'symbol') {
+        throw new TypeError(`A key of an OR-Map must be a string, not of type ${typeof key}`);
+      }
       const record = originalAdd(key, value, ttlMs);
 
       // The op row and the key's list of records commit in ONE transaction, except while

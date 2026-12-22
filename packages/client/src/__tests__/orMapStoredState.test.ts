@@ -301,6 +301,7 @@ describe('the entries of a map', () => {
     ['true', true],
     ['10', BigInt(10)],
     ['null', null],
+    ['007', '007'],
   ])(
     'a key given as a non-string (%s) keeps the stored list and shows a value once',
     async (text, key) => {
@@ -327,6 +328,40 @@ describe('the entries of a map', () => {
       expect(disk.meta.get(bucketKeyOf(text))).toEqual([[text, [tag]]]);
     },
   );
+
+  test('a list whose text only looks like a bigint takes none of its records', async () => {
+    const disk = new Disk();
+    disk.seedMap(MAP, { '007': [stored('agent')], '-0': [stored('zero')] });
+    const { client } = start(disk);
+    const map = client.getORMap<unknown, string>(MAP);
+    await settle(8);
+    map.add(BigInt(7), 'seven');
+    map.add(BigInt(0), 'none');
+    map.add('007', 'bond');
+    map.add('-0', 'minus');
+    await settle();
+    expect(listOf(disk, '007')).toEqual(['agent', 'bond']);
+    expect(listOf(disk, '-0')).toEqual(['minus', 'zero']);
+    expect(listOf(disk, '7')).toEqual(['seven']);
+  });
+
+  test.each<[string, unknown]>([
+    ['an object', { id: 1 }],
+    ['an array', ['K']],
+    ['a symbol', Symbol('K')],
+    ['a function', () => 'K'],
+  ])('%s is refused as a key before anything changes', async (_what, key) => {
+    const { disk } = seeded();
+    const { client } = start(disk);
+    const map = client.getORMap<unknown, string>(MAP);
+    await settle(8);
+    const before = entriesOf(disk);
+    expect(() => map.add(key, 'v')).toThrow(TypeError);
+    await settle();
+    expect(map.allKeys()).toEqual(['K', 'Z']);
+    expect(entriesOf(disk)).toEqual(before);
+    expect(disk.rows.size).toBe(0);
+  });
 
   test("the unreadable list of the key '' does not stand for every list", async () => {
     errorLines();
@@ -645,6 +680,84 @@ describe('the covering epoch of a map that owes', () => {
     expect(acks(wire)).toEqual([9]);
   });
 
+  /** A leaf that tombstones `doomed` of `K`. */
+  const leafOf = (map: ORMap<string, string>, doomed: string) => ({
+    mapName: MAP,
+    path: '',
+    coveringEpoch: 9,
+    entries: [
+      {
+        key: 'K',
+        records: map.getRecords('K').filter(({ tag }) => tag !== doomed),
+        tombstones: [...map.getKeyTombstones('K'), doomed],
+      },
+      { key: 'Z', records: map.getRecords('Z'), tombstones: [] },
+    ],
+  });
+  const responses: Array<[string, string]> = [
+    ['leaf', 'handleORMapSyncRespLeaf'],
+    ['diff', 'handleORMapDiffResponse'],
+  ];
+
+  test.each(responses)(
+    'a %s response whose connection is lost while a list is written: its tombstone is stored before an epoch is confirmed',
+    async (_kind, handle) => {
+      const { wire, storage, map, engine, equalRoot, doomed, disk } = await connected();
+      const hold = storage.hold((c) => c.op === 'put' && c.key === `${MAP}:K`);
+      void engine.orMapSyncHandler[handle](leafOf(map, doomed.tag));
+      await hold.reached;
+      wire.lose();
+      hold.open();
+      await settle(8);
+      wire.admit();
+      await settle(8);
+      equalRoot(9);
+      await settle();
+      expect(acks(wire)).toEqual([9]);
+      expect(tombstonesOf(disk)).toContain(doomed.tag);
+      expect(attributedOf(disk, 'K')).toContain(doomed.tag);
+      expectStoredAsShown(disk, map);
+    },
+  );
+
+  test.each(responses)(
+    'a %s response during which a listener throws: what it changed is stored all the same',
+    async (_kind, handle) => {
+      const { map, engine, doomed, disk } = await connected();
+      const off = map.subscribe(() => {
+        throw new Error('a listener throws');
+      });
+      const handled = engine.orMapSyncHandler[handle](leafOf(map, doomed.tag));
+      await expect(handled).rejects.toThrow('a listener throws');
+      off();
+      await settle(8);
+      expect(map.isTombstoned(doomed.tag)).toBe(true);
+      expect(tombstonesOf(disk)).toContain(doomed.tag);
+      expectStoredAsShown(disk, map);
+    },
+  );
+
+  test('a remove whose commit failed: no epoch until its tombstone is stored', async () => {
+    errorLines();
+    const { wire, storage, map, equalRoot, doomed, disk } = await connected();
+    let isFull = true;
+    storage.gate = (call) => {
+      if (isFull && call.op === 'commit') throw new Error('the disk is full');
+    };
+    map.remove('K', 'doomed');
+    await settle();
+    // The walk of an earlier connection has handed the tombstone to the server.
+    equalRoot(7);
+    await settle();
+    expect(tombstonesOf(disk)).not.toContain(doomed.tag);
+    expect(acks(wire)).toEqual([]);
+    isFull = false;
+    map.add('Other', 'v');
+    await settle(8);
+    expectStoredAsShown(disk, map);
+    expect(acks(wire)).toEqual([7]);
+  });
+
   test('an epoch that waits is dropped with its connection', async () => {
     errorLines();
     const { wire, storage, map, equalRoot, doomed, disk } = await connected();
@@ -890,6 +1003,89 @@ describe('a full resync beside other storage calls', () => {
     await settle(8);
     expect(map.get('K')).toEqual(['old']);
     expect(seen).not.toContain('doomed');
+  });
+});
+
+describe('a full resync and a pending add whose tombstone is stored', () => {
+  /** The add of `x` was applied and its ack lost; the walk then brought its tombstone. */
+  function pendingAndRemoved() {
+    const { disk } = seeded();
+    const orRecord = stored('x');
+    const { timestamp } = orRecord;
+    disk.rows.set(1, { id: 1, mapName: MAP, opType: 'OR_ADD', key: 'K', orRecord, timestamp });
+    disk.nextId = 2;
+    disk.meta.set(T_KEY, [...tombstonesOf(disk), orRecord.tag]);
+    return { disk, tag: orRecord.tag };
+  }
+  const resync = (wire: Wire) =>
+    wire.say({
+      type: 'ORMAP_SYNC_RESP_ROOT',
+      payload: { mapName: MAP, rootHash: 99, coveringEpoch: 3, fullResync: true },
+    });
+
+  test('the init waits for the op log, so that the resync knows the add: it stays removed', async () => {
+    const { disk, tag } = pendingAndRemoved();
+    let hold!: ReturnType<Storage['hold']>;
+    const { client, wire } = start(disk, (storage) => {
+      hold = storage.hold((c) => c.op === 'getPendingOps');
+    });
+    client.getMap('l');
+    const map = client.getORMap<string, string>(MAP);
+    await settle(8);
+    wire.onSend = (frame) => {
+      if (frame.type === 'ORMAP_SYNC_INIT') setImmediate(() => resync(wire));
+    };
+    wire.admit();
+    await settle(8);
+    expect(wire.of('SYNC_INIT')).toHaveLength(1);
+    const early = wire.inits();
+    hold.open();
+    await settle(12);
+    expect(wire.inits()).toEqual([MAP]);
+    expect(allValues(map)).toEqual([]);
+    expect(map.isTombstoned(tag)).toBe(true);
+    expect(tombstonesOf(disk)).toEqual([tag]);
+    expect(early).toEqual([]);
+  });
+
+  test('an op log that cannot be read does not keep the init back', async () => {
+    errorLines();
+    const { disk } = seeded();
+    const { client, wire } = start(disk, (storage) => {
+      storage.gate = (call) => {
+        if (call.op === 'getPendingOps') throw new Error('unreadable');
+      };
+    });
+    client.getORMap<string, string>(MAP);
+    await settle(8);
+    wire.admit();
+    await settle(8);
+    expect(wire.inits()).toEqual([MAP]);
+  });
+
+  test('a crash right after the resync wrote the tombstone set: the add stays removed', async () => {
+    const { disk, tag } = pendingAndRemoved();
+    const first = start(disk);
+    first.client.getORMap<string, string>(MAP);
+    await settle(8);
+    first.wire.admit();
+    await settle(8);
+    let hasWritten = false;
+    first.storage.gate = (call) => {
+      if (hasWritten) first.storage.cut();
+      if (call.op === 'setMeta' && call.key === T_KEY) hasWritten = true;
+    };
+    resync(first.wire);
+    await settle(8);
+    expect(hasWritten).toBe(true);
+    expect(disk.kv.has(`${MAP}:K`)).toBe(false);
+    await kill(first);
+
+    const { client } = start(disk);
+    const map = client.getORMap<string, string>(MAP);
+    await settle(8);
+    expect(allValues(map)).toEqual([]);
+    expect(tombstonesOf(disk)).toEqual([tag]);
   });
 });
 

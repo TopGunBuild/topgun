@@ -94,6 +94,9 @@ class Schedule {
   private answers: Frame[] = [];
   /** The ops this session holds, until a full resync drops what came before its init. */
   private readonly effects = new Map<string, Frame>();
+  /** Ids of ops this session was told are accepted, and of those a full resync dropped. */
+  private readonly accepted = new Set<string>();
+  private readonly dropped = new Set<string>();
   private firstKnownRow = 0;
   /** The first row id of this session. */
   private bootRow = 0;
@@ -148,9 +151,10 @@ class Schedule {
     const roll = this.random();
     if (roll < 0.14) this.localAdd();
     else if (roll < 0.21) this.localRemove();
+    else if (roll < 0.26) await this.comeBack();
     else if (roll < 0.51) this.endStorageCall();
     else if (roll < 0.63) this.serverHandles();
-    else if (roll < 0.76) this.deliver();
+    else if (roll < 0.76) await this.deliver();
     else if (roll < 0.82) this.foreignChange();
     else if (roll < 0.87) this.toggleConnection();
     else if (roll < 0.9) this.forget();
@@ -167,6 +171,8 @@ class Schedule {
     this.sessions++;
     this.bootRow = this.disk.nextId;
     this.effects.clear();
+    this.accepted.clear();
+    this.dropped.clear();
     this.firstKnownRow = 0;
     this.hold(this.stored().ops);
     this.hasFailed = false;
@@ -389,19 +395,53 @@ class Schedule {
     });
   }
 
-  private deliver(): void {
+  private async deliver(): Promise<void> {
     const frame = this.toClient.shift();
     if (!frame) return;
     this.log(`delivered: ${frame.type} ${JSON.stringify(summary(frame))}`);
+    if (frame.type === 'OP_ACK') {
+      for (const { opId } of frame.payload.results) this.accepted.add(opId);
+    }
     if (frame.payload?.fullResync) {
       this.counts.resyncs++;
       this.resetting.add(frame.payload.mapName);
       for (const tag of this.server.appliedLate) this.droppedLate.add(tag);
       for (const [id, op] of this.effects) {
-        if (op.mapName === frame.payload.mapName) this.effects.delete(id);
+        // A pending one stays; an acknowledged one is in the snapshot or was noted, and
+        // its row can still wait for its delete.
+        if (op.mapName !== frame.payload.mapName || !this.accepted.has(String(op.id))) continue;
+        this.effects.delete(id);
+        this.dropped.add(id);
       }
     }
     this.wire.say(frame);
+    if (frame.type === 'ORMAP_SYNC_RESP_LEAF' && !this.isStorageFree && this.chance(0.25)) {
+      // While what it brought is being stored.
+      await settle(1);
+      this.disconnect();
+      if (this.chance(0.5)) this.toggleConnection();
+    }
+  }
+
+  /**
+   * The device comes back to changes it missed, and the network is quicker than its
+   * writes: only what the storage reads is answered, so the leaves of the walk arrive
+   * while what they bring still waits to be stored.
+   */
+  private async comeBack(): Promise<void> {
+    this.disconnect();
+    this.foreignChange();
+    this.foreignChange();
+    this.toggleConnection();
+    for (let i = 0; i < 40 && this.isOnline; i++) {
+      for (const read of this.held.filter(({ call }) => call.op.startsWith('get'))) {
+        this.held.splice(this.held.indexOf(read), 1);
+        read.end();
+      }
+      this.serverHandles();
+      await this.deliver();
+      await settle(1);
+    }
   }
 
   private async elapse(): Promise<void> {
@@ -479,7 +519,8 @@ class Schedule {
 
   private hold(ops: Frame[]): void {
     for (const op of ops) {
-      if (op.id >= this.firstKnownRow) this.effects.set(`${op.opType} ${op.id}`, op);
+      const id = `${op.opType} ${op.id}`;
+      if (op.id >= this.firstKnownRow && !this.dropped.has(id)) this.effects.set(id, op);
     }
   }
 
@@ -499,8 +540,10 @@ class Schedule {
   private checkAck(cursor: number): void {
     this.counts.acks++;
     const { dead } = this.stored();
-    for (const [tag, { epoch }] of this.server.tombstoneEpochs) {
-      if (epoch <= cursor && !dead.has(tag)) {
+    for (const [tag, { mapName, epoch }] of this.server.tombstoneEpochs) {
+      // A map this device never held has nothing here for its tombstones to remove.
+      const isHeld = this.open.has(mapName) || this.disk.meta.has(`__sys__:${mapName}:ormap`);
+      if (isHeld && epoch <= cursor && !dead.has(tag)) {
         this.fail(`epoch ${cursor} confirmed, but the tombstone ${tag} of ${epoch} is not stored`);
       }
     }
@@ -557,7 +600,7 @@ class Schedule {
         (this.taken < this.wire.sent.length || this.answers.length + this.toClient.length > 0)
       ) {
         this.serverHandles();
-        this.deliver();
+        await this.deliver();
         await settle(2);
         idle = 0;
       }
@@ -583,7 +626,12 @@ class Schedule {
         .flatMap((key) => held.getRecords(key))
         .map((r) => [r.tag, r]),
     );
-    const { listed, ops } = this.stored();
+    const { listed, dead, ops } = this.stored();
+    for (const [tag, { mapName }] of this.server.tombstoneEpochs) {
+      if (mapName === name && !this.hasFailed && !dead.has(tag)) {
+        this.fail(`${name}: the tombstone ${tag} is not stored`);
+      }
+    }
     // Not sent when the read of the stored ops failed.
     const waiting = new Set(ops.map((op) => op.orRecord?.tag));
     for (const [tag, { value }] of live) {
