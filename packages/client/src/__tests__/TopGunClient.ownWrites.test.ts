@@ -680,54 +680,39 @@ describe('own writes in live queries, through the client (TG-LIVE-008)', () => {
       expect(shown()).toEqual([W, F]);
     });
 
-    describe('an op the load of the op log erased from memory after it was sent', () => {
-      let id: string;
-      let view: View;
-      let shown: () => (Row | undefined)[];
-      beforeEach(async () => {
-        // The stored ops are read before the write and answered after it was sent.
-        let answer!: () => void;
-        scene.storage.loaded = new Promise((resolve) => (answer = resolve));
-        await scene.online();
-        view = answered({ k: V0 });
-        id = await scene.write('k', W);
-        shown = view.watch('k');
-        expect(scene.socket.ops().map((op) => op.id)).toEqual([id]);
-        answer();
-        await turns();
-        expect(scene.client.getPendingOpsCount()).toBe(0);
-        expect(view.held()).toBe(1);
-      });
+    test('is a write made while the stored ops are read: shown at once, sent once after them', async () => {
+      const timestamp = at(1);
+      scene.storage.rows.set(1, {
+        id: 1,
+        mapName: MAP,
+        opType: 'PUT',
+        key: 'k',
+        record: { value: F, timestamp },
+        timestamp,
+        synced: 0,
+      } as unknown as OpLogEntry);
+      scene.storage.lastId = 1;
+      let answer!: () => void;
+      scene.storage.loaded = new Promise((resolve) => (answer = resolve));
+      await scene.online();
+      const view = answered({ k: V0 });
+      const shown = view.watch('k');
+      const id = await scene.write('k', W);
+      expect(view.row('k')).toEqual(W);
+      expect(scene.socket.ops()).toEqual([]);
+      expect(view.held()).toBe(1);
 
-      test('is resolved by the ids the acknowledgement lists', async () => {
-        scene.ack(id, { results: [id] });
-        expect(view.held()).toBe(0);
-        await turns();
-        view.frame('k', F, at(30));
-        await turns();
-        expect(shown()).toEqual([W, F]);
-      });
-
-      test('is resolved by the sent batch the acknowledgement names', async () => {
-        scene.ack(id);
-        expect(view.held()).toBe(0);
-        await turns();
-        expect(shown()).toEqual([W]);
-      });
-
-      test('gets its stamp from an acknowledgement that matches no sent batch any more', async () => {
-        const other = await scene.write('j', W);
-        scene.ack(other, { stamps: { [other]: at(20) } });
-        view.frame('j', W, at(20));
-        expect(view.held()).toBe(1);
-
-        scene.ack(id, { stamps: { [id]: at(21) } });
-        expect(view.held()).toBe(1);
-        view.frame('k', W, at(21));
-        expect(view.held()).toBe(0);
-        await turns();
-        expect(shown()).toEqual([W]);
-      });
+      answer();
+      await turns();
+      expect(scene.socket.ops().map((op) => op.id)).toEqual(['1', id]);
+      expect(scene.client.getPendingOpsCount()).toBe(2);
+      expect(view.held()).toBe(1);
+      scene.ack(id);
+      expect(view.held()).toBe(0);
+      expect(scene.client.getPendingOpsCount()).toBe(0);
+      await turns();
+      expect(shown()).toEqual([V0, W]);
+      expect(scene.socket.ops()).toHaveLength(2);
     });
   });
 

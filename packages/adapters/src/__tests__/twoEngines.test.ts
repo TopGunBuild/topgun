@@ -173,7 +173,7 @@ async function openTab(options: { transport?: Transport; online?: boolean; wrap?
     heartbeat: { enabled: false },
   });
   engines.push(engine);
-  // Past the op-log load: an engine that is still loading drops an op written meanwhile.
+  // Past the op-log load: an engine that is still loading sends nothing.
   await pause(40);
   const write = async (key: string): Promise<number> => {
     const timestamp = { millis: 2000, counter: 0, nodeId: 'tab' };

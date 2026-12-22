@@ -39,6 +39,14 @@ export interface StorageMutation {
   value?: any;
 }
 
+/**
+ * Writes take effect in the order of the calls: of two calls that write one entry the
+ * later one stays, and op rows get ascending ids in that order. Calls that append an op
+ * also resolve in that order: the engine puts an op in its op log, and sends it, when its
+ * call resolves. The engine issues a write without waiting for the one before it, so an
+ * adapter that awaits anything before its store has the write (an encryption, a queue, a
+ * worker) keeps the order itself (TG-SYNC-004 (f)).
+ */
 export interface IStorageAdapter {
   initialize(dbName: string): Promise<void>;
   close(): Promise<void>;
@@ -77,7 +85,12 @@ export interface IStorageAdapter {
    * call leaving no row, and reports no op origin floor that such a row could be below.
    */
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
-  /** Returns the unsent ops in ascending row-id order. */
+  /**
+   * Returns the unsent ops in ascending row-id order: the engine sends them in the order
+   * of the answer. It reads them once, possibly before `initialize()` is called; answer
+   * then once the store is open, not with an empty list, which would say that nothing is
+   * stored.
+   */
   getPendingOps(): Promise<OpLogEntry[]>;
   /**
    * Deletes every op with `id <= lastId`.

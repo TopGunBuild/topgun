@@ -68,6 +68,8 @@ export class OpOrigins {
   /** Issued, not yet settled ids → their origin. */
   private readonly issuedBy = new Map<string, string>();
   private currentOrigin: string | undefined;
+  /** Until `takeMinted`: every origin minted. */
+  private minted: Set<string> | undefined = new Set();
   /** The largest decimal id issued to this engine under any origin, or undefined. */
   private engineMax: number | undefined;
   /** The randomness source was absent or threw once: no origin is minted again. */
@@ -167,22 +169,14 @@ export class OpOrigins {
   }
 
   /**
-   * The op-log load finished with these ids in memory. An issued id of the current
-   * origin that is neither acked nor retired and not among them was erased by the
-   * load: it can never be settled in this engine, so the origin is replaced.
+   * Every origin minted so far, those no longer tracked included, for the one
+   * reader that needs them: the end of the op-log load, which tells this engine's
+   * rows from the others by it. Nothing is remembered for it afterwards.
    */
-  loadFinished(opLogIds: Iterable<string>): void {
-    const current =
-      this.currentOrigin === undefined ? undefined : this.origins.get(this.currentOrigin);
-    if (!current) return;
-    const present = new Set(opLogIds);
-    for (const n of current.unsettled) {
-      if (current.acked.has(n) || current.pinned.has(n)) continue;
-      if (!present.has(String(n))) {
-        this.mint();
-        return;
-      }
-    }
+  takeMinted(): ReadonlySet<string> {
+    const minted = this.minted ?? new Set<string>();
+    this.minted = undefined;
+    return minted;
   }
 
   /** Every tracked own origin that has a floor, mapped to it. */
@@ -210,6 +204,7 @@ export class OpOrigins {
       this.sourceFailed = true;
       return;
     }
+    this.minted?.add(origin);
     this.origins.set(origin, {
       unsettled: new Set(),
       acked: new Set(),

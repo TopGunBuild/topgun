@@ -2907,8 +2907,10 @@ weaker than a test.
   conveyed it has drained, and then the minimum its root and its leaves conveyed; a leaf response
   never omits a key whose read failed. The confirm sites pass only an epoch taken from a sync
   response; this depends on server events carrying no epoch. **Premises of the walk generation:**
-  (1) the generation is raised on every sync init AND at the moment the connection is lost
-  (`SyncEngine.handleConnectionLost` → `ORMapSyncHandler.onConnectionLost`), and every handler
+  (1) the generation is raised on every sync init AND at the moment the connection is lost or reset
+  (`SyncEngine.handleConnectionLost`, which `resetConnection()` runs too →
+  `ORMapSyncHandler.onConnectionLost`; not when `ClusterClient.forceReconnect()` drops its
+  connections, which reports no loss, TODO-1158), and every handler
   reads it at entry and again after each await that precedes a request, a count change, a push or
   a confirm, and after each await inside the loop that merges a response's entries: a response
   resumed under a changed generation applies nothing more (no record, tombstone or attribution),
@@ -3192,13 +3194,45 @@ weaker than a test.
   floor was accepted by the server on an ack this engine received. An issued id settles only when an
   ack of this engine flipped its op and the adapter call that deleted its row resolved; a refused,
   dropped or discarded id never settles, and retiring an op of the current origin that way replaces
-  the origin, as do a rejected commit of a row of the current origin and a load that erased an
-  issued op of it. While a commit of an origin is unreturned its floor is at most `M₀ + 1`, `M₀` the
-  largest id issued to the engine before the oldest such commit started; a commit that rejects
-  freezes its origin's floor for the engine's life, because the adapter may have written the row all
-  the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
-  reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
+  the origin, as does a rejected commit of a row of the current origin. While a commit of an origin
+  is unreturned its floor is at most `M₀ + 1`, `M₀` the largest id issued to the engine before the
+  oldest such commit started; a commit that rejects freezes its origin's floor for the engine's
+  life, because the adapter may have written the row all the same. Origins of loaded rows are never
+  reported, at most 64 own origins are tracked, and a reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
   meaning is fixed for every client that sends it.
+  (f) *Client.* The stored ops of an engine are kept, ordered and sent. *Load:* the one read of the
+  stored ops adds to the op log and removes nothing from it. A row whose `opOrigin` this engine
+  minted (however many origins ago), whose id the op log holds or whose id waits for its row's
+  delete is skipped: its op is in memory, is about to be put there by its own `recordOperation`, or
+  was retired. Every other row goes before the first op of this session with a larger row id; one
+  whose id cannot be compared goes first. *Send:* no op is sent, on any path, before that read has
+  answered or failed, because the server orders writes by arrival (`TG-KEY-001`) and an op of this
+  session sent before an older one of its key would lose to it on every device. A read that rejects
+  is one `ERROR`, this session's ops are then sent, and the unread rows stay stored for the next
+  start; one that has not answered after 30 s is one `ERROR` per engine and nothing else, and its
+  late answer is loaded and sent as usual. The read may be made before the application opens the
+  storage: `IDBAdapter` answers it once `initialize()` was called and the database is open, and
+  rejects it when the open failed. *Store:* within one client, writes reach the storage in
+  the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
+  order, in the synchronous step that makes it ready; `EncryptedStorageAdapter` hands `put`,
+  `remove`, `setMeta`, `batchPut`, `appendOpLog` and `commitWrite` to the wrapped adapter in call
+  order, each waiting for the encryption of the calls before it and never for their storage; and
+  writes paused by back-pressure form one line, in which the next may go only once the one before
+  has issued its commit or ended without one, and which a new write joins while anyone is in it. The
+  line keeps the order, not the bound: a write leaves it when its commit is issued and counts as
+  pending when the commit returns, so one low mark can let the whole line go and the count exceed
+  `maxPendingOps`.
+  Whatever takes an op out of the op log checks the low mark, so a paused write goes on once room is
+  made, whatever made it. **Not claimed:** the order after an op log that could not be read: an
+  older stored write is sent in a later session, after a newer one of its key, and wins (TODO-1159);
+  that a read that never answers lets anything be sent before a next start; that the server applies
+  quick writes of one key, sent in separate frames, in the order they were sent (TODO-478); two tabs
+  that both load a row (TODO-1096); a third-party adapter that answers the read with no rows before
+  it is opened; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
+  which can reach the storage before the write that caused the drop; a row without an origin (no
+  `crypto.getRandomValues`, or an adapter that drops the field), which only its id tells apart: one
+  whose commit is still running when the read answers can be in the op log twice, and one dropped
+  during the read whose delete has already finished comes back with it.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always
@@ -3214,14 +3248,17 @@ weaker than a test.
   handlers, the only domain code that answers with an `OP_ACK` message, and only for a message
   that carried ops (`service/domain/crdt.rs`); the sent-batch registry — recorded when a batch is
   handed to the transport, or reported per frame by a provider that splits a flush across nodes —
-  together with the ack handler's decision and the registry's prune, and the retirement queue
+  together with the ack handler's decision and the registry's prune, the load of the op log, the gate
+  in `sendPendingFrames` and `removeFromOpLog`, and the retirement queue
   (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
   (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
-  `packages/adapters/src/IDBAdapter.ts`); and the pool's rule that only a node's current socket
+  `packages/adapters/src/IDBAdapter.ts`); the order of the writes (`queueOrExecute` and
+  `initializeInternal` there, `inTurn` of `packages/client/src/adapters/EncryptedStorageAdapter.ts`,
+  and the line of `packages/client/src/sync/BackpressureController.ts`); and the pool's rule that only a node's current socket
   speaks for it, so a dropped socket cannot deliver a frame under the node's new connection
   (`packages/client/src/cluster/ConnectionPool.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
-- **Clauses (b), (c), (d) and (e) are enforced client-side, not by the Rust fns cited below,** and the gate
+- **Clauses (b) to (f) are enforced client-side, not by the Rust fns cited below,** and the gate
   does not check them. Clause (b) is covered by four `packages/client` unit tests
   (`packages/client/src/__tests__/SyncEngine.test.ts`), each of which injects, byte for byte, a
   frame an already-released server really sends:
@@ -3246,7 +3283,7 @@ weaker than a test.
   `a tab that closes before its ack leaves its rows to the next one` and
   `rows acked out of order are not sent again after a restart`, and by
   `packages/client/src/__tests__/opRetirement.test.ts`:
-  `an ack during a slow op-log load deletes none of the rows not loaded yet`,
+  `nothing is sent during a slow op-log load, and an ack after it deletes only its rows`,
   `an ack does not reach a row whose commit has not returned`,
   `a rejected delete is retried without another ack, and then done`,
   `an ack that follows a failed delete does not lose the failed ids`,
@@ -3261,14 +3298,26 @@ weaker than a test.
   `a refused id pins its origin floor`,
   `the floor is bounded while a commit of that origin is unreturned`,
   `a rejected commit freezes its origin floor for good and rotates it (commitWrite)`,
-  `an ack or delete reported for an id before it is issued settles nothing`,
+  `an ack for an id before it is issued settles nothing`,
   `origins of loaded rows are never reported`,
   `a refusal of a current-origin op mints a new current origin; the old floor stays at the refused id`,
   `a floors frame follows the first non-refresh handleAuthAck of every socket (WebSocket)` and
   `a floors frame follows the first handleAuthAck after resetConnection()`, by
   `two tabs: each tab's ops carry its own origin, a row of the other tab is sent with the other tab's origin, and each tab reports only its own origins`
   (`packages/adapters/src/__tests__/twoEngines.test.ts`), and end to end by
-  `tests/integration-rust/op-origin.test.ts`. `check-invariants.sh` greps only
+  `tests/integration-rust/op-origin.test.ts`; clause (f) by
+  `packages/client/src/__tests__/opLogLoad.test.ts` (the load, the gate, the failing and the silent
+  read, the paused writes; shown red with loaded rows all first (M1), with the gate on the write
+  path only (M2), with rows told apart by id alone (M3a) or by the tracked origins (M3b), with the
+  gate waiting for the last sync time (M4a), with the 30 s timer opening it (M4b), with a paused
+  write leaving the line when it is released (M9a) and with a full resync that does not check the low
+  mark (M9b)), by `packages/adapters/src/__tests__/commitOrder.test.ts` over the real `IDBAdapter`
+  (a write in every step from the open on, and the encrypting adapter; shown red with the replay
+  that awaited each write, with a `remove` that takes no turn (M8a) and with a turn that waits for
+  the storage (M8b); an engine built up to a macrotask before its storage is opened, shown red with
+  a read that does not wait for `initialize()` (M10); an op entry changed after the call, shown red
+  with its plain fields read after the encryption (M11)), and end to end by `tests/integration-rust/stored-writes.test.ts`, which without
+  the clause ends on the older value on the server. `check-invariants.sh` greps only
   `packages/server-rust/src` and `packages/server-rust/benches`, so a client citation cannot live
   in the field below.
 - **Enforcing test:** clause (a) — `empty_op_batch_emits_no_frame`,
@@ -3283,7 +3332,7 @@ weaker than a test.
 - **Discovered by:** TODO-738 (a search unsubscribe or an OR-Map push diff, answered with an
   `OP_ACK` carrying a dispatcher counter, retired writes made offline); closed by SPEC-380;
   witnessed end-to-end by `tests/integration-rust/stray-op-ack.test.ts`.
-- **Status:** decided, **enforced** (clauses (b), (c), (d) and (e) client-side, as stated above).
+- **Status:** decided, **enforced** (clauses (b) to (f) client-side, as stated above).
 
 ### TG-SYNC-005: A client op the server has already applied is acknowledged and not applied again while the server runs
 
@@ -5760,8 +5809,8 @@ weaker than a test.
   - (d), a newest write that `drop-oldest` drops, or that a second copy's refusal ends, after the
     server applied it: the row goes back and returns at its frame; a loaded row does not return.
   - (d), a bound on how long a write is shown that is never answered (refused transiently again and
-    again, or erased from the op log in memory before it was sent, TODO-745): other clients' changes
-    of the key stay hidden as long.
+    again, or not sent because the storage never answers the read of the stored ops,
+    `TG-SYNC-004` (f)): other clients' changes of the key stay hidden as long.
   - (d) for a write in flight when the query is opened, or made while the query had no listener
     (TODO-1147): a snapshot scanned before the write shows the old row until its frame.
   - (d), the rows a limited query holds beyond the server's: a write that leaves the window offline
@@ -5891,7 +5940,7 @@ weaker than a test.
 | `TopGunClient.ownWrites`, "what a write shows", "which queries a write reaches" | (d)(1) through the public client and the real engine: a client that never connected shows each write in its own step, before the commit; every live query of the map by its own rules, no cursor or one-shot query, no OR write; a filter that throws fails neither the write nor another query. Shown red with the feed left out (M1) or after the first `await` (M1b), a row that keeps the caller's object (M4), only the first query fed (M5), OR writes (M5-or), cursor queries (M5-cursor) or one-shot queries (M5-one-shot) fed, and an unguarded feed (M6) | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a write that is refused" | (d)(3), (4): the only write, the newest over an older one in flight (its own value, not the map's) or passed, an older one; a `drop-oldest` drop, a throwing back-pressure, a failed commit; transient refusals change nothing. Shown red with a rollback to the map's value (M12a), with the refusal (M12b), the drop (M12b-drop) or the write that never reached the op log (M12b-never-logged) not reported, and with a transient refusal that removes the write (M16) | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a write the server had already applied" | (d)(3) for a replay, and the map's record keeps its own stamp. Shown red with `replayStamps` not read (M13a) and read as `stamps` (M13b) | CI (`pnpm test`) |
-| `TopGunClient.ownWrites`, "a write accepted with no stamp" | (d)(4), the first exception: an older server's ack, cluster mode, an op a load of the op log erased from memory (by the ack's ids, by its batch, and by a stamp of an ack that matches no batch). Shown red ending on the stream row (M14a), with stamps used as covers in cluster mode (M14b), with the accepted ids taken from the op log (M14c) and with stamps read after the batch match (M14d) | CI (`pnpm test`) |
+| `TopGunClient.ownWrites`, "a write accepted with no stamp" | (d)(4), the first exception: an older server's ack, cluster mode, a write made while the stored ops are read, which is shown at once and sent once after them. Shown red ending on the stream row (M14a) and with stamps used as covers in cluster mode (M14b). Two earlier mutants, the accepted ids taken from the op log and stamps read after the batch match, needed an op that was sent and then erased from memory by the load; since `TG-SYNC-004` (f) no frame a server sends tells them from the code | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a lost connection" | (d)(3): the next snapshot resolves an accepted write whatever its stamps and no unanswered one; no `watermark` or seen stamp of the old connection passes a write of the new one, also after `resetConnection()`. Shown red with the cover kept (M15a), the `watermark` or the seen stamp kept (M15b), the loss not reported by the engine (M15c) and `resetConnection()` not reporting it (M15d) | CI (`pnpm test`) |
 | `useQuery.ownWrites` (`packages/react`) | (d)(1): a component re-renders with its client's own `set` and `remove`, never connected. Shown red on M1 | CI (`pnpm test`) |
 | `own-write-live-query` (`tests/integration-rust`) | (d) against the release binary, over every emission and change event: a limited window entered, re-sorted and left, equal to a fresh `queryOnce` after each; a write a policy denies; writes made offline, through the reconnect; twenty rounds of five writes of one key, each made at the ack of the one before, and ten turns of five writes made at once, which end on the server's row whichever write it applied last; five connections cut right after a write was sent. Shown red on M1 (window, offline and more), M12b (the denied write) and M7 (the rounds) | CI (`pnpm test:integration-rust`) |
@@ -7363,8 +7412,8 @@ weaker than a test.
   when memory held none — before it reports the event's coverage. While the map's restore from
   storage (`TopGunClient.getMap`) runs, the key is remembered for that restore only, and the
   restore does not merge it back; nor does the restore merge a key whose memory already holds a
-  record with the `record.timestamp` of one of its pending local PUTs (any other key, e.g. one
-  whose pending PUT comes from an earlier session, is merged by stamp). A pending local PUT keeps
+  record with the `record.timestamp` of one of its pending local writes, PUT or REMOVE (any other
+  key, e.g. one whose pending write comes from an earlier session, is merged by stamp). A pending local PUT keeps
   the key: the server orders LWW writes by arrival (`TG-KEY-001`) and that PUT has not arrived.
 - **Not claimed:**
   1. The writer itself: it keeps the tombstone of its own remove (TODO-736 (1)).
@@ -7413,10 +7462,7 @@ weaker than a test.
   16. Several tabs sharing one IndexedDB: another tab's in-flight `commitWrite` can write the key
       back after this tab removed it, and a tab that missed the broadcast keeps it (TODO-922).
   17. A local PUT acknowledged before the running restore reaches its key is no longer pending,
-      and the restore's stamp merge decides as before. Likewise a local `remove` made while the
-      restore runs: the tombstone's stamp is no pending PUT's, so the restore merges the stored
-      record, and one with a stamp ahead of the client clock brings the deleted value back
-      locally while the REMOVE is queued.
+      and the restore's stamp merge decides as before.
 - **Maintaining code:** `packages/core/src/LWWMap.ts` `forget`; `packages/core/src/IndexedLWWMap.ts`
   `forget`; `packages/client/src/SyncEngine.ts` (`applyServerEvent`, `pendingPutKeys`,
   `recordOperation`'s in-flight PUT registry, `beginLwwMapRestore` / `endLwwMapRestore` /
@@ -7436,7 +7482,8 @@ weaker than a test.
   reporting", "a REMOVE that arrives during the map restore is not undone by the restore", "a
   REMOVE during the restore whose get reads after the removal leaves no key", "the restore-scoped
   set is dropped when the restore ends", "the restore does not overwrite a local set whose PUT is
-  pending", "the restore merges a key whose only pending PUT came from an earlier session", "the
+  pending", "the restore does not undo a local remove that is pending", "the restore merges a key
+  whose only pending PUT came from an earlier session", "the
   restore merges by stamp when memory holds a record other than the pending PUT"); and
   `packages/core/src/__tests__/LWWMap.forget.test.ts` (`LWWMap.forget`, `IndexedLWWMap.forget`).
 - **Integration tests:** `tests/integration-rust/lww-remove-event.test.ts` — "client delete
@@ -7484,7 +7531,8 @@ weaker than a test.
      it like a stampless acknowledgement: the highest held record, else *unconfirmed* — the server may
      or may not have the op.
   6. *Connection.* Held records, kept acknowledged records and *remove-seen* marks are dropped when
-     the connection generation changes; *unconfirmed* marks are kept.
+     the connection generation changes, on a lost connection or on `resetConnection()`; *unconfirmed*
+     marks are kept.
   7. *Late entries.* An acknowledged LWW op with another sent frame still unanswered keeps its
      record in memory until that frame is answered or the connection generation changes; a late
      stamp entry for it is placed like a server record (held if the key is pending again, else 4).
@@ -7538,13 +7586,6 @@ weaker than a test.
   13. The writer's own REMOVE: its acknowledgement settles the key on a tombstone under the server's
       stamp, while the server keeps no record of a removed key, so the writer's root differs from the
       server's as it did before this invariant (`TG-LWW-001` Not claimed 1, TODO-736 (1)).
-  14. Storage order under a storage adapter whose `put` awaits before it writes
-      (`EncryptedStorageAdapter` encrypts first): a server record decided for a key that is not
-      pending can reach storage after a local write of the key committed meanwhile, so storage holds
-      the older server record while memory and the op log hold the local write, as before this
-      invariant; the op is still sent and its acknowledgement settles the key. The IndexedDB adapter
-      issues (or, before it is open, queues) the `put` in the step of the decision, and runs write
-      transactions in the order they were created.
 - **Maintaining code:** `packages/core/src/LWWMap.ts` `adopt`; `packages/core/src/IndexedLWWMap.ts`
   `adopt`; `packages/client/src/SyncEngine.ts` (`applyServerLwwRecord`, `placeServerLwwRecord`,
   `applyOpAck`, `settleAckedLww`, `settleLwwKey`, `holdOwnLwwRecord`, the held / unconfirmed /
@@ -7568,7 +7609,11 @@ weaker than a test.
   pending, foreign R applied, X2 permanently refused → client ends removed", "server applies X2,
   X1, R, acks X1 then X2, R's event before / after X1's ack → ends on X2's tombstone", "held winner
   during a `recordOperation` whose commit fails is adopted", "refused PUT ends on the held winner",
-  "old-connection held record not adopted at a replayed ack", "replayed copy's stampless ack before
+  "old-connection held record not adopted at a replayed ack", under "`resetConnection()` with a write
+  pending" (shown red with the held records kept over the reset, M5): "the write goes out at the
+  first admission and is not replaced by an older held record", "a handshake waiting for its token
+  across the reset sends nothing on the new socket" and "a sync start waiting for storage across the
+  reset sends nothing on the new socket", "replayed copy's stampless ack before
   the original's stamped ack", "NO_AUTH double apply with an interleaved foreign write", "walk leaf
   of a write applied after the pending op is held, then wins at its ack", "walk leaf below the
   device clock is adopted for a key acked with no stamp", "an earlier session's op is the key's

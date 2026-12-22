@@ -95,6 +95,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of one key as that `LEAVE`, so the timestamp is not lost — which clients ignore; (v) upgrade the
   server before or with the client.
 
+- **Fixed (client): stored writes are kept, ordered and sent in the order they were made
+  (`TG-SYNC-004` (f)).** While the client read the writes an earlier session had stored, it already
+  sent new ones. A newer write of a key could reach the server before the stored older one, and the
+  older value then won on every device. A write made during the read left memory and was not sent
+  until the next start, and one acknowledged during it was sent again. Now the client sends no
+  operation until its storage has answered the read of the stored operations, keeps everything
+  written meanwhile, and sends the stored operations first, also when `client.start()` is called some
+  time after the client was built. Reading, writing, queries and sync do not wait. If the read fails,
+  one error is logged, new writes are sent, and the unread ones stay stored for the next start; if
+  the storage does not answer for 30 s, one error is logged and nothing is sent until it does. Three
+  more places kept the wrong order: `IDBAdapter`, for a write made just after the database opened;
+  `EncryptedStorageAdapter`, for a small write or a `remove` made after a larger write, whose
+  encryption took longer; and back-pressure `pause`, for a write made while earlier ones were paused.
+  A paused write also goes on after a full OR-Map resync has discarded the pending operations. A
+  custom storage adapter must give writes effect in the order of the calls.
+- **Fixed (client): `resetConnection()` treats the old connection as lost.** On a connection to a
+  single server, pending writes are sent on the new connection as soon as it is admitted, where they
+  waited up to 10 s, and a server record older than a pending write no longer replaces it after the
+  reset, in memory and in storage (`TG-LWW-002`). `onWriteRejected` listeners stay registered, and
+  the sync state of records (`useSyncState`) goes on, where every record read `synced` after a reset.
+  In cluster mode the client does not reconnect after `resetConnection()` (TODO-1158).
+- **Fixed (client): a key removed while its map is being restored from local storage stays removed**,
+  also when the stored record carries a later timestamp than the remove (`TG-LWW-001`).
 - **Fixed (client): a live query shows the client's own writes at once, offline too
   (`TG-LIVE-008`).** `client.query(...).subscribe` and `useQuery` showed a write their own client made
   only when the server's update of it came back: one round trip later online, never offline. A

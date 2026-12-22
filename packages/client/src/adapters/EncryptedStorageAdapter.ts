@@ -102,6 +102,8 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   private derivation?: PassphraseDerivation;
   // Memoises the first derivation so concurrent reads/writes derive exactly once.
   private keyReady?: Promise<CryptoKey>;
+  /** Settles once the latest write was handed to the wrapped adapter, or its encryption failed. */
+  private turn: Promise<unknown> = Promise.resolve();
   /**
    * Present only when the wrapped adapter has it: one call here that became several there
    * would report a failed row as the failure of all.
@@ -246,6 +248,32 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
     return parsePersistedKdf(confirmed ?? params);
   }
 
+  /**
+   * Hands a write to the wrapped adapter in the order of the calls, whatever the
+   * order in which their encryptions end: a row id orders the writes of the whole
+   * op log, and one commit spans several entries, so there is one line for all
+   * writes (TG-SYNC-004 (f)). A write waits for the encryption of the writes
+   * before it, never for their storage; one whose encryption fails rejects alone.
+   */
+  private async inTurn<P, T>(sealed: Promise<P>, write: (sealed: P) => Promise<T>): Promise<T> {
+    const issued = Promise.allSettled([sealed, this.turn]).then(([outcome]) => {
+      if (outcome.status === 'rejected') throw outcome.reason;
+      // Wrapped, so that `issued` does not wait for the storage of the write.
+      return { stored: write(outcome.value) };
+    });
+    this.turn = issued.catch(() => undefined);
+    return (await issued).stored;
+  }
+
+  /**
+   * Encrypts one value. The result is a plain object, to be compatible with the
+   * structured clone algorithm of IndexedDB.
+   */
+  private async seal(value: unknown): Promise<{ iv: Uint8Array; data: Uint8Array }> {
+    const { iv, data } = await EncryptionManager.encrypt(await this.resolveKey(), value);
+    return { iv, data };
+  }
+
   async initialize(dbName: string): Promise<void> {
     return this.wrapped.initialize(dbName);
   }
@@ -284,17 +312,11 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.put contract accepts any serialisable value; encrypted wrapper does not know the original value type
   async put(key: string, value: any): Promise<void> {
-    const encrypted = await EncryptionManager.encrypt(await this.resolveKey(), value);
-    // Store as plain object to be compatible with structured clone algorithm of IndexedDB
-    const storedValue = {
-      iv: encrypted.iv,
-      data: encrypted.data,
-    };
-    return this.wrapped.put(key, storedValue);
+    return this.inTurn(this.seal(value), (sealed) => this.wrapped.put(key, sealed));
   }
 
   async remove(key: string): Promise<void> {
-    return this.wrapped.remove(key);
+    return this.inTurn(Promise.resolve(), () => this.wrapped.remove(key));
   }
 
   // --- Metadata ---
@@ -314,11 +336,7 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- meta values have no fixed schema; mirrors IStorageAdapter.setMeta contract
   async setMeta(key: string, value: any): Promise<void> {
     this.assertNotReserved(key);
-    const encrypted = await EncryptionManager.encrypt(await this.resolveKey(), value);
-    return this.wrapped.setMeta(key, {
-      iv: encrypted.iv,
-      data: encrypted.data,
-    });
+    return this.inTurn(this.seal(value), (sealed) => this.wrapped.setMeta(key, sealed));
   }
 
   /**
@@ -336,69 +354,56 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- batch put accepts a mixed-value map; mirrors IStorageAdapter.batchPut contract
   async batchPut(entries: Map<string, any>): Promise<void> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- encrypted entries map holds blobs of varying shape before being passed to wrapped adapter
-    const encryptedEntries = new Map<string, any>();
-    const key = await this.resolveKey();
-
-    for (const [entryKey, value] of entries.entries()) {
-      const encrypted = await EncryptionManager.encrypt(key, value);
-      encryptedEntries.set(entryKey, {
-        iv: encrypted.iv,
-        data: encrypted.data,
-      });
-    }
-
-    return this.wrapped.batchPut(encryptedEntries);
+    const sealed = Promise.all(
+      Array.from(entries, async ([key, value]) => [key, await this.seal(value)] as const),
+    );
+    return this.inTurn(sealed, (pairs) => this.wrapped.batchPut(new Map(pairs)));
   }
 
   // --- OpLog ---
 
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
-    return this.wrapped.appendOpLog(await this.encryptOpEntry(entry));
+    return this.inTurn(this.encryptOpEntry(entry), (sealed) => this.wrapped.appendOpLog(sealed));
   }
 
   /**
    * Encrypts the sensitive op-log fields (value, record, orRecord). 'key', 'op', 'mapName',
    * 'orTag', 'hlc', 'synced' remain plaintext for indexing. Shared by appendOpLog + commitWrite.
+   *
+   * Every field is taken before the first await: a caller may change its entry once the
+   * call is made.
    */
   private async encryptOpEntry(entry: Omit<OpLogEntry, 'id'>): Promise<Omit<OpLogEntry, 'id'>> {
-    const encryptedEntry = { ...entry };
-    const key = await this.resolveKey();
-
-    if (entry.value !== undefined) {
-      const enc = await EncryptionManager.encrypt(key, entry.value);
-      encryptedEntry.value = { iv: enc.iv, data: enc.data };
-    }
-
-    if (entry.record !== undefined) {
-      const enc = await EncryptionManager.encrypt(key, entry.record);
+    const plain = { ...entry };
+    const [value, record, orRecord] = await Promise.all(
+      [entry.value, entry.record, entry.orRecord].map((field) =>
+        field === undefined ? undefined : this.seal(field),
+      ),
+    );
+    return {
+      ...plain,
+      ...(value && { value }),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record field is typed as LWWRecord<any> in OpLogEntry; cast to any to replace with encrypted blob shape
-      encryptedEntry.record = { iv: enc.iv, data: enc.data } as any;
-    }
-
-    if (entry.orRecord !== undefined) {
-      const enc = await EncryptionManager.encrypt(key, entry.orRecord);
+      ...(record && { record: record as any }),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- orRecord field is typed as ORMapRecord<any> in OpLogEntry; cast to any to replace with encrypted blob shape
-      encryptedEntry.orRecord = { iv: enc.iv, data: enc.data } as any;
-    }
-
-    return encryptedEntry;
+      ...(orRecord && { orRecord: orRecord as any }),
+    };
   }
 
   async commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number> {
     // Encrypt each put mutation's value (removes carry no value); the wrapped adapter
     // provides the atomic single-transaction guarantee over the encrypted blobs.
-    const key = await this.resolveKey();
-    const encryptedMutations: StorageMutation[] = await Promise.all(
-      mutations.map(async (m) => {
-        if (m.type === 'put' && m.value !== undefined) {
-          const enc = await EncryptionManager.encrypt(key, m.value);
-          return { ...m, value: { iv: enc.iv, data: enc.data } };
-        }
-        return m;
-      }),
-    );
-    return this.wrapped.commitWrite(encryptedMutations, await this.encryptOpEntry(op));
+    const sealed = Promise.all([
+      Promise.all(
+        mutations.map(async (m) =>
+          m.type === 'put' && m.value !== undefined
+            ? { ...m, value: await this.seal(m.value) }
+            : { ...m },
+        ),
+      ),
+      this.encryptOpEntry(op),
+    ]);
+    return this.inTurn(sealed, ([puts, entry]) => this.wrapped.commitWrite(puts, entry));
   }
 
   async deleteOp(id: number): Promise<void> {
