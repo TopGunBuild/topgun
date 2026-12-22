@@ -19,19 +19,26 @@
  * which it covers every write, and `ownStamps`, the connection's own writes it
  * captured; the current client reads neither, so a snapshot with them must
  * give the same rows and events as the same snapshot without them.
+ *
+ * A replayed op's `OP_ACK` may carry `replayStamps`, the cover stamp of a
+ * replay its live queries are confirmed at; the current client does not read
+ * it, so the acknowledgement must settle the map as the same one without it.
  */
 
 import {
   deserialize,
   serialize,
+  LWWMap,
+  OpAckMessageSchema,
   QueryRespMessageSchema,
   QueryUpdateMessageSchema,
 } from '@topgunbuild/core';
 import type { QueryRespPayload, QueryUpdatePayload } from '@topgunbuild/core';
 import { QueryManager } from '../sync/QueryManager';
-import type { IStorageAdapter } from '../IStorageAdapter';
+import type { IStorageAdapter, StorageMutation } from '../IStorageAdapter';
 import { QueryHandle } from '../QueryHandle';
-import type { SyncEngine } from '../SyncEngine';
+import { SyncEngine } from '../SyncEngine';
+import { NullConnectionProvider } from '../connection/NullConnectionProvider';
 
 const syncEngine = {
   subscribeToQuery: jest.fn(),
@@ -349,5 +356,117 @@ describe('own-write confirm and snapshot watermark frames on the current client 
       queryUpdateFrame('q-1', 'k', valueBytes({ v: 'x' }), 'UPDATE'),
     );
     expect(stamped.payload).toEqual({ ...plain.payload, stamp: STAMP });
+  });
+});
+
+/**
+ * The replay cover stamp (TG-LIVE-008 (c)) in an `OP_ACK`: `replayStamps` is
+ * not a record stamp (TG-LWW-002), and the current client, which does not read
+ * it, settles exactly as on the same acknowledgement without it.
+ */
+describe('an OP_ACK carrying replayStamps on the current client (TG-LWW-002)', () => {
+  const MAP = 'm';
+  const SERVER = { millis: 1_766_181_600_500, counter: 2, nodeId: 'node-1' };
+  const COVER = { millis: 1_766_181_600_900, counter: 0, nodeId: 'node-1' };
+
+  /** An in-memory adapter that keeps what is written to it. */
+  function keepingStorage(kv: Map<string, unknown>): IStorageAdapter {
+    let next = 1;
+    return {
+      ...storageAdapter(),
+      get: jest.fn(async (key: string) => kv.get(key)),
+      put: jest.fn(async (key: string, value: unknown) => void kv.set(key, value)),
+      batchPut: jest.fn(async (entries: Map<string, unknown>) => {
+        for (const [k, v] of entries) kv.set(k, v);
+      }),
+      appendOpLog: jest.fn(async () => next++),
+      commitWrite: jest.fn(async (mutations: StorageMutation[]) => {
+        for (const m of mutations) {
+          if (m.store !== 'kv') continue;
+          if (m.type === 'remove') kv.delete(m.key);
+          else kv.set(m.key, m.value);
+        }
+        return next++;
+      }),
+    };
+  }
+
+  const settleAll = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  /**
+   * Two own puts, `a` applied (acknowledged with its record stamp) and `r`
+   * answered as a replay, acknowledged in one frame encoded as the server
+   * encodes it, `replayStamps` naming `r` or absent; returns what the client
+   * holds after it.
+   */
+  async function outcome(withReplayStamps: boolean) {
+    jest.spyOn(Date, 'now').mockReturnValue(1_766_181_600_000);
+    const kv = new Map<string, unknown>();
+    const engine = new SyncEngine({
+      nodeId: 'device',
+      connectionProvider: new NullConnectionProvider(),
+      storageAdapter: keepingStorage(kv),
+      heartbeat: { enabled: false },
+    });
+    try {
+      await settleAll();
+      const map = new LWWMap<string, string>(engine.getHLC());
+      engine.registerMap(MAP, map);
+      const put = (key: string, value: string) => {
+        const record = map.set(key, value);
+        return engine.recordOperation(MAP, 'PUT', key, { record, timestamp: record.timestamp }, [
+          { store: 'kv', type: 'put', key: `${MAP}:${key}`, value: record },
+        ]);
+      };
+      const a = await put('a', 'A');
+      const r = await put('r', 'R');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- drives the engine's private handlers
+      const priv = engine as any;
+      priv.recordSentBatch([a, r]);
+      const frame = serialize({
+        type: 'OP_ACK',
+        payload: {
+          lastId: r,
+          achievedLevel: 'APPLIED',
+          stamps: [{ opId: a, ...SERVER }],
+          ...(withReplayStamps ? { replayStamps: [{ opId: r, ...COVER }] } : {}),
+        },
+      });
+      const parsed = OpAckMessageSchema.safeParse(deserialize(frame));
+      expect(parsed.success).toBe(true);
+      priv.handleOpAck(deserialize(frame));
+      await settleAll();
+      const tracker = engine.getRecordSyncStateTracker();
+      return {
+        records: { a: map.getRecord('a'), r: map.getRecord('r') },
+        stored: Object.fromEntries(kv),
+        states: { a: tracker.get(MAP, 'a'), r: tracker.get(MAP, 'r') },
+        pending: priv.opLog.length,
+      };
+    } finally {
+      engine.close();
+      jest.restoreAllMocks();
+    }
+  }
+
+  test('(d) an OP_ACK with replayStamps settles the LWW map exactly as without', async () => {
+    const plain = await outcome(false);
+    expect(plain.records.a?.timestamp).toEqual(SERVER);
+    expect(plain.records.r?.timestamp).not.toEqual(COVER);
+    expect(await outcome(true)).toEqual(plain);
+  });
+
+  test('(e) the schema accepts an OP_ACK with replayStamps', () => {
+    const raw = deserialize<{ payload: Record<string, unknown> }>(
+      serialize({
+        type: 'OP_ACK',
+        payload: { lastId: '7', achievedLevel: 'APPLIED', replayStamps: [{ opId: '7', ...COVER }] },
+      }),
+    );
+    const parsed = OpAckMessageSchema.safeParse(raw);
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.payload).toMatchObject({ lastId: '7' });
   });
 });

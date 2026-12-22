@@ -551,11 +551,24 @@ pub struct OpAckPayload {
     /// writes as the server applied them (TG-KEY-001); for a PUT it is the
     /// stamp stored and broadcast. The order of the entries in this list is
     /// unspecified: match them to operations by `op_id`. An op answered as a
-    /// replay (TG-SYNC-005) was not applied again and has no entry; `OR_ADD`
+    /// replay (TG-SYNC-005) was not applied again and has no entry here: its
+    /// cover stamp, when it has one, is in `replay_stamps`. `OR_ADD`
     /// and `OR_REMOVE` have none either. When `results` is present, only
     /// operations it lists have an entry. Absent when no entry was produced.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub stamps: Option<Vec<OpStamp>>,
+    /// The cover stamp the server minted for each op answered as a replay
+    /// (TG-SYNC-005) that came over a WebSocket connection with an id and is a
+    /// PUT carrying a record or a REMOVE (TG-LIVE-008 (c)).
+    ///
+    /// It is not a record stamp: the record keeps the stamp of the op's first
+    /// application, so a client does not adopt it as the key's stamp
+    /// (TG-LWW-002). The replaying connection's live queries of the map are
+    /// each sent a frame of the key stamped with it. Matched to operations by
+    /// `op_id`, as `stamps`. Absent when no entry was produced, so an
+    /// acknowledgement without a replay encodes as it did before the field.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replay_stamps: Option<Vec<OpStamp>>,
 }
 
 /// The stamp the server minted for one acknowledged operation.
@@ -1119,6 +1132,7 @@ mod tests {
                         node_id: "server-b".to_string(),
                     },
                 ]),
+                replay_stamps: None,
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
@@ -1132,6 +1146,7 @@ mod tests {
                 achieved_level: None,
                 results: None,
                 stamps: None,
+                replay_stamps: None,
             },
         };
         assert_eq!(roundtrip_named(&msg), msg);
@@ -1236,6 +1251,7 @@ mod tests {
                 achieved_level: None,
                 results: None,
                 stamps: None,
+                replay_stamps: None,
             },
         };
         let bytes = rmp_serde::to_vec_named(&msg).expect("serialize");
@@ -1264,6 +1280,125 @@ mod tests {
             .iter()
             .any(|(k, _)| k.as_str() == Some("stamps"));
         assert!(!has_stamps, "stamps should be omitted when None");
+
+        let has_replay_stamps = payload_map
+            .iter()
+            .any(|(k, _)| k.as_str() == Some("replayStamps"));
+        assert!(
+            !has_replay_stamps,
+            "replayStamps should be omitted when None"
+        );
+    }
+
+    /// A replay's cover stamps travel in `replayStamps`, camelCase, beside
+    /// `stamps`, and come back as they were sent (TG-LWW-002, TG-LIVE-008).
+    #[test]
+    fn op_ack_replay_stamps_round_trip() {
+        let msg = OpAckMessage {
+            payload: OpAckPayload {
+                last_id: "9".to_string(),
+                achieved_level: Some(WriteConcern::APPLIED),
+                results: None,
+                stamps: Some(vec![OpStamp {
+                    op_id: "8".to_string(),
+                    millis: 1_700_000_000_000,
+                    counter: 1,
+                    node_id: "server-a".to_string(),
+                }]),
+                replay_stamps: Some(vec![OpStamp {
+                    op_id: "9".to_string(),
+                    millis: 1_700_000_000_002,
+                    counter: 4,
+                    node_id: "server-a".to_string(),
+                }]),
+            },
+        };
+        assert_eq!(roundtrip_named(&msg), msg);
+
+        let bytes = rmp_serde::to_vec_named(&msg).expect("serialize");
+        let raw: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).expect("decode");
+        let payload = raw
+            .as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("payload")))
+            .and_then(|(_, v)| v.as_map())
+            .expect("payload map");
+        let replay = payload
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("replayStamps"))
+            .and_then(|(_, v)| v.as_array())
+            .expect("replayStamps array");
+        let entry = replay[0].as_map().expect("an entry map");
+        let keys: Vec<&str> = entry.iter().filter_map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["opId", "millis", "counter", "nodeId"]);
+    }
+
+    /// An `OP_ACK` without `replayStamps` encodes byte for byte as the
+    /// payload did before the field existed, and the fixtures encoded before
+    /// it decode with it `None` and re-encode to the same message.
+    #[test]
+    fn op_ack_without_replay_stamps_matches_the_main_fixtures() {
+        /// `OpAckPayload` as it was before `replay_stamps`, attributes and all.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Before {
+            last_id: String,
+            #[serde(skip_serializing_if = "Option::is_none", default)]
+            achieved_level: Option<WriteConcern>,
+            #[serde(skip_serializing_if = "Option::is_none", default)]
+            results: Option<Vec<OpResult>>,
+            #[serde(skip_serializing_if = "Option::is_none", default)]
+            stamps: Option<Vec<OpStamp>>,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "OP_ACK")]
+        struct BeforeAck {
+            payload: Before,
+        }
+
+        for bytes in [
+            &include_bytes!("../../tests/fixtures/OP_ACK.msgpack")[..],
+            &include_bytes!("../../tests/fixtures/OP_ACK_STAMPS.msgpack")[..],
+        ] {
+            let msg: crate::messages::Message =
+                rmp_serde::from_slice(bytes).expect("a fixture decodes");
+            let crate::messages::Message::OpAck(ack) = &msg else {
+                panic!("an OP_ACK fixture, got {msg:?}");
+            };
+            assert_eq!(ack.payload.replay_stamps, None);
+            let encoded = rmp_serde::to_vec_named(&msg).expect("re-encode");
+            let p = ack.payload.clone();
+            let before = BeforeAck {
+                payload: Before {
+                    last_id: p.last_id,
+                    achieved_level: p.achieved_level,
+                    results: p.results,
+                    stamps: p.stamps,
+                },
+            };
+            assert_eq!(
+                encoded,
+                rmp_serde::to_vec_named(&before).expect("encode"),
+                "an OP_ACK without replayStamps must not change a byte"
+            );
+            // The fixtures were written by the TS encoder, whose integer and
+            // map-header forms differ, so their payload is compared by its keys.
+            let payload_keys = |b: &[u8]| -> Vec<String> {
+                let value = rmpv::decode::read_value(&mut &b[..]).expect("a msgpack value");
+                value
+                    .as_map()
+                    .and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some("payload")))
+                    .and_then(|(_, v)| v.as_map())
+                    .expect("a payload map")
+                    .iter()
+                    .filter_map(|(k, _)| k.as_str().map(str::to_string))
+                    .collect()
+            };
+            assert_eq!(
+                payload_keys(&encoded),
+                payload_keys(bytes),
+                "the fixture's fields, no more"
+            );
+        }
     }
 
     // ---- camelCase verification ----

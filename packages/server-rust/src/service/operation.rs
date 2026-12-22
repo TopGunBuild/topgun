@@ -846,6 +846,10 @@ pub(crate) struct OpOutcome {
     /// `OpAckPayload.stamps` of this exchange. Unlike `accepted` it is always
     /// collected: the aggregated acknowledgement carries it too.
     pub stamps: Vec<messages::sync::OpStamp>,
+    /// The cover stamps of replayed ops the accepted sub-batches'
+    /// acknowledgements named, for `OpAckPayload.replay_stamps`; collected as
+    /// `stamps` is.
+    pub replay_stamps: Vec<messages::sync::OpStamp>,
     /// Permanent refusals attributed to a named operation — one `OP_REJECTED`
     /// frame each, emitted before any acknowledgement (TG-SYNC-002).
     pub refused: Vec<OpVerdict>,

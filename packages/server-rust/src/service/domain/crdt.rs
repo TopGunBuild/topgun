@@ -27,6 +27,7 @@ use crate::network::connection::{ConnectionId, ConnectionMetadata, ConnectionReg
 use crate::network::delta_stage::MapEventKind;
 use crate::service::domain::journal::JournalStore;
 use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry, OpMarkRef};
+use crate::service::domain::predicate::value_to_rmpv;
 use crate::service::domain::query::QueryRegistry;
 use crate::service::operation::{
     service_names, CallerOrigin, Operation, OperationContext, OperationError, OperationResponse,
@@ -486,9 +487,12 @@ impl CrdtService {
         // both sides. The push path (ORMapPushDiff) keeps its load-bearing gate.
 
         let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
-        let minted = self
+        let outcome = self
             .apply_op_under_writer(op, partition_id, stamp, ctx.connection_id, replay)
             .await?;
+        let mut acks = AckStamps::default();
+        acks.push(op, outcome);
+        let (stamps, replay_stamps) = acks.into_fields();
 
         let last_id = op.id.clone().unwrap_or_else(|| "unknown".to_string());
         Ok(OperationResponse::Message(Box::new(Message::OpAck(
@@ -498,7 +502,8 @@ impl CrdtService {
                     // CRDT merge succeeded in memory — report APPLIED durability
                     achieved_level: Some(WriteConcern::APPLIED),
                     results: None,
-                    stamps: ack_stamp(op, minted).map(|entry| vec![entry]),
+                    stamps,
+                    replay_stamps,
                 },
             },
         ))))
@@ -536,7 +541,7 @@ impl CrdtService {
         }
 
         let mut last_id = "unknown".to_string();
-        let mut stamps = Vec::new();
+        let mut acks = AckStamps::default();
 
         // Validate all ops before applying any (atomic batch rejection).
         // Snapshot metadata once at batch start to avoid per-op lock acquisition.
@@ -561,10 +566,10 @@ impl CrdtService {
             // dispatches is already split and carries its partition; a batch built
             // by hand may still carry none, so the batch's own label is not relied on.
             for op in ops {
-                let minted = self
+                let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
-                stamps.extend(ack_stamp(op, minted));
+                acks.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -597,10 +602,10 @@ impl CrdtService {
             }
             // All ops validated — apply them sequentially with sanitized timestamps.
             for op in ops {
-                let minted = self
+                let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
-                stamps.extend(ack_stamp(op, minted));
+                acks.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -617,10 +622,10 @@ impl CrdtService {
                 self.admit_or_op(op, None, true).await?;
             }
             for op in ops {
-                let minted = self
+                let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, None)
                     .await?;
-                stamps.extend(ack_stamp(op, minted));
+                acks.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -642,16 +647,17 @@ impl CrdtService {
                 self.admit_or_op(op, None, false).await?;
             }
             for op in ops {
-                let minted = self
+                let outcome = self
                     .apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id, None)
                     .await?;
-                stamps.extend(ack_stamp(op, minted));
+                acks.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
             }
         }
 
+        let (stamps, replay_stamps) = acks.into_fields();
         Ok(OperationResponse::Message(Box::new(Message::OpAck(
             OpAckMessage {
                 payload: OpAckPayload {
@@ -659,7 +665,8 @@ impl CrdtService {
                     // All ops in the batch merged successfully in memory — report APPLIED
                     achieved_level: Some(WriteConcern::APPLIED),
                     results: None,
-                    stamps: (!stamps.is_empty()).then_some(stamps),
+                    stamps,
+                    replay_stamps,
                 },
             },
         ))))
@@ -1128,7 +1135,7 @@ impl CrdtService {
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
         scope: Option<ReplayScope<'_>>,
-    ) -> Result<Option<Timestamp>, OperationError> {
+    ) -> Result<WriterOutcome, OperationError> {
         let partition_id = hash_to_partition(&op.key);
         let replay = scope.and_then(|scope| self.applied_ops.replay_key(scope, op));
         self.apply_op_under_writer(op, partition_id, stamp, exclude_connection_id, replay)
@@ -1164,10 +1171,12 @@ impl CrdtService {
     /// by the operation timeout is dropped inside the apply (unmarked, so a
     /// re-send applies it again) or not at all before the mark.
     ///
-    /// Returns the stamp minted for the op — the one value `apply_single_op`
-    /// stored and the fan-out broadcast — so the acknowledgement names that
-    /// stamp and not a second one. `None` for a `Verbatim` op and for a replay,
-    /// which minted nothing.
+    /// Returns `Applied` with the stamp minted for the op — the one value
+    /// `apply_single_op` stored and the fan-out broadcast — so the
+    /// acknowledgement names that stamp and not a second one; `None` for a
+    /// `Verbatim` op, which minted none. A replay returns `Replayed` with the
+    /// cover stamp [`cover_replay`](Self::cover_replay) minted for it, or
+    /// `None` when it has none.
     ///
     /// The caller must hold no key writer: a task takes one at a time.
     async fn apply_op_under_writer(
@@ -1177,13 +1186,17 @@ impl CrdtService {
         stamp: StampPolicy,
         exclude_connection_id: Option<ConnectionId>,
         replay: Option<ReplayKey<'_>>,
-    ) -> Result<Option<Timestamp>, OperationError> {
+    ) -> Result<WriterOutcome, OperationError> {
         #[cfg(test)]
         self.before_acquire_park.pass(&op.map_name, &op.key).await;
         let key_guard = self.key_writer.acquire(&op.map_name, &op.key).await;
         if let Some(key) = &replay {
             if let ReplayCheck::Replay(_) = self.applied_ops.check(key) {
-                return Ok(None);
+                let covered = self
+                    .cover_replay(op, partition_id, exclude_connection_id)
+                    .await;
+                drop(key_guard);
+                return covered.map(WriterOutcome::Replayed);
             }
         }
         // Only an op answered *apply* carries its mark: the token is checked
@@ -1244,7 +1257,73 @@ impl CrdtService {
         drop(key_guard);
         #[cfg(test)]
         self.after_release_park.pass(&op.map_name, &op.key).await;
-        Ok(sanitized_ts)
+        Ok(WriterOutcome::Applied(sanitized_ts))
+    }
+
+    /// Gives a replayed op its cover stamp (TG-LIVE-008 (c), TG-SYNC-005 (d)):
+    /// for an op that came over a connection and is acknowledged with a stamp
+    /// (`acks_with_stamp`), reads the key's stored record, admits a lane
+    /// ticket, mints `r` and enqueues an own-only entry of the key confirmed
+    /// at `r` to that connection; returns `r`. Any other replay has none.
+    ///
+    /// Runs under the key's writer, which the caller holds from before its
+    /// replay check until this returns: the record cannot change between the
+    /// read and the enqueue, and the lane takes the entry after every earlier
+    /// write of the key. `r` is minted after the check found the op applied,
+    /// so above the stamp of a copy applied in this process. A failed read is
+    /// refused before a ticket is taken, and a refused ticket before a stamp
+    /// is minted, so a refused replay changes nothing and is resent. No
+    /// journal record is made: a replay changes nothing.
+    async fn cover_replay(
+        &self,
+        op: &ClientOp,
+        partition_id: u32,
+        connection: Option<ConnectionId>,
+    ) -> Result<Option<Timestamp>, OperationError> {
+        let Some(connection) = connection.filter(|_| acks_with_stamp(op)) else {
+            return Ok(None);
+        };
+        let stored = self
+            .record_store_factory
+            .get_or_create(&op.map_name, partition_id)
+            .get(&op.key, false)
+            .await
+            .map_err(OperationError::Internal)?;
+        let ticket = self.query_registry.admit_fanout(&op.map_name, &op.key)?;
+        let cover = self.write_validator.sanitize_hlc();
+        // The key's current record, as the write that stored it broadcast it:
+        // a null value is a value-less record. An absent record and an OR slot
+        // are carried as a REMOVE with no record, as every OR write's is.
+        let (event_type, record) = match stored.map(|record| record.value) {
+            Some(RecordValue::Lww {
+                value,
+                timestamp,
+                ttl_ms,
+            }) => (
+                ServerEventType::PUT,
+                Some(LWWRecord {
+                    value: (value != Value::Null).then(|| value_to_rmpv(&value)),
+                    timestamp,
+                    ttl_ms,
+                }),
+            ),
+            _ => (ServerEventType::REMOVE, None),
+        };
+        self.query_registry.enqueue_own_confirm(
+            ticket,
+            Arc::new(ServerEventPayload {
+                map_name: op.map_name.clone(),
+                event_type,
+                key: op.key.clone(),
+                record,
+                or_record: None,
+                or_tag: None,
+            }),
+            (connection, cover.clone()),
+            Arc::clone(&self.connection_registry),
+            Arc::clone(&self.record_store_factory),
+        );
+        Ok(Some(cover))
     }
 
     /// Removes `key` of `map_name` if it is still expired as the expiry sweep
@@ -1631,6 +1710,40 @@ fn acks_with_stamp(op: &ClientOp) -> bool {
 fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
     let minted = minted.filter(|_| acks_with_stamp(op))?;
     Some(OpStamp::new(op.id.clone()?, minted))
+}
+
+/// What a client op's critical section did, for its acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WriterOutcome {
+    /// Applied, with the stamp minted for it (`None` for a verbatim op).
+    Applied(Option<Timestamp>),
+    /// Answered as a replay (TG-SYNC-005), with its cover stamp if it got one
+    /// (TG-LIVE-008 (c)).
+    Replayed(Option<Timestamp>),
+}
+
+/// The two stamp lists of an `OP_ACK`: a record stamp goes to `stamps`, which
+/// the client adopts as the key's stamp (TG-LWW-002); a replay's cover stamp
+/// is no record stamp and goes to `replay_stamps`.
+#[derive(Debug, Default)]
+struct AckStamps {
+    stamps: Vec<OpStamp>,
+    replay_stamps: Vec<OpStamp>,
+}
+
+impl AckStamps {
+    fn push(&mut self, op: &ClientOp, outcome: WriterOutcome) {
+        match outcome {
+            WriterOutcome::Applied(minted) => self.stamps.extend(ack_stamp(op, minted)),
+            WriterOutcome::Replayed(cover) => self.replay_stamps.extend(ack_stamp(op, cover)),
+        }
+    }
+
+    /// `OpAckPayload.stamps` and `.replay_stamps`, each absent when empty.
+    fn into_fields(self) -> (Option<Vec<OpStamp>>, Option<Vec<OpStamp>>) {
+        let some = |list: Vec<OpStamp>| (!list.is_empty()).then_some(list);
+        (some(self.stamps), some(self.replay_stamps))
+    }
 }
 
 /// Counts an expiry op that removed nothing, under `reason`, and answers it.
@@ -19755,6 +19868,679 @@ mod tests {
                 "precondition: the diff was merged"
             );
             assert_eq!(rig.svc.op_marks_seen(), Vec::new(), "nothing is seen");
+        }
+
+        // -- the cover stamp of a replay over a connection ---------------------
+
+        /// TG-LIVE-008 (c), TG-SYNC-005 (d): a replay over a WebSocket
+        /// connection gets a cover stamp `r` in `replayStamps` and one frame of
+        /// its key stamped `r` on that connection's live queries only.
+        mod replay_cover {
+            use super::*;
+            use crate::network::connection::OutboundMessage;
+            use crate::query::delta_buffer::DeltaBuffer;
+            use crate::query::window::LiveWindow;
+            use crate::service::domain::fanout_lane::RefusalBound;
+            use crate::service::domain::query::QueryService;
+            use crate::service::domain::query::QuerySubscription;
+            use topgun_core::messages::base::{ChangeEventType, PredicateNode, PredicateOp, Query};
+            use topgun_core::messages::client_events::QueryUpdatePayload;
+            use topgun_core::messages::query::{
+                QueryRespPayload, QuerySubMessage, QuerySubPayload,
+            };
+
+            type Rx = tokio::sync::mpsc::Receiver<OutboundMessage>;
+
+            /// A node clock that does not move, so each mint is the previous
+            /// stamp's counter plus one and a test can tell whether a stamp was
+            /// minted in between.
+            struct StillClock;
+
+            impl topgun_core::ClockSource for StillClock {
+                fn now(&self) -> u64 {
+                    4_000_000_000_000
+                }
+            }
+
+            /// [`rig`], minting from a clock that does not move, with a query
+            /// service over its query registry that mints snapshot watermarks
+            /// from that clock, as the production wiring does.
+            fn still_rig_with_queries() -> (Rig, Arc<QueryService>) {
+                let rig = rig();
+                let hlc = Arc::new(Mutex::new(HLC::new(
+                    "test-node".to_string(),
+                    Box::new(StillClock),
+                )));
+                let svc = Arc::new(
+                    CrdtService::new(
+                        Arc::clone(&rig.factory),
+                        Arc::clone(&rig.registry),
+                        Arc::new(WriteAdmission::new(
+                            Arc::new(SecurityConfig::default()),
+                            Arc::clone(&hlc),
+                        )),
+                        Arc::new(QueryRegistry::new()),
+                        Arc::clone(&rig.schema) as Arc<dyn SchemaProvider>,
+                    )
+                    .with_frontier(Arc::clone(&rig.frontier))
+                    .with_journal(Arc::clone(&rig.journal)),
+                );
+                let queries = Arc::new(
+                    QueryService::new(
+                        Arc::clone(&svc.query_registry),
+                        Arc::clone(&rig.factory),
+                        Arc::clone(&rig.registry),
+                        10_000,
+                        None,
+                        #[cfg(feature = "datafusion")]
+                        None,
+                    )
+                    .with_node_hlc(hlc),
+                );
+                (Rig { svc, ..rig }, queries)
+            }
+
+            fn still_rig() -> Rig {
+                still_rig_with_queries().0
+            }
+
+            fn recorded_still_rig() -> (metrics_exporter_prometheus::PrometheusRecorder, Rig) {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let rig = metrics::with_local_recorder(&recorder, still_rig);
+                (recorder, rig)
+            }
+
+            const SKIPPED_MARK: &str = r#"topgun_op_replay_skipped_total{evidence="mark"}"#;
+
+            /// `alice`'s context on connection `conn`, routed to `key`.
+            fn ws_ctx(conn: ConnectionId, key: &str) -> OperationContext {
+                let mut ctx = make_ctx_with_conn(conn);
+                ctx.principal = Some(user("alice"));
+                ctx.partition_id = Some(hash_to_partition(key));
+                ctx
+            }
+
+            /// A rejecting filter: no value of these tests has `t`.
+            fn rejecting() -> Query {
+                Query {
+                    predicate: Some(PredicateNode {
+                        op: PredicateOp::Eq,
+                        attribute: Some("t".to_string()),
+                        value: Some(rmpv::Value::from("none")),
+                        ..Default::default()
+                    }),
+                    ..Query::default()
+                }
+            }
+
+            fn stamp_of(entry: &OpStamp) -> Timestamp {
+                Timestamp {
+                    millis: entry.millis,
+                    counter: entry.counter,
+                    node_id: entry.node_id.clone(),
+                }
+            }
+
+            impl Rig {
+                fn queries(&self) -> &Arc<QueryRegistry> {
+                    &self.svc.query_registry
+                }
+
+                fn connect(&self) -> (ConnectionId, Rx) {
+                    let (handle, rx) = self.registry.register(
+                        ConnectionKind::Client,
+                        &crate::network::config::ConnectionConfig::default(),
+                    );
+                    (handle.id, rx)
+                }
+
+                /// Registers `conn`'s live query `query_id` of `map` and
+                /// installs its stream, as a subscribe would.
+                fn watch(&self, conn: ConnectionId, query_id: &str, map: &str, query: Query) {
+                    self.queries().register(QuerySubscription {
+                        query_id: query_id.to_string(),
+                        connection_id: conn,
+                        map_name: map.to_string(),
+                        query,
+                        live_window: Arc::new(LiveWindow::new(vec![], None)),
+                        fields: None,
+                        delta_buffer: Arc::new(DeltaBuffer::new(64)),
+                    });
+                    let sub = self
+                        .queries()
+                        .get_subscription(map, conn, query_id)
+                        .expect("registered");
+                    let handle = self.registry.get(conn).expect("connected");
+                    handle.stage.install(&sub);
+                }
+
+                /// The `QUERY_UPDATE`s and the `SERVER_EVENT`s `conn` was sent,
+                /// once every admitted fan-out is delivered.
+                async fn sent(
+                    &self,
+                    conn: ConnectionId,
+                    rx: &mut Rx,
+                ) -> (Vec<QueryUpdatePayload>, Vec<ServerEventPayload>) {
+                    self.queries().fence_lanes().await;
+                    let handle = self.registry.get(conn).expect("connected");
+                    let (mut updates, mut events) = (Vec::new(), Vec::new());
+                    while let Some(frame) = handle.recv_pumped(rx) {
+                        let Some(bytes) = frame.payload() else {
+                            continue;
+                        };
+                        match rmp_serde::from_slice::<Message>(bytes).expect("decodes") {
+                            Message::QueryUpdate { payload } => updates.push(payload),
+                            Message::ServerEvent { payload } => events.push(payload),
+                            _ => {}
+                        }
+                    }
+                    (updates, events)
+                }
+
+                async fn stored_lww(&self, map: &str, key: &str) -> Option<RecordValue> {
+                    self.factory
+                        .get_or_create(map, hash_to_partition(key))
+                        .get(key, false)
+                        .await
+                        .expect("read")
+                        .map(|r| r.value)
+                }
+
+                /// The next stamp the node clock mints: one counter above the
+                /// last one minted.
+                fn next_stamp(&self) -> Timestamp {
+                    self.svc.write_validator.sanitize_hlc()
+                }
+            }
+
+            /// Alice puts `k` = "v" as op 5 over `a`, then `b`'s connection
+            /// and an observer `o` hold the live query `query`; returns the
+            /// put, `b`, `o` and their receivers, drained.
+            async fn applied_then_watched(
+                rig: &Rig,
+                query: &Query,
+            ) -> (ClientOp, (ConnectionId, Rx), (ConnectionId, Rx)) {
+                let (a, _a_rx) = rig.connect();
+                let (b, mut b_rx) = rig.connect();
+                let (o, mut o_rx) = rig.connect();
+                rig.watch(b, "qb", MAP_LWW, query.clone());
+                rig.watch(o, "qo", MAP_LWW, query.clone());
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let resp = rig
+                    .send(single(ws_ctx(a, "k"), put.clone()))
+                    .await
+                    .expect("applied");
+                assert!(ack_of(&resp).stamps.is_some(), "the first copy is stamped");
+                let _ = rig.sent(b, &mut b_rx).await;
+                let _ = rig.sent(o, &mut o_rx).await;
+                (put, (b, b_rx), (o, o_rx))
+            }
+
+            /// A replay of an applied LWW put on a new connection is
+            /// acknowledged with `replayStamps` `r` and no `stamps`, and that
+            /// connection's live query gets exactly one frame of the key
+            /// stamped `r`, not the stored stamp: the stamped `UPDATE` where
+            /// it shows the key, the confirm `LEAVE` where it does not. The
+            /// observer's identical query gets nothing, and the record is as
+            /// the first copy left it.
+            #[tokio::test]
+            async fn tg_live_008_a_replay_over_a_connection_is_confirmed_at_its_cover_stamp() {
+                for (arm, query, change) in [
+                    ("shown", Query::default(), ChangeEventType::UPDATE),
+                    ("not shown", rejecting(), ChangeEventType::LEAVE),
+                ] {
+                    let rig = rig();
+                    let (put, (b, mut b_rx), (o, mut o_rx)) =
+                        applied_then_watched(&rig, &query).await;
+                    let stored = rig.stored_lww(MAP_LWW, "k").await;
+                    let Some(RecordValue::Lww { timestamp: c, .. }) = &stored else {
+                        panic!("{arm}: k is stored: {stored:?}");
+                    };
+
+                    let resp = rig
+                        .send(single(ws_ctx(b, "k"), put))
+                        .await
+                        .unwrap_or_else(|e| panic!("{arm}: a replay is accepted: {e}"));
+                    let ack = ack_of(&resp);
+                    assert_eq!(ack.stamps, None, "{arm}: a replay has no record stamp");
+                    let replay = ack.replay_stamps.clone().expect("a cover stamp");
+                    assert_eq!(replay.len(), 1, "{arm}: {replay:?}");
+                    assert_eq!(replay[0].op_id, "5");
+                    let r = stamp_of(&replay[0]);
+                    assert!(r > *c, "{arm}: r is minted after the first copy's stamp");
+
+                    let (updates, _) = rig.sent(b, &mut b_rx).await;
+                    let frames: Vec<_> = updates
+                        .iter()
+                        .map(|u| (u.change_type.clone(), u.key.clone(), u.stamp.clone()))
+                        .collect();
+                    assert_eq!(
+                        frames,
+                        [(change, "k".to_string(), Some(r.clone()))],
+                        "{arm}: one frame of k stamped r"
+                    );
+                    let (observed, _) = rig.sent(o, &mut o_rx).await;
+                    assert!(
+                        observed.is_empty(),
+                        "{arm}: the observer gets nothing: {observed:?}"
+                    );
+                    assert_eq!(
+                        rig.stored_lww(MAP_LWW, "k").await,
+                        stored,
+                        "{arm}: the replay changed no record"
+                    );
+                }
+            }
+
+            /// A replay by `alice`, on another connection whose live query
+            /// matches every row, of an op of hers already applied by `ops`:
+            /// the writer and the op of each earlier write, in order, their
+            /// frames drained before the replay. Asserts one `replayStamps`
+            /// entry `r`, above the stored record's stamp, no `stamps` and an
+            /// unchanged record; returns whether the key holds a record and
+            /// the frames the query got, each with whether it is stamped `r`.
+            async fn frames_of_a_replay_after(
+                ops: &[(&str, ClientOp)],
+                replayed: ClientOp,
+            ) -> (bool, Vec<(ChangeEventType, String, rmpv::Value, bool)>) {
+                let rig = rig();
+                let (a, _a_rx) = rig.connect();
+                let (b, mut b_rx) = rig.connect();
+                rig.watch(b, "qb", MAP_LWW, Query::default());
+                for (who, op) in ops {
+                    let mut ctx = ws_ctx(a, &op.key);
+                    ctx.principal = Some(user(who));
+                    let resp = rig.send(single(ctx, op.clone())).await.expect("applied");
+                    assert!(ack_of(&resp).stamps.is_some(), "{who}'s op is applied");
+                }
+                let _ = rig.sent(b, &mut b_rx).await;
+                let key = replayed.key.clone();
+                let stored = rig.stored_lww(MAP_LWW, &key).await;
+
+                let resp = rig
+                    .send(single(ws_ctx(b, &key), replayed))
+                    .await
+                    .expect("a replay is accepted");
+                let ack = ack_of(&resp);
+                assert_eq!(ack.stamps, None, "a replay has no record stamp");
+                let replay = ack.replay_stamps.clone().expect("a cover stamp");
+                assert_eq!(replay.len(), 1, "{replay:?}");
+                let r = stamp_of(&replay[0]);
+                if let Some(RecordValue::Lww { timestamp, .. }) = &stored {
+                    assert!(r > *timestamp, "r {r:?} is above {timestamp:?}");
+                }
+                assert_eq!(
+                    rig.stored_lww(MAP_LWW, &key).await,
+                    stored,
+                    "the replay changed no record"
+                );
+                let (updates, _) = rig.sent(b, &mut b_rx).await;
+                let frames = updates
+                    .into_iter()
+                    .map(|u| (u.change_type, u.key, u.value, u.stamp.as_ref() == Some(&r)))
+                    .collect();
+                (stored.is_some(), frames)
+            }
+
+            /// A put replayed after another writer's newer put of its key is
+            /// confirmed with the key's current value, not with its own: the
+            /// frame's stamp is above the newer put's, so its own value would
+            /// leave the query on the older row.
+            #[tokio::test]
+            async fn tg_live_008_an_overtaken_put_replay_carries_the_newer_value() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
+                let (held, frames) =
+                    frames_of_a_replay_after(&[("alice", put.clone()), ("bob", newer)], put).await;
+                assert!(held, "bob's record is stored");
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::UPDATE,
+                        "k".to_string(),
+                        rmpv::Value::from("newer"),
+                        true
+                    )],
+                    "one UPDATE with bob's value, stamped r"
+                );
+            }
+
+            /// A remove replayed while its key is absent is confirmed with a
+            /// `LEAVE` stamped with its cover stamp.
+            #[tokio::test]
+            async fn tg_live_008_a_remove_replay_of_an_absent_key_is_a_stamped_leave() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let (held, frames) =
+                    frames_of_a_replay_after(&[("alice", put), ("alice", remove.clone())], remove)
+                        .await;
+                assert!(!held, "the key is absent");
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::LEAVE,
+                        "k".to_string(),
+                        rmpv::Value::Nil,
+                        true
+                    )],
+                    "one LEAVE stamped r"
+                );
+            }
+
+            /// A put replayed after its key was removed is confirmed with a
+            /// `LEAVE`, not with the value it once wrote, and does not bring
+            /// the key back.
+            #[tokio::test]
+            async fn tg_live_008_a_put_replay_of_a_removed_key_is_a_stamped_leave() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let (held, frames) =
+                    frames_of_a_replay_after(&[("alice", put.clone()), ("alice", remove)], put)
+                        .await;
+                assert!(!held, "the key is absent");
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::LEAVE,
+                        "k".to_string(),
+                        rmpv::Value::Nil,
+                        true
+                    )],
+                    "one LEAVE stamped r"
+                );
+            }
+
+            /// A remove replayed after another writer put its key again is
+            /// confirmed with that put's value: a `LEAVE` would drop a row the
+            /// map holds.
+            #[tokio::test]
+            async fn tg_live_008_an_overtaken_remove_replay_carries_the_newer_value() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
+                let (held, frames) = frames_of_a_replay_after(
+                    &[("alice", put), ("alice", remove.clone()), ("bob", newer)],
+                    remove,
+                )
+                .await;
+                assert!(held, "bob's record is stored");
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::UPDATE,
+                        "k".to_string(),
+                        rmpv::Value::from("newer"),
+                        true
+                    )],
+                    "one UPDATE with bob's value, stamped r"
+                );
+            }
+
+            /// A replay with a cover stamp sends no `SERVER_EVENT`, to a
+            /// connection holding the map's events or to anyone, and is not
+            /// journaled.
+            #[tokio::test]
+            async fn tg_live_008_a_replay_is_neither_broadcast_nor_journaled() {
+                let rig = rig();
+                let (put, (b, mut b_rx), (o, mut o_rx)) =
+                    applied_then_watched(&rig, &Query::default()).await;
+                let journaled = rig.journaled();
+
+                let resp = rig
+                    .send(single(ws_ctx(b, "k"), put))
+                    .await
+                    .expect("a replay is accepted");
+                assert!(ack_of(&resp).replay_stamps.is_some(), "a cover stamp");
+
+                let (_, b_events) = rig.sent(b, &mut b_rx).await;
+                let (_, o_events) = rig.sent(o, &mut o_rx).await;
+                assert!(b_events.is_empty(), "{b_events:?}");
+                assert!(o_events.is_empty(), "no SERVER_EVENT: {o_events:?}");
+                assert_eq!(rig.journaled(), journaled, "no journal record");
+            }
+
+            /// A replay the lane refuses is answered `Overloaded`, counted as a
+            /// replay, and leaves no stamp minted and no entry queued; its
+            /// resend is answered as a replay with `replayStamps` and counted
+            /// again.
+            #[tokio::test]
+            async fn tg_sync_005_a_replay_refused_at_the_lane_is_resent_and_counted_again() {
+                let (recorder, rig) = recorded_still_rig();
+                let (put, (b, mut b_rx), _) = applied_then_watched(&rig, &Query::default()).await;
+                let lanes = rig.queries().fanout_lanes();
+                let lane = lanes.lane_of(MAP_LWW, "k");
+                lanes.set_entries_bound(1);
+                rig.queries().park_fanout_lanes();
+                let mate = lanes.keys_on_lane_of(MAP_LWW, "k", 1).remove(0);
+                rig.send(single(
+                    ws_ctx(b, &mate),
+                    op(Kind::LwwPut, &mate, None, ORIGIN_B, "m"),
+                ))
+                .await
+                .expect("admitted below the bound");
+                assert_eq!(lanes.entries(lane), 1, "the lane is at its bound");
+                let before = rig.next_stamp();
+
+                let refused = rig.send(single(ws_ctx(b, "k"), put.clone())).await;
+                assert!(
+                    matches!(refused, Err(OperationError::Overloaded)),
+                    "{refused:?}"
+                );
+                assert_eq!(lanes.refusals(lane, RefusalBound::Entries), 1);
+                assert_eq!(series(&recorder, SKIPPED_MARK), Some(1.0), "counted");
+                let after = rig.next_stamp();
+                assert_eq!(
+                    (after.millis, after.counter),
+                    (before.millis, before.counter + 1),
+                    "the refused replay minted nothing"
+                );
+                assert_eq!(lanes.pending(MAP_LWW, "k"), 0, "nothing queued for k");
+
+                lanes.set_entries_bound(1024);
+                rig.queries().release_fanout_lanes();
+                let resp = rig
+                    .send(single(ws_ctx(b, "k"), put))
+                    .await
+                    .expect("the resend is accepted");
+                let replay = ack_of(&resp).replay_stamps.clone().expect("a cover stamp");
+                assert_eq!(series(&recorder, SKIPPED_MARK), Some(2.0), "counted again");
+                let r = stamp_of(&replay[0]);
+                let (updates, _) = rig.sent(b, &mut b_rx).await;
+                assert!(
+                    updates
+                        .iter()
+                        .any(|u| u.key == "k" && u.stamp.as_ref() == Some(&r)),
+                    "{updates:?}"
+                );
+            }
+
+            /// A replay whose read of its key fails is answered `Internal`
+            /// with no ticket held and nothing minted; the resend reads the
+            /// stored put and confirms it with its value at the cover stamp.
+            #[tokio::test]
+            async fn tg_sync_005_a_replay_whose_read_fails_holds_no_ticket() {
+                let rig = still_rig();
+                let (put, (b, mut b_rx), _) = applied_then_watched(&rig, &Query::default()).await;
+                let lanes = rig.queries().fanout_lanes();
+                let lane = lanes.lane_of(MAP_LWW, "k");
+                rig.factory
+                    .get_or_create(MAP_LWW, hash_to_partition("k"))
+                    .evict("k", false);
+                rig.store.reject_reads_to("k");
+                let outstanding = lanes.outstanding(lane);
+                let before = rig.next_stamp();
+
+                let refused = rig.send(single(ws_ctx(b, "k"), put.clone())).await;
+                assert!(
+                    matches!(refused, Err(OperationError::Internal(_))),
+                    "{refused:?}"
+                );
+                assert_eq!(lanes.outstanding(lane), outstanding, "no ticket held");
+                let after = rig.next_stamp();
+                assert_eq!(
+                    (after.millis, after.counter),
+                    (before.millis, before.counter + 1),
+                    "the refused replay minted nothing"
+                );
+
+                rig.store.reject_read_keys.lock().remove("k");
+                let resp = rig
+                    .send(single(ws_ctx(b, "k"), put))
+                    .await
+                    .expect("the resend is accepted");
+                let replay = ack_of(&resp).replay_stamps.clone().expect("a cover stamp");
+                let r = stamp_of(&replay[0]);
+                let (updates, _) = rig.sent(b, &mut b_rx).await;
+                let frames: Vec<_> = updates
+                    .iter()
+                    .map(|u| (u.change_type.clone(), u.value.clone(), u.stamp.clone()))
+                    .collect();
+                assert_eq!(
+                    frames,
+                    [(ChangeEventType::UPDATE, rmpv::Value::from("v"), Some(r))],
+                    "the stored put, confirmed at r"
+                );
+            }
+
+            /// `conn`'s live subscribe of every value of the LWW map as
+            /// `query_id`; returns its snapshot, once sent.
+            async fn subscribe(
+                rig: &Rig,
+                queries: &Arc<QueryService>,
+                conn: ConnectionId,
+                rx: &mut Rx,
+                query_id: &str,
+            ) -> QueryRespPayload {
+                let mut ctx =
+                    OperationContext::new(1, service_names::QUERY, make_timestamp(), 5000);
+                ctx.connection_id = Some(conn);
+                let answered = Arc::clone(queries)
+                    .oneshot(Operation::QuerySubscribe {
+                        ctx,
+                        payload: QuerySubMessage {
+                            payload: QuerySubPayload {
+                                query_id: query_id.to_string(),
+                                map_name: MAP_LWW.to_string(),
+                                query: Query::default(),
+                                fields: None,
+                                snapshot_only: false,
+                            },
+                        },
+                    })
+                    .await;
+                assert!(
+                    matches!(answered, Ok(OperationResponse::Empty)),
+                    "{answered:?}"
+                );
+                let handle = rig.registry.get(conn).expect("connected");
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let Some(frame) = handle.recv_pumped(rx) else {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            continue;
+                        };
+                        let Some(bytes) = frame.payload() else {
+                            continue;
+                        };
+                        if let Ok(Message::QueryResp(resp)) = rmp_serde::from_slice(bytes) {
+                            if resp.payload.query_id == query_id {
+                                return resp.payload;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the snapshot is sent")
+            }
+
+            /// A replay parked before the key's writer while a live subscribe
+            /// mints its watermark and the earlier copy is applied: its cover
+            /// stamp is minted after that apply, so every snapshot of the
+            /// connection whose watermark is above it holds the op's value,
+            /// and a subscribe after the ack has a watermark above it.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn tg_live_008_a_snapshot_after_a_cover_stamp_holds_the_replayed_op() {
+                let (rig, queries) = still_rig_with_queries();
+                let (a, _a_rx) = rig.connect();
+                let (b, mut b_rx) = rig.connect();
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+
+                let mut park = rig.svc.test_park_before_acquire(MAP_LWW, "k");
+                let replay = {
+                    let svc = Arc::clone(&rig.svc);
+                    let replay = single(ws_ctx(b, "k"), put.clone());
+                    tokio::spawn(async move { svc.oneshot(replay).await })
+                };
+                park.wait_parked().await;
+                let before = subscribe(&rig, &queries, b, &mut b_rx, "before").await;
+                rig.send(single(ws_ctx(a, "k"), put))
+                    .await
+                    .expect("the earlier copy is applied");
+                park.release();
+                let resp = replay.await.expect("join").expect("the replay is accepted");
+                let replay_stamps = ack_of(&resp).replay_stamps.clone().expect("a cover stamp");
+                let r = stamp_of(&replay_stamps[0]);
+                let after = subscribe(&rig, &queries, b, &mut b_rx, "after").await;
+
+                let holds = |snapshot: &QueryRespPayload| {
+                    snapshot
+                        .results
+                        .iter()
+                        .any(|row| row.key == "k" && row.value == rmpv::Value::from("v"))
+                };
+                for snapshot in [&before, &after] {
+                    let w = snapshot
+                        .watermark
+                        .clone()
+                        .expect("a live snapshot's watermark");
+                    if w > r {
+                        assert!(
+                            holds(snapshot),
+                            "{}: watermark {w:?} > r {r:?} but no applied copy: {snapshot:?}",
+                            snapshot.query_id
+                        );
+                    }
+                }
+                assert!(
+                    after.watermark.clone().expect("a watermark") > r,
+                    "a subscribe after the ack is above r"
+                );
+            }
+
+            /// A replay over HTTP `/sync`, and a replay of an OR op over a
+            /// connection, are answered as before: no `replayStamps` and no
+            /// frame.
+            #[tokio::test]
+            async fn tg_sync_005_http_and_or_replays_get_no_cover_stamp() {
+                let rig = rig();
+                let alice = user("alice");
+                let (b, mut b_rx) = rig.connect();
+                rig.watch(b, "qb", MAP_LWW, Query::default());
+                rig.watch(b, "qb-or", MAP_OR, Query::default());
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let add = op(Kind::OrAdd, "o", Some("6"), ORIGIN_A, "v");
+                for first in [put.clone(), add.clone()] {
+                    let key = first.key.clone();
+                    rig.send(single(http_ctx(&alice, &key), first))
+                        .await
+                        .expect("applied");
+                }
+                let _ = rig.sent(b, &mut b_rx).await;
+
+                for (what, replay) in [
+                    ("an HTTP LWW replay", single(http_ctx(&alice, "k"), put)),
+                    ("a WebSocket OR replay", single(ws_ctx(b, "o"), add)),
+                ] {
+                    let resp = rig.send(replay).await.expect("accepted");
+                    let ack = ack_of(&resp);
+                    assert_eq!(ack.stamps, None, "{what}");
+                    assert_eq!(ack.replay_stamps, None, "{what}");
+                    let (updates, events) = rig.sent(b, &mut b_rx).await;
+                    assert!(updates.is_empty(), "{what}: no frame: {updates:?}");
+                    assert!(events.is_empty(), "{what}: no event: {events:?}");
+                }
+            }
         }
 
         /// A client op's replay mark survives a crash through its own WAL
