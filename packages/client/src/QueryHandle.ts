@@ -357,7 +357,8 @@ export class QueryHandle<T> {
     this.listeners.add(callback);
 
     // If this is the first listener, activate subscription
-    if (this.listeners.size === 1) {
+    const isFirst = this.listeners.size === 1;
+    if (isFirst) {
       this.answered = false;
       this.syncEngine.subscribeToQuery(this);
     } else if (!this.emitOwed || !this.firstListIsDue()) {
@@ -371,6 +372,7 @@ export class QueryHandle<T> {
     // [FIX]: Attempt to load local results immediately if available
     // This ensures that if data is already in storage but sync hasn't happened,
     // we still show something.
+    let loaded = false;
     this.runningPreloads++;
     this.loadInitialLocalData()
       .then((data) => {
@@ -378,6 +380,7 @@ export class QueryHandle<T> {
         // subscription of this handle, so it is only used while neither is there.
         // Even if data is empty, we might want to tell the subscriber "nothing here yet".
         if (!this.answered && !this.holdsServerRow()) {
+          loaded = true;
           this.onResult(data, 'local');
         }
       })
@@ -390,6 +393,9 @@ export class QueryHandle<T> {
       .then(() => {
         this.runningPreloads--;
         for (const key of this.sources.keys()) this.dropSourceOfNothing(key);
+        // Rows kept from an earlier subscription, which storage did not replace: a
+        // listener that comes back offline would otherwise hear nothing.
+        if (isFirst && !loaded && !this.answered && this.rows.size > 0) this.emitOwed = true;
         if (this.emitOwed) this.scheduleFlush();
       });
 
@@ -738,9 +744,11 @@ export class QueryHandle<T> {
    */
   private discardOverlays(): void {
     for (const key of this.overlays.keys()) {
-      // The own value stays shown and is now the key's row. Over a row the server
-      // gave it keeps that row's source: the handle still holds more than storage.
-      if (!this.rows.has(key) || !this.isServerRow(key)) this.sources.set(key, 'own');
+      // The own value stays shown, but how the write ends is not told to this handle
+      // any more, so the pre-load of the next subscription may replace it. Over a row
+      // the server gave it keeps that row's source: the handle still holds more than
+      // storage.
+      if (!this.rows.has(key) || !this.isServerRow(key)) this.sources.set(key, 'storage');
     }
     const keys = [...this.overlays.keys()];
     this.overlays.clear();

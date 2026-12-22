@@ -107,7 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP `topgun_subscribe` feed carry an own write when it is made and, if it is refused, its reversal;
   editing a row loaded by `loadMore()` keeps it in the list; rows a query reads from local storage
   before the server answers hold only the `fields` asked for, and arrive together with writes made
-  meanwhile; a page of `loadMore()` that arrives late no longer replaces a newer live row. Not covered:
+  meanwhile; a page of `loadMore()` that arrives late no longer replaces a newer live row; a listener
+  that subscribes again offline to a query object it had left is given the rows the object kept,
+  where it used to hear nothing. Not covered:
   queries with a `cursor`, hybrid queries and live searches, which show an own write at the server's
   update; OR-Map entries, which are no query rows; and a write that changes only a `Date`, a `Map` or
   a `Set` inside the value, which does not show at once. After several quick writes of one key the

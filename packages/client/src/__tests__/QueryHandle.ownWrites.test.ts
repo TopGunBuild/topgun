@@ -730,6 +730,40 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
       }
     });
 
+    test('a write that fails after the last listener left is gone when one comes back', async () => {
+      scene.online = false;
+      scene.kv.set(`${MAP}:k`, V0);
+      const view = scene.view();
+      await turn();
+      const write = scene.uncommitted('k', W);
+      expect(view.row('k')).toEqual(W);
+      view.unsubscribe();
+      scene.manager.ownWriteFailed(write);
+      view.subscribe();
+      await turn();
+      expect(view.emissions.at(-1)).toEqual([['k', V0]]);
+    });
+
+    test.each([
+      ['with older rows in storage', false],
+      ['when storage cannot be read', true],
+    ])('a listener that comes back offline is given the retained rows, %s', async (_, broken) => {
+      const view = answered({ k: { v: 'server' } });
+      await turn();
+      view.unsubscribe();
+      scene.online = false;
+      scene.kv.set(`${MAP}:k`, V0);
+      if (broken) {
+        scene.storageGate = Promise.reject(new Error('storage is broken'));
+        scene.storageGate.catch(() => {});
+      }
+      const before = view.emissions.length;
+      view.subscribe();
+      await turn();
+      await turn();
+      expect(view.emissions.slice(before)).toEqual([[['k', { v: 'server' }]]]);
+    });
+
     test("the server's answer ends the wait and the pre-load after it", async () => {
       scene.kv.set(`${MAP}:deleted`, V0);
       let release = () => {};
