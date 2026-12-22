@@ -85,7 +85,19 @@ const client = new TopGunClient({
 });
 ```
 
-`IDBAdapter` takes **no constructor arguments**. The database name is set when `client.start()` (or any client operation that eagerly initializes storage) calls `adapter.initialize('topgun_offline_db')`.
+`IDBAdapter` takes **no constructor arguments**. The database opens when you create the client, and it is named `topgun_offline_db`.
+
+### Choosing the database name
+
+To use another name, for example because two apps share one origin, call `initialize()` **before** you create the client:
+
+```typescript
+const adapter = new IDBAdapter();
+adapter.initialize('my-app');
+const client = new TopGunClient({ storage: adapter });
+```
+
+The first call decides. A call made after the client was created has no effect, and `IDBAdapter` warns about it in the console.
 
 ### Non-blocking initialization
 
@@ -97,12 +109,11 @@ const client = new TopGunClient({ storage: adapter });
 
 // Writes work immediately — queued, then flushed
 client.getMap('todos').set('task-1', { text: 'Hello' });
-
-// If you need to ensure persistence before continuing:
-await adapter.waitForReady();
 ```
 
-Read operations (`get`, `getMeta`, `getPendingOps`, `getAllKeys`) await `waitForReady()` internally — they always see the latest state including queued writes.
+Read operations (`get`, `getMeta`, `getPendingOps`, `getAllKeys`) wait until the database is open — they always see the latest state including queued writes. To find out whether it is open, use [`client.start()`](/docs/reference/client#start).
+
+If the database cannot be opened, the queued writes and every later read and write reject with the error of the open. After `close()` every read and write rejects too. In both cases `initialize()` opens the database again. Where there is no IndexedDB (Node, a server-side render) the open fails with an error named `NotSupportedError`.
 
 ### Methods
 
@@ -118,7 +129,7 @@ The `IDBAdapter` implements the full `IStorageAdapter` interface (see above). Al
 | `op_log` | Append-only operation log (auto-incrementing `id`) |
 | `meta_store` | Internal metadata (tombstones, last-synced HLC, etc.) |
 
-The database name is `topgun_offline_db` by default — pass a different name to `initialize()` to scope multiple apps in the same origin.
+The database name is `topgun_offline_db` unless you [choose another one](#choosing-the-database-name).
 
 ## EncryptedStorageAdapter
 
@@ -165,7 +176,7 @@ import type { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 
 class MyAdapter implements IStorageAdapter {
   async initialize(dbName: string) {
-    // Open backing store
+    // Open the backing store. If it is open or opening already, open nothing.
   }
 
   async close() {
@@ -232,11 +243,12 @@ class MyAdapter implements IStorageAdapter {
 
 ### Implementation contract
 
-Custom adapters must honor three invariants the sync engine depends on:
+Custom adapters must honor four rules the sync engine depends on:
 
 1. **Atomic single-key writes.** `put` and `remove` should commit fully or not at all. A half-written record corrupts the Merkle tree and the next delta sync will diverge.
 2. **Op-log rows.** `appendOpLog` and `commitWrite` must assign increasing IDs and never issue one twice in the life of the store, deleted rows included (SQLite: `AUTOINCREMENT`) — a retried delete of a reused ID would remove another, unsent write. `deleteOp(id)` removes the row; deleting an absent row succeeds. `deleteOps(ids)` removes all the given rows in one transaction or none of them; leave it out if your store cannot, and the engine calls `deleteOp` once per row. `markOpsSynced` is deprecated and not called. Store and return every field of an op row as given, `opOrigin` included; an adapter that drops it makes the op go out without an origin, as before the field existed. A call that rejects after its row was written is safe: the engine reports no floor that row could be below.
 3. **Persistence across restarts.** `getAllKeys` and `get` must return what was written before the last `close()` — otherwise the client cannot rehydrate maps after reload.
+4. **Opening.** The client calls `initialize` once, when it is created. It may be called again on a store that is open or opening (an app may have opened it first): that call opens nothing and ends as the first one did. Every other method may be called before the store is open. It then waits for the open, and rejects if the open failed. Never answer an early read with "nothing": the client would believe that nothing is stored. If `initialize` returns before the store is open, add `waitForReady`, which resolves once it is open and rejects if it cannot be opened.
 
 The IndexedDB adapter satisfies these via transactions on `kv_store` and `op_log`. Implementations on other stores should use the equivalent primitive (SQL transactions, append-only files with fsync, conditional writes, etc.).
 

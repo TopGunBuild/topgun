@@ -137,10 +137,22 @@ If you write your own connection provider (anything that implements `IConnection
 ### `start()`
 
 ```typescript
-public async start(): Promise<void>
+public start(): Promise<void>
 ```
 
-Initializes the storage adapter (calls `storage.initialize('topgun_offline_db')`). For local-only mode this is optional — `IDBAdapter` initializes lazily on first read/write. Calling `start()` eagerly is useful when you want to surface storage errors before the UI renders.
+Optional. The storage opens by itself when you create the client, and reads and writes made before it is open wait for it. Await `start()` when you want to know that the storage is open, or to catch that it is not:
+
+```typescript
+try {
+  await client.start();
+} catch (err) {
+  console.warn('This browser does not let the page store data:', err);
+}
+```
+
+It resolves once the storage is open and rejects with the storage's own error when it cannot be opened, for example because the browser blocks it. You can call it at any time and as often as you like; the outcome is always the same, and there is no second attempt until the page is reloaded.
+
+If the storage cannot be opened, the app goes on working for as long as the page is open: what the user enters is shown, and data from the server too. But nothing is stored, and what the user enters is not sent to the server either. The client logs this once as an error. Where there is no IndexedDB at all, as in a server-side render, it is a warning.
 
 ### `getMap(name)`
 
