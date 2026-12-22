@@ -21,10 +21,10 @@ use crate::storage::ephemeral::{StorageClassRefusal, StorageClassResolver};
 #[cfg(test)]
 use crate::storage::map_data_store::MAX_RECORD_CHARGE_BYTES;
 use crate::storage::map_data_store::{
-    check_map_name, check_tenant, merkle_leaf_hash, CommitDurability, DropOutcome, FlushCommit,
-    LeafSink, Loaded, MapDataStore, MapNameRefused, MerkleLeaf, PutValue, RecordTooLarge,
-    ScanBatch, ScanCursor, ScanOrder, StoreBrokenCause, StoreErrorClass, StoreInconsistent,
-    StoreWrite, WriteSource, CAPACITY_REFUSALS_COUNTER,
+    check_map_name, check_tenant, merkle_leaf_hash, DropOutcome, FlushCommit, LeafSink, Loaded,
+    MapDataStore, MapNameRefused, MerkleLeaf, PutValue, RecordTooLarge, ScanBatch, ScanCursor,
+    ScanOrder, StoreBrokenCause, StoreErrorClass, StoreInconsistent, StoreWrite, WriteSource,
+    CAPACITY_REFUSALS_COUNTER,
 };
 // The one routing function of WAL partitions; the version row key uses it too.
 use crate::storage::key_writer::OpMarkRef;
@@ -34,6 +34,10 @@ use crate::storage::wal::{
     describe_wal_watermark_metrics, OpMark, OrDelta, RecoveredOpMark, Wal, WalEntry,
     WalFsyncPolicy, WalOp, WalStorePayload, WAL_WATERMARK_LAG_GAUGE,
 };
+
+#[path = "seq_fence.rs"]
+mod seq_fence;
+use self::seq_fence::SequenceFence;
 
 /// Boot pending-map seeding seam (C12 re-introduction). Reused from the
 /// crash/recovery harness's vocabulary rather than duplicated here — see
@@ -1019,18 +1023,6 @@ struct TestParks {
     /// Parks the next `flushed_watermark` between its two reads, blocking its
     /// thread: `(reached, release)`.
     fence: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-}
-
-/// The fence's state over an inner store with commit counters: the value it
-/// returns, and at most one captured value waiting for the durable point
-/// that covers it.
-#[derive(Default)]
-struct FenceState {
-    /// Only increases.
-    published: u64,
-    /// `(value, need)`: published once the inner store's `durable` count
-    /// reaches `need`, the count of returned commits read after `value`.
-    candidate: Option<(u64, u64)>,
 }
 
 #[cfg(test)]
@@ -2127,8 +2119,9 @@ pub struct WriteBehindDataStore {
     /// Staging area for read-your-writes consistency.
     /// `value`: `Some(value)` = pending write, `None` = pending delete.
     staging: DashMap<(String, String), StagingSlot>,
-    /// Monotonically increasing operation counter for ordering.
-    sequence: AtomicU64,
+    /// The ordering counter, the pending set and the tombstone fence
+    /// (`TG-WB-001`).
+    seq_fence: SequenceFence,
     /// Node-wide count of pending entries across all partition queues.
     pending_count: AtomicU64,
     /// Node-wide sum of the `charge` of every buffered entry, queued or held
@@ -2160,20 +2153,6 @@ pub struct WriteBehindDataStore {
     wal: Option<WalTracking>,
     /// WAL sequence counter, monotonically increasing per-entry for ordering.
     wal_sequence: AtomicU64,
-    /// Entry sequences ASSIGNED but not yet RESOLVED — a write is resolved when
-    /// its bytes reach the inner store (flushed) OR a later write to the same key
-    /// coalesces it away (retired, its data carried forward by the survivor).
-    ///
-    /// The smallest still-pending sequence is the PREFIX-COMPLETE flushed
-    /// watermark (see [`flushed_watermark`](MapDataStore::flushed_watermark)):
-    /// every sequence below it is resolved, with no mid-range hole. This is the
-    /// real byte-durability signal the tombstone frontier fences the prune on —
-    /// NOT the last-assigned counter, which advances at enqueue and would let a
-    /// prune drop a tombstone still buffered in RAM.
-    pending_seqs: Mutex<BTreeSet<u64>>,
-    /// The tombstone fence's published value and its held candidate, over an
-    /// inner store with commit counters (`TG-WB-001`). Never the commit lock.
-    fence: Mutex<FenceState>,
     /// Cross-tick state of the stalled-watermark watchdog: how long each
     /// partition's smallest pending sequence has held still, and which sequence
     /// is one confirming sample away from a `TrackerLeak` verdict.
@@ -2466,7 +2445,7 @@ impl WriteBehindDataStore {
             config,
             queues: DashMap::new(),
             staging: DashMap::new(),
-            sequence: AtomicU64::new(0),
+            seq_fence: SequenceFence::new(0),
             pending_count: AtomicU64::new(0),
             buffered_bytes: AtomicU64::new(0),
             flush_notify: flush_notify.clone(),
@@ -2476,8 +2455,6 @@ impl WriteBehindDataStore {
             store_broken_seen: AtomicBool::new(false),
             wal,
             wal_sequence: AtomicU64::new(wal_sequence_start),
-            pending_seqs: Mutex::new(BTreeSet::new()),
-            fence: Mutex::new(FenceState::default()),
             stall_watch: Mutex::new(StallWatch::default()),
             flush_loop: Mutex::new(None),
             #[cfg(test)]
@@ -2863,25 +2840,12 @@ impl WriteBehindDataStore {
         Err(anyhow::Error::new(failure).context(context))
     }
 
-    /// Assign the next ordering sequence AND record it pending byte-durability in
-    /// one atomic step, under the `pending_seqs` lock. Folding the `fetch_add` and
-    /// the set insert under the same lock `flushed_watermark()` reads is what makes
-    /// the watermark prefix-complete under concurrency: a separate bump-then-track
-    /// leaves a window where the counter is already incremented but the set is
-    /// still empty, during which `flushed_watermark()`'s empty-set branch would
-    /// return `sequence.load()` — a value ABOVE the just-assigned, still-buffered
-    /// sequence (a mid-range hole that could license pruning a non-durable
-    /// tombstone). Returns the assigned sequence.
+    /// Assign the next ordering sequence and record it pending, in one step
+    /// (`TG-WB-001`, see [`SequenceFence::assign`]).
     fn assign_tracked_sequence(&self) -> u64 {
-        let mut pending = self.pending_seqs();
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        pending.insert(seq);
-        seq
+        self.seq_fence.assign()
     }
 
-    /// Lock the pending-sequence set, recovering from a poisoned mutex (a prior
-    /// panic while holding it leaves a consistent set — a stale entry only holds
-    /// the watermark back, the safe direction).
     /// Waits, until `deadline`, for the flush loop to finish the batch it may be
     /// applying. It checks the shutdown signal only between ticks, and draining
     /// while it is mid-batch would apply one key's in-flight write and a later
@@ -2912,18 +2876,12 @@ impl WriteBehindDataStore {
         }
     }
 
-    fn pending_seqs(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
-        self.pending_seqs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Record `seq` as enqueued-but-not-yet-durable. Test-only injector for
     /// exercising the watermark deterministically; production assigns and tracks
     /// atomically via [`assign_tracked_sequence`](Self::assign_tracked_sequence).
     #[cfg(test)]
     fn track_pending(&self, seq: u64) {
-        self.pending_seqs().insert(seq);
+        self.seq_fence.track(seq);
     }
 
     /// The cell of the queued in-place write for `(map, key)`, if the key's
@@ -2995,11 +2953,7 @@ impl WriteBehindDataStore {
     /// The fence's published value and held candidate.
     #[cfg(test)]
     pub(crate) fn test_fence_state(&self) -> (u64, Option<(u64, u64)>) {
-        let fence = self
-            .fence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (fence.published, fence.candidate)
+        self.seq_fence.state()
     }
 
     #[cfg(test)]
@@ -3471,7 +3425,7 @@ impl WriteBehindDataStore {
     /// superseded by a coalescing write (retired). This is what lets
     /// the prefix-complete flushed watermark advance past `seq`.
     fn resolve_pending(&self, seq: u64) {
-        self.pending_seqs().remove(&seq);
+        self.seq_fence.resolve(seq);
     }
 
     /// Snapshot the pending staging entries for one map as a key-sorted map of
@@ -6220,7 +6174,7 @@ impl MapDataStore for WriteBehindDataStore {
     async fn soft_flush(&self) -> anyhow::Result<u64> {
         // Notify the background task to flush immediately
         self.flush_notify.notify_one();
-        Ok(self.sequence.load(Ordering::Relaxed))
+        Ok(self.seq_fence.assigned())
     }
 
     fn assigned_write_sequence(&self) -> u64 {
@@ -6228,7 +6182,7 @@ impl MapDataStore for WriteBehindDataStore {
         // in-flight write's sequence. The tombstone frontier snapshots this at
         // stamp time; because the tombstone's own byte-write was enqueued (and
         // thus assigned a sequence) strictly before the stamp, this is `>=` it.
-        self.sequence.load(Ordering::Relaxed)
+        self.seq_fence.assigned()
     }
 
     /// The tombstone fence (`TG-WB-001`).
@@ -6247,41 +6201,12 @@ impl MapDataStore for WriteBehindDataStore {
     /// return and the raw value is returned as it is. Neither path takes the
     /// inner store's commit lock: callers sit on the client-sync path.
     fn flushed_watermark(&self) -> u64 {
-        // The guard ends here: a settle that resolves entries needs it.
-        let raw = {
-            let pending = self.pending_seqs();
-            match pending.iter().next().copied() {
-                Some(min_pending) => min_pending,
-                None => self.sequence.load(Ordering::Relaxed),
-            }
-        };
-        #[cfg(test)]
-        self.fence_park_point();
-        // After `raw`: an entry is resolved only after its commit returned
-        // and was counted, so `returned` counts every commit `raw` covers.
-        let Some(CommitDurability { returned, durable }) = self.inner.commit_durability() else {
-            return raw;
-        };
-        let mut fence = self
-            .fence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((value, need)) = fence.candidate {
-            if durable >= need {
-                fence.published = fence.published.max(value);
-                fence.candidate = None;
-            }
-        }
-        // One candidate until it is published: replacing it by a newer one
-        // could starve the fence under continuous load.
-        if fence.candidate.is_none() {
-            if durable >= returned {
-                fence.published = fence.published.max(raw);
-            } else {
-                fence.candidate = Some((raw, returned));
-            }
-        }
-        fence.published
+        self.seq_fence.watermark(|| {
+            // Between the raw read and the counter read.
+            #[cfg(test)]
+            self.fence_park_point();
+            self.inner.commit_durability()
+        })
     }
 
     async fn hard_flush(&self) -> anyhow::Result<()> {
@@ -12784,7 +12709,7 @@ mod tests {
                     .len()
             })
             .sum();
-        let pending_sequences = store.pending_seqs().len();
+        let pending_sequences = store.seq_fence.pending_len();
         let loaded = store.load(SCHEDULE_MAP, "E").await.unwrap();
         // The pass's one commit stops at its first refused write, on A, and
         // starts the hold with every entry back untouched.
@@ -15825,6 +15750,12 @@ mod durability_tests {
 #[path = "prefix_watermark_proptest.rs"]
 mod prefix_watermark_proptest;
 
+/// Searches the interleavings of the sequence fence (`TG-WB-001`) with
+/// shuttle, over the kernel instantiated on shuttle's primitives.
+#[cfg(test)]
+#[path = "seq_fence_interleavings.rs"]
+mod seq_fence_interleavings;
+
 /// The deterministic write-behind + WAL crash/recovery harness's vocabulary
 /// (op alphabet, incarnation shape, defect modes, reference-model trait,
 /// typed violations).
@@ -17852,10 +17783,14 @@ mod background_task_panic_tests {
             .expect("write");
 
         poison(&store, |store| {
-            let _guard = store.pending_seqs.lock().expect("not yet poisoned");
+            let _guard = store
+                .seq_fence
+                .pending_lock()
+                .lock()
+                .expect("not yet poisoned");
             panic!("injected panic under the pending_seqs lock");
         });
-        assert!(store.pending_seqs.is_poisoned());
+        assert!(store.seq_fence.pending_lock().is_poisoned());
 
         // The drain resolves the entry's sequence under this lock.
         store
