@@ -450,11 +450,15 @@ describe('a storage that opens slowly does not hold back the login', () => {
   it('a credential read late does not replace the one the server issued', async () => {
     const storage = new OpeningStorage(usedDisk());
     storage.disk.meta.set('deviceId', 'old');
+    // The read takes the old value and answers late, so it does not see the new one.
+    const read = storage.hold((call) => call.op === 'getMeta' && call.key === 'deviceToken');
     const { wire } = start(storage);
+    storage.open();
     wire.openSocket();
     await pass(2_000);
     wire.say({ type: 'DEVICE_ACK', deviceId: 'new', deviceToken: 'issued' });
-    storage.open();
+    await settle();
+    read.open();
     await pass(10);
     wire.lose();
     wire.openSocket();
