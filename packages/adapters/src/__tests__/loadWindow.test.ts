@@ -7,12 +7,13 @@ import { webcrypto } from 'node:crypto';
 import { HLC } from '@topgunbuild/core';
 import type { ORMap, ORMapRecord } from '@topgunbuild/core';
 import { EncryptedStorageAdapter, IStorageAdapter, TopGunClient } from '@topgunbuild/client';
-import { Wire, settle } from '../../../client/src/__tests__/helpers/orMapHarness';
+import { Wire } from '../../../client/src/__tests__/helpers/orMapHarness';
 import {
   orMapKeyTombstonesBucketKey,
   orMapKeyTombstonesBucketOf,
 } from '../../../client/src/utils/orMapKeyTombstones';
 import { IDBAdapter } from '../IDBAdapter';
+import { followWork } from './helpers/work';
 
 jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
   get NullConnectionProvider() {
@@ -29,8 +30,8 @@ const record = (value: string): ORMapRecord<string> => {
   const timestamp = hlc.now();
   return { value, timestamp, tag: HLC.toString(timestamp) };
 };
-/** IndexedDB answers over several macrotasks, an encryption over some more. */
-const quiet = () => settle(80);
+/** Resolves when nothing encrypts, decrypts or uses the database any more. */
+let quiet: () => Promise<void>;
 
 let dbName: string;
 let dbCounter = 0;
@@ -45,9 +46,13 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   dbName = `load_window_${Date.now()}_${dbCounter++}`;
+  quiet = followWork();
 });
 afterEach(async () => {
+  // A database closed under a running call would fail it.
+  await quiet();
   for (const close of closing.splice(0)) await close();
+  jest.restoreAllMocks();
 });
 
 type Reads = (method: string, storageKey?: string) => boolean;

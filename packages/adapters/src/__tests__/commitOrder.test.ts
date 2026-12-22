@@ -18,6 +18,7 @@ import {
 import { EncryptionManager } from '../../../client/src/crypto/EncryptionManager';
 import { logger } from '../../../client/src/utils/logger';
 import { IDBAdapter } from '../IDBAdapter';
+import { followWork } from './helpers/work';
 
 const MAP = 'm';
 const realSetImmediate = setImmediate;
@@ -240,6 +241,7 @@ describe('an engine built before its storage is opened', () => {
   });
 
   it('built by an awaited factory over an encrypting adapter: the same', async () => {
+    const quiet = followWork();
     const key = await aesKey();
     const wrap = (inner: IDBAdapter) => new EncryptedStorageAdapter(inner, key);
     await storeOne(wrap);
@@ -251,7 +253,7 @@ describe('an engine built before its storage is opened', () => {
     const { sent, write, start } = await create();
     await start();
     await write('new');
-    await settle();
+    await quiet();
     expect(sent).toEqual(['stored', 'new']);
   });
 
