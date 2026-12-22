@@ -171,6 +171,8 @@ async function waitUntil(
  * present in the initial QUERY_RESP snapshot.
  */
 async function waitForSynced(client: TopGunClient, timeoutMs = 20_000): Promise<void> {
+  // A write counts as pending only once its commit resolved, after the current turn.
+  await waitMs(0);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (client.getPendingOpsCount() === 0) return;

@@ -119,6 +119,8 @@ describe('Integration: own writes in live queries (TG-LIVE-008)', () => {
   /** Writes from the other client, and waits until the server acknowledged them. */
   async function seed(mapName: string, rows: Record<string, Row>): Promise<void> {
     for (const [key, row] of Object.entries(rows)) other.getMap<string, Row>(mapName).set(key, row);
+    // A write counts as pending only once its commit resolved, after the current turn.
+    await sleep(0);
     await until('the seed is acknowledged', () => other.getPendingOpsCount() === 0);
     await sleep(0);
   }

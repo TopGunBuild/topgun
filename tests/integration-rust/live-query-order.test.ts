@@ -283,10 +283,17 @@ describe('Integration: live query order matches the server (client <-> Rust serv
         if (value === null) writerMap.remove(key);
         else writerMap.set(key, value);
       };
-      const drained = () => w.getPendingOpsCount() === 0;
+      const drained = async (what: string) => {
+        // A write counts as pending only once its commit resolved, after the current turn.
+        await sleep(0);
+        await waitFor(
+          () => w.getPendingOpsCount() === 0,
+          () => what,
+        );
+      };
 
       for (const write of seed) apply(write);
-      await waitFor(drained, () => 'seed acknowledged');
+      await drained('seed acknowledged');
       // An acknowledged write can still be missing from a scan; wait until a fresh
       // server page holds the whole seed before the live subscribe.
       const all = await (async () => {
@@ -376,7 +383,7 @@ describe('Integration: live query order matches the server (client <-> Rust serv
 
         for (const write of writes) {
           apply(write);
-          await waitFor(drained, () => `write ${JSON.stringify(write)} acknowledged`);
+          await drained(`write ${JSON.stringify(write)} acknowledged`);
           // The write's QUERY_UPDATEs may trail its acknowledgement; poll until
           // the handle shows what a fresh page holds.
           const deadline = Date.now() + 20_000;
@@ -446,6 +453,8 @@ describe('Integration: a map of values that have no order leaves the node answer
     fill(live, 64);
     fill(once, 200);
     c.getMap<string, Row>(other).set('k', { all: 1 });
+    // A write counts as pending only once its commit resolved, after the current turn.
+    await sleep(0);
     await waitFor(
       () => c.getPendingOpsCount() === 0,
       () => 'writes acknowledged',

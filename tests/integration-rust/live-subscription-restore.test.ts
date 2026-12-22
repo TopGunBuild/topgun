@@ -292,14 +292,20 @@ class Subscriber {
   }
 }
 
+async function acked(writer: TopGunClient): Promise<void> {
+  // A write counts as pending only once its commit resolved, after the current turn.
+  await sleep(0);
+  await waitUntil(() => writer.getPendingOpsCount() === 0, WAIT_MS, 25);
+}
+
 async function put(writer: TopGunClient, key: string): Promise<void> {
   writer.getMap<string, { title: string }>(MAP).set(key, { title: `${QUERY} ${key}` });
-  await waitUntil(() => writer.getPendingOpsCount() === 0, WAIT_MS, 25);
+  await acked(writer);
 }
 
 async function remove(writer: TopGunClient, key: string): Promise<void> {
   writer.getMap<string, { title: string }>(MAP).remove(key);
-  await waitUntil(() => writer.getPendingOpsCount() === 0, WAIT_MS, 25);
+  await acked(writer);
 }
 
 /** The key sets a fresh one-shot QUERY, SEARCH and HYBRID_SEARCH return on a new raw connection. */
