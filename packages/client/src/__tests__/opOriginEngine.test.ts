@@ -858,7 +858,7 @@ describe('op origins over the engine', () => {
       engine.resetConnection();
       await jest.advanceTimersByTimeAsync(10);
       expect((engine as unknown as { connectionGeneration: number }).connectionGeneration).toBe(
-        generation,
+        generation + 1,
       );
       const after = mock.sent.slice(before);
       expect(floorsFrames(after)).toHaveLength(1);

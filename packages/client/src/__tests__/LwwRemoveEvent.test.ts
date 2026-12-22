@@ -503,6 +503,39 @@ describe('LWW REMOVE server event (TopGunClient map)', () => {
     expect(sameStamp(map.getRecord('k')?.timestamp, local.timestamp)).toBe(true);
   });
 
+  it.each(['has reached the op log', 'is still being stored'])(
+    'the restore does not undo a local remove that is pending (its op %s)',
+    async (state) => {
+      storage.kv.set(`${MAP}:k`, serverRecord('stored', Date.now() + 3_600_000));
+      await build();
+      const engine = engineOf(client);
+      const commit = deferred();
+      if (state === 'is still being stored') storage.commitGate = commit.promise;
+      const held = holdGet('k');
+      const ended = restoreEnd();
+      const map = client.getMap<string, string>(MAP);
+      await held;
+
+      const shown: Array<string | undefined> = [];
+      map.subscribe(() => void shown.push(map.get('k')));
+      const tombstone = map.remove('k');
+      shown.push(map.get('k'));
+      if (state === 'has reached the op log') {
+        await until(() => engine.opLog.some((op: OpLogEntry) => op.key === 'k'), 'the op log');
+      }
+      storage.releaseGet();
+      await ended;
+      await settle();
+      shown.push(map.get('k'));
+
+      expect(shown.filter((value) => value !== undefined)).toEqual([]);
+      expect(sameStamp(map.getRecord('k')?.timestamp, tombstone.timestamp)).toBe(true);
+      commit.resolve();
+      await settle();
+      expect(storage.kv.get(`${MAP}:k`)).toEqual(tombstone);
+    },
+  );
+
   it('the restore merges a key whose only pending PUT came from an earlier session', async () => {
     const stored = serverRecord('stored', Date.now() - 1_000);
     stored.timestamp.nodeId = 'earlier-session';

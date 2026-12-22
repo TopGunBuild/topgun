@@ -1,6 +1,7 @@
-import { LWWMap } from '@topgunbuild/core';
+import { LWWMap, deserialize, serialize } from '@topgunbuild/core';
 import type { LWWRecord } from '@topgunbuild/core';
 import { SyncEngine } from '../SyncEngine';
+import type { SyncEngineConfig } from '../SyncEngine';
 import type { IStorageAdapter, OpLogEntry, StorageMutation } from '../IStorageAdapter';
 import { NullConnectionProvider } from '../connection/NullConnectionProvider';
 import { setClockOffset } from './helpers/participantClock';
@@ -645,5 +646,148 @@ describe('LWW client against server stamps, whatever its clock', () => {
     await event('W', T + 20);
     ack(x, [stamp(x, T + 30)]); // the second apply of the resend, late
     await expectEnd('X');
+  });
+});
+
+/**
+ * `resetConnection()` is a lost connection: what the old socket left behind must
+ * not reach the new one (TG-LWW-002).
+ */
+describe('resetConnection() with a write pending', () => {
+  let engine: SyncEngine;
+  let storage: MemoryStorage;
+  let map: LWWMap<string, string>;
+  /** The frames the current socket was handed; a new one starts empty. */
+  let sent: Array<{ type: string; payload: { ops: Array<{ id: string }> } }>;
+  let listeners: Map<string, (...args: unknown[]) => void>;
+
+  const say = async (message: unknown) => {
+    listeners.get('message')!('node', new Uint8Array(serialize(message)).buffer);
+    await settle();
+  };
+  /** The provider's socket opens. */
+  const open = async () => {
+    sent = [];
+    listeners.get('connected')!('node');
+    await settle();
+  };
+  const sentOps = () =>
+    sent.filter((m) => m.type === 'OP_BATCH').flatMap((m) => m.payload.ops.map((op) => op.id));
+
+  const setUp = async () => {
+    storage = new MemoryStorage();
+    listeners = new Map();
+    sent = [];
+    const provider = {
+      connect: async () => undefined,
+      getConnection: () => undefined,
+      getAnyConnection: () => undefined,
+      isConnected: () => true,
+      getConnectedNodes: () => ['node'],
+      on: (event: string, handler: (...args: unknown[]) => void) => listeners.set(event, handler),
+      off: () => undefined,
+      send: (data: Uint8Array) => void sent.push(deserialize(data)),
+      forceReconnect: () => undefined,
+      close: async () => undefined,
+      transport: 'websocket',
+    };
+    engine = new SyncEngine({
+      nodeId: 'device',
+      connectionProvider: provider as unknown as SyncEngineConfig['connectionProvider'],
+      storageAdapter: storage,
+      heartbeat: { enabled: false },
+    });
+    // The device's clock is an hour behind: the older foreign record has the larger stamp.
+    setClockOffset(engine, -HOUR);
+    await settle();
+    map = new LWWMap<string, string>(engine.getHLC());
+    engine.registerMap(MAP, map);
+  };
+
+  afterEach(() => {
+    engine.close();
+  });
+
+  it('the write goes out at the first admission and is not replaced by an older held record', async () => {
+    await setUp();
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    const record = map.set(KEY, 'W');
+    const id = await engine.recordOperation(
+      MAP,
+      'PUT',
+      KEY,
+      { record, timestamp: record.timestamp },
+      [{ store: 'kv', type: 'put', key: `${MAP}:${KEY}`, value: record }],
+    );
+    expect(sentOps()).toEqual([id]);
+    // The server applied F, then W; W's ack is lost with the connection.
+    const T = Date.now();
+    await say({
+      type: 'SERVER_EVENT',
+      payload: {
+        mapName: MAP,
+        eventType: 'PUT',
+        key: KEY,
+        record: { value: 'F', timestamp: { millis: T, counter: 0, nodeId: 'server' } },
+      },
+    });
+    expect(map.get(KEY)).toBe('W');
+
+    engine.resetConnection();
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    expect(sentOps()).toEqual([id]);
+    await say({
+      type: 'OP_ACK',
+      payload: {
+        lastId: id,
+        achievedLevel: 'APPLIED',
+        replayStamps: [{ opId: id, millis: T + 10, counter: 0, nodeId: 'server' }],
+      },
+    });
+    expect(engine.getPendingOpsCount()).toBe(0);
+    expect(map.get(KEY)).toBe('W');
+    expect((storage.kv.get(`${MAP}:${KEY}`) as LWWRecord<string>).value).toBe('W');
+  });
+
+  it('a handshake waiting for its token across the reset sends nothing on the new socket', async () => {
+    await setUp();
+    const answers: Array<(token: string) => void> = [];
+    engine.setTokenProvider(() => new Promise((resolve) => answers.push(resolve)));
+    await open();
+    expect(answers).toHaveLength(1);
+    engine.resetConnection();
+    await open();
+    expect(answers).toHaveLength(2);
+    answers[0]('token of the old socket');
+    await settle();
+    expect(sent).toEqual([]);
+    answers[1]('token of the new socket');
+    await settle();
+    expect(sent).toEqual([{ type: 'AUTH', token: 'token of the new socket' }]);
+  });
+
+  it('a sync start waiting for storage across the reset sends nothing on the new socket', async () => {
+    await setUp();
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    const keys = jest.spyOn(storage, 'getAllMetaKeys').mockImplementationOnce(async () => {
+      await held;
+      return [];
+    });
+    engine.setAuthToken('token');
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    expect(keys).toHaveBeenCalledTimes(1);
+    expect(sent.map((m) => m.type)).toEqual(['AUTH']);
+
+    engine.resetConnection();
+    await open();
+    answer();
+    await settle();
+    expect(sent.map((m) => m.type)).toEqual(['AUTH']);
+    await say({ type: 'AUTH_ACK' });
+    expect(sent.map((m) => m.type)).toEqual(['AUTH', 'SYNC_INIT']);
   });
 });

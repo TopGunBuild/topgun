@@ -3715,11 +3715,11 @@ export class SyncEngine {
   /**
    * Whether the restore of `mapName` must not merge the stored record of `key`
    * (TG-LWW-001): a server REMOVE forgot the key after the restore read its key
-   * list, or memory already holds the very record of a pending local PUT of the
-   * key, which the stored record must not overwrite even with a larger stamp —
-   * the server orders that PUT by arrival, after whatever storage held. A
-   * pending PUT of an earlier session has not written memory; only the restore
-   * brings it back, so it is merged by stamp like any other key.
+   * list, or memory already holds the very record of a pending local write of the
+   * key, PUT or REMOVE, which the stored record must not overwrite even with a
+   * larger stamp — the server orders that write by arrival, after whatever
+   * storage held. A pending write of an earlier session has not written memory;
+   * only the restore brings it back, so it is merged by stamp like any other key.
    */
   public lwwRestoreSkips(mapName: string, key: string): boolean {
     if (this.lwwRestoreForgotten.get(mapName)?.has(key)) return true;
@@ -3729,10 +3729,10 @@ export class SyncEngine {
     const isHeld = (stamp: Timestamp | undefined) =>
       stamp !== undefined && HLC.compare(stamp, held) === 0;
     return (
-      (this.inFlightLww.get(inFlightPutSlot(mapName, key))?.some((e) => e.put && isHeld(e.stamp)) ??
+      (this.inFlightLww.get(inFlightPutSlot(mapName, key))?.some((e) => isHeld(e.stamp)) ??
         false) ||
       this.opLog.some(
-        (op) => op.key === key && isPendingPut(op, mapName) && isHeld(op.record?.timestamp),
+        (op) => op.key === key && isPendingLww(op, mapName) && isHeld(op.record?.timestamp),
       )
     );
   }
@@ -4014,7 +4014,7 @@ export class SyncEngine {
     this.close();
     // close() detaches the socket before closing it, so no disconnect event reports
     // the loss.
-    this.queryManager.onConnectionLost();
+    this.handleConnectionLost();
     // The engine stays in use after a reset, and so do its open maps.
     this.closed = false;
     this.watchOpLogRead();
