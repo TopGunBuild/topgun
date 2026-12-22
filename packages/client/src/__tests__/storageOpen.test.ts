@@ -195,13 +195,17 @@ describe('building the client opens the storage', () => {
   it('an open that does not end is one ERROR, however many maps wait', async () => {
     jest.useFakeTimers();
     const storage = new OpeningStorage(new Disk());
-    const { client } = start(storage);
+    const { client, wire } = start(storage);
     for (const name of ['a', 'b']) client.getMap(name);
     for (const name of ['c', 'd']) client.getORMap(name);
+    wire.admit();
     await jest.advanceTimersByTimeAsync(29_999);
     expect(errors).toHaveBeenCalledTimes(0);
     await jest.advanceTimersByTimeAsync(600_000);
     expect(errors).toHaveBeenCalledTimes(1);
+    // An OR-Map is synced only with the stored ops known (TG-MRK-002), an LWW map at once.
+    expect(wire.of('SYNC_INIT').map((frame) => frame.mapName)).toEqual(['a', 'b']);
+    expect(wire.inits()).toEqual([]);
 
     // Once it is open, each OR-Map whose load does not end counts from there.
     const held = storage.hold((call) => call.key.endsWith(':tombstones'));
@@ -212,6 +216,8 @@ describe('building the client opens the storage', () => {
     await jest.advanceTimersByTimeAsync(1);
     expect(errors.mock.calls.slice(1).map(([{ mapName }]) => mapName)).toEqual(['c', 'd']);
     held.open();
+    await settle();
+    expect(wire.inits().sort()).toEqual(['c', 'd']);
   });
 });
 
@@ -276,6 +282,8 @@ describe('the storage does not open', () => {
     ['after a leaf arrived', false],
   ])('connected, the open fails %s: all is shown, nothing is confirmed', async (_name, first) => {
     const { client, wire, lww, or } = await online(first);
+    // The failed open ends the wait for the stored ops, so the OR-Map is synced.
+    expect(wire.inits()).toEqual(['or']);
     expect([...lww.entries()].map(([key]) => key).sort()).toEqual(['1', '2', '3']);
     expect(or.get('x')).toEqual(['x']);
     expect(or.get('y')).toEqual(['y']);

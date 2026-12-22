@@ -13,6 +13,7 @@ import {
 import { Wire, settle } from '../../../client/src/__tests__/helpers/orMapHarness';
 import { logger } from '../../../client/src/utils/logger';
 import { IDBAdapter } from '../IDBAdapter';
+import { followWork } from './helpers/work';
 
 jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
   get NullConnectionProvider() {
@@ -22,8 +23,8 @@ jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
 
 const DEFAULT_DB = 'topgun_offline_db';
 const MAP = 'm';
-/** IndexedDB answers over several macrotasks, an encryption over some more. */
-const quiet = () => settle(80);
+/** Resolves when nothing encrypts, decrypts or uses the database any more. */
+let quiet: () => Promise<void>;
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const realIndexedDB = globalThis.indexedDB;
@@ -50,10 +51,12 @@ beforeEach(() => {
   // Every client uses the one default database, so each test gets databases of its own.
   setIndexedDB(new IDBFactory());
   unhandled.length = 0;
+  quiet = followWork();
   errors = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
 });
 afterEach(async () => {
   jest.useRealTimers();
+  await quiet();
   for (const client of clients.splice(0)) await client.close();
   for (const adapter of adapters.splice(0)) await adapter.close();
   jest.restoreAllMocks();
@@ -180,6 +183,8 @@ describe('the database does not open', () => {
         expect(counter.get()).toBe(1);
       };
       await quiet();
+      // The first list follows a refused read by a timer turn or two.
+      await wait(50);
       expectShown();
       await wait(1_000);
       expectShown();

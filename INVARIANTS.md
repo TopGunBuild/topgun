@@ -2939,7 +2939,9 @@ weaker than a test.
   failed (a full resync must know the pending ones, or it drops the tombstone that keeps an add of
   theirs removed) and once the map's load has ended, each map for itself; a map whose load never ends
   is not synced, nor is any OR-Map while that read has not ended, and the device then confirms no
-  epoch. **A full
+  epoch. A storage that does not open ends that read as a failed one (`TG-SYNC-004` (f)): the
+  OR-Maps are synced and shown, but nothing is stored, so the device confirms no epoch then either;
+  while the open runs, the read has not ended. **A full
   resync** drops what the map held before that init, in memory and on disk, and keeps what came after
   it and every pending op: the server answers from a snapshot no older than the init, so whatever is
   acknowledged or pushed to the client after the init may be missing from it, and no later walk of
