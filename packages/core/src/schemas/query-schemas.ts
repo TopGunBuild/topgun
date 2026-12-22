@@ -1,6 +1,6 @@
 // packages/core/src/schemas/query-schemas.ts
 import { z } from 'zod';
-import { QuerySchema } from './base-schemas';
+import { QuerySchema, TimestampSchema } from './base-schemas';
 
 // --- Query Subscription Messages ---
 export const QuerySubMessageSchema = z.object({
@@ -41,6 +41,11 @@ export const QueryRespPayloadSchema = z.object({
   hasMore: z.boolean().optional(),
   cursorStatus: CursorStatusSchema.optional(),
   merkleRootHash: z.number().int().optional(),
+  // On a live snapshot only: every write stamped strictly below `watermark` is
+  // in the snapshot, and `ownStamps` names, per key, the highest stamp of the
+  // receiver's own writes it captured. Absent on every other answer.
+  watermark: TimestampSchema.optional(),
+  ownStamps: z.array(TimestampSchema.extend({ key: z.string() })).optional(),
   // Set only on a response that is not a result set: the server refused the
   // query or could not deliver every change. Absent on success.
   error: z.string().optional(),

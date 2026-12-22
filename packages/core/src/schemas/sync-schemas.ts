@@ -225,6 +225,12 @@ export const OpAckMessageSchema = z.object({
     achievedLevel: WriteConcernSchema.optional(),
     results: z.array(OpResultSchema).optional(),
     stamps: z.array(OpStampSchema).optional(),
+    /**
+     * Ops the server had already applied. The stamp covers the replay on the
+     * live queries of the connection; unlike one of `stamps` it is no record's
+     * timestamp.
+     */
+    replayStamps: z.array(OpStampSchema).optional(),
   }),
 });
 export type OpAckMessage = z.infer<typeof OpAckMessageSchema>;

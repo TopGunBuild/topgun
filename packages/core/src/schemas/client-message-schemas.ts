@@ -49,6 +49,13 @@ export const QueryUpdatePayloadSchema = z.object({
   key: z.string(),
   value: z.unknown(),
   changeType: ChangeEventTypeSchema,
+  /**
+   * On a delta of a written key: the stamp of the write that produced it, or the
+   * cover stamp of a replayed op; the highest of them on a merged frame. It
+   * orders the frame against the receiver's own writes and is no record's
+   * timestamp to adopt.
+   */
+  stamp: TimestampSchema.optional(),
 });
 export type QueryUpdatePayload = z.infer<typeof QueryUpdatePayloadSchema>;
 
