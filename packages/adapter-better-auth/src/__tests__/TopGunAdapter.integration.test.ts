@@ -693,3 +693,63 @@ describe('signing in through BetterAuth', () => {
     expect((await sessionOf(session))?.user.email).toBe(EMAIL);
   });
 });
+
+describe('a client whose storage does not open', () => {
+  class Unopened extends MemoryStorageAdapter {
+    fail!: () => void;
+    private readonly opening = new Promise<void>((_, reject) => {
+      this.fail = () => reject(new Error('the open failed'));
+    });
+    initialize = () => this.opening;
+    getAllKeys = () => this.opening.then(() => []);
+    get = () => this.opening.then(() => undefined);
+    getMeta = () => this.opening.then(() => undefined);
+    commitWrite = () => this.opening.then(() => 0);
+  }
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  let client: TopGunClient;
+  beforeEach(() => {
+    unhandled.length = 0;
+    process.on('unhandledRejection', onUnhandled);
+  });
+  afterEach(async () => {
+    await client.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    process.off('unhandledRejection', onUnhandled);
+    expect(unhandled).toEqual([]);
+  });
+
+  describe.each([true, false])('waitForReady: %s', (waitForReady) => {
+    it.each([
+      ['before the request', true],
+      ['during it', false],
+    ])(
+      'failed %s: nobody is signed up into nothing, no account reads as absent',
+      async (_, early) => {
+        const storage = new Unopened();
+        client = createClient(storage);
+        const start = jest.spyOn(client, 'start');
+        if (early) storage.fail();
+        const database = topGunAdapter({ client, waitForReady });
+        const where = [{ field: 'email', value: 'a@b.co' }];
+        const { betterAuth } = await import('better-auth');
+        const auth = betterAuth({
+          secret: 'test-secret-min-32-chars-long-xxx',
+          emailAndPassword: { enabled: true },
+          database,
+          logger: { disabled: true },
+        });
+        const body = { email: 'a@b.co', password: 'integration-pass-123', name: 'n' };
+        const outcomes = Promise.allSettled([
+          auth.api.signUpEmail({ body }),
+          database({} as BetterAuthOptions).findOne({ model: 'user', where }),
+        ]);
+        if (!early) setTimeout(() => storage.fail(), 20);
+        expect((await outcomes).map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+        // One per adapter instance: the one of `auth`, and the one asked directly.
+        expect(start.mock.calls.length).toBeLessThanOrEqual(2);
+      },
+    );
+  });
+});

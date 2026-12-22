@@ -122,6 +122,7 @@ describe('IConnectionProvider', () => {
 
     test('should accept connectionProvider in config', async () => {
       const mockStorage = {
+        initialize: jest.fn(),
         put: jest.fn(),
         get: jest.fn(),
         remove: jest.fn(),
@@ -153,6 +154,7 @@ describe('IConnectionProvider', () => {
 
     test('should throw if connectionProvider not provided', () => {
       const mockStorage = {
+        initialize: jest.fn(),
         put: jest.fn(),
         get: jest.fn(),
         remove: jest.fn(),

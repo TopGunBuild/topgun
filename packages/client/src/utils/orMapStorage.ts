@@ -1,6 +1,7 @@
 import { ORMap } from '@topgunbuild/core';
 import type { ORMapRecord } from '@topgunbuild/core';
-import type { IStorageAdapter, StorageMutation } from '../IStorageAdapter';
+import type { StorageMutation } from '../IStorageAdapter';
+import type { StorageCalls } from './engineStorage';
 import { logger } from './logger';
 import { keyBelongsToLongerHeldName } from './mapName';
 import {
@@ -98,7 +99,9 @@ interface MapState {
 }
 
 export interface OrMapStorageConfig {
-  storage: IStorageAdapter;
+  storage: StorageCalls;
+  /** Until then the engine reports the wait for the storage, once for all maps. */
+  storageIsOpen: () => boolean;
   getMap: (mapName: string) => unknown;
   /** The OR ops of the map that are in the op log and have no verdict. */
   pendingOps: (mapName: string) => OrMapOp[];
@@ -327,6 +330,7 @@ export class OrMapStorage {
   }
 
   private watchLoad(s: MapState): void {
+    if (!this.config.storageIsOpen()) return;
     if (s.busy?.kind !== 'load' || s.watch || s.reported) return;
     s.watch = unrefTimer(
       setTimeout(() => {

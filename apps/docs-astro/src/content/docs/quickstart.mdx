@@ -90,7 +90,7 @@ Here is a step-by-step breakdown of the canonical snippet above:
 
 **Lines 1–4: Imports.** Three packages installed in step 1 (`@topgunbuild/react`, `@topgunbuild/client`, `@topgunbuild/adapters`) plus the `Todo` type derived from your schema.
 
-**Lines 6–9: Client init.** `TopGunClient` takes a `storage` adapter for local persistence. `IDBAdapter` writes to IndexedDB so your data survives page reloads. No explicit `start()` call is needed in module-level code — the adapter initializes lazily in the background. Uncomment `serverUrl` to connect to a sync server.
+**Lines 6–9: Client init.** `TopGunClient` takes a `storage` adapter for local persistence. `IDBAdapter` writes to IndexedDB so your data survives page reloads. Creating the client is enough: the storage opens by itself, in the background. Uncomment `serverUrl` to connect to a sync server.
 
 **Line 12: Read hook.** `useQuery<Todo>('todos')` subscribes to the `todos` map. The component re-renders automatically whenever data changes locally or arrives from the server.
 
@@ -136,7 +136,7 @@ Use when outside React — service workers, Node scripts, non-component utilitie
 
 <div className="bg-green-50 dark:bg-green-900/20 border border-green-100 dark:border-green-800 rounded-xl p-6 mb-6 not-prose">
   <h3 className="text-lg font-semibold text-green-800 dark:text-green-300 mb-2 !mt-0">Non-Blocking Initialization</h3>
-  <span className="text-green-700 dark:text-green-400">IndexedDB can take 50-500ms to initialize. TopGun's <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">IDBAdapter</code> initializes lazily in the background and queues reads and writes until the store is ready — your UI renders instantly with zero blocking time and no <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await</code> ceremony. If you need a hard signal that persistence is ready (e.g., before a critical migration step), keep a reference to the adapter and call <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await adapter.waitForReady()</code>.</span>
+  <span className="text-green-700 dark:text-green-400">IndexedDB can take 50-500ms to initialize. TopGun's <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">IDBAdapter</code> is opened in the background when you create the client, and reads and writes wait in line until it is open — your UI renders instantly with zero blocking time and no <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await</code> ceremony. To find out whether the storage is open, see <a href="/docs/reference/client#start" className="underline"><code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">start()</code></a>.</span>
 </div>
 
 <div className="bg-brand-subtle/10 border border-brand-subtle/20 rounded-xl p-6 mb-6 not-prose">

@@ -122,7 +122,7 @@ Here is a step-by-step breakdown of the canonical snippet above:
 
 **Lines 1–4: Imports.** Three packages installed in step 1 (`@topgunbuild/react`, `@topgunbuild/client`, `@topgunbuild/adapters`) plus the `Todo` type derived from your schema.
 
-**Lines 6–9: Client init.** `TopGunClient` takes a `storage` adapter for local persistence. `IDBAdapter` writes to IndexedDB so your data survives page reloads. No explicit `start()` call is needed in module-level code — the adapter initializes lazily in the background. Uncomment `serverUrl` to connect to a sync server.
+**Lines 6–9: Client init.** `TopGunClient` takes a `storage` adapter for local persistence. `IDBAdapter` writes to IndexedDB so your data survives page reloads. Creating the client is enough: the storage opens by itself, in the background. Uncomment `serverUrl` to connect to a sync server.
 
 **Line 12: Read hook.** `useQuery<Todo>('todos')` subscribes to the `todos` map. The component re-renders automatically whenever data changes locally or arrives from the server.
 
@@ -163,7 +163,7 @@ Use when outside React — service workers, Node scripts, non-component utilitie
 `client.getMap('todos')` returns the map directly. `.set(key, value)` writes to local memory immediately and queues the change for sync. This is not the recommended path for UI code — prefer `useQuery` and `useMutation` in React components.
 
   <h3 className="text-lg font-semibold text-green-800 dark:text-green-300 mb-2 !mt-0">Non-Blocking Initialization</h3>
-  <span className="text-green-700 dark:text-green-400">IndexedDB can take 50-500ms to initialize. TopGun's <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">IDBAdapter</code> initializes lazily in the background and queues reads and writes until the store is ready — your UI renders instantly with zero blocking time and no <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await</code> ceremony. If you need a hard signal that persistence is ready (e.g., before a critical migration step), keep a reference to the adapter and call <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await adapter.waitForReady()</code>.</span>
+  <span className="text-green-700 dark:text-green-400">IndexedDB can take 50-500ms to initialize. TopGun's <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">IDBAdapter</code> is opened in the background when you create the client, and reads and writes wait in line until it is open — your UI renders instantly with zero blocking time and no <code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">await</code> ceremony. To find out whether the storage is open, see <a href="/docs/reference/client#start" className="underline"><code className="px-1.5 py-0.5 rounded bg-green-100 dark:bg-green-800/50 text-sm">start()</code></a>.</span>
 
   <h3 className="text-lg font-semibold text-brand mb-2 !mt-0">Persistence</h3>
   <span className="text-brand">By using <code className="px-1.5 py-0.5 rounded bg-brand-subtle/10 text-sm">IDBAdapter</code>, your data is automatically saved to IndexedDB. Even if the user refreshes the page or closes the browser, the state is preserved locally.</span>
@@ -1779,10 +1779,24 @@ If you write your own connection provider (anything that implements `IConnection
 ### `start()`
 
 ```typescript
-public async start(): Promise<void>
+public start(): Promise<void>
 ```
 
-Initializes the storage adapter (calls `storage.initialize('topgun_offline_db')`). For local-only mode this is optional — `IDBAdapter` initializes lazily on first read/write. Calling `start()` eagerly is useful when you want to surface storage errors before the UI renders.
+Optional. The storage opens by itself when you create the client, and reads and writes made before it is open wait for it. Await `start()` when you want to know that the storage is open, or to catch that it is not:
+
+```typescript
+try {
+  await client.start();
+} catch (err) {
+  console.warn('This browser does not let the page store data:', err);
+}
+```
+
+It resolves once the storage is open and rejects with the storage's own error when it cannot be opened, for example because the browser blocks it. You can call it at any time and as often as you like; the outcome is always the same, and there is no second attempt until the page is reloaded.
+
+If the storage cannot be opened, the app goes on working for as long as the page is open: what the user enters is shown, and data from the server too. But nothing is stored, and what the user enters is not sent to the server either. The client logs this once as an error. Where there is no IndexedDB at all, as in a server-side render, it is a warning.
+
+While the storage is still opening, what the user enters is shown at once, but not all that the server sends: the rest appears once the storage has opened or failed to open.
 
 ### `getMap(name)`
 

@@ -365,6 +365,7 @@ describe('AutoConnectionProvider', () => {
         nodeId: 'test-node',
         connectionProvider: provider as unknown as SyncEngineConfig['connectionProvider'],
         storageAdapter: {
+          initialize: async () => undefined,
           getMeta: async (key: string) => (key === '__sys__:ormapBackfillDone' ? true : undefined),
           setMeta: async () => {},
           appendOpLog: async () => 1,

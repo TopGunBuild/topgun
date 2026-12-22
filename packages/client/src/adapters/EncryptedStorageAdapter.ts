@@ -278,6 +278,10 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
     return this.wrapped.initialize(dbName);
   }
 
+  async waitForReady(): Promise<void> {
+    await this.wrapped.waitForReady?.();
+  }
+
   async close(): Promise<void> {
     return this.wrapped.close();
   }

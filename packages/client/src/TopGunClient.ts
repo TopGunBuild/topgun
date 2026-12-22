@@ -6,7 +6,7 @@ import type {
   SearchOptions,
 } from '@topgunbuild/core';
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
-import { SyncEngine } from './SyncEngine';
+import { MAX_TIMER_MS, SyncEngine } from './SyncEngine';
 import type { BackoffConfig, SqlQueryResult } from './SyncEngine';
 import type {
   VectorSearchClientOptions,
@@ -110,8 +110,8 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  * - `'synced'` — the server acknowledged the write.
  * - `'offline'` — the client is offline, so nothing could be confirmed yet. The
  *   write stays queued.
- * - `'timeout'` — the server did not acknowledge in time. The write stays
- *   queued and may still be accepted.
+ * - `'timeout'` — the server did not acknowledge in time, or the device's storage
+ *   did not take the write in time. The write stays queued and may still be accepted.
  * - `'rejected'` — **the server refused this write and retrying cannot help.**
  *   Terminal, and a decision made by the server. The local value is
  *   deliberately kept rather than rolled back, so the application must present
@@ -192,7 +192,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   private readonly syncEngine: SyncEngine;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- maps registry holds heterogeneous LWWMap and ORMap instances; value types differ per map name and are narrowed at getMap/getORMap call sites
   private readonly maps: Map<string, LWWMap<any, any> | ORMap<any, any>> = new Map();
-  private readonly storageAdapter: IStorageAdapter;
   private readonly topicHandles: Map<string, TopicHandle> = new Map();
   private readonly counters: Map<string, PNCounterHandle> = new Map();
   private readonly clusterClient?: ClusterClient;
@@ -234,7 +233,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     // client to close(), so those listeners would stay registered and reconnect
     // an unreachable provider on the next "online" event.
     HLC.assertValidNodeId(this.nodeId);
-    this.storageAdapter = config.storage;
     this.isClusterMode = !!config.cluster;
 
     if (config.cluster) {
@@ -274,7 +272,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       this.syncEngine = new SyncEngine({
         nodeId: this.nodeId,
         connectionProvider: this.clusterClient,
-        storageAdapter: this.storageAdapter,
+        storageAdapter: config.storage,
         backoff: config.backoff,
         backpressure: config.backpressure,
         onAuthRequired: config.onAuthRequired,
@@ -298,7 +296,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       this.syncEngine = new SyncEngine({
         nodeId: this.nodeId,
         connectionProvider: singleServerProvider,
-        storageAdapter: this.storageAdapter,
+        storageAdapter: config.storage,
         backoff: config.backoff,
         backpressure: config.backpressure,
         onAuthRequired: config.onAuthRequired,
@@ -315,7 +313,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       this.syncEngine = new SyncEngine({
         nodeId: this.nodeId,
         connectionProvider: nullProvider,
-        storageAdapter: this.storageAdapter,
+        storageAdapter: config.storage,
         backoff: config.backoff,
         backpressure: config.backpressure,
         onAuthRequired: config.onAuthRequired,
@@ -331,9 +329,15 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     }
   }
 
-  public async start(): Promise<void> {
-    await this.storageAdapter.initialize('topgun_offline_db');
-    // this.syncEngine.start();
+  /**
+   * Optional: the constructor has opened the storage already. Resolves when it is open,
+   * and rejects with the storage's own error when it cannot be opened: data is then
+   * shown but not stored, and writes are not sent. Every call gives the same outcome.
+   */
+  public start(): Promise<void> {
+    // The promise itself: one derived from it would be an unhandled rejection wherever
+    // nobody awaits this call.
+    return this.syncEngine.storage.opened;
   }
 
   /**
@@ -670,7 +674,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   public getPNCounter(name: string): PNCounterHandle {
     let counter = this.counters.get(name);
     if (!counter) {
-      counter = new PNCounterHandle(name, this.nodeId, this.syncEngine, this.storageAdapter);
+      counter = new PNCounterHandle(name, this.nodeId, this.syncEngine, this.syncEngine.storage);
       this.counters.set(name, counter);
     }
     return counter;
@@ -711,13 +715,13 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     this.syncEngine.beginLwwMapRestore(name);
 
     // Restore state from storage asynchronously
-    this.storageAdapter
+    this.syncEngine.storage
       .getAllKeys()
       .then(async (keys) => {
         const mapPrefix = `${name}:`;
         for (const fullKey of keys) {
           if (fullKey.startsWith(mapPrefix)) {
-            const record = await this.storageAdapter.get(fullKey);
+            const record = await this.syncEngine.storage.get(fullKey);
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record shape is unknown at restore time; timestamp check distinguishes LWWRecord from ORMapRecord without importing the schema
             if (record && (record as LWWRecord<any>).timestamp && !(record as any).tag) {
               // Strip prefix to get actual key
@@ -834,7 +838,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
           { orRecord: record, timestamp: record.timestamp },
           () => this.syncEngine.orMapCommitMutations(name, String(key), false),
         )
-        .catch((err) => logger.error({ err }, 'Failed to commit OR_ADD op'));
+        .catch((err) => this.syncEngine.reportFailedCommit({ err }, 'Failed to commit OR_ADD op'));
       return record;
     };
 
@@ -866,7 +870,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
             { orTag: tag, timestamp },
             first ? buildMutations : undefined,
           )
-          .catch((err) => logger.error({ err }, 'Failed to commit OR_REMOVE op'));
+          .catch((err) =>
+            this.syncEngine.reportFailedCommit({ err }, 'Failed to commit OR_REMOVE op'),
+          );
         first = false;
       }
       return tombstones;
@@ -1051,7 +1057,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   ): void {
     const writeKey = `${name}:${key}`;
     this.inFlightWrites.set(writeKey, opPromise);
-    opPromise.catch((err) => logger.error({ err, name, key }, `Failed to commit ${opType} op`));
+    opPromise.catch((err) =>
+      this.syncEngine.reportFailedCommit({ err, name, key }, `Failed to commit ${opType} op`),
+    );
   }
 
   /**
@@ -1062,7 +1070,8 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * - `'offline'` — the client is not connected; the write is queued locally and
    *   will sync on reconnect, but is NOT yet durable on the server.
    * - `'timeout'` — connected, but the server did not acknowledge within
-   *   `timeoutMs`; the write is not yet confirmed durable.
+   *   `timeoutMs`; the write is not yet confirmed durable. Also when the device's
+   *   storage did not take the write in that time, connected or not.
    * - `'rejected'` — the server refused this write and **retrying cannot help**.
    *   A server decision and terminal, so it is never a `'timeout'` in disguise.
    *   The local value is deliberately kept rather than rolled back: present the
@@ -1089,17 +1098,27 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     // confirming, so this only fires on misuse — fail closed, not open.
     if (!opPromise) return 'failed';
 
-    let opId: string;
+    // The time runs from this call: a storage that does not answer must not hold the
+    // caller for longer than one server that does not.
+    const deadline = Date.now() + timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), Math.min(timeoutMs, MAX_TIMER_MS));
+    });
+    let opId: string | undefined;
     try {
-      opId = await opPromise;
+      opId = await Promise.race([opPromise, timeout]);
     } catch {
       if (this.inFlightWrites.get(writeKey) === opPromise) {
         this.inFlightWrites.delete(writeKey);
       }
       return 'failed';
+    } finally {
+      clearTimeout(timer);
     }
+    if (opId === undefined) return 'timeout';
 
-    const outcome = await this.syncEngine.waitForOpSynced(opId, timeoutMs);
+    const outcome = await this.syncEngine.waitForOpSynced(opId, deadline - Date.now());
     // Forget the in-flight write once the server has reached a TERMINAL verdict —
     // accepted or refused. On offline/timeout we keep the entry so a later retry
     // re-waits on the same op instead of hitting the no-tracked-write path above

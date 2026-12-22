@@ -120,7 +120,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',  // optional — omit for local-only
   storage: new IDBAdapter(),
 });
-client.start();
 
 // Reactive read — fires immediately and on every change
 const todos = client.getMap('todos');

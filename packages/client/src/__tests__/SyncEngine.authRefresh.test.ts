@@ -758,7 +758,7 @@ describe('the expiry guard', () => {
     await settle(0);
     expect(eng.getConnectionState()).toBe(SyncState.CONNECTED);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the storage mock of this engine
-    const setMeta = (eng as any).storageAdapter.setMeta as jest.Mock;
+    const setMeta = (eng as any).storage.adapter.setMeta as jest.Mock;
     expect(setMeta).toHaveBeenCalledWith('deviceToken', 'dev-1.token');
     // The handshake ack armed the refresh: the provider is asked at the floor.
     await settle(30_000);

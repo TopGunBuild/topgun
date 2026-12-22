@@ -20,7 +20,7 @@ import type {
 } from '../BackpressureConfig';
 import type { OwnWrite, QueryHandle, QueryFilter } from '../QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
-import type { IStorageAdapter } from '../IStorageAdapter';
+import type { StorageCalls } from '../utils/engineStorage';
 import type { TopicHandle } from '../TopicHandle';
 import type {
   EntryProcessorDef,
@@ -415,7 +415,7 @@ export interface QueryManagerConfig {
   /**
    * Storage adapter for local queries.
    */
-  storageAdapter: IStorageAdapter;
+  storageAdapter: StorageCalls;
 
   /**
    * Callback to send messages via SyncEngine/WebSocketManager.

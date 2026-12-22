@@ -1,4 +1,4 @@
-import type { IStorageAdapter } from '../IStorageAdapter';
+import type { StorageCalls } from './engineStorage';
 
 /**
  * How many rows one `deleteOps` call takes. A delete holds the op log, and every
@@ -16,7 +16,7 @@ const ROWS_PER_CALL = 100;
  * A synchronous throw of the adapter is a rejection like any other.
  */
 export async function deleteOpRows(
-  storage: IStorageAdapter,
+  storage: StorageCalls,
   ids: number[],
   onDeleted: (ids: number[]) => void,
 ): Promise<void> {

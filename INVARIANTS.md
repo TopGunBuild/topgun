@@ -2939,7 +2939,9 @@ weaker than a test.
   failed (a full resync must know the pending ones, or it drops the tombstone that keeps an add of
   theirs removed) and once the map's load has ended, each map for itself; a map whose load never ends
   is not synced, nor is any OR-Map while that read has not ended, and the device then confirms no
-  epoch. **A full
+  epoch. A storage that does not open ends that read as a failed one (`TG-SYNC-004` (f)): the
+  OR-Maps are synced and shown, but nothing is stored, so the device confirms no epoch then either;
+  while the open runs, the read has not ended. **A full
   resync** drops what the map held before that init, in memory and on disk, and keeps what came after
   it and every pending op: the server answers from a snapshot no older than the init, so whatever is
   acknowledged or pushed to the client after the init may be missing from it, and no later walk of
@@ -3228,8 +3230,9 @@ weaker than a test.
   life, because the adapter may have written the row all the same. Origins of loaded rows are never
   reported, at most 64 own origins are tracked, and a reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
   meaning is fixed for every client that sends it.
-  (f) *Client.* The stored ops of an engine are kept, ordered and sent. *Load:* the one read of the
-  stored ops adds to the op log and removes nothing from it. A row whose `opOrigin` this engine
+  (f) *Client.* The stored ops of an engine are kept, ordered and sent. *Load:* the engine opens its
+  storage in its constructor, before any other call to it, and reads the stored ops once it is open.
+  That one read adds to the op log and removes nothing from it. A row whose `opOrigin` this engine
   minted (however many origins ago), whose id the op log holds or whose id waits for its row's
   delete is skipped: its op is in memory, is about to be put there by its own `recordOperation`, or
   was retired. Every other row goes before the first op of this session with a larger row id; one
@@ -3238,14 +3241,15 @@ weaker than a test.
   session sent before an older one of its key would lose to it on every device. A read that rejects
   is one `ERROR`, this session's ops are then sent, and the unread rows stay stored for the next
   start; one that has not answered after 30 s is one `ERROR` per engine and nothing else, and its
-  late answer is loaded and sent as usual. The read may be made before the application opens the
-  storage: `IDBAdapter` answers it once `initialize()` was called and the database is open, and
-  rejects it when the open failed. *Store:* within one client, writes reach the storage in
+  late answer is loaded and sent as usual. A failed open counts as a read that failed; the one `ERROR`
+  is then the open's own (a `WARN` where there is no IndexedDB). `IDBAdapter` for itself answers a
+  read of the stored ops made before `initialize()` once the database is open, and rejects it when
+  the open failed or the adapter was closed. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
   order, in the synchronous step that makes it ready; `EncryptedStorageAdapter` hands `put`,
   `remove`, `setMeta`, `batchPut`, `appendOpLog` and `commitWrite` to the wrapped adapter in call
-  order, each waiting for the encryption of the calls before it and never for their storage; and
-  writes paused by back-pressure form one line, in which the next may go only once the one before
+  order, each waiting for the encryption of the calls before it and never for their storage; writes to
+  a storage that did not open reject, are in no op log and are not sent; and writes paused by back-pressure form one line, in which the next may go only once the one before
   has issued its commit or ended without one, and which a new write joins while anyone is in it. The
   line keeps the order, not the bound: a write leaves it when its commit is issued and counts as
   pending when the commit returns, so one low mark can let the whole line go and the count exceed
@@ -3255,8 +3259,9 @@ weaker than a test.
   older stored write is sent in a later session, after a newer one of its key, and wins (TODO-1159);
   that a read that never answers lets anything be sent before a next start; that the server applies
   quick writes of one key, sent in separate frames, in the order they were sent (TODO-478); two tabs
-  that both load a row (TODO-1096); a third-party adapter that answers the read with no rows before
-  it is opened; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
+  that both load a row (TODO-1096); that a connected client shows everything the server sends while
+  the open runs: an LWW record is stored before the next one of its leaf or batch is applied, so of
+  each only the first shows until the open has ended; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
   which can reach the storage before the write that caused the drop; a row without an origin (no
   `crypto.getRandomValues`, or an adapter that drops the field), which only its id tells apart: one
   whose commit is still running when the read answers can be in the op log twice, and one dropped
@@ -3304,8 +3309,10 @@ weaker than a test.
   (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
   (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
   `packages/adapters/src/IDBAdapter.ts`); the order of the writes (`queueOrExecute` and
-  `initializeInternal` there, `inTurn` of `packages/client/src/adapters/EncryptedStorageAdapter.ts`,
-  and the line of `packages/client/src/sync/BackpressureController.ts`); and the pool's rule that only a node's current socket
+  `open` there, `inTurn` of `packages/client/src/adapters/EncryptedStorageAdapter.ts`,
+  and the line of `packages/client/src/sync/BackpressureController.ts`); the open of the storage and
+  what the engine sees of it (`packages/client/src/utils/engineStorage.ts`, and `initialize`, `open`
+  and `close` of `packages/adapters/src/IDBAdapter.ts`); and the pool's rule that only a node's current socket
   speaks for it, so a dropped socket cannot deliver a frame under the node's new connection
   (`packages/client/src/cluster/ConnectionPool.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
@@ -3364,9 +3371,15 @@ weaker than a test.
   write leaving the line when it is released (M9a)), by `packages/adapters/src/__tests__/commitOrder.test.ts` over the real `IDBAdapter`
   (a write in every step from the open on, and the encrypting adapter; shown red with the replay
   that awaited each write, with a `remove` that takes no turn (M8a) and with a turn that waits for
-  the storage (M8b); an engine built up to a macrotask before its storage is opened, shown red with
-  a read that does not wait for `initialize()` (M10); an op entry changed after the call, shown red
-  with its plain fields read after the encryption (M11)), and end to end by `tests/integration-rust/stored-writes.test.ts`, which without
+  the storage (M8b); a read of the stored ops up to a macrotask before the adapter is opened, shown
+  red with a read that does not wait for `initialize()` (M10); an op entry changed after the call, shown red
+  with its plain fields read after the encryption (M11)), by
+  `packages/client/src/__tests__/storageOpen.test.ts` over a storage whose open a test holds, ends or
+  fails (shown red with engine reads that do not wait for the open (M2) and with background writes
+  that reject after a failed one (M3b)) and `packages/adapters/src/__tests__/clientOpen.test.ts` over
+  the real `IDBAdapter` (shown red with queued writes that stay pending after a failed open (M3c), and
+  with an error of a missing IndexedDB that has no name (M4)), and end to end by
+  `tests/integration-rust/stored-writes.test.ts`, which without
   the clause ends on the older value on the server; clause (g) by
   `packages/client/src/__tests__/orMapStoredState.test.ts` over a storage whose calls a test holds,
   fails or cuts (shown red on the client before the clause, and with owed entries paid while the map
@@ -5736,14 +5749,16 @@ weaker than a test.
   stamp (its `OP_ACK.stamps` or `replayStamps` entry), before or after the ack that names it; a
   code-less snapshot whose `ownStamps` entry of the key is at least that stamp; one whose
   `watermark` is above it; its permanent refusal, its drop by back-pressure, or its end without an
-  op in the op log; its acceptance without a stamp; once it was accepted, the first snapshot after a
+  op in the op log (a commit the storage refused, of a PUT or a REMOVE), unless the storage never
+  opened; its acceptance without a stamp; once it was accepted, the first snapshot after a
   lost connection, or the query's error, when the server does not serve the query; or together with
   a later own write of the key that is resolved in any of these ways except a refusal, a drop or a
   failed commit. No stamp of one connection is compared on the next. (4) With an unresolved write of
   the key left, the query shows the newest one, with that write's own value; with none left it shows
-  the stream row, so by `TG-LIVE-001` (b) it ends on the server's row — with two exceptions, in
+  the stream row, so by `TG-LIVE-001` (b) it ends on the server's row — with three exceptions, in
   which it shows the own value until the key's next delivery (a pre-load from storage is none): a
-  write accepted without a stamp or on a query the server does not serve, and an own edit of a row loaded by `loadMore` whose confirm
+  write accepted without a stamp or on a query the server does not serve, a write that could not be
+  stored because the storage never opened, which no server will hear of, and an own edit of a row loaded by `loadMore` whose confirm
   `LEAVE` is the last thing the stream said of the key (that LEAVE says that the first page, the
   server's window, does not hold the row). A page of `loadMore` gives a stream row only to a key that
   has none from the live stream: the page may have been read before it. The stamps only order: none reaches the map, storage or
@@ -5817,7 +5832,8 @@ weaker than a test.
   (d): `SyncEngine.recordOperation` gives the write to the queries (`QueryManager.ownWriteMade`)
   before its first `await`, binds the op id in the step that pushes the op (`ownWriteLogged`), before
   it can be sent, and reports a write that ends without that push (`ownWriteFailed`) from its
-  `finally`. `applyOpAck` reports every `stamps` and `replayStamps` entry before any acceptance and
+  `finally`, or once it is known whether the storage opened, when its commit was refused
+  (`ownWriteUnsent` if it never did). `applyOpAck` reports every `stamps` and `replayStamps` entry before any acceptance and
   before the return of an ack that matches no sent batch, and takes the accepted ids from the ack
   (its `results`, else the sent batch it names), not from the op log, which a load can have emptied;
   with a provider that has `sendBatch` (cluster mode) it reports no stamp. The manager forgets an id
@@ -6002,6 +6018,7 @@ weaker than a test.
 | `TopGunClient.ownWrites`, "a write the server had already applied" | (d)(3) for a replay, and the map's record keeps its own stamp. Shown red with `replayStamps` not read (M13a) and read as `stamps` (M13b) | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a write accepted with no stamp" | (d)(4), the first exception: an older server's ack, cluster mode, a write made while the stored ops are read, which is shown at once and sent once after them. Shown red ending on the stream row (M14a) and with stamps used as covers in cluster mode (M14b). Two earlier mutants, the accepted ids taken from the op log and stamps read after the batch match, needed an op that was sent and then erased from memory by the load; since `TG-SYNC-004` (f) no frame a server sends tells them from the code | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a lost connection" | (d)(3): the next snapshot resolves an accepted write whatever its stamps and no unanswered one; no `watermark` or seen stamp of the old connection passes a write of the new one, also after `resetConnection()`. Shown red with the cover kept (M15a), the `watermark` or the seen stamp kept (M15b), the loss not reported by the engine (M15c) and `resetConnection()` not reporting it (M15d) | CI (`pnpm test`) |
+| `clientOpen` (`packages/adapters`), "what is written is shown and refused, and said once"; `storageOpen` (`packages/client`), "a commit …: the row leaves the query, and it is an ERROR" | (d)(3), (4), the storage that never opened: over the real `IDBAdapter` a PUT stays and a REMOVE stays away, queued behind the open or made after it failed; a commit refused by a storage that is open, or still opens, takes the row out. Shown red with the decision taken in the step of the rejection (M3d) | CI (`pnpm test`) |
 | `useQuery.ownWrites` (`packages/react`) | (d)(1): a component re-renders with its client's own `set` and `remove`, never connected. Shown red on M1 | CI (`pnpm test`) |
 | `own-write-live-query` (`tests/integration-rust`) | (d) against the release binary, over every emission and change event: a limited window entered, re-sorted and left, equal to a fresh `queryOnce` after each; a write a policy denies; writes made offline, through the reconnect; twenty rounds of five writes of one key, each made at the ack of the one before, and ten turns of five writes made at once, which end on the server's row whichever write it applied last; five connections cut right after a write was sent. Shown red on M1 (window, offline and more), M12b (the denied write) and M7 (the rounds) | CI (`pnpm test:integration-rust`) |
 | `tg_live_008_query_service_mints_from_the_write_admission_clock` (`bootstrap.rs`) | (b), the clock: `build_services` records the clocks it wires; the `QueryService` clock is `Arc::ptr_eq` to the `WriteAdmission` clock and not to the `OperationService` clock. Shown red on the tree that gives `QueryService` the `OperationService` clock (M5d) | CI (`cargo test`) |

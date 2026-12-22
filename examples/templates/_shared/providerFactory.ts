@@ -8,17 +8,15 @@ import { loadTopGunUrl } from './envLoader';
  * between the todo and chat apps when both run simultaneously against the same
  * browser origin.
  *
- * The client is constructed synchronously; the IDBAdapter initialises its stores
- * lazily on first access, so no await is needed here.
+ * The client is constructed synchronously; the IDBAdapter opens its database in the
+ * background, so no await is needed here.
  */
 export function createTopGunClient(dbName: string): TopGunClient {
   const adapter = new IDBAdapter();
 
-  // IDBAdapter.initialize() is async but the TopGunClient constructor accepts
-  // the adapter synchronously. The adapter opens the database on first use,
-  // so we kick off initialisation here to warm the connection before the UI
-  // mounts. The returned promise is intentionally not awaited — failures will
-  // surface as storage errors on first write, which is acceptable for a demo.
+  // The first initialize() decides the name of the database, so it stands before the
+  // client is built: the client opens its storage in its constructor, under a default
+  // name. Not awaited: a database that does not open is reported by the client.
   adapter.initialize(dbName).catch((err: unknown) => {
     console.error(`[TopGun] Failed to open IndexedDB "${dbName}":`, err);
   });

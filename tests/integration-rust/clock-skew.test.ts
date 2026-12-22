@@ -129,21 +129,25 @@ describe('Integration: clients with skewed clocks converge on the server values'
     }
   };
 
+  /**
+   * Waits for the ack of the write just made. The op is counted as pending only
+   * once its commit resolved, a few microtasks after the call, so a check in the
+   * same turn would find nothing pending and not wait at all.
+   */
+  const acked = async (p: Participant, what: string) => {
+    await sleep(0);
+    await until(`${p.name}: ${what} acked`, () => p.client.getPendingOpsCount() === 0);
+  };
+
   /** Writes and waits for the server's ack, which fixes the write's place in the server order. */
   const put = async (p: Participant, mapName: string, key: string, v: string, ttlMs?: number) => {
     p.client.getMap<string, Value>(mapName).set(key, { v }, ttlMs);
-    await until(
-      `${p.name}: ${mapName}/${key}=${v} acked`,
-      () => p.client.getPendingOpsCount() === 0,
-    );
+    await acked(p, `${mapName}/${key}=${v}`);
   };
 
   const remove = async (p: Participant, mapName: string, key: string) => {
     p.client.getMap<string, Value>(mapName).remove(key);
-    await until(
-      `${p.name}: ${mapName}/${key} remove acked`,
-      () => p.client.getPendingOpsCount() === 0,
-    );
+    await acked(p, `${mapName}/${key} remove`);
   };
 
   /**
@@ -333,7 +337,7 @@ describe('Integration: clients with skewed clocks converge on the server values'
     await subscribeAll(MAP, true);
     for (const p of all) {
       p.client.getORMap<string, string>(MAP).add('k', `by ${p.name}`);
-      await until(`${p.name}: OR add acked`, () => p.client.getPendingOpsCount() === 0);
+      await acked(p, 'OR add');
     }
     const liveTags = (c: TopGunClient) =>
       c
@@ -343,7 +347,7 @@ describe('Integration: clients with skewed clocks converge on the server values'
         .sort();
     await until('the -1 h client holds all three adds', () => liveTags(behind.client).length === 3);
     behind.client.getORMap<string, string>(MAP).remove('k', 'by +1 h');
-    await until('-1 h: OR remove acked', () => behind.client.getPendingOpsCount() === 0);
+    await acked(behind, 'OR remove');
 
     const fresh = newClient(new MemoryStorageAdapter(), 0);
     fresh.getORMap<string, string>(MAP);

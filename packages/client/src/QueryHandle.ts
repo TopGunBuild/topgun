@@ -418,7 +418,8 @@ export class QueryHandle<T> {
    * Resolves once the latest subscription has read local storage, and rejects with the
    * error when that read failed. Subscribers hear nothing of a failed read, because the
    * server may still answer; a caller that wants the first list, whatever its source,
-   * needs this to tell a broken storage from a slow one.
+   * needs this to tell a broken storage from a slow one. A storage that never opened
+   * reads as an empty one; `client.start()` tells that.
    *
    * @internal
    */

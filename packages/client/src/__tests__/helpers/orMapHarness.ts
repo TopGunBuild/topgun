@@ -240,10 +240,14 @@ export class Wire {
   say(message: Frame): void {
     this.emit('message', 'node', new Uint8Array(serialize(message)).buffer);
   }
-  /** Opens a socket and admits the client on it. */
-  admit(): void {
+  /** Opens a socket and says nothing on it. */
+  openSocket(): void {
     this.open = true;
     this.emit('connected', 'node');
+  }
+  /** Opens a socket and admits the client on it. */
+  admit(): void {
+    this.openSocket();
     if (this.transport === 'websocket') this.say({ type: 'DEVICE_ACK' });
   }
   lose(): void {

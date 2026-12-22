@@ -24,6 +24,7 @@ import type { HybridQueryHandle, HybridQueryFilter } from './HybridQueryHandle';
 import { TopicHandle } from './TopicHandle';
 import { logger } from './utils/logger';
 import { deleteOpRows } from './utils/deleteOpRows';
+import { EngineStorage } from './utils/engineStorage';
 import { unrefTimer } from './utils/unrefTimer';
 import { decodeJwtExp } from './utils/jwtExp';
 import { isRestorableOpMapName } from './utils/mapName';
@@ -241,14 +242,15 @@ const ORMAP_BACKFILL_DONE_KEY = '__sys__:ormapBackfillDone';
 /** The least time between two floors frames sent because a floor rose. */
 const FLOORS_INTERVAL_MS = 1_000;
 /** The longest delay setTimeout honours; a longer one runs at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 /** `AUTH_FAIL.code` of a token the server refused as expired (TG-AUTH-001). */
 const AUTH_FAIL_TOKEN_EXPIRED = 4401;
 /** `AUTH_FAIL.code` of an in-band token that names another principal than the socket's. */
 const AUTH_FAIL_PRINCIPAL_CHANGED = 4409;
 export class SyncEngine {
   private readonly nodeId: string;
-  private readonly storageAdapter: IStorageAdapter;
+  /** @internal The storage as everything that works for the engine sees it. */
+  readonly storage: EngineStorage;
   private readonly hlc: HLC;
   private readonly stateMachine: SyncStateMachine;
   private readonly heartbeatConfig: HeartbeatConfig;
@@ -574,10 +576,13 @@ export class SyncEngine {
   // they survive process restarts. The token is opaque — never parsed by the client.
   private deviceToken: string | null = null;
   private deviceId: string | null = null;
-  // Memoized in-flight load of the persisted device credential, so the boot load
-  // and the auth path share a single read and the credential is
-  // guaranteed available before the first AUTH is presented.
-  private deviceCredentialLoadPromise: Promise<void> | null = null;
+  /**
+   * Resolves when the persisted credential is read, or the wait for it is over: a
+   * storage that opens slowly must not hold back the login. One wait per engine, so
+   * a later connection does not wait again.
+   */
+  private readonly deviceCredentialReady: Promise<void>;
+  private static readonly DEVICE_CREDENTIAL_WAIT_MS = 2_000;
   // True while a token-less DEVICE_HELLO awaits its DEVICE_ACK. Used to infer a legacy
   // (pre-device-identity) server: any non-DEVICE_ACK message (or the grace timeout)
   // while this is set means proceed auth-optional without a deviceId.
@@ -607,14 +612,16 @@ export class SyncEngine {
     }
 
     this.nodeId = config.nodeId;
-    this.storageAdapter = config.storageAdapter;
     this.onAuthRequired = config.onAuthRequired ?? null;
     this.hlc = new HLC(this.nodeId);
+    // The arguments are checked, and every later call to the adapter finds it opening.
+    this.storage = new EngineStorage(config.storageAdapter);
     this.orMapStorage = new OrMapStorage({
-      storage: this.storageAdapter,
+      storage: this.storage,
       getMap: (name) => this.maps.get(name),
       pendingOps: (name) => this.pendingOrOps(name),
       ensureMarker: (name) => this.ensureOrMapMarker(name),
+      storageIsOpen: () => this.storage.isOpen,
       onStored: (name, epoch) => this.applyMapCoverage(name, epoch),
     });
 
@@ -678,7 +685,7 @@ export class SyncEngine {
 
     // Initialize QueryManager with callbacks
     this.queryManager = new QueryManager({
-      storageAdapter: this.storageAdapter,
+      storageAdapter: this.storage,
       sendMessage: (msg, key) => this.webSocketManager.sendMessage(msg, key),
       isAuthenticated: () => this.isAuthenticated(),
     });
@@ -836,16 +843,23 @@ export class SyncEngine {
       },
     );
 
+    // Before the connection, whose handshake waits for it.
+    this.deviceCredentialReady = new Promise((resolve) => {
+      const timer = unrefTimer(setTimeout(resolve, SyncEngine.DEVICE_CREDENTIAL_WAIT_MS));
+      void this.loadDeviceCredential().then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
     // Start connection
     this.webSocketManager.connect();
 
     this.opLogSettled = this.loadOpLog();
     void this.loadLastSyncTimestamp();
-
-    // Kick off the device-credential read independently of loadOpLog, so neither
-    // waits for the other. sendAuth awaits the same memoized promise before
-    // presenting the credential.
-    void this.ensureDeviceCredentialLoaded();
+    void this.storage.ended.then(() => {
+      if (!this.closed) this.orMapStorage.watchLoads();
+    });
   }
 
   // ============================================
@@ -1104,25 +1118,18 @@ export class SyncEngine {
 
   /**
    * Load the persisted server-issued device credential (token + id) from durable
-   * meta storage into memory, at most once. Runs on boot and is also awaited lazily
-   * in sendAuth to close the race where the connection opens before the boot-time
-   * read resolves — so a persisted deviceToken is always presented.
+   * meta storage into memory, once. The handshake can be over by then, so what the
+   * server issued meanwhile stays.
    */
-  private ensureDeviceCredentialLoaded(): Promise<void> {
-    if (!this.deviceCredentialLoadPromise) {
-      this.deviceCredentialLoadPromise = this.loadDeviceCredential();
-    }
-    return this.deviceCredentialLoadPromise;
-  }
-
   private async loadDeviceCredential(): Promise<void> {
+    await this.storage.ended;
     try {
-      const token = await this.storageAdapter.getMeta('deviceToken');
-      if (typeof token === 'string' && token.length > 0) {
+      const token = await this.storage.getMeta('deviceToken');
+      if (this.deviceToken === null && typeof token === 'string' && token.length > 0) {
         this.deviceToken = token;
       }
-      const id = await this.storageAdapter.getMeta('deviceId');
-      if (typeof id === 'string' && id.length > 0) {
+      const id = await this.storage.getMeta('deviceId');
+      if (this.deviceId === null && typeof id === 'string' && id.length > 0) {
         this.deviceId = id;
       }
     } catch (err) {
@@ -1139,20 +1146,15 @@ export class SyncEngine {
    * token is kept, never cleared.
    */
   private persistDeviceCredential(message: AuthAckMessage | DeviceAckMessage): void {
-    // The credential is now authoritative in memory; mark the boot-time load
-    // satisfied so it cannot later overwrite these values.
-    if (!this.deviceCredentialLoadPromise) {
-      this.deviceCredentialLoadPromise = Promise.resolve();
-    }
     if (message.deviceId && message.deviceId !== this.deviceId) {
       this.deviceId = message.deviceId;
-      this.storageAdapter
+      this.storage
         .setMeta('deviceId', message.deviceId)
         .catch((err) => logger.warn({ err }, 'Failed to persist deviceId'));
     }
     if (message.deviceToken) {
       this.deviceToken = message.deviceToken;
-      this.storageAdapter
+      this.storage
         .setMeta('deviceToken', message.deviceToken)
         .catch((err) => logger.warn({ err }, 'Failed to persist deviceToken'));
     }
@@ -1162,11 +1164,15 @@ export class SyncEngine {
    * Reads the ops earlier sessions and other tabs stored, once, and adds them to
    * the op log. Sending starts here, whether the read answered or failed: the rows
    * a failed read did not return stay stored for the next start.
+   *
+   * It waits for the storage to open: an adapter may answer an earlier read with no
+   * rows, which would say that nothing is stored.
    */
   private async loadOpLog(): Promise<void> {
     this.watchOpLogRead();
+    await this.storage.ended;
     try {
-      const loaded = this.mergeStoredOps(await this.storageAdapter.getPendingOps());
+      const loaded = this.mergeStoredOps(await this.storage.getPendingOps());
       this.applyLoadedOrOps(loaded);
     } catch (err) {
       logger.error(
@@ -1334,8 +1340,9 @@ export class SyncEngine {
   }
 
   private async loadLastSyncTimestamp(): Promise<void> {
+    await this.storage.ended;
     try {
-      const stored = await this.storageAdapter.getMeta('lastSyncTimestamp');
+      const stored = await this.storage.getMeta('lastSyncTimestamp');
       if (stored > this.lastSyncTimestamp) this.lastSyncTimestamp = stored;
     } catch (err) {
       logger.warn({ err }, 'Failed to load the last sync timestamp');
@@ -1343,7 +1350,7 @@ export class SyncEngine {
   }
 
   private async saveOpLog(): Promise<void> {
-    await this.storageAdapter.setMeta('lastSyncTimestamp', this.lastSyncTimestamp);
+    await this.storage.setMeta('lastSyncTimestamp', this.lastSyncTimestamp);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- map value type is erased in the registry; callers get typed instances via TopGunClient.getMap/getORMap overloads
@@ -1406,7 +1413,7 @@ export class SyncEngine {
    */
   private async computeHeldOrMapNames(): Promise<Set<string>> {
     await this.backfillLegacyOrMapMarkers();
-    const held = storedOrMapNames(await this.storageAdapter.getAllMetaKeys());
+    const held = storedOrMapNames(await this.storage.getAllMetaKeys());
     for (const [mapName, map] of this.maps) {
       if (map instanceof ORMap) held.add(mapName);
     }
@@ -1459,29 +1466,28 @@ export class SyncEngine {
    *   let the device build inflated ACKs on first prune).
    */
   private async backfillLegacyOrMapMarkers(): Promise<void> {
-    if (await this.storageAdapter.getMeta(ORMAP_BACKFILL_DONE_KEY)) return;
+    if (await this.storage.getMeta(ORMAP_BACKFILL_DONE_KEY)) return;
 
-    const keys = await this.storageAdapter.getAllKeys();
+    const keys = await this.storage.getAllKeys();
     const orNames = new Set<string>();
     for (const fullKey of keys) {
       const ci = fullKey.indexOf(':');
       if (ci <= 0) continue;
       const name = fullKey.substring(0, ci);
       if (orNames.has(name)) continue; // already attributed OR — skip redundant reads
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- shape is discriminated by Array.isArray below; the OR-Map records-array vs LWWRecord-object distinction is all we need
-      const value = await this.storageAdapter.get<any>(fullKey);
+      const value = await this.storage.get(fullKey);
       if (Array.isArray(value)) {
         orNames.add(name);
       }
     }
 
     for (const name of orNames) {
-      await this.storageAdapter.setMeta(orMapMarkerKey(name), 1);
+      await this.storage.setMeta(orMapMarkerKey(name), 1);
       this.markedOrMaps.add(name);
     }
     // Set the done-flag LAST — only a fully-successful scan is recorded, so any
     // failure above leaves it unset and the migration retries next connection.
-    await this.storageAdapter.setMeta(ORMAP_BACKFILL_DONE_KEY, true);
+    await this.storage.setMeta(ORMAP_BACKFILL_DONE_KEY, true);
     if (orNames.size > 0) {
       logger.info(
         { orMapNames: Array.from(orNames) },
@@ -1685,9 +1691,9 @@ export class SyncEngine {
         const committed =
           mutations && mutations.length > 0
             ? // eslint-disable-next-line @typescript-eslint/no-explicit-any -- adapter OpLogEntry (numeric id/synced) differs from the engine's; the adapter stores it opaquely
-              this.storageAdapter.commitWrite(mutations, opLogEntry as any)
+              this.storage.commitWrite(mutations, opLogEntry as any)
             : // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IStorageAdapter.appendOpLog accepts any; the op log entry is typed internally but the adapter interface is backend-agnostic
-              this.storageAdapter.appendOpLog(opLogEntry as any);
+              this.storage.appendOpLog(opLogEntry as any);
         // The adapter has the call, and stores writes in the order of the calls: the
         // next paused write may go.
         leaveLine?.();
@@ -1695,6 +1701,14 @@ export class SyncEngine {
       } catch (err) {
         // A rejected commit may have written its row all the same.
         this.opOrigins.commitRejected(commit);
+        // Where nothing can be stored the write stays shown, or the user would see
+        // every entry vanish; no server will confirm it (TG-LIVE-008).
+        const unstored = ownWrite;
+        ownWrite = undefined;
+        this.storage.afterRejection((neverOpened) => {
+          if (neverOpened) this.queryManager.ownWriteUnsent(unstored);
+          else this.queryManager.ownWriteFailed(unstored);
+        });
         throw err;
       }
       opLogEntry.id = String(id);
@@ -2251,10 +2265,9 @@ export class SyncEngine {
       }
     }
 
-    // Ensure the persisted device credential is loaded before presenting it, so a
-    // cold restart rebinds the same identity even if the socket opened before the
-    // boot-time load resolved. Shares the single memoized read.
-    await this.ensureDeviceCredentialLoaded();
+    // A cold restart presents the persisted credential, to rebind the same identity
+    // even if the socket opened before it was read.
+    await this.deviceCredentialReady;
     if (stale()) return;
 
     const token = this.authToken;
@@ -2470,11 +2483,17 @@ export class SyncEngine {
   /**
    * Present the device credential on a dedicated DEVICE_HELLO frame (token-less path).
    * Orthogonal to AUTH so a JWT server silently drops it (Phase-1 non-AUTH) rather than
-   * tearing the connection down. Awaits the persisted-credential load so a cold restart
-   * re-presents the same identity.
+   * tearing the connection down. Waits for the persisted credential so a cold restart
+   * re-presents the same identity, and sends nothing if the connection was replaced or
+   * got credentials meanwhile.
    */
   private async sendDeviceHello(): Promise<void> {
-    await this.ensureDeviceCredentialLoaded();
+    const generation = this.connectionGeneration;
+    const epoch = this.credentialEpoch;
+    await this.deviceCredentialReady;
+    if (this.connectionGeneration !== generation || this.credentialEpoch !== epoch || this.closed) {
+      return;
+    }
     const hello: DeviceHelloMessage = { type: 'DEVICE_HELLO' };
     if (this.deviceToken) {
       hello.deviceToken = this.deviceToken;
@@ -3131,7 +3150,7 @@ export class SyncEngine {
 
   private persistAdopted(writes: Map<string, unknown>): void {
     if (writes.size === 0) return;
-    this.storageAdapter.batchPut(writes).catch((err) => {
+    this.storage.batchPut(writes).catch((err) => {
       logger.warn(
         { err, count: writes.size },
         'Failed to persist server LWW records adopted in memory',
@@ -3157,7 +3176,7 @@ export class SyncEngine {
   private drainRetiring(): void {
     if (this.retireInFlight || this.retiring.size === 0) return;
     this.retireInFlight = true;
-    deleteOpRows(this.storageAdapter, [...this.retiring].map(Number), (ids) =>
+    deleteOpRows(this.storage, [...this.retiring].map(Number), (ids) =>
       this.onRowsDeleted(ids),
     ).then(
       () => this.onDrainSettled(),
@@ -3245,7 +3264,8 @@ export class SyncEngine {
   /**
    * Emit a confirmed-apply ACK for the highest server epoch this client has durably
    * applied. Per the apply-not-receive contract, callers MUST invoke this ONLY after
-   * the covered server batch has been durably committed to IndexedDB.
+   * the covered server batch has been durably committed to IndexedDB. Where the storage
+   * did not open nothing is, so nothing is confirmed and the cursor stays.
    *
    * ONLY `applyMapCoverage` may call this method. The confirmed-apply cursor is
    * device-wide while delivery evidence is per-map, so every ACK MUST pass through
@@ -3257,7 +3277,7 @@ export class SyncEngine {
    * The cursor is cumulative-monotonic: a non-advancing (or zero) epoch is never sent.
    */
   private emitConfirmedApply(appliedEpoch: number): void {
-    if (appliedEpoch <= this.lastAckedEpoch) return;
+    if (appliedEpoch <= this.lastAckedEpoch || !this.storage.isOpen) return;
     // Advance the local high-water-mark ONLY if the ACK actually went out. sendMessage
     // returns false when the socket cannot take it (disconnected / buffer full); if we
     // advanced regardless, that epoch's ACK would be dropped and never re-sent (the
@@ -3276,7 +3296,7 @@ export class SyncEngine {
       if (map instanceof LWWMap) {
         const removedKeys = map.prune(olderThan);
         for (const key of removedKeys) {
-          await this.storageAdapter.remove(`${name}:${key}`);
+          await this.storage.remove(`${name}:${key}`);
         }
         if (removedKeys.length > 0) {
           logger.info(
@@ -3309,7 +3329,7 @@ export class SyncEngine {
   ): Promise<boolean> {
     const writes = new Map<string, unknown>();
     if (!this.placeServerLwwRecord(mapName, key, record, undefined, writes)) return false;
-    for (const [storageKey, value] of writes) await this.storageAdapter.put(storageKey, value);
+    for (const [storageKey, value] of writes) await this.storage.put(storageKey, value);
     return true;
   }
 
@@ -3382,7 +3402,7 @@ export class SyncEngine {
         // Always, also when memory held nothing: a restore may not have merged
         // the key yet while storage still holds it.
         try {
-          await this.storageAdapter.remove(`${mapName}:${key}`);
+          await this.storage.remove(`${mapName}:${key}`);
         } catch (err) {
           logger.warn({ err, mapName, key }, 'Failed to remove a deleted record from storage');
         }
@@ -3561,7 +3581,7 @@ export class SyncEngine {
         // erase.
         if (map.getRecord(key) !== undefined) continue;
         try {
-          await this.storageAdapter.remove(`${name}:${key}`);
+          await this.storage.remove(`${name}:${key}`);
         } catch (err) {
           // The record reloads expired, hidden by `get`, and the first run drops it.
           logger.warn(
@@ -3638,8 +3658,18 @@ export class SyncEngine {
    */
   private async ensureOrMapMarker(mapName: string): Promise<void> {
     if (this.markedOrMaps.has(mapName)) return;
-    await this.storageAdapter.setMeta(orMapMarkerKey(mapName), 1);
+    await this.storage.setMeta(orMapMarkerKey(mapName), 1);
     this.markedOrMaps.add(mapName);
+  }
+
+  /**
+   * @internal Logs a write of the application that was not stored. That the storage
+   * never opened is said once, by the open itself.
+   */
+  public reportFailedCommit(details: Record<string, unknown>, message: string): void {
+    this.storage.afterRejection((neverOpened) =>
+      logger[neverOpened ? 'debug' : 'error'](details, message),
+    );
   }
 
   /**
@@ -3861,10 +3891,10 @@ export class SyncEngine {
     if (map instanceof ORMap) return;
 
     // Clear storage
-    const allKeys = await this.storageAdapter.getAllKeys();
+    const allKeys = await this.storage.getAllKeys();
     const mapKeys = allKeys.filter((k) => k.startsWith(mapName + ':'));
     for (const key of mapKeys) {
-      await this.storageAdapter.remove(key);
+      await this.storage.remove(key);
     }
     // The session guard was dropped above so a later write re-stamps the marker. The
     // reserved OR-Map meta (`:ormap` existence marker + `:tombstones` set, and the

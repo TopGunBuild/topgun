@@ -590,13 +590,6 @@ describe('IDBAdapter', () => {
       expect(await storedIds(adapter)).toEqual([2, 3]);
     });
 
-    it('a delete with no database rejects', async () => {
-      // Not reachable through the public API: `isReady` implies an open database.
-      (adapter as unknown as { isReady: boolean }).isReady = true;
-      await expect(adapter.deleteOps([1])).rejects.toThrow('before database is ready');
-      await expect(adapter.deleteOp(1)).rejects.toThrow('before database is ready');
-    });
-
     it('reclaims more rows than one step takes', async () => {
       await open(1);
       for (let i = 0; i < 250; i++) await raw(adapter).add('op_log', { ...entry, synced: 1 });

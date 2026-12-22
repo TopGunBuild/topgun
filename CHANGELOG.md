@@ -95,14 +95,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of one key as that `LEAVE`, so the timestamp is not lost — which clients ignore; (v) upgrade the
   server before or with the client.
 
+- **Fixed (client): creating the client is enough, the storage opens by itself
+  (`TG-SYNC-004` (f)).** Only `client.start()` opened it. An app that did not call it, like the one
+  on the quickstart page, showed what the user wrote but never stored or sent it, and all was gone
+  after a reload; an engine built without `TopGunClient` had no way to open its storage at all. A
+  client that called it late never presented its stored device credential. Now the client opens its
+  storage when it is created. `client.start()` is optional: it resolves once the storage is open and
+  rejects with the storage's own error if it cannot be opened, where it used to return before that.
+  **If the storage cannot be opened,** one error is logged and the app goes on for as long as the
+  page is open: data is shown, from the user and from the server, but not stored, and the user's
+  writes are not sent. Before, such writes stayed pending for ever, `confirmWrite` never returned,
+  and the failure was an unhandled rejection. Where there is no IndexedDB (a server-side render,
+  Node) it is a warning. A storage that opens slowly holds back the login for at most 2 s.
+  `confirmWrite` answers `'timeout'` after its timeout also when the storage does not answer.
+- **Changed (client, adapters): apps that call `adapter.initialize(name)` themselves.** *If your app
+  calls `adapter.initialize('some-name')`: it must stand **before** `new TopGunClient(…)`, or it has
+  no effect. If your app also calls `client.start()`, your data is in the default database: delete
+  the `initialize` line, and it stays there.* The first `initialize` of an `IDBAdapter` decides the
+  name of its database; a later one is ignored while that database is open or opening, with one
+  warning in the console, where it used to open a second database. After `close()` every read and
+  write of an `IDBAdapter` rejects until `initialize` is called again. The client's own call never
+  replaces a name you chose, also after `close()` or an open that failed.
+- **Changed (client): what a custom storage adapter must do.** The client calls `initialize` in its
+  constructor. It may be called again on a storage that is open or opening: that call opens nothing
+  and ends as the first. Any other method may be called before the storage is open; it waits for the
+  open, and rejects if the open failed. If `initialize` returns before the storage is open, the
+  adapter needs `waitForReady`; `EncryptedStorageAdapter` has it now and passes it on. An adapter that
+  opens again on a second `initialize` now ends in `topgun_offline_db` also in an app that opened it
+  itself under another name and never called `client.start()`: that app's data then looks gone, until
+  the adapter ignores the second call.
 - **Fixed (client): stored writes are kept, ordered and sent in the order they were made
   (`TG-SYNC-004` (f)).** While the client read the writes an earlier session had stored, it already
   sent new ones. A newer write of a key could reach the server before the stored older one, and the
   older value then won on every device. A write made during the read left memory and was not sent
   until the next start, and one acknowledged during it was sent again. Now the client sends no
   operation until its storage has answered the read of the stored operations, keeps everything
-  written meanwhile, and sends the stored operations first, also when `client.start()` is called some
-  time after the client was built. Reading, writing, queries and sync do not wait. If the read fails,
+  written meanwhile, and sends the stored operations first. Reading, writing, queries and sync do not wait. If the read fails,
   one error is logged, new writes are sent, and the unread ones stay stored for the next start; if
   the storage does not answer for 30 s, one error is logged and nothing is sent until it does. Three
   more places kept the wrong order: `IDBAdapter`, for a write made just after the database opened;
