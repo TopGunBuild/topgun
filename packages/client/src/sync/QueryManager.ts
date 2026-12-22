@@ -338,6 +338,11 @@ export class QueryManager implements IQueryManager {
     if (write) this.liveHandles(write.mapName).forEach((h) => h.dropOwnWrite(write));
   }
 
+  /** The write is not stored and no server will hear of it: it stays, unconfirmed. */
+  public ownWriteUnsent(write: OwnWrite | undefined): void {
+    if (write) this.liveHandles(write.mapName).forEach((h) => h.coverOwnWrite(write, 'none'));
+  }
+
   /** An acknowledgement names the op in `stamps`, or in `replayStamps` (`replay`). */
   public ownWriteStamped(opId: string, stamp: Timestamp, replay: boolean): void {
     this.answerOwnWrite(opId, { stamp, replay });

@@ -4,6 +4,7 @@
  * Everything here runs over the real `IDBAdapter`.
  */
 import { webcrypto } from 'node:crypto';
+import { IDBFactory } from 'fake-indexeddb';
 import { deserialize, serialize } from '@topgunbuild/core';
 import type { LWWRecord } from '@topgunbuild/core';
 import {
@@ -92,7 +93,6 @@ describe('writes queued while the database opens', () => {
     'a write made in %s %i after the open lands after the queued ones',
     async (kind, n) => {
       const adapter = newAdapter();
-      const client = new TopGunClient({ nodeId: 'writer', storage: adapter });
       const written = new Promise<void>((resolve) =>
         onOpen(async () => {
           for (let i = 0; i < n; i++) await (kind === 'microtask' ? undefined : macrotask());
@@ -101,6 +101,7 @@ describe('writes queued while the database opens', () => {
         }),
       );
       await adapter.initialize(dbName);
+      const client = new TopGunClient({ nodeId: 'writer', storage: adapter });
       const map = client.getMap<string, string>(MAP);
       for (let i = 0; i < 10; i++) map.set(`other${i}`, 'x');
       map.set('k', 'a');
@@ -164,9 +165,15 @@ describe('writes queued while the database opens', () => {
   );
 });
 
-describe('an engine built before its storage is opened', () => {
+describe('the stored ops are read before the database is open', () => {
   const engines: SyncEngine[] = [];
+  const sharedIndexedDB = globalThis.indexedDB;
+  // The engine opens the one default database, so each test gets one of its own.
+  beforeEach(() => {
+    globalThis.indexedDB = new IDBFactory();
+  });
   afterEach(() => {
+    globalThis.indexedDB = sharedIndexedDB;
     jest.useRealTimers();
     for (const engine of engines.splice(0)) engine.close();
   });
@@ -213,9 +220,12 @@ describe('an engine built before its storage is opened', () => {
   }
 
   /** Leaves one unsent op of an earlier session in the database. */
-  async function storeOne(wrap: (inner: IDBAdapter) => IStorageAdapter): Promise<void> {
+  async function storeOne(
+    wrap: (inner: IDBAdapter) => IStorageAdapter,
+    name = 'topgun_offline_db',
+  ): Promise<void> {
     const adapter = wrap(newAdapter());
-    await adapter.initialize(dbName);
+    await adapter.initialize(name);
     await adapter.appendOpLog(opOf('stored', 1));
   }
 
@@ -226,32 +236,35 @@ describe('an engine built before its storage is opened', () => {
     ['3 turns later', 3],
     ['10 turns later', 10],
     ['a macrotask later', -1],
-  ])('opened %s: the stored op is loaded, and sent before a new one', async (_name, turns) => {
-    await storeOne((inner) => inner);
+  ])('from an adapter opened %s: the stored op is answered', async (_name, turns) => {
+    await storeOne((inner) => inner, dbName);
     const adapter = newAdapter();
-    const { engine, sent, write } = build(adapter);
-    const written = write('new');
+    const read = adapter.getPendingOps();
     if (turns < 0) await macrotask();
     for (let n = 0; n < turns; n++) await undefined;
     void adapter.initialize(dbName);
-    await written;
+    expect((await read).map((op) => op.key)).toEqual(['stored']);
+  });
+
+  it('by an engine: the stored op is loaded, and sent before a new one', async () => {
+    await storeOne((inner) => inner);
+    const { engine, sent, write } = build(newAdapter());
+    await write('new');
     await settle();
     expect(sent).toEqual(['stored', 'new']);
     expect(engine.getPendingOpsCount()).toBe(2);
   });
 
-  it('built by an awaited factory over an encrypting adapter: the same', async () => {
+  it('by an engine an awaited factory built over an encrypting adapter: the same', async () => {
     const quiet = followWork();
     const key = await aesKey();
     const wrap = (inner: IDBAdapter) => new EncryptedStorageAdapter(inner, key);
     await storeOne(wrap);
     const create = async () => {
       await aesKey();
-      const storage = wrap(newAdapter());
-      return { ...build(storage), start: () => storage.initialize(dbName) };
+      return build(wrap(newAdapter()));
     };
-    const { sent, write, start } = await create();
-    await start();
+    const { sent, write } = await create();
     await write('new');
     await quiet();
     expect(sent).toEqual(['stored', 'new']);
@@ -268,10 +281,17 @@ describe('an engine built before its storage is opened', () => {
     await expect(adapter.getPendingOps()).rejects.toThrow('the open failed');
   });
 
-  it('never opened: one ERROR after 30 s', async () => {
+  it('an open that does not end: one ERROR after 30 s', async () => {
     jest.useFakeTimers();
+    const open = indexedDB.open.bind(indexedDB);
+    jest.spyOn(indexedDB, 'open').mockImplementation((name, version) => {
+      const request = open(name, version);
+      request.addEventListener = () => undefined;
+      return request;
+    });
     const errors = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
-    build(newAdapter());
+    // Not closed at the end: close() waits for the open.
+    build(new IDBAdapter());
     await jest.advanceTimersByTimeAsync(29_999);
     expect(errors).toHaveBeenCalledTimes(0);
     await jest.advanceTimersByTimeAsync(600_000);

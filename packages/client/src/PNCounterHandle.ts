@@ -1,7 +1,7 @@
 import { PNCounterImpl } from '@topgunbuild/core';
 import type { PNCounter, PNCounterState, PNCounterStateObject } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
-import type { IStorageAdapter } from './IStorageAdapter';
+import type { StorageCalls } from './utils/engineStorage';
 import { logger } from './utils/logger';
 
 /**
@@ -15,7 +15,7 @@ const COUNTER_STORAGE_PREFIX = '__counter__:';
  * Wraps the core PNCounterImpl and integrates with SyncEngine for:
  * - Automatic sync to server when counter changes
  * - Receiving remote updates from other clients
- * - Local persistence via IStorageAdapter (IndexedDB in browser)
+ * - Local persistence via the storage adapter (IndexedDB in browser)
  *
  * @example
  * ```typescript
@@ -31,17 +31,12 @@ export class PNCounterHandle implements PNCounter {
   private readonly counter: PNCounterImpl;
   private readonly name: string;
   private readonly syncEngine: SyncEngine;
-  private readonly storageAdapter?: IStorageAdapter;
+  private readonly storageAdapter?: StorageCalls;
   private syncScheduled = false;
   private persistScheduled = false;
   private unsubscribeFromUpdates?: () => void;
 
-  constructor(
-    name: string,
-    nodeId: string,
-    syncEngine: SyncEngine,
-    storageAdapter?: IStorageAdapter,
-  ) {
+  constructor(name: string, nodeId: string, syncEngine: SyncEngine, storageAdapter?: StorageCalls) {
     this.name = name;
     this.syncEngine = syncEngine;
     this.storageAdapter = storageAdapter;

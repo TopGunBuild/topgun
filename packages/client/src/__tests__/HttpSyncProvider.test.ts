@@ -637,6 +637,7 @@ describe('HttpSyncProvider', () => {
     });
     let nextId = 1;
     const storage = {
+      initialize: async () => undefined,
       getMeta: async (key: string) => (key === '__sys__:ormapBackfillDone' ? true : undefined),
       setMeta: jest.fn().mockResolvedValue(undefined),
       appendOpLog: jest.fn(async () => nextId++),

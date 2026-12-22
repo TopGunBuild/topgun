@@ -47,12 +47,10 @@ class MemoryStorageAdapter implements IStorageAdapter {
   private opLog: OpLogEntry[] = [];
   private nextId = 1;
   private _pendingOps: OpLogEntry[] = [];
-  public initializeCalled = false;
-  public initializeDbName: string | null = null;
+  public initializeDbNames: string[] = [];
 
   async initialize(dbName: string): Promise<void> {
-    this.initializeCalled = true;
-    this.initializeDbName = dbName;
+    this.initializeDbNames.push(dbName);
   }
   async close(): Promise<void> {}
 
@@ -286,13 +284,12 @@ describe('TopGunClient', () => {
       expect(constructed).toBeInstanceOf(TopGunClient);
     });
 
-    test('start() should initialize storage', async () => {
-      expect(storage.initializeCalled).toBe(false);
+    test('the constructor initializes storage, once; start() calls nothing', async () => {
+      expect(storage.initializeDbNames).toEqual(['topgun_offline_db']);
 
       await client.start();
 
-      expect(storage.initializeCalled).toBe(true);
-      expect(storage.initializeDbName).toBe('topgun_offline_db');
+      expect(storage.initializeDbNames).toEqual(['topgun_offline_db']);
     });
   });
 

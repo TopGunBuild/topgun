@@ -108,6 +108,7 @@ const networkError: Reply = () => {
 function memoryStorage() {
   let nextId = 1;
   return {
+    initialize: jest.fn(async () => undefined),
     getMeta: jest.fn(async (key: string) =>
       key === '__sys__:ormapBackfillDone' ? true : undefined,
     ),

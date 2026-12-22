@@ -48,12 +48,21 @@ export interface StorageMutation {
  * worker) keeps the order itself (TG-SYNC-004 (f)).
  */
 export interface IStorageAdapter {
+  /**
+   * Opens the store. The client calls it once, in its constructor. It may be called
+   * again on a store that is open or opening, because the application may have opened it
+   * first: that call opens nothing and ends as the first.
+   *
+   * Any other method may be called before the store is open. It waits for the open, for
+   * ever if nobody calls `initialize`, and rejects if the open failed. It never answers
+   * "nothing" for a store that was not asked (TG-SYNC-004 (f)).
+   */
   initialize(dbName: string): Promise<void>;
   close(): Promise<void>;
 
   /**
-   * Waits for the storage adapter to be fully initialized.
-   * Optional - adapters that initialize synchronously may return immediately.
+   * Resolves once the store is open, and rejects if it cannot be opened. Needed when
+   * `initialize` returns before that.
    */
   waitForReady?(): Promise<void>;
 
@@ -87,9 +96,7 @@ export interface IStorageAdapter {
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
   /**
    * Returns the unsent ops in ascending row-id order: the engine sends them in the order
-   * of the answer. It reads them once, possibly before `initialize()` is called; answer
-   * then once the store is open, not with an empty list, which would say that nothing is
-   * stored.
+   * of the answer. It reads them once.
    */
   getPendingOps(): Promise<OpLogEntry[]>;
   /**
