@@ -8,8 +8,9 @@
 //! that; the syncer raises the durable count to the returned count it read.
 //! The callers' own order is modelled here, not searched.
 //!
-//! Each execution appends to an event log, and three oracles check it at the
-//! end of the execution, computing what they expect only from the log's
+//! Once every task has ended, each execution closes with one sync (`Counters`)
+//! and one read. Each execution appends to an event log, and five oracles check
+//! it at the end of the execution, computing what they expect only from the log's
 //! reference events (never from the kernel's pending set or its state):
 //!
 //! - O1: no returned or published value is above a sequence assigned and not
@@ -18,6 +19,16 @@
 //!   that do not overlap, the later one returns no less (O2b).
 //! - O3 (`Counters`): a published `p` is covered by a durable point logged
 //!   before it for every commit of a sequence below `p`.
+//! - O4 (`Counters`): a returned value is at most the largest value published
+//!   before it, so O3 covers what a caller gets and not only what the kernel
+//!   keeps. It is sound at `ReadEnd`: a read's value is the one its own fence
+//!   step logged, and that step precedes the read's end. Applying O3 at
+//!   `ReadEnd` would be sound too but weaker: a sync that lands between the
+//!   return and its record would excuse an uncovered value.
+//! - O5: the closing read returns the number of assigned sequences, so a fence
+//!   that is safe because it never moves is red. The closing sync covers every
+//!   commit and no other task is left, so one read is enough even when a value
+//!   is still held.
 //!
 //! Where shuttle can switch: before an atomic operation, and at a mutex's
 //! acquire and again at its release. A log record is atomic with the shuttle
@@ -304,14 +315,20 @@ fn execution(mode: Mode, shape: Shape) -> impl Fn() + Send + Sync + 'static {
         for task in tasks {
             task.join().expect("a task panicked");
         }
+        // Only this task is left, so these steps add no interleaving.
+        if mode == Mode::Counters {
+            model.sync();
+        }
+        model.read(shape.readers * shape.reads);
         check(mode, &take_log());
     }
 }
 
+fn violated(mode: Mode, log: &[Event], oracle: &str, detail: &str) -> ! {
+    panic!("{oracle} violated ({mode:?}): {detail}\nlog: {log:?}")
+}
+
 fn check(mode: Mode, log: &[Event]) {
-    let violated = |oracle: &str, detail: String| -> ! {
-        panic!("{oracle} violated ({mode:?}): {detail}\nlog: {log:?}")
-    };
     let assigned: Vec<u64> = log
         .iter()
         .filter_map(|event| match *event {
@@ -339,24 +356,48 @@ fn check(mode: Mode, log: &[Event]) {
             let resolved_before = resolve_starts.get(&seq).is_some_and(|&start| start < at);
             if !resolved_before && value > seq {
                 violated(
+                    mode,
+                    log,
                     "O1",
-                    format!("{event:?} at {at} is above sequence {seq}, not resolved there"),
+                    &format!("{event:?} at {at} is above sequence {seq}, not resolved there"),
                 );
             }
         }
     }
-    if mode == Mode::NoCounters {
-        return;
-    }
 
+    // O5: the closing read.
+    let last_read = log.iter().rev().find_map(|event| match *event {
+        Event::ReadEnd(_, watermark) => Some(watermark),
+        _ => None,
+    });
+    if last_read != Some(assigned.len() as u64) {
+        violated(
+            mode,
+            log,
+            "O5",
+            &format!(
+                "the closing read returned {last_read:?} after {} assigns",
+                assigned.len()
+            ),
+        );
+    }
+    if mode == Mode::Counters {
+        check_publication(log);
+    }
+}
+
+/// O2 to O4, over an inner store with commit counters.
+fn check_publication(log: &[Event]) {
     // O2a: publication transitions, in lock order.
     let mut last_published = 0;
     for (at, event) in log.iter().enumerate() {
         if let Event::Published(published) = *event {
             if published < last_published {
                 violated(
+                    Mode::Counters,
+                    log,
                     "O2a",
-                    format!("Published({published}) at {at} after Published({last_published})"),
+                    &format!("Published({published}) at {at} after Published({last_published})"),
                 );
             }
             last_published = published;
@@ -382,9 +423,12 @@ fn check(mode: Mode, log: &[Event]) {
         for (second, &(second_start, _, second_value)) in &reads {
             if first_end < second_start && first_value > second_value {
                 violated(
+                    Mode::Counters,
+                    log,
                     "O2b",
-                    format!(
-                        "read {first} returned {first_value}, the later read {second} {second_value}"
+                    &format!(
+                        "read {first} returned {first_value}, \
+                         the later read {second} {second_value}"
                     ),
                 );
             }
@@ -402,8 +446,10 @@ fn check(mode: Mode, log: &[Event]) {
                     if let Event::Committed(seq, index) = *committed {
                         if seq < published && index > durable {
                             violated(
+                                Mode::Counters,
+                                log,
                                 "O3",
-                                format!(
+                                &format!(
                                     "Published({published}) at {at} covers {committed:?}, \
                                      but the durable point before it is {durable}"
                                 ),
@@ -412,6 +458,24 @@ fn check(mode: Mode, log: &[Event]) {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    // O4: no read returns more than was published before it ended.
+    let mut largest_published = 0;
+    for (at, event) in log.iter().enumerate() {
+        match *event {
+            Event::Published(published) => largest_published = largest_published.max(published),
+            Event::ReadEnd(_, watermark) if watermark > largest_published => violated(
+                Mode::Counters,
+                log,
+                "O4",
+                &format!(
+                    "{event:?} at {at}, but the largest value published before it is \
+                     {largest_published}"
+                ),
+            ),
             _ => {}
         }
     }
