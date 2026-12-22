@@ -2251,7 +2251,9 @@ Returns the ring-buffered state-change history (useful for debugging reconnect s
 public resetConnection(): void
 ```
 
-Reset the connection and state machine. Use after fatal errors to start fresh.
+Reset the connection and state machine. Use after fatal errors to start fresh. On a connection to a
+single server it keeps stored data and pending writes, and sends the pending writes again on the new
+connection. In cluster mode the client does not reconnect after it today.
 
 ## Reconnection & offline recovery
 
