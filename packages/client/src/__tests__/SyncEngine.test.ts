@@ -478,11 +478,13 @@ describe('SyncEngine', () => {
       });
       await jest.runAllTimersAsync();
 
-      // Verify onResult is called with 'server' source parameter and optional merkleRootHash
+      // Verify onResult is called with 'server' source parameter, the optional
+      // merkleRootHash and the snapshot's stamps (none here)
       expect(query.onResult).toHaveBeenCalledWith(
         [{ key: 'user1', value: { name: 'Alice' } }],
         'server',
         undefined,
+        { watermark: undefined, ownStamps: undefined },
       );
 
       // Verify pagination info is updated
@@ -512,7 +514,7 @@ describe('SyncEngine', () => {
       });
       await jest.runAllTimersAsync();
 
-      expect(query.onUpdate).toHaveBeenCalledWith('user1', { name: 'Bob' });
+      expect(query.onUpdate).toHaveBeenCalledWith('user1', { name: 'Bob' }, undefined);
     });
 
     test('should handle QUERY_UPDATE with LEAVE type', async () => {
@@ -534,7 +536,7 @@ describe('SyncEngine', () => {
       });
       await jest.runAllTimersAsync();
 
-      expect(query.onUpdate).toHaveBeenCalledWith('user1', null);
+      expect(query.onUpdate).toHaveBeenCalledWith('user1', null, undefined);
     });
 
     test('should send QUERY_UNSUB when unsubscribing', async () => {

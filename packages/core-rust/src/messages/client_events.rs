@@ -95,12 +95,14 @@ pub struct QueryUpdatePayload {
     /// Type of subscription change (ENTER/UPDATE/LEAVE).
     pub change_type: ChangeEventType,
 
-    /// Timestamp of the LWW put that produced this delta, on the deltas of
-    /// the written key only (TG-LIVE-001): for a server-minted stamp the
-    /// value `OP_ACK.stamps` carries for that op (TG-LWW-002). When writes
-    /// of the key fold into one delta (TG-LIVE-004) it carries the highest
-    /// of their stamps, so a client confirms its write once a frame's stamp
-    /// is at or above its ack's stamp, not only on equality. Absent on
+    /// Stamp of the LWW write that produced this delta, on the deltas of the
+    /// written key only (TG-LIVE-001): the value `OP_ACK.stamps` carries for
+    /// that op (TG-LWW-002), an own REMOVE's included on the queries of its
+    /// writer. For a replayed op it is the cover stamp `OP_ACK.replayStamps`
+    /// carries, which is no record's timestamp (TG-LIVE-008). When writes of
+    /// the key fold into one delta (TG-LIVE-004) it carries the highest of
+    /// their stamps, so a client confirms its write once a frame's stamp is
+    /// at or above its ack's stamp, not only on equality. Absent on
     /// every other delta; a frame without it decodes to `None`, so older
     /// senders stay readable, and `None` is not written, so an unstamped
     /// frame is byte-identical to one encoded before the field existed.

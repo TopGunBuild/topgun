@@ -1,9 +1,10 @@
-import { SortedMap } from '@topgunbuild/core';
+import { SortedMap, evaluatePredicate } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import type { ChangeEvent } from './ChangeTracker';
 import { deepEqual } from './utils/deepEqual';
 import { logger } from './utils/logger';
-import type { Aggregation, PredicateNode } from '@topgunbuild/core';
+import type { Aggregation, PredicateNode, QueryRespPayload, Timestamp } from '@topgunbuild/core';
+import { compareTimestamps } from './RecordSyncState';
 import type { RecordSyncState } from './RecordSyncState';
 import { QueryError } from './errors/QueryError';
 
@@ -32,20 +33,97 @@ export interface QueryFilter {
 }
 
 /**
- * Deep copy of plain data: arrays and plain objects are copied, any other value is
- * kept as it is. Not `structuredClone`, which jsdom and older runtimes lack.
+ * Deep copy of data: arrays, objects (a class instance keeps its class) and typed
+ * arrays are copied, any other value, such as a Date or a Map, is kept as it is.
+ * Not `structuredClone`, which jsdom and older runtimes lack.
  */
-function copyPlain<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(copyPlain) as T;
-  if (value !== null && typeof value === 'object') {
+function copyData<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(copyData) as T;
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    return Uint8Array.prototype.slice.call(value) as unknown as T;
+  }
+  if (Object.prototype.toString.call(value) === '[object Object]') {
+    const copy = Object.fromEntries(
+      Object.entries(value as object).map(([key, item]) => [key, copyData(item)]),
+    );
     const proto = Object.getPrototypeOf(value);
-    if (proto === Object.prototype || proto === null) {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [key, copyPlain(item)]),
-      ) as T;
-    }
+    return (
+      proto === Object.prototype || proto === null ? copy : Object.setPrototypeOf(copy, proto)
+    ) as T;
   }
   return value;
+}
+
+/**
+ * Whether a value matches the filter's `where` and `predicate`: the one match of the
+ * local query and of an own write shown before the server confirms it.
+ *
+ * @internal
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- record values are untyped here; the filter names their fields at run time
+export function matchesFilter(filter: QueryFilter, value: any): boolean {
+  for (const [field, expected] of Object.entries(filter.where ?? {})) {
+    if (value[field] !== expected) return false;
+  }
+  return !filter.predicate || evaluatePredicate(filter.predicate, value);
+}
+
+/**
+ * The value as the server projects it to `fields`: an object keeps only the named
+ * fields it has, any other value is unchanged.
+ *
+ * @internal
+ */
+export function projectFields<T>(fields: string[] | undefined, value: T): T {
+  if (!fields || Object.prototype.toString.call(value) !== '[object Object]') return value;
+  return Object.fromEntries(
+    Object.entries(value as object).filter(([field]) => fields.includes(field)),
+  ) as T;
+}
+
+/**
+ * An LWW write this client made: a PUT with a record, or a REMOVE. The object itself
+ * names the write in the overlays of every handle that shows it.
+ *
+ * @internal
+ */
+export interface OwnWrite {
+  readonly mapName: string;
+  readonly key: string;
+}
+
+/**
+ * The sign that ends the wait for an own write: `stamp` when the server named one
+ * (`replay` if it had applied the op before), `next` for the first snapshot of the
+ * next connection, `none` when the server will send no sign.
+ *
+ * @internal
+ */
+export type OwnWriteCover = { stamp: Timestamp; replay: boolean } | 'next' | 'none';
+
+/** An own write no sign of the server has passed yet, with the row it gives this handle. */
+interface OwnOp<T> {
+  write: OwnWrite;
+  row: T | undefined;
+  /** Absent until the server answered the write. */
+  cover?: OwnWriteCover;
+}
+
+/**
+ * The unresolved own writes of one key (TG-LIVE-008). While it is open the handle
+ * shows the newest of them, and the server's deliveries of the key only move `row`.
+ */
+interface Overlay<T> {
+  /** In the order they were made; never empty between events. */
+  ops: OwnOp<T>[];
+  /** The op whose row is shown. */
+  shown: OwnOp<T> | undefined;
+  /** The key's row as the server's stream last gave it; undefined when it has none. */
+  row: T | undefined;
+  /** The highest stamp the stream has shown for the key since the overlay opened. */
+  seen: Timestamp | undefined;
+  /** The own stamp of the key's last delivery, when that was a `LEAVE`. */
+  leaveStamp: Timestamp | undefined;
 }
 
 /** Where a row sits in the result order: its sort-field values, then its key. */
@@ -205,6 +283,24 @@ export class QueryHandle<T> {
   private emitOwed: boolean = false;
   private flushing: boolean = false;
 
+  // Pre-loads from storage still running. While one runs, a handle that has never
+  // emitted holds its first emission back: the first list must not be one own
+  // write alone, reported as the loaded result.
+  private runningPreloads: number = 0;
+
+  // Own writes shown before the server's stream passed them, by key.
+  private overlays: Map<string, Overlay<T>> = new Map();
+  // The stamp below which the last snapshot holds every write.
+  private watermark: Timestamp | undefined;
+  // Whether a snapshot answered the subscription made by the current first listener.
+  private answered: boolean = false;
+  // Where a key's stream row comes from, when not from the live stream: `page` was
+  // loaded by loadMore, `storage` by a pre-load, `own` is an own write the server
+  // will not confirm. A row without an entry is the live stream's. An entry goes
+  // with its row; only an own REMOVE leaves one behind, until no pre-load runs that
+  // may have read the key before the REMOVE.
+  private sources: Map<string, 'page' | 'storage' | 'own'> = new Map();
+
   // Pagination info
   private _paginationInfo: PaginationInfo = { hasMore: false, cursorStatus: 'none' };
   private paginationListeners: Set<(info: PaginationInfo) => void> = new Set();
@@ -241,7 +337,7 @@ export class QueryHandle<T> {
     this.snapshotOnly = options?.snapshotOnly === true;
     // The handle owns a copy: every (re)subscription re-sends it, so a caller that
     // mutates its own filter later could otherwise turn a live handle into a grouped one.
-    this.filter = copyPlain(filter);
+    this.filter = copyData(filter);
     if (!this.snapshotOnly && (this.filter.groupBy?.length || this.filter.aggregations?.length)) {
       throw new QueryError(
         `QUERY_LIVE_AGGREGATE_UNSUPPORTED: a live query on map '${mapName}' cannot carry groupBy or aggregations; run it as a one-shot query (queryOnce / queryOncePaged)`,
@@ -261,24 +357,30 @@ export class QueryHandle<T> {
     this.listeners.add(callback);
 
     // If this is the first listener, activate subscription
-    if (this.listeners.size === 1) {
+    const isFirst = this.listeners.size === 1;
+    if (isFirst) {
+      this.answered = false;
       this.syncEngine.subscribeToQuery(this);
-    } else {
+    } else if (!this.emitOwed || !this.firstListIsDue()) {
       // Immediately invoke with cached results, carrying the current settled
       // state so a late subscriber sees the same { settled } it would have on
-      // the next emission.
+      // the next emission. While the first list is still held back for the
+      // pre-load, a late subscriber waits for it like the others.
       callback(this.getSnapshot().slice(), { settled: this.settled });
     }
 
     // [FIX]: Attempt to load local results immediately if available
     // This ensures that if data is already in storage but sync hasn't happened,
     // we still show something.
+    let loaded = false;
+    this.runningPreloads++;
     this.loadInitialLocalData()
       .then((data) => {
-        // If we haven't received server results yet (no rows),
-        // and we have local data OR it's just the initial load, we should notify.
+        // Storage can be older than what the server gave, now or to an earlier
+        // subscription of this handle, so it is only used while neither is there.
         // Even if data is empty, we might want to tell the subscriber "nothing here yet".
-        if (this.rows.size === 0) {
+        if (!this.answered && !this.holdsServerRow()) {
+          loaded = true;
           this.onResult(data, 'local');
         }
       })
@@ -287,12 +389,21 @@ export class QueryHandle<T> {
         // be evaluated offline and reject by design — skip the local snapshot and
         // let the authoritative server result settle the query.
         logger.debug({ err }, 'local query pre-load skipped (not available offline)');
+      })
+      .then(() => {
+        this.runningPreloads--;
+        for (const key of this.sources.keys()) this.dropSourceOfNothing(key);
+        // Rows kept from an earlier subscription, which storage did not replace: a
+        // listener that comes back offline would otherwise hear nothing.
+        if (isFirst && !loaded && !this.answered && this.rows.size > 0) this.emitOwed = true;
+        if (this.emitOwed) this.scheduleFlush();
       });
 
     return () => {
       this.listeners.delete(callback);
       if (this.listeners.size === 0) {
         this.syncEngine.unsubscribeFromQuery(this.id);
+        this.discardOverlays();
       }
     };
   }
@@ -397,6 +508,15 @@ export class QueryHandle<T> {
       this.settledResolve = null;
       this.settledReject = null;
     }
+    // The server sends this query no frame or snapshot now, so no sign is due for
+    // a write it has already answered.
+    const changes: ChangeEvent<T>[] = [];
+    for (const [key, overlay] of this.overlays) {
+      for (const op of overlay.ops) if (op.cover) op.cover = 'none';
+      const change = this.resolve(key, overlay);
+      if (change) changes.push(change);
+    }
+    if (changes.length > 0) this.publish(changes);
     this.notifyErrorListeners();
   }
 
@@ -444,13 +564,17 @@ export class QueryHandle<T> {
    *   authoritative response then clears stale local-only rows via the removed-key
    *   diff below — the server is the source of truth once it has spoken.
    * - 'local' results (loadInitialLocalData pre-load) NEVER settle the query and
-   *   never clear data on emptiness; they only seed the cache before the server
-   *   responds, so offline writes stay visible until a real QUERY_RESP arrives.
+   *   never remove a row; they only seed the cache before the server responds, so
+   *   offline writes stay visible until a real QUERY_RESP arrives.
+   *
+   * A key with an unresolved own write keeps showing it: the result only gives its
+   * overlay the stream's row, and `covered` tells which writes the snapshot holds.
    */
   public onResult(
     items: { key: string; value: T }[],
     source: QueryResultSource = 'server',
     merkleRootHash?: number,
+    covered?: Pick<QueryRespPayload, 'watermark' | 'ownStamps'>,
   ) {
     logger.debug(
       {
@@ -471,6 +595,9 @@ export class QueryHandle<T> {
     // synchronous emission below.
     if (source === 'server') {
       this.markSettled();
+      this.answered = true;
+      this.watermark = covered?.watermark;
+      this.sources.clear();
     }
 
     // Store Merkle root hash for delta reconnect on next connection
@@ -480,17 +607,40 @@ export class QueryHandle<T> {
 
     const timestamp = Date.now();
     const changes: ChangeEvent<T>[] = [];
+    const newKeys = new Set<string>();
     for (const item of items) {
+      newKeys.add(item.key);
+      if (source === 'local') {
+        // The scan may have read the key before that write was stored.
+        if (this.sources.get(item.key) === 'own') continue;
+        this.sources.set(item.key, 'storage');
+      }
+      const overlay = this.overlays.get(item.key);
+      if (overlay) {
+        overlay.row = item.value;
+        continue;
+      }
       const change = this.applyValue(item.key, item.value, timestamp);
       if (change) changes.push(change);
     }
-    // Remove only keys that are not in the new results, after the adds and
-    // updates, so the merge never shows an emptied set in between.
-    const newKeys = new Set(items.map((i) => i.key));
-    for (const key of this.rows.keys()) {
-      if (!newKeys.has(key)) {
-        const change = this.applyRemove(key, timestamp);
-        if (change) changes.push(change);
+    if (source === 'server') {
+      // Remove only keys that are not in the new results, after the adds and
+      // updates, so the merge never shows an emptied set in between.
+      for (const key of this.rows.keys()) {
+        if (!newKeys.has(key) && !this.overlays.has(key)) {
+          const change = this.applyRemove(key, timestamp);
+          if (change) changes.push(change);
+        }
+      }
+      if (this.overlays.size > 0) {
+        const ownStamps = new Map(covered?.ownStamps?.map((stamp) => [stamp.key, stamp]));
+        for (const [key, overlay] of this.overlays) {
+          if (!newKeys.has(key)) overlay.row = undefined;
+          overlay.leaveStamp = undefined;
+          this.raiseSeen(overlay, ownStamps.get(key));
+          const change = this.resolve(key, overlay, true);
+          if (change) changes.push(change);
+        }
       }
     }
     this.recordChanges(changes, timestamp);
@@ -504,17 +654,218 @@ export class QueryHandle<T> {
   /**
    * Called by SyncEngine when server sends a live update. Costs O(log N); the
    * emission follows on the next timer turn, together with every other update
-   * of this turn.
+   * of this turn. `stamp` is the frame's: it says which own writes of the key the
+   * stream has passed, and is never the row's timestamp.
    */
-  public onUpdate(key: string, value: T | null) {
-    const timestamp = Date.now();
-    const change =
-      value === null ? this.applyRemove(key, timestamp) : this.applyValue(key, value, timestamp);
-    // Emit when the rows changed even if nothing was recorded: after
-    // resetChangeTracker, removing the last row records no add.
-    if (this.recordChanges(change ? [change] : [], timestamp) || change !== null) {
-      this.scheduleFlush();
+  public onUpdate(key: string, value: T | null, stamp?: Timestamp) {
+    // A stamped LEAVE may only confirm an own write of a loaded row, which the
+    // server's window does not hold.
+    if (value !== null || stamp === undefined) this.sources.delete(key);
+    const overlay = this.overlays.get(key);
+    let change: ChangeEvent<T> | null;
+    if (overlay) {
+      overlay.row = value ?? undefined;
+      overlay.leaveStamp = value === null ? stamp : undefined;
+      this.raiseSeen(overlay, stamp);
+      change = this.resolve(key, overlay);
+    } else {
+      change = this.show(key, value ?? undefined, Date.now());
     }
+    this.publish(change ? [change] : []);
+  }
+
+  // ============== Own Writes (TG-LIVE-008) ==============
+
+  /** @internal Whether own writes of the map are shown here before the server confirms them. */
+  public showsOwnWrites(): boolean {
+    return !this.snapshotOnly && !this.filter.cursor;
+  }
+
+  /** @internal Shows an own write; `value` is the record's, null or undefined for a REMOVE. */
+  public showOwnWrite(write: OwnWrite, value: T | null | undefined): void {
+    // Matched before anything opens: a filter that throws on the value leaves the
+    // handle as it was. The row is a copy, so a caller that changes its object in
+    // place and writes it again still makes a change.
+    const row =
+      value !== null && value !== undefined && matchesFilter(this.filter, value)
+        ? copyData(projectFields(this.fields, value))
+        : undefined;
+    let overlay = this.overlays.get(write.key);
+    if (!overlay) {
+      overlay = {
+        ops: [],
+        shown: undefined,
+        row: this.rows.get(write.key)?.value,
+        seen: undefined,
+        leaveStamp: undefined,
+      };
+      this.overlays.set(write.key, overlay);
+    }
+    overlay.ops.push({ write, row });
+    this.resolveAndPublish(write.key, overlay);
+  }
+
+  /** @internal The server answered an own write: `cover` is the sign that will pass it. */
+  public coverOwnWrite(write: OwnWrite, cover: OwnWriteCover): void {
+    const overlay = this.overlays.get(write.key);
+    const op = overlay?.ops.find((o) => o.write === write);
+    if (!overlay || !op) return;
+    op.cover = this.serverError === null ? cover : 'none';
+    this.resolveAndPublish(write.key, overlay);
+  }
+
+  /** @internal An own write was refused, dropped or never logged. */
+  public dropOwnWrite(write: OwnWrite): void {
+    const overlay = this.overlays.get(write.key);
+    const at = overlay?.ops.findIndex((o) => o.write === write) ?? -1;
+    if (!overlay || at < 0) return;
+    overlay.ops.splice(at, 1);
+    this.resolveAndPublish(write.key, overlay);
+  }
+
+  /**
+   * The connection was lost: the next server's clock may be behind, so no stamp of
+   * this connection may be compared again. A write it accepted is in the state the
+   * next connection's first snapshot is taken over, or that state has lost it.
+   *
+   * @internal
+   */
+  public onConnectionLost(): void {
+    this.watermark = undefined;
+    for (const overlay of this.overlays.values()) {
+      overlay.seen = undefined;
+      for (const op of overlay.ops) if (typeof op.cover === 'object') op.cover = 'next';
+    }
+  }
+
+  /**
+   * A handle without listeners is told of no lost connection, so nothing that
+   * compares stamps may outlive the last one. The rows shown stay.
+   */
+  private discardOverlays(): void {
+    for (const key of this.overlays.keys()) {
+      // The own value stays shown, but how the write ends is not told to this handle
+      // any more, so the pre-load of the next subscription may replace it. Over a row
+      // the server gave it keeps that row's source: the handle still holds more than
+      // storage.
+      if (!this.rows.has(key) || !this.isServerRow(key)) this.sources.set(key, 'storage');
+    }
+    const keys = [...this.overlays.keys()];
+    this.overlays.clear();
+    keys.forEach((key) => this.dropSourceOfNothing(key));
+    this.watermark = undefined;
+  }
+
+  private raiseSeen(overlay: Overlay<T>, stamp: Timestamp | undefined): void {
+    if (stamp && (!overlay.seen || compareTimestamps(stamp, overlay.seen) > 0)) {
+      overlay.seen = stamp;
+    }
+  }
+
+  private isPassed(op: OwnOp<T>, overlay: Overlay<T>, bySnapshot: boolean): boolean {
+    const { cover } = op;
+    if (cover === undefined) return false;
+    if (cover === 'none') return true;
+    if (cover === 'next') return bySnapshot;
+    return (
+      (overlay.seen !== undefined && compareTimestamps(overlay.seen, cover.stamp) >= 0) ||
+      (this.watermark !== undefined && compareTimestamps(this.watermark, cover.stamp) > 0)
+    );
+  }
+
+  /**
+   * The one step after every event of a key with an overlay: each passed op leaves
+   * together with the ops made before it, because a key's stamps follow the order the
+   * server applied its writes in; then the newest op left is shown, or the stream's
+   * row when none is. Returns the change of the shown row.
+   */
+  private resolve(key: string, overlay: Overlay<T>, bySnapshot = false): ChangeEvent<T> | null {
+    let passed = 0;
+    overlay.ops.forEach((op, i) => {
+      if (!this.isPassed(op, overlay, bySnapshot)) return;
+      passed = i + 1;
+      if (op.cover === 'none') {
+        // No frame will show the write, so its own row stands in for the stream's.
+        overlay.row = this.ownRow(op);
+        this.sources.set(key, 'own');
+      } else if (this.isLoadedRowConfirm(op, overlay)) {
+        overlay.row = this.ownRow(op);
+      }
+    });
+    overlay.ops.splice(0, passed);
+
+    const newest = overlay.ops[overlay.ops.length - 1];
+    if (newest === undefined) {
+      this.overlays.delete(key);
+      return this.show(key, overlay.row, Date.now());
+    }
+    if (newest === overlay.shown) return null;
+    overlay.shown = newest;
+    return this.show(key, this.ownRow(newest), Date.now());
+  }
+
+  /**
+   * Whether the stream passed an own write of a loaded row with nothing but the
+   * write's confirm. That LEAVE says the server's window, the first page, does not
+   * hold the row, not that the row is gone.
+   */
+  private isLoadedRowConfirm({ write, cover }: OwnOp<T>, overlay: Overlay<T>): boolean {
+    return (
+      typeof cover === 'object' &&
+      !cover.replay &&
+      overlay.leaveStamp !== undefined &&
+      compareTimestamps(overlay.leaveStamp, cover.stamp) === 0 &&
+      this.sources.get(write.key) === 'page'
+    );
+  }
+
+  /** The row an own write gives now: none when its place is outside the shown window. */
+  private ownRow({ write, row }: OwnOp<T>): T | undefined {
+    const limit = this.windowLimit();
+    if (row === undefined || limit === Infinity) return row;
+    const place = this.sortKeyOf(write.key, row);
+    let before = 0;
+    for (const { sortKey } of this.order.values()) {
+      if (sortKey.key === write.key) continue;
+      if (this.compareSortKeys(sortKey, place) > 0) break;
+      if (++before >= limit) return undefined;
+    }
+    return row;
+  }
+
+  private resolveAndPublish(key: string, overlay: Overlay<T>): void {
+    const change = this.resolve(key, overlay);
+    this.publish(change ? [change] : []);
+  }
+
+  /** Whether the key has a stream row: the one below its own writes, if there are any. */
+  private hasStreamRow(key: string): boolean {
+    const overlay = this.overlays.get(key);
+    return overlay ? overlay.row !== undefined : this.rows.has(key);
+  }
+
+  /** Whether the server gave the key's stream row, live or in a loaded page. */
+  private isServerRow(key: string): boolean {
+    const source = this.sources.get(key);
+    return this.hasStreamRow(key) && (source === undefined || source === 'page');
+  }
+
+  private holdsServerRow(): boolean {
+    for (const key of this.rows.keys()) if (this.isServerRow(key)) return true;
+    for (const key of this.overlays.keys()) if (this.isServerRow(key)) return true;
+    return false;
+  }
+
+  /** Forgets the source of a key that has neither a row nor an own write (see `sources`). */
+  private dropSourceOfNothing(key: string): void {
+    if (this.rows.has(key) || this.overlays.has(key)) return;
+    if (this.sources.get(key) === 'own' && this.runningPreloads > 0) return;
+    this.sources.delete(key);
+  }
+
+  /** Whether the first emission is held back for a running pre-load. */
+  private firstListIsDue(): boolean {
+    return !this.hasEmitted && this.runningPreloads > 0;
   }
 
   /**
@@ -599,6 +950,14 @@ export class QueryHandle<T> {
     return { values: this.sortFields.map(([f]) => (f === '_key' ? key : fields?.[f])), key };
   }
 
+  /** Sets the key's row, or removes it when there is none; returns the change, if any. */
+  private show(key: string, row: T | undefined, timestamp: number): ChangeEvent<T> | null {
+    if (row !== undefined) return this.applyValue(key, row, timestamp);
+    const change = this.applyRemove(key, timestamp);
+    this.dropSourceOfNothing(key);
+    return change;
+  }
+
   /** Sets one row; returns its change, or null when the value is deep-equal to the stored one. */
   private applyValue(key: string, value: T, timestamp: number): ChangeEvent<T> | null {
     const entry = this.rows.get(key);
@@ -655,8 +1014,17 @@ export class QueryHandle<T> {
     return changes.length > 0;
   }
 
+  /** Records the changes of one event and schedules their emission. */
+  private publish(changes: ChangeEvent<T>[]): void {
+    // Emit when the rows changed even if nothing was recorded: after
+    // resetChangeTracker, removing the last row records no add.
+    if (this.recordChanges(changes, Date.now()) || changes.length > 0) this.scheduleFlush();
+  }
+
   private scheduleFlush(): void {
     this.emitOwed = true;
+    // The pre-load, or the server's answer, delivers what is owed.
+    if (this.firstListIsDue()) return;
     // A running flush delivers what its listeners record before it returns.
     if (this.flushTimer !== null || this.flushing) return;
     this.flushTimer = setTimeout(() => {
@@ -743,21 +1111,24 @@ export class QueryHandle<T> {
       // rows are never dropped — so it composes with the server's displacement
       // LEAVE retractions without double-dropping rows. Skipped once the handle
       // is paginated, since loadMore intentionally accumulates rows beyond `limit`.
-      const limit =
-        !this._paginated && Number.isInteger(this.filter.limit) && (this.filter.limit as number) > 0
-          ? (this.filter.limit as number)
-          : Infinity;
+      const limit = this.windowLimit();
       const results: QueryResultItem<T>[] = [];
-      if (limit > 0) {
-        for (const entry of this.order.values()) {
-          results.push(entry.row);
-          if (results.length >= limit) break;
-        }
+      for (const entry of this.order.values()) {
+        results.push(entry.row);
+        if (results.length >= limit) break;
       }
       this.resultsSnapshot = results;
       this.resultsSnapshotDirty = false;
     }
     return this.resultsSnapshot;
+  }
+
+  /** How many rows the handle shows: the filter's limit until a page was loaded. */
+  private windowLimit(): number {
+    const { limit } = this.filter;
+    return !this._paginated && Number.isInteger(limit) && (limit as number) > 0
+      ? (limit as number)
+      : Infinity;
   }
 
   /**
@@ -772,7 +1143,7 @@ export class QueryHandle<T> {
 
   /** Returns a copy, so mutating the result cannot change what the handle sends. */
   public getFilter(): QueryFilter {
-    return copyPlain(this.filter);
+    return copyData(this.filter);
   }
 
   /** @internal Whether this is a one-shot handle the server must not register. */
@@ -807,8 +1178,18 @@ export class QueryHandle<T> {
     }
     const timestamp = Date.now();
     const changes: ChangeEvent<T>[] = [];
-    for (const item of items) {
-      const change = this.applyValue(item.key, item.value, timestamp);
+    for (const { key, value } of items) {
+      // The page was read by another query and may be older than a row the live
+      // stream gave meanwhile; that row is kept current by the stream.
+      if (this.hasStreamRow(key) && !this.sources.has(key)) continue;
+      this.sources.set(key, 'page');
+      const overlay = this.overlays.get(key);
+      if (overlay) {
+        overlay.row = value;
+        overlay.leaveStamp = undefined;
+        continue;
+      }
+      const change = this.applyValue(key, value, timestamp);
       if (change) changes.push(change);
     }
     this.recordChanges(changes, timestamp);

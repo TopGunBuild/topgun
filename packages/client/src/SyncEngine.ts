@@ -632,6 +632,7 @@ export class SyncEngine {
       onOpDropped: (op: OpLogEntry) => {
         this.opOrigins.notAccepted(op.id);
         this.retireRows([op.id]);
+        this.queryManager.ownWriteRefused(op.id);
         // The server may or may not have the dropped op, so a key it leaves not
         // pending settles like a stampless acknowledgement (TG-LWW-002).
         if (
@@ -922,6 +923,7 @@ export class SyncEngine {
     this.authOptionalOwed = false;
     this.handshakeToken = null;
     this.orMapSyncHandler.onConnectionLost();
+    this.queryManager.onConnectionLost();
   }
 
   /**
@@ -1575,6 +1577,12 @@ export class SyncEngine {
       if (entries) entries.push(inFlight);
       else this.inFlightLww.set(slot, [inFlight]);
     }
+    // Before anything is awaited, so the live queries of the map show the write in
+    // the step that made it (TG-LIVE-008). They never show OR entries.
+    let ownWrite =
+      opType === 'REMOVE' || (opType === 'PUT' && data.record)
+        ? this.queryManager.ownWriteMade(mapName, key, data.record?.value)
+        : undefined;
     try {
       // Check backpressure before adding new operation (delegates to BackpressureController)
       await this.backpressureController.checkBackpressure();
@@ -1646,6 +1654,10 @@ export class SyncEngine {
       }
 
       this.opLog.push(opLogEntry as OpLogEntry);
+      // Bound before the op can be sent, so no answer names an id not known yet. From
+      // here on its answers end the write, also when a step below throws.
+      this.queryManager.ownWriteLogged(ownWrite, opLogEntry.id);
+      ownWrite = undefined;
       if (inFlight) this.lwwLatestOp.set(slot, opLogEntry.id);
       // Notify per-record sync-state tracker on fresh local write.
       this.recordSyncStateTracker.onAppend(opLogEntry as OpLogEntry);
@@ -1659,6 +1671,7 @@ export class SyncEngine {
 
       return opLogEntry.id;
     } finally {
+      this.queryManager.ownWriteFailed(ownWrite);
       // Runs in the same synchronous step as the op-log push (nothing is awaited
       // after it), so the PUT is never in neither place.
       if (inFlight) {
@@ -2738,8 +2751,21 @@ export class SyncEngine {
   }
 
   private applyOpAck(message: OpAckMessage): void {
-    const { lastId, achievedLevel, results, stamps } = message.payload;
+    const { lastId, achievedLevel, results, stamps, replayStamps } = message.payload;
     logger.info({ lastId, achievedLevel, hasResults: !!results }, 'Received ACK for ops');
+
+    // Before any acceptance below, which ends an own write that has no stamp yet, and
+    // before the batch match, which a late ack does not pass (TG-LIVE-008). In a
+    // cluster the op and a query may live on different nodes, so a stamp says nothing
+    // about the query's stream there.
+    if (!this.webSocketManager.getConnectionProvider().sendBatch) {
+      for (const { opId, millis, counter, nodeId } of stamps ?? []) {
+        this.queryManager.ownWriteStamped(opId, { millis, counter, nodeId }, false);
+      }
+      for (const { opId, millis, counter, nodeId } of replayStamps ?? []) {
+        this.queryManager.ownWriteStamped(opId, { millis, counter, nodeId }, true);
+      }
+    }
 
     // The ids of the ops this ack flips to synced: exactly the rows it deletes.
     const acceptedIds: string[] = [];
@@ -2780,6 +2806,8 @@ export class SyncEngine {
     if (acceptanceSet) {
       for (const result of acceptanceSet) {
         this.answeredSend(result.opId);
+        // By the id the ack names: a load of the op log may have dropped the op.
+        if (result.success === true) this.queryManager.ownWriteAccepted(result.opId);
         const op = this.opLog.find((o) => o.id === result.opId);
         // Only an entry that positively reports success is an acceptance.
         // Anything else — an explicit failure, or a malformed entry from a
@@ -2852,7 +2880,10 @@ export class SyncEngine {
         return;
       }
 
-      for (const id of batch) this.answeredSend(id);
+      for (const id of batch) {
+        this.answeredSend(id);
+        this.queryManager.ownWriteAccepted(id);
+      }
       for (const op of this.opLog) {
         // Sticky terminal state (TG-SYNC-002): a refused op is never
         // re-described as accepted.
@@ -3882,6 +3913,9 @@ export class SyncEngine {
    */
   public resetConnection(): void {
     this.close();
+    // close() detaches the socket before closing it, so no disconnect event reports
+    // the loss.
+    this.queryManager.onConnectionLost();
     // The engine stays in use after a reset, and so do its open maps.
     this.closed = false;
     if ([...this.maps.values()].some((map) => map instanceof LWWMap)) {
@@ -4509,6 +4543,8 @@ export class SyncEngine {
       return;
     }
 
+    // Before the application is told, so its listener reads the rows without the write.
+    this.queryManager.ownWriteRefused(opId);
     this.retireRejectedOp(opId, reason, code);
     // The server never had the op: the key ends on what the server sent
     // meanwhile, if anything (TG-LWW-002).

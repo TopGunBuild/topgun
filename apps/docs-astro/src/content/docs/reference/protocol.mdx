@@ -504,7 +504,7 @@ Reading the two together gives a client three rules, which the SDK already imple
   </div>
 </div>
 
-A rejection carrying <code>permanent: true</code> is terminal across reconnects: the operation is dropped from the outbound queue rather than retried forever. In the SDK this surfaces as <code>client.onWriteRejected(...)</code> (and the <code>useWriteRejections()</code> React hook), and <code>confirmWrite()</code> resolves to <code>'rejected'</code> instead of timing out. The locally-written value is kept, never rolled back, so the refusal is something you present to the user rather than data that silently disappears.
+A rejection carrying <code>permanent: true</code> is terminal across reconnects: the operation is dropped from the outbound queue rather than retried forever. In the SDK this surfaces as <code>client.onWriteRejected(...)</code> (and the <code>useWriteRejections()</code> React hook), and <code>confirmWrite()</code> resolves to <code>'rejected'</code> instead of timing out. The locally-written value is kept in the map, never rolled back — only the client's live queries go back to the server's row — so the refusal is something you present to the user rather than data that silently disappears.
 
 #### Over HTTP
 

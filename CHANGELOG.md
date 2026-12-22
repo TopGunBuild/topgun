@@ -86,13 +86,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once a frame's stamp is at or above its ack's; promotions, displacements,
   removes and OR-Map updates carry none, and older clients ignore the field; (ii) a connection now
   receives the live `QUERY_UPDATE`s of its own writes like any subscriber (it still receives no
-  `SERVER_EVENT` of its own write), so today's client shows its own writes in its live queries one
-  round trip after the write, and an MCP `topgun_subscribe` feed reports its own session's mutations;
+  `SERVER_EVENT` of its own write), so an earlier client shows its own writes in its live queries one
+  round trip after the write (this release's client shows them at once, see the `Fixed (client)`
+  entry on live queries below), and an MCP `topgun_subscribe` feed reports its own session's mutations;
   (iii) the writer's limited live window now follows its own writes: the promotion and displacement
   updates its own write causes are sent to it; (iv) a subscriber that reads slowly may receive a
   `LEAVE` of a key it does not hold — the delta stage keeps a stamped `ENTER` followed by a `LEAVE`
   of one key as that `LEAVE`, so the timestamp is not lost — which clients ignore; (v) upgrade the
   server before or with the client.
+
+- **Fixed (client): a live query shows the client's own writes at once, offline too
+  (`TG-LIVE-008`).** `client.query(...).subscribe` and `useQuery` showed a write their own client made
+  only when the server's update of it came back: one round trip later online, never offline. A
+  `map.set()` or `map.remove()` now changes the rows of the client's live queries of that map in the
+  same step, by each query's filter, sort, limit and `fields`. While the write is on its way no older
+  value of the key replaces it, across a reconnect too; once the server confirms the write the query
+  shows the server's row again. A write the server refuses for good, or one that is dropped by
+  back-pressure or cannot be stored locally, leaves the query's rows, while the map keeps the value as
+  before (`client.onWriteRejected`). Consequences: `onDelta`, the change events of `useQuery` and an
+  MCP `topgun_subscribe` feed carry an own write when it is made and, if it is refused, its reversal;
+  editing a row loaded by `loadMore()` keeps it in the list; rows a query reads from local storage
+  before the server answers hold only the `fields` asked for, and arrive together with writes made
+  meanwhile; a page of `loadMore()` that arrives late no longer replaces a newer live row; a listener
+  that subscribes again offline to a query object it had left is given the rows the object kept,
+  where it used to hear nothing. Not covered:
+  queries with a `cursor`, hybrid queries and live searches, which show an own write at the server's
+  update; OR-Map entries, which are no query rows; and a write that changes only a `Date`, a `Map` or
+  a `Set` inside the value, which does not show at once. After several quick writes of one key the
+  query may end on an earlier one of them, if that is the one the server applied last. Against a server
+  that does not confirm writes (every published 2.x) and in cluster mode the own value stays after the
+  acknowledgement until the key's next change or the next snapshot; over HTTP `/sync`, where no
+  server row reaches a live query yet, it stays for the session.
 
 - **Fixed (client): a device whose clock is ahead of or behind the server no longer keeps a losing
   write as synced (`TG-LWW-002`).** The server keeps the last LWW write of a key to reach it, but a

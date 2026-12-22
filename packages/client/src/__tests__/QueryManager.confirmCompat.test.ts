@@ -1,6 +1,7 @@
 /**
- * Wire compatibility of the server's own-write confirm (TG-LIVE-008) with the
- * current client, which reads no QUERY_UPDATE stamp.
+ * Wire compatibility of the server's own-write confirm (TG-LIVE-008) with a
+ * client that has no unresolved own write of the key: the stamps are read, and
+ * they must change nothing there.
  *
  * The server confirms a connection's own LWW write on each of its live queries
  * with an ordinary stamped QUERY_UPDATE: a delta of the key, or, when the write
@@ -8,7 +9,7 @@
  * confirm entry — which the stage may fold into an `UPDATE` when the key enters
  * the query before the pump. An own LWW REMOVE's `LEAVE` on the writer's
  * queries carries the stamp too. None of them is a new change type or message
- * type, so a client that ignores the stamp must end at the rows it holds.
+ * type, so a query without an own write in flight must end at the rows it holds.
  *
  * Every frame here is built byte for byte as `encode_query_update` writes it
  * (a five-field payload, `stamp` last), decoded with the client's msgpack
@@ -17,12 +18,14 @@
  *
  * A live snapshot `QUERY_RESP` may also carry `watermark`, the stamp below
  * which it covers every write, and `ownStamps`, the connection's own writes it
- * captured; the current client reads neither, so a snapshot with them must
- * give the same rows and events as the same snapshot without them.
+ * captured; they only resolve own writes in flight, so here a snapshot with them
+ * must give the same rows and events as the same snapshot without them.
  *
  * A replayed op's `OP_ACK` may carry `replayStamps`, the cover stamp of a
- * replay its live queries are confirmed at; the current client does not read
- * it, so the acknowledgement must settle the map as the same one without it.
+ * replay its live queries are confirmed at; it is no record's timestamp, so the
+ * acknowledgement must settle the map as the same one without it.
+ *
+ * The shared schemas keep all four fields, value for value.
  */
 
 import {
@@ -291,6 +294,7 @@ describe('own-write confirm and snapshot watermark frames on the current client 
       key: 'k',
       value: null,
       changeType: 'LEAVE',
+      stamp: STAMP,
     });
 
     // An own REMOVE's LEAVE on the writer's query is the same frame, of a key
@@ -337,6 +341,8 @@ describe('own-write confirm and snapshot watermark frames on the current client 
     expect(parsed.success && parsed.data.payload).toMatchObject({
       queryId: 'q-1',
       results: [{ key: 'k', value: { v: 'x' } }],
+      watermark: WATERMARK,
+      ownStamps: [{ key: 'k', ...STAMP }],
     });
     const plain = deserialize<{ payload: Record<string, unknown> }>(
       queryRespFrame('q-1', { k: { v: 'x' } }),
@@ -361,8 +367,8 @@ describe('own-write confirm and snapshot watermark frames on the current client 
 
 /**
  * The replay cover stamp (TG-LIVE-008 (c)) in an `OP_ACK`: `replayStamps` is
- * not a record stamp (TG-LWW-002), and the current client, which does not read
- * it, settles exactly as on the same acknowledgement without it.
+ * not a record stamp (TG-LWW-002), so the map settles exactly as on the same
+ * acknowledgement without it.
  */
 describe('an OP_ACK carrying replayStamps on the current client (TG-LWW-002)', () => {
   const MAP = 'm';
@@ -462,11 +468,20 @@ describe('an OP_ACK carrying replayStamps on the current client (TG-LWW-002)', (
     const raw = deserialize<{ payload: Record<string, unknown> }>(
       serialize({
         type: 'OP_ACK',
-        payload: { lastId: '7', achievedLevel: 'APPLIED', replayStamps: [{ opId: '7', ...COVER }] },
+        payload: {
+          lastId: '8',
+          achievedLevel: 'APPLIED',
+          stamps: [{ opId: '8', ...SERVER }],
+          replayStamps: [{ opId: '7', ...COVER }],
+        },
       }),
     );
     const parsed = OpAckMessageSchema.safeParse(raw);
     expect(parsed.success).toBe(true);
-    expect(parsed.success && parsed.data.payload).toMatchObject({ lastId: '7' });
+    expect(parsed.success && parsed.data.payload).toMatchObject({
+      lastId: '8',
+      stamps: [{ opId: '8', ...SERVER }],
+      replayStamps: [{ opId: '7', ...COVER }],
+    });
   });
 });
