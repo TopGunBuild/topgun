@@ -462,6 +462,9 @@ describe('the load of the op log', () => {
       await jest.advanceTimersByTimeAsync(2 * REPORT_MS);
       expect(errors()).toHaveLength(1);
       expect(store.ids()).toEqual([3, 4]);
+      // The origins minted are kept for the end of the load only, however it ends.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- private bookkeeping
+      expect((engine as any).opOrigins.minted).toBeUndefined();
     });
 
     it.each([

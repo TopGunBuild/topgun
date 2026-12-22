@@ -1173,6 +1173,8 @@ export class SyncEngine {
     }
     this.opLogRead = true;
     this.stopOpLogReadWatch();
+    // After a failed read nothing took them, and they would be collected for ever.
+    this.opOrigins.takeMinted();
 
     // The connection may have authenticated before the read ended, and its flush
     // then sent nothing.

@@ -396,7 +396,9 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
     const sealed = Promise.all([
       Promise.all(
         mutations.map(async (m) =>
-          m.type === 'put' && m.value !== undefined ? { ...m, value: await this.seal(m.value) } : m,
+          m.type === 'put' && m.value !== undefined
+            ? { ...m, value: await this.seal(m.value) }
+            : { ...m },
         ),
       ),
       this.encryptOpEntry(op),

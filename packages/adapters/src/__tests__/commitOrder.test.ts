@@ -10,6 +10,7 @@ import {
   EncryptedStorageAdapter,
   IStorageAdapter,
   OpLogEntry,
+  StorageMutation,
   SyncEngine,
   SyncEngineConfig,
   TopGunClient,
@@ -435,6 +436,16 @@ describe('writes behind a slow encryption', () => {
       expect(await sealed.getPendingOps()).toEqual([{ ...made, id }]);
     },
   );
+
+  it('a remove whose object is reused for a put right after the call is stored as a remove', async () => {
+    const mutation: StorageMutation = { type: 'remove', key: 'k', store: 'kv' };
+    const handed = jest.spyOn(inner, 'commitWrite');
+    const call = sealed.commitWrite([mutation], opOf('k', null));
+    Object.assign(mutation, { type: 'put', value: 'not to be stored in the clear' });
+    await endInReverse();
+    await call;
+    expect(handed.mock.calls[0][0]).toEqual([{ type: 'remove', key: 'k', store: 'kv' }]);
+  });
 
   it('a write is handed over while the one before it is still being stored', async () => {
     let stored!: () => void;
