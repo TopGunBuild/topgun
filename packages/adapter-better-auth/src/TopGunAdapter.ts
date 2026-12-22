@@ -1,7 +1,13 @@
 import { TopGunClient, Predicates } from '@topgunbuild/client';
+import { evaluatePredicate } from '@topgunbuild/core';
 import type { BetterAuthOptions } from 'better-auth';
-import type { DBAdapter, Where } from 'better-auth/adapters';
-import type { PredicateNode } from '@topgunbuild/core';
+import type {
+  AdapterFactoryCustomizeAdapterCreator,
+  CustomAdapter,
+  DBAdapter,
+  Where,
+} from 'better-auth/adapters';
+import type { LWWMap, PredicateNode } from '@topgunbuild/core';
 
 /**
  * Base interface for all BetterAuth records stored in TopGun.
@@ -12,16 +18,6 @@ interface AuthRecord {
   [key: string]: unknown;
 }
 
-/**
- * Sort direction for query ordering.
- */
-type SortDirection = 'asc' | 'desc';
-
-/**
- * Sort specification mapping field names to sort directions.
- */
-type SortSpec = Record<string, SortDirection>;
-
 export interface TopGunAdapterOptions {
   client: TopGunClient;
   /**
@@ -31,12 +27,6 @@ export interface TopGunAdapterOptions {
   modelMap?: Record<string, string>;
   /** Wait for client storage to be ready before accepting requests (default: true) */
   waitForReady?: boolean;
-  /**
-   * Map model names to their foreign key field for join operations.
-   * Default: "userId" for all models.
-   * Example: { account: "ownerId", session: "userId" }
-   */
-  foreignKeyMap?: Record<string, string>;
 }
 
 /**
@@ -65,10 +55,37 @@ export type TopGunDBAdapter = DBAdapter & {
   }): Promise<{ data: Record<string, unknown>[]; nextCursor: string | null }>;
 };
 
+const ADAPTER_ID = 'topgun-adapter';
+
+/** What BetterAuth calls since its later 1.6 releases; the types of earlier ones do not have it. */
+interface IncrementOne {
+  incrementOne(args: {
+    model: string;
+    where: Where[];
+    increment: Record<string, number>;
+    set?: Record<string, unknown>;
+  }): Promise<never>;
+}
+
+/** The fields that say when a session, a code or a token ends. */
+const ENDS = /(^e|E)xpiresAt$/;
+const LONG_AGO = new Date(0).toISOString();
+
+/** A field as rows are ordered by it: nothing, or something without an order, comes first. */
+const sortValue = (value: unknown) =>
+  value === undefined || typeof value === 'object' ? null : (value as string | number | boolean);
+
+const compare = (a: unknown, b: unknown): number => {
+  const [x, y] = [sortValue(a), sortValue(b)];
+  if (x === y) return 0;
+  if (x === null || y === null) return x === null ? -1 : 1;
+  return x < y ? -1 : 1;
+};
+
 export const topGunAdapter = (
   adapterOptions: TopGunAdapterOptions,
 ): ((options: BetterAuthOptions) => TopGunDBAdapter) => {
-  return (_options: BetterAuthOptions): TopGunDBAdapter => {
+  return (options: BetterAuthOptions): TopGunDBAdapter => {
     const { client, modelMap = {} } = adapterOptions;
 
     const getMapName = (model: string) => {
@@ -91,17 +108,22 @@ export const topGunAdapter = (
       await readyPromise;
     };
 
-    const whereToPredicate = (where: Where[]): PredicateNode | undefined => {
+    const whereToPredicate = (where: Where[] | undefined): PredicateNode | undefined => {
       if (!where || where.length === 0) return undefined;
 
-      const predicates: PredicateNode[] = where.map((w) => {
+      const toPredicate = (w: Where): PredicateNode => {
         const field = w.field;
         const value = w.value;
+        // A value the caller does not have must not select the rows that lack it too.
+        if (value === undefined) return Predicates.or();
 
         switch (w.operator) {
           case 'eq':
+            // A row without the field counts as null too.
+            if (value === null) return Predicates.isNull(field);
             return Predicates.equal(field, value);
           case 'ne':
+            if (value === null) return Predicates.isNotNull(field);
             return Predicates.notEqual(field, value);
           case 'lt':
             return Predicates.lessThan(field, value);
@@ -130,278 +152,252 @@ export const topGunAdapter = (
           default:
             return Predicates.equal(field, value);
         }
-      });
-
-      // BetterAuth Where[] implies AND
-      if (predicates.length === 1) return predicates[0];
-      return Predicates.and(...predicates);
-    };
-
-    /**
-     * Run a query against TopGun.
-     *
-     * When cursor is provided, cursor-based pagination is used:
-     * - Sort is forced to { id: 'asc' } for stable page results
-     * - A greaterThan('id', cursor) predicate is added
-     * - limit is used directly without over-fetching
-     *
-     * Without cursor (default path): BetterAuth offset-based pagination is emulated
-     * by fetching limit+offset records and slicing client-side. Acceptable for auth
-     * queries which typically have small result sets.
-     */
-    const runQuery = async <T extends AuthRecord>(
-      model: string,
-      where?: Where[],
-      sort?: SortSpec,
-      limit?: number,
-      offset?: number,
-      cursor?: string,
-    ): Promise<T[]> => {
-      const mapName = getMapName(model);
-
-      if (cursor !== undefined) {
-        // Cursor-based pagination: enforce id asc sort, add id > cursor predicate
-        const cursorPredicate = Predicates.greaterThan('id', cursor);
-        const wherePredicate = where ? whereToPredicate(where) : undefined;
-        const predicate = wherePredicate
-          ? Predicates.and(wherePredicate, cursorPredicate)
-          : cursorPredicate;
-
-        const filter = {
-          predicate,
-          sort: { id: 'asc' } as SortSpec,
-          limit,
-        };
-
-        return new Promise((resolve) => {
-          const handle = client.query<T>(mapName, filter);
-          const unsubscribe = handle.subscribe((results: T[]) => {
-            unsubscribe();
-            // Apply limit client-side — the query engine may not enforce it in all environments
-            const limited = limit !== undefined ? results.slice(0, limit) : results;
-            resolve(limited);
-          });
-        });
-      }
-
-      const predicate = where ? whereToPredicate(where) : undefined;
-
-      // For BetterAuth offset compatibility, we request more results and slice
-      const effectiveLimit = limit && offset ? limit + offset : limit;
-
-      const filter = {
-        predicate,
-        sort,
-        limit: effectiveLimit,
-        // TopGun uses cursor-based pagination; offset is handled client-side for BetterAuth compatibility
       };
 
-      // We use client.query which subscribes. We wait for the first result.
-      // TopGun QueryHandle is reactive. We need a one-shot fetch.
-
-      return new Promise((resolve) => {
-        const handle = client.query<T>(mapName, filter);
-
-        // Subscribe returns an unsubscribe function
-        const unsubscribe = handle.subscribe((results: T[]) => {
-          unsubscribe();
-          // Apply offset client-side for BetterAuth compatibility
-          const sliced = offset
-            ? results.slice(offset, offset + (limit || results.length))
-            : results;
-          resolve(sliced);
-        });
-      });
+      // As BetterAuth's SQL adapters read it: every AND clause, and one of the OR clauses if any.
+      const all = where.filter((w) => w.connector !== 'OR').map(toPredicate);
+      const oneOf = where.filter((w) => w.connector === 'OR').map(toPredicate);
+      if (oneOf.length > 0) all.push(Predicates.or(...oneOf));
+      return all.length === 1 ? all[0] : Predicates.and(...all);
     };
 
-    // Type assertion needed because BetterAuth's DBAdapter uses method-level generics
-    // that TypeScript can't verify at compile time. Our AuthRecord constraint provides
-    // internal type safety while the adapter boundary requires runtime type flexibility.
-    return {
-      id: 'topgun-adapter',
+    /** What storage holds, or what the server sent if that came first. */
+    const readStored = (mapName: string, predicate?: PredicateNode) =>
+      new Promise<(AuthRecord & { _key: string })[]>((resolve, reject) => {
+        const handle = client.query<AuthRecord>(mapName, { predicate });
+        const unsubscribe = handle.subscribe((rows) => {
+          unsubscribe();
+          resolve(rows);
+        });
+        handle.whenLocalRead().catch((error) => {
+          unsubscribe();
+          reject(error);
+        });
+      });
 
-      async create({ model, data }) {
-        await ensureReady();
-        const mapName = getMapName(model);
-        const dataWithId = data as Partial<AuthRecord> & Record<string, unknown>;
-        const id = dataWithId.id || crypto.randomUUID();
-        const record: AuthRecord = { ...data, id };
+    const customAdapter: AdapterFactoryCustomizeAdapterCreator = ({
+      schema,
+      getDefaultModelName,
+      getFieldName,
+    }) => {
+      const mapOf = (model: string) =>
+        client.getMap<string, AuthRecord>(getMapName(getDefaultModelName(model)));
 
-        // Use LWWMap for standard records
-        const map = client.getMap<string, AuthRecord>(mapName);
-        map.set(id, record);
+      const dateFields = (model: string) =>
+        Object.entries(schema[getDefaultModelName(model)].fields)
+          .filter(([, field]) => field.type === 'date')
+          .map(([name, field]) => ({ name, key: field.fieldName || name, field }));
 
-        // map.set is optimistic and writes to local storage/sync engine.
-        // Ideally we wait for confirmation? TopGun doesn't expose Promise for set completion easily
-        // (it returns the record). But SyncEngine queues it.
-
-        // Type assertion needed to match DBAdapter's generic return type
-        return record as unknown as typeof data & { id: string };
-      },
-
-      async findOne({ model, where, select, join }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(model, where, undefined, 1);
-
-        if (results.length > 0) {
-          const result = results[0];
-
-          /**
-           * Join implementation: N+1 query pattern.
-           *
-           * For each requested join model, a separate query is executed against
-           * that model's map with a foreign key filter. This means:
-           * - 1 join model = 2 total queries (main + 1 join)
-           * - 2 join models = 3 total queries (main + 2 joins)
-           *
-           * Performance characteristics:
-           * - Each query runs against in-memory CRDT maps (sub-millisecond)
-           * - Auth workloads typically join 1-2 models (account, session)
-           * - Result sets are small (1-5 records per join)
-           * - Network cost: zero (all reads are local)
-           *
-           * For workloads with >5 join models or >100 records per join,
-           * consider a direct TopGun query instead of the BetterAuth adapter.
-           */
-          if (join) {
-            for (const [joinModel, joinConfig] of Object.entries(join)) {
-              if (joinConfig === false) continue;
-
-              const foreignKey = adapterOptions.foreignKeyMap?.[joinModel] ?? 'userId';
-              const joinWhere: Where[] = [{ field: foreignKey, value: result.id }];
-
-              const limit = typeof joinConfig === 'object' ? joinConfig.limit : undefined;
-
-              const joinResults = await runQuery(joinModel, joinWhere, undefined, limit);
-
-              // Attach to result using pluralized name (simple heuristic)
-              const pluralName = joinModel.endsWith('s') ? joinModel : joinModel + 's';
-              result[pluralName] = joinResults;
-            }
+      /**
+       * A copy of a row with its dates as this version stores them, as text. Earlier versions left
+       * a Date, or the `{}` that a Date became on the wire. No comparison with `{}`, with an
+       * unreadable text or with nothing is ever true, so an end that holds one would never come:
+       * it counts as passed. An end the schema does not require may be absent, which means none.
+       */
+      const withDates = (model: string, stored: AuthRecord): AuthRecord => {
+        const row = { ...stored };
+        for (const { name, key, field } of dateFields(model)) {
+          const value = row[key];
+          const readable =
+            (typeof value === 'string' || value instanceof Date) &&
+            !Number.isNaN(new Date(value).getTime());
+          if (readable) {
+            if (value instanceof Date) row[key] = value.toISOString();
+          } else if (ENDS.test(name) && (field.required || (value ?? null) !== null)) {
+            row[key] = LONG_AGO;
           }
-
-          // console.log(`[Adapter] findOne final result:`, result);
-
-          // Ensure Dates are Date objects if they are strings (basic fix for JSON/serialization issues)
-          const fixDates = (obj: Record<string, unknown>): Record<string, unknown> => {
-            if (!obj) return obj;
-            for (const key in obj) {
-              const value = obj[key];
-              if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
-                obj[key] = new Date(value);
-              } else if (typeof value === 'object' && value !== null) {
-                if (Array.isArray(value)) {
-                  value.forEach((item: unknown) => {
-                    if (typeof item === 'object' && item !== null) {
-                      fixDates(item as Record<string, unknown>);
-                    }
-                  });
-                }
-              }
-            }
-            return obj;
-          };
-          fixDates(result);
-
-          if (select) {
-            const selected: Partial<AuthRecord> = {};
-            select.forEach((field) => (selected[field] = result[field]));
-            // Ensure joined props are kept if they are not in select?
-            // Usually select applies to the main model fields.
-            // If join is requested, it implies we want those too.
-            if (join) {
-              for (const joinModel of Object.keys(join)) {
-                const propName = joinModel.endsWith('s') ? joinModel : joinModel + 's';
-                if (result[propName]) {
-                  selected[propName] = result[propName];
-                }
-              }
-            }
-            // Type assertion needed to match DBAdapter's generic return type
-            return selected as unknown as Record<string, unknown>;
-          }
-          // Type assertion needed to match DBAdapter's generic return type
-          return result as unknown as Record<string, unknown>;
         }
-        return null;
-      },
+        return row;
+      };
 
-      async findMany({ model, where, limit, offset, sortBy }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(
-          model,
-          where,
-          sortBy ? { [sortBy.field]: sortBy.direction } : undefined,
-          limit,
-          offset,
+      /** Tells whether a stored row matches; it is copied only for a question about its dates. */
+      const matcher = (model: string, where: Where[] | undefined) => {
+        const predicate = whereToPredicate(where);
+        if (!predicate) return () => true;
+        const dates = new Set(dateFields(model).map(({ key }) => key));
+        return where?.some((w) => dates.has(w.field))
+          ? (row: AuthRecord) => evaluatePredicate(predicate, withDates(model, row))
+          : (row: AuthRecord) => evaluatePredicate(predicate, row);
+      };
+
+      /**
+       * The rows that match, as stored. Memory goes before storage, which is behind it while a
+       * write is under way and stays behind when a write fails; storage gives the rows that memory
+       * has not loaded yet. So nothing is cut or ordered before both are together, and a read costs
+       * one pass over the map in memory and one over the storage.
+       */
+      const read = async (
+        model: string,
+        where?: Where[],
+        sortBy?: { field: string; direction: 'asc' | 'desc' },
+      ): Promise<AuthRecord[]> => {
+        const map = mapOf(model);
+        const stored = await readStored(
+          getMapName(getDefaultModelName(model)),
+          whereToPredicate(where),
         );
-        // Type assertion needed to match DBAdapter's generic return type
-        return results as unknown as Record<string, unknown>[];
-      },
 
-      async update({ model, where, update }) {
-        await ensureReady();
-        // We need to find the records first to update them
-        const results = await runQuery<AuthRecord>(model, where);
-        if (results.length === 0) return null;
-
-        const mapName = getMapName(model);
-        const map = client.getMap<string, AuthRecord>(mapName);
-
-        // Update implies modifying existing.
-        // If multiple matches, update only first? The interface says "Update may not return the updated data if multiple where clauses are provided".
-        // Usually update finds one.
-        // But if where is implicit AND, it finds specific set.
-        // Standard behavior for 'update' (singular) is update ONE.
-
-        const item = results[0];
-        const updatedItem = { ...item, ...update };
-        map.set(item.id, updatedItem);
-
-        // Type assertion needed to match DBAdapter's generic return type
-        return updatedItem as unknown as Record<string, unknown>;
-      },
-
-      async updateMany({ model, where, update }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(model, where);
-        const mapName = getMapName(model);
-        const map = client.getMap<string, AuthRecord>(mapName);
-
-        for (const item of results) {
-          map.set(item.id, { ...item, ...update });
+        const rows: AuthRecord[] = [];
+        for (const { _key, ...row } of stored) {
+          if (!map.getRecord(_key)) rows.push(row as AuthRecord);
         }
-        return results.length;
-      },
+        for (const [, row] of map.entries()) rows.push(row);
 
-      async delete({ model, where }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(model, where);
-        const mapName = getMapName(model);
-        const map = client.getMap<string, AuthRecord>(mapName);
-
-        if (results.length > 0) {
-          map.remove(results[0].id);
+        const found = rows.filter(matcher(model, where));
+        if (sortBy) {
+          const field = getFieldName({ model, field: sortBy.field });
+          const sign = sortBy.direction === 'desc' ? -1 : 1;
+          return found
+            .map((row) => ({ row, by: withDates(model, row)[field] }))
+            .sort((a, b) => sign * compare(a.by, b.by))
+            .map(({ row }) => row);
         }
-      },
+        return found;
+      };
 
-      async deleteMany({ model, where }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(model, where);
-        const mapName = getMapName(model);
-        const map = client.getMap<string, AuthRecord>(mapName);
-
-        for (const item of results) {
-          map.remove(item.id);
+      /**
+       * Reads the matching rows and hands them to `write` one by one, each as memory holds it now
+       * and only while it still matches. No other request comes between that check and the write,
+       * so of two requests in this process one uses up a code, and neither undoes the other's
+       * fields or brings back a row the other removed.
+       */
+      const change = async <R>(
+        model: string,
+        where: Where[] | undefined,
+        write: (map: LWWMap<string, AuthRecord>, row: AuthRecord) => R,
+        atMost = Infinity,
+      ): Promise<R[]> => {
+        const rows = await read(model, where);
+        const map = mapOf(model);
+        const matches = matcher(model, where);
+        const written: R[] = [];
+        for (const { id, ...stored } of rows) {
+          if (written.length >= atMost) break;
+          const row = map.getRecord(id) ? map.get(id) : { ...stored, id };
+          if (!row || !matches(row)) continue;
+          written.push(write(map, row));
         }
-        return results.length;
-      },
+        return written;
+      };
 
-      async count({ model, where }) {
-        await ensureReady();
-        const results = await runQuery<AuthRecord>(model, where);
-        return results.length;
-      },
+      const updateWith =
+        (model: string, changes: (row: AuthRecord) => object) =>
+        (map: LWWMap<string, AuthRecord>, row: AuthRecord) => {
+          const updated = { ...row, ...changes(row) };
+          map.set(row.id, updated);
+          return withDates(model, updated);
+        };
+      const removeFrom = (model: string) => (map: LWWMap<string, AuthRecord>, row: AuthRecord) => {
+        map.remove(row.id);
+        return withDates(model, row);
+      };
+
+      // `as never`: BetterAuth lets the caller name the row type, which nothing here can check.
+      const adapter: CustomAdapter & IncrementOne = {
+        async create({ model, data }) {
+          // BetterAuth gives no id when the app turned its generator off.
+          const id = (data.id as string | undefined) ?? crypto.randomUUID();
+          const row = { ...data, id };
+          // Writes to memory at once; storage and the server follow.
+          mapOf(model).set(id, row);
+          return row as never;
+        },
+        async findOne({ model, where }) {
+          const [row] = await read(model, where);
+          return (row ? withDates(model, row) : null) as never;
+        },
+        async findMany({ model, where, limit, sortBy, offset = 0 }) {
+          const rows = await read(model, where, sortBy);
+          return rows
+            .slice(offset, limit && offset + limit)
+            .map((row) => withDates(model, row)) as never;
+        },
+        async update({ model, where, update }) {
+          const rows = await change(
+            model,
+            where,
+            updateWith(model, () => update as object),
+          );
+          return (rows[0] ?? null) as never;
+        },
+        async updateMany({ model, where, update }) {
+          return (
+            await change(
+              model,
+              where,
+              updateWith(model, () => update),
+            )
+          ).length;
+        },
+        async delete({ model, where }) {
+          await change(model, where, removeFrom(model));
+        },
+        async deleteMany({ model, where }) {
+          return (await change(model, where, removeFrom(model))).length;
+        },
+        async consumeOne({ model, where }) {
+          return ((await change(model, where, removeFrom(model), 1))[0] ?? null) as never;
+        },
+        async incrementOne({ model, where, increment, set }) {
+          const counted = (row: AuthRecord) => ({
+            ...set,
+            ...Object.fromEntries(
+              Object.entries(increment).map(([key, by]) => [key, Number(row[key] ?? 0) + by]),
+            ),
+          });
+          return ((await change(model, where, updateWith(model, counted), 1))[0] ?? null) as never;
+        },
+        async count({ model, where }) {
+          return (await read(model, where)).length;
+        },
+      };
+      return adapter;
+    };
+
+    let inner: Promise<DBAdapter> | undefined;
+
+    /**
+     * BetterAuth's own adapter factory around the reads and writes above. It knows the schema, the
+     * plugins' tables included: joins, defaults, ids, renamed fields and dates are its work.
+     *
+     * Loaded at the first request because better-auth ships ES modules only: a static import would
+     * stop the CommonJS build of this package from loading on Node versions that cannot require
+     * them.
+     */
+    const ready = async (): Promise<DBAdapter> => {
+      await ensureReady();
+      inner ??= import('better-auth/adapters').then(({ createAdapterFactory }) =>
+        createAdapterFactory({
+          config: {
+            adapterId: ADAPTER_ID,
+            adapterName: 'TopGun Adapter',
+            supportsJSON: true,
+            supportsArrays: true,
+            // A Date does not survive the wire; its ISO text does, and sorts by time.
+            supportsDates: false,
+            // Devices that write offline cannot share a counter.
+            supportsNumericIds: false,
+          },
+          adapter: customAdapter,
+          // Joins as separate queries, made by the factory: this adapter has no join of its own.
+        })({ ...options, experimental: { ...options.experimental, joins: false } }),
+      );
+      return inner;
+    };
+
+    const outer: TopGunDBAdapter & IncrementOne = {
+      id: ADAPTER_ID,
+      create: async (args) => (await ready()).create(args),
+      findOne: async (args) => (await ready()).findOne(args),
+      findMany: async (args) => (await ready()).findMany(args),
+      count: async (args) => (await ready()).count(args),
+      update: async (args) => (await ready()).update(args),
+      updateMany: async (args) => (await ready()).updateMany(args),
+      delete: async (args) => (await ready()).delete(args),
+      deleteMany: async (args) => (await ready()).deleteMany(args),
+      consumeOne: async (args) => (await ready()).consumeOne(args),
+      incrementOne: async (args) =>
+        ((await ready()) as DBAdapter & IncrementOne).incrementOne(args),
 
       /**
        * WARNING: Not atomic. TopGun uses CRDTs (conflict-free replicated data types)
@@ -416,47 +412,34 @@ export const topGunAdapter = (
        *
        * For deployments requiring strict atomicity, use a traditional SQL adapter.
        */
-      async transaction(callback) {
-        return callback(this as Omit<DBAdapter, 'transaction'>);
-      },
+      transaction: async (callback) => (await ready()).transaction(callback),
 
       /**
        * Cursor-based pagination for TopGun callers who need efficient large-result iteration.
        *
        * Sort order is always id asc — this is not configurable. Cursor pagination requires
-       * a stable, deterministic sort to guarantee non-overlapping pages. String IDs sorted
-       * lexicographically with greaterThan(id, cursor) provide this guarantee.
+       * a stable, deterministic sort to guarantee non-overlapping pages.
        *
        * Callers who need a different sort order should use the standard findMany with offset.
        *
        * This method is NOT part of BetterAuth's DBAdapter interface. It is a TopGun extension
        * accessible to callers who use topGunAdapter directly and type the result as TopGunDBAdapter.
        */
-      async findManyWithCursor({ model, where, limit, cursor }) {
-        await ensureReady();
-        // Pass empty string as cursor for first page — empty string sorts before all IDs lexicographically,
-        // so greaterThan('id', '') returns all records. This ensures the cursor code path always enforces
-        // id asc sort and limit enforcement regardless of whether a cursor was provided.
-        const effectiveCursor = cursor !== undefined ? cursor : '';
-        const results = await runQuery<AuthRecord>(
+      async findManyWithCursor({ model, where = [], limit, cursor }) {
+        const data = await (
+          await ready()
+        ).findMany<Record<string, unknown>>({
           model,
-          where,
-          undefined,
-          limit,
-          undefined,
-          effectiveCursor,
-        );
-        const data = results as unknown as Record<string, unknown>[];
-        // nextCursor is null when: no results, fewer results than limit (last page),
-        // or limit is undefined (pagination without a page size is meaningless)
-        const nextCursor =
-          limit === undefined
-            ? null
-            : results.length < limit
-              ? null
-              : String(results[results.length - 1].id);
-        return { data, nextCursor };
+          where: cursor ? [...where, { field: 'id', operator: 'gt', value: cursor }] : where,
+          sortBy: { field: 'id', direction: 'asc' },
+          // Without a limit BetterAuth's default would cut the result without a sign.
+          limit: limit ?? Infinity,
+        });
+        // A short page is the last one; without a page size there is no next page.
+        const last = limit !== undefined && data.length === limit ? data.at(-1) : undefined;
+        return { data, nextCursor: last ? String(last.id) : null };
       },
-    } as TopGunDBAdapter;
+    };
+    return outer;
   };
 };

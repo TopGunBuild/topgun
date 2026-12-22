@@ -36,19 +36,48 @@ export const auth = betterAuth({
 });
 ```
 
-## Limitations
+## Close the maps to browsers
 
-### Transactions
+**The adapter's maps are ordinary TopGun maps, and they hold secrets:** `auth_account` holds password
+hashes and provider tokens, `auth_session` the session tokens, `auth_verification` one-time codes.
+Whoever can read `auth_session` can act as any signed-in user. Before you let an app client connect
+to the same server, set permission policies that give it no access to any `auth_*` map (or to the
+names you chose in `modelMap`). Use a client of its own for the auth server, with its own
+credentials, never the one that runs in the browser.
 
-TopGun is a distributed, eventually consistent system based on CRDTs. It does not support traditional ACID transactions spanning multiple maps/tables.
+## What an auth server can rely on
 
-The `transaction` method in this adapter executes operations sequentially. While this works for typical authentication flows (like creating a User and an Account), strict atomicity is not guaranteed in case of a crash or network partition between operations.
+### Storage
 
-- **Consistency**: Eventual.
-- **Atomicity**: Partial (operations are applied one by one).
-- **Isolation**: None (updates are immediately visible locally).
+Use one auth server process, with a storage that survives a restart.
 
-### Cold Start
+- The adapter answers from its own client's memory and storage. With an empty storage, or in a
+  second instance with a storage of its own, it does not see the users and sessions the first one
+  wrote, even when both are connected to the same TopGun server.
+- TopGun ships a storage for browsers only (`IDBAdapter`). For a server, write an `IStorageAdapter`
+  over a file or a database; an in-memory one loses every user and session at a restart.
+- When the storage cannot be read, a request fails instead of saying that there is no such user. When
+  it refuses a write, the request still succeeds, and the change is lost if the process ends before it
+  is on the TopGun server.
+- The client keeps the auth maps in memory, and every read goes through the whole map and the whole
+  storage once: about 3 ms with 10 000 users and 35 ms with 100 000 (on a laptop, storage in
+  memory; a slower storage adds its own time).
 
-When the application starts, the adapter might need to wait for local data to be loaded from storage. The adapter handles this by using reactive queries for `findOne`, ensuring data availability before returning.
+### One-time codes
 
+- A code that was used is gone for every later request to the same process, also when the storage is
+  slow.
+- Two requests at the same moment: magic links and authorization codes work once, with
+  better-auth 1.6 or later. For e-mail and phone codes better-auth itself first reads the code and then deletes it, so both requests can
+  succeed, as with other databases.
+- Two auth server processes can each accept the same code once.
+
+### No transactions, no unique keys
+
+- `transaction` runs its steps one after another and undoes nothing. If the process stops during a
+  sign-up, a user without an account can remain.
+- Nothing in the store keeps an e-mail address unique. better-auth looks for the user before it
+  creates one, but two sign-ups at the same moment, or on two processes, can both succeed.
+- A row created with an `id` that exists (`forceAllowId`) replaces the old one.
+- `advanced.database.generateId: 'serial'` is refused, because devices that write offline cannot
+  share a counter.

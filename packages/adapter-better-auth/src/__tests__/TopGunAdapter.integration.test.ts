@@ -1,25 +1,15 @@
 /**
  * Integration test: BetterAuth with TopGun adapter (in-memory, no network).
  *
- * Two approaches are tried in priority order:
- *
- * PRIMARY: auth.api.* methods (headless, no HTTP context required)
- *   BetterAuth v1.x auth.api methods can be called without a running HTTP server.
- *   Signup creates user + account + session records in the TopGun maps.
- *   If this approach throws with a "requires request context" error or fails to
- *   load (e.g. ESM incompatibility in test environment), the fallback runs instead.
- *
- * FALLBACK: Direct adapter method calls (create, findOne, delete)
- *   Used when auth.api.* requires HTTP context (request/response objects)
- *   or when the test environment cannot import BetterAuth directly.
- *   Exercises the adapter directly: create user, create account, create session,
- *   verify user lookup by email, verify session deletion.
+ * - auth.api.* methods, headless: signup creates user, account and session records in the
+ *   TopGun maps.
+ * - Direct adapter calls (create, findOne, delete) for the same records.
  */
 
 import { TopGunClient } from '@topgunbuild/client';
 import { topGunAdapter, TopGunDBAdapter } from '../TopGunAdapter';
 import { IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
-import { LWWRecord, ORMapRecord } from '@topgunbuild/core';
+import { deserialize, LWWRecord, ORMapRecord, serialize } from '@topgunbuild/core';
 import type { BetterAuthOptions } from 'better-auth';
 
 // Mock WebSocket (no real network needed for in-memory TopGunClient)
@@ -111,8 +101,26 @@ class MemoryStorageAdapter implements IStorageAdapter {
   }
 }
 
-function createClient(): TopGunClient {
-  const storage = new MemoryStorageAdapter();
+/** Gives back what survives the wire encoding, as another device or an encrypted store would. */
+class EncodedStorageAdapter extends MemoryStorageAdapter {
+  async get<V>(key: string): Promise<LWWRecord<V> | ORMapRecord<V>[] | undefined> {
+    const record = await super.get<V>(key);
+    if (this.broken) throw new Error('the disk is gone');
+    return record && deserialize(serialize(record));
+  }
+
+  /** How far writes are behind memory; `Infinity` for a storage that refuses them. */
+  late = 0;
+  broken = false;
+
+  async commitWrite(...args: Parameters<MemoryStorageAdapter['commitWrite']>): Promise<number> {
+    if (this.late === Infinity) throw new Error('no space left');
+    if (this.late > 0) await new Promise((resolve) => setTimeout(resolve, this.late));
+    return super.commitWrite(...args);
+  }
+}
+
+function createClient(storage: IStorageAdapter = new MemoryStorageAdapter()): TopGunClient {
   return new TopGunClient({
     serverUrl: 'ws://fake-url',
     storage,
@@ -127,16 +135,10 @@ describe('BetterAuth Integration', () => {
   const TEST_SECRET = 'test-secret-min-32-chars-long-xxx';
 
   /**
-   * Primary approach: use auth.api.* methods headlessly.
-   *
    * BetterAuth v1.x auth.api methods work without an HTTP server —
    * they call the adapter directly through the internal adapter layer.
-   *
-   * The dynamic import() is used here because better-auth is an ESM-only package
-   * and Jest runs in CJS mode. Dynamic import() is the standard Jest workaround
-   * for loading ESM modules in CJS test suites.
    */
-  describe('via auth.api methods (primary)', () => {
+  describe('via auth.api methods', () => {
     let auth: {
       api: {
         signUpEmail: (opts: {
@@ -149,28 +151,18 @@ describe('BetterAuth Integration', () => {
     } | null = null;
     let client: TopGunClient;
     let adapter: TopGunDBAdapter;
-    let betterAuthAvailable = false;
 
     beforeAll(async () => {
-      try {
-        // Dynamic import works for ESM modules in Jest CJS mode
-        const ba = await import('better-auth');
-        client = createClient();
-        await client.start();
-        adapter = topGunAdapter({ client })({} as BetterAuthOptions);
+      const ba = await import('better-auth');
+      client = createClient();
+      await client.start();
+      adapter = topGunAdapter({ client })({} as BetterAuthOptions);
 
-        auth = ba.betterAuth({
-          secret: TEST_SECRET,
-          emailAndPassword: { enabled: true },
-          database: topGunAdapter({ client }),
-        }) as typeof auth;
-        betterAuthAvailable = true;
-      } catch (_e) {
-        // BetterAuth not available or failed to initialize — fallback tests cover this case.
-        // The ESM-only nature of better-auth may prevent dynamic import() in some Jest CJS configs.
-        betterAuthAvailable = false;
-        console.log('Note: auth.api tests skipped:', String(_e).split('\n')[0]);
-      }
+      auth = ba.betterAuth({
+        secret: TEST_SECRET,
+        emailAndPassword: { enabled: true },
+        database: topGunAdapter({ client }),
+      }) as typeof auth;
     });
 
     afterAll(async () => {
@@ -180,14 +172,7 @@ describe('BetterAuth Integration', () => {
       await client?.close();
     });
 
-    // Conditionally skip tests when BetterAuth is not available (ESM-only package
-    // cannot be dynamically imported in all Jest CJS configs). Using a conditional
-    // wrapper so Jest reports these as "skipped" rather than false-positive "passed".
-    const itIfBetterAuth = (...args: Parameters<typeof it>) => {
-      return betterAuthAvailable ? it(...args) : it.skip(...args);
-    };
-
-    itIfBetterAuth('creates a user and account via signUpEmail', async () => {
+    it('creates a user and account via signUpEmail', async () => {
       const result = await auth!.api.signUpEmail({
         body: { email: TEST_EMAIL, password: TEST_PASSWORD, name: TEST_NAME },
       });
@@ -199,7 +184,7 @@ describe('BetterAuth Integration', () => {
       expect(result.token).toBeDefined();
     });
 
-    itIfBetterAuth('creates a session record in the TopGun map after signUpEmail', async () => {
+    it('creates a session record in the TopGun map after signUpEmail', async () => {
       const result = await auth!.api.signUpEmail({
         body: {
           email: `session-check-${Date.now()}@example.com`,
@@ -219,7 +204,7 @@ describe('BetterAuth Integration', () => {
       expect(found).not.toBeNull();
     });
 
-    itIfBetterAuth('retrieves user by email after signup', async () => {
+    it('retrieves user by email after signup', async () => {
       const uniqueEmail = `lookup-${Date.now()}@example.com`;
       await auth!.api.signUpEmail({
         body: { email: uniqueEmail, password: TEST_PASSWORD, name: TEST_NAME },
@@ -235,7 +220,7 @@ describe('BetterAuth Integration', () => {
       expect((found as Record<string, unknown>)?.['name']).toBe(TEST_NAME);
     });
 
-    itIfBetterAuth('deletes a session record via adapter.delete', async () => {
+    it('deletes a session record via adapter.delete', async () => {
       const uniqueEmail = `session-del-${Date.now()}@example.com`;
       const signupResult = await auth!.api.signUpEmail({
         body: { email: uniqueEmail, password: TEST_PASSWORD, name: TEST_NAME },
@@ -264,17 +249,14 @@ describe('BetterAuth Integration', () => {
   });
 
   /**
-   * Fallback approach: direct adapter method calls.
-   *
-   * This tests the adapter contract directly without going through auth.api.
-   * These tests always run regardless of whether BetterAuth can be imported.
+   * Direct adapter method calls: the adapter contract without auth.api.
    *
    * Exercises:
    * - adapter.create for user, account, and session models
    * - adapter.findOne to verify lookup by email and by id
    * - adapter.delete to verify session deletion
    */
-  describe('via direct adapter calls (fallback)', () => {
+  describe('via direct adapter calls', () => {
     let client: TopGunClient;
     let adapter: TopGunDBAdapter;
 
@@ -301,7 +283,7 @@ describe('BetterAuth Integration', () => {
         updatedAt: new Date(),
       };
 
-      await adapter.create({ model: 'user', data: userData });
+      await adapter.create({ forceAllowId: true, model: 'user', data: userData });
 
       const found = await adapter.findOne({
         model: 'user',
@@ -324,7 +306,7 @@ describe('BetterAuth Integration', () => {
         updatedAt: new Date(),
       };
 
-      await adapter.create({ model: 'account', data: accountData });
+      await adapter.create({ forceAllowId: true, model: 'account', data: accountData });
 
       const found = await adapter.findOne({
         model: 'account',
@@ -346,7 +328,7 @@ describe('BetterAuth Integration', () => {
         updatedAt: new Date(),
       };
 
-      await adapter.create({ model: 'session', data: sessionData });
+      await adapter.create({ forceAllowId: true, model: 'session', data: sessionData });
 
       const found = await adapter.findOne({
         model: 'session',
@@ -372,6 +354,7 @@ describe('BetterAuth Integration', () => {
       const sessionId = `flow-session-${Date.now()}`;
 
       await adapter.create({
+        forceAllowId: true,
         model: 'user',
         data: {
           id: userId,
@@ -384,6 +367,7 @@ describe('BetterAuth Integration', () => {
       });
 
       await adapter.create({
+        forceAllowId: true,
         model: 'account',
         data: {
           id: accountId,
@@ -396,6 +380,7 @@ describe('BetterAuth Integration', () => {
       });
 
       await adapter.create({
+        forceAllowId: true,
         model: 'session',
         data: {
           id: sessionId,
@@ -432,5 +417,279 @@ describe('BetterAuth Integration', () => {
       });
       expect(deletedSession).toBeNull();
     });
+  });
+});
+
+describe('signing in through BetterAuth', () => {
+  const EMAIL = 'ada@example.com';
+  const PASSWORD = 'correct-horse-battery';
+
+  const open = async (storage: IStorageAdapter) => {
+    const { betterAuth } = await import('better-auth');
+    const { magicLink } = await import('better-auth/plugins/magic-link');
+    const { emailOTP } = await import('better-auth/plugins/email-otp');
+    const client = createClient(storage);
+    const mail = { verify: '', magic: '', otp: '' };
+    const auth = betterAuth({
+      secret: 'test-secret-min-32-chars-long-xxx',
+      baseURL: 'http://localhost:3000',
+      emailAndPassword: { enabled: true },
+      emailVerification: {
+        sendVerificationEmail: async ({ token }) => void (mail.verify = token),
+      },
+      database: topGunAdapter({ client }),
+      plugins: [
+        magicLink({ sendMagicLink: async ({ token }) => void (mail.magic = token) }),
+        emailOTP({ sendVerificationOTP: async ({ otp }) => void (mail.otp = otp) }),
+      ],
+    });
+    return { auth, client, mail };
+  };
+
+  const cookieOf = (headers: Headers) =>
+    new Headers({ cookie: headers.get('set-cookie')!.split(';')[0] });
+
+  let storage: EncodedStorageAdapter;
+  let opened: Awaited<ReturnType<typeof open>>;
+  let session: Headers;
+
+  const signIn = async (password: string) =>
+    cookieOf(
+      (
+        await opened.auth.api.signInEmail({
+          body: { email: EMAIL, password },
+          returnHeaders: true,
+        })
+      ).headers,
+    );
+  const sessionOf = (headers: Headers) => opened.auth.api.getSession({ headers });
+  /** Changes when a stored session ends, past BetterAuth. */
+  const setEnd = async (id: string, expiresAt: unknown) => {
+    const record = (await storage.get<Record<string, unknown>>(`auth_session:${id}`)) as LWWRecord<
+      Record<string, unknown>
+    >;
+    opened.client.getMap('auth_session').set(id, { ...record.value, expiresAt });
+  };
+
+  beforeEach(async () => {
+    storage = new EncodedStorageAdapter();
+    opened = await open(storage);
+    const { headers } = await opened.auth.api.signUpEmail({
+      body: { email: EMAIL, password: PASSWORD, name: 'Ada' },
+      returnHeaders: true,
+    });
+    session = cookieOf(headers);
+  });
+
+  afterEach(async () => {
+    await opened.client.close();
+  });
+
+  const sendCode = () =>
+    opened.auth.api.sendVerificationOTP({ body: { email: EMAIL, type: 'sign-in' } });
+  const sendTwoCodes = async () => {
+    await sendCode();
+    // The newer code is the one with the later createdAt.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await sendCode();
+  };
+  const useCode = (otp = opened.mail.otp) =>
+    opened.auth.api.signInEmailOTP({ body: { email: EMAIL, otp } }).then(
+      () => 'signed in',
+      (error: Error) => error.message,
+    );
+
+  const reopen = async () => {
+    await opened.client.close();
+    opened = await open(storage);
+  };
+
+  describe.each([
+    ['in one run', async () => {}],
+    ['after the client was reopened', reopen],
+  ])('%s', (_name, between) => {
+    beforeEach(between);
+
+    it('finds the session of the sign-up', async () => {
+      const found = await sessionOf(session);
+
+      expect(found?.user).toMatchObject({ email: EMAIL, name: 'Ada' });
+      expect(found!.session.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it('signs in with the right password only', async () => {
+      const headers = await signIn(PASSWORD);
+      expect((await sessionOf(headers))?.user.email).toBe(EMAIL);
+
+      await expect(signIn('not-the-password')).rejects.toThrow('Invalid email or password');
+    });
+
+    it('ends one session at sign-out and keeps the others', async () => {
+      const other = await signIn(PASSWORD);
+
+      await opened.auth.api.signOut({ headers: session });
+
+      expect(await sessionOf(session)).toBeNull();
+      expect((await sessionOf(other))?.user.email).toBe(EMAIL);
+    });
+
+    it('refuses an expired session', async () => {
+      const { id } = (await sessionOf(session))!.session;
+      await setEnd(id, new Date(Date.now() - 1).toISOString());
+
+      expect(await sessionOf(session)).toBeNull();
+    });
+
+    it('refuses a session whose end was lost', async () => {
+      const { id } = (await sessionOf(session))!.session;
+      await setEnd(id, {});
+
+      expect(await sessionOf(session)).toBeNull();
+    });
+
+    it('lists the sessions of the user that have not expired', async () => {
+      await signIn(PASSWORD);
+      const third = (await sessionOf(await signIn(PASSWORD)))!.session.id;
+      await setEnd(third, new Date(Date.now() - 1).toISOString());
+
+      const list = await opened.auth.api.listSessions({ headers: session });
+
+      expect(list).toHaveLength(2);
+      expect(list.map((one) => one.id)).not.toContain(third);
+    });
+
+    it('changes the password', async () => {
+      await opened.auth.api.changePassword({
+        body: { currentPassword: PASSWORD, newPassword: 'another-long-one' },
+        headers: session,
+      });
+
+      await expect(signIn(PASSWORD)).rejects.toThrow('Invalid email or password');
+      expect((await sessionOf(await signIn('another-long-one')))?.user.email).toBe(EMAIL);
+    });
+
+    it('verifies the e-mail address', async () => {
+      await opened.auth.api.sendVerificationEmail({ body: { email: EMAIL } });
+      expect((await sessionOf(session))?.user.emailVerified).toBe(false);
+
+      await opened.auth.api.verifyEmail({ query: { token: opened.mail.verify } });
+
+      expect((await sessionOf(session))?.user.emailVerified).toBe(true);
+    });
+
+    it('lets one of two requests use a magic link', async () => {
+      await opened.auth.api.signInMagicLink({ body: { email: EMAIL }, headers: new Headers() });
+      const use = () =>
+        opened.auth.api.magicLinkVerify({
+          query: { token: opened.mail.magic },
+          headers: new Headers(),
+        });
+
+      const results = await Promise.allSettled([use(), use()]);
+
+      const won = results.filter(
+        (result) => result.status === 'fulfilled' && 'token' in Object(result.value),
+      );
+      expect(won).toHaveLength(1);
+    });
+  });
+
+  it('accepts no code twice, also when two were sent', async () => {
+    await sendTwoCodes();
+
+    expect(await useCode()).toBe('signed in');
+    expect(await useCode()).toBe('Invalid OTP');
+  });
+
+  it('counts wrong codes, also when two were sent', async () => {
+    await sendTwoCodes();
+    for (let i = 0; i < 10; i++) {
+      const guess = { email: EMAIL, type: 'sign-in' as const, otp: 'wrong' };
+      await expect(opened.auth.api.checkVerificationOTP({ body: guess })).rejects.toThrow();
+    }
+
+    expect(await useCode()).not.toBe('signed in');
+  });
+
+  // An earlier version left the Date itself in this device's storage, or {} once it had been sent.
+  it.each([
+    ['a Date', (iso: string) => new Date(iso)],
+    ['{}', () => ({})],
+  ])('an old code whose dates are %s does not spoil a new one', async (_name, old) => {
+    await sendCode();
+    const codes = opened.client.getMap<string, Record<string, unknown>>('auth_verification');
+    const [[id, row]] = [...codes.entries()];
+    codes.set('old', {
+      ...row,
+      id: 'old',
+      value: 'nobody:0',
+      createdAt: old('2025-01-01T00:00:00.000Z'),
+      updatedAt: old('2025-01-01T00:00:00.000Z'),
+      expiresAt: old('2025-01-01T00:05:00.000Z'),
+    });
+
+    expect(id).not.toBe('old');
+    expect(await useCode()).toBe('signed in');
+    expect([...codes.entries()]).toEqual([]);
+  });
+
+  it('lists a session whose end is still a Date', async () => {
+    const { id } = (await sessionOf(session))!.session;
+    // Far enough ahead that BetterAuth does not renew the session, which would store a text.
+    await setEnd(id, new Date(Date.now() + 7 * 86_400_000));
+
+    expect(await opened.auth.api.listSessions({ headers: session })).toHaveLength(1);
+  });
+
+  describe.each([20, Infinity])('with a storage %s ms behind memory', (late) => {
+    beforeEach(() => {
+      storage.late = late;
+    });
+
+    it('sees its own sign-in and sign-out', async () => {
+      const other = await signIn(PASSWORD);
+      expect((await sessionOf(other))?.user.email).toBe(EMAIL);
+
+      await opened.auth.api.signOut({ headers: other });
+      expect(await sessionOf(other)).toBeNull();
+      await opened.auth.api.signOut({ headers: session });
+      expect(await sessionOf(session)).toBeNull();
+    });
+
+    it('takes the new password only, also after another update of the account', async () => {
+      const next = 'another-long-one';
+      await opened.auth.api.changePassword({
+        body: { currentPassword: PASSWORD, newPassword: next },
+        headers: session,
+      });
+      const { adapter } = await opened.auth.$context;
+      await adapter.update({
+        model: 'account',
+        where: [{ field: 'providerId', value: 'credential' }],
+        update: { scope: 'all' },
+      });
+
+      await expect(signIn(PASSWORD)).rejects.toThrow('Invalid email or password');
+      expect((await sessionOf(await signIn(next)))?.user.email).toBe(EMAIL);
+    });
+
+    it('accepts a code once', async () => {
+      await sendCode();
+
+      expect(await useCode()).toBe('signed in');
+      expect(await useCode()).toBe('Invalid OTP');
+    });
+  });
+
+  it('fails when storage cannot be read, and signs nobody out', async () => {
+    await reopen();
+    storage.broken = true;
+
+    // Not null: that would say that there is no such session.
+    await expect(sessionOf(session)).rejects.toThrow();
+    await expect(signIn(PASSWORD)).rejects.not.toThrow('Invalid email or password');
+
+    storage.broken = false;
+    expect((await sessionOf(session))?.user.email).toBe(EMAIL);
   });
 });

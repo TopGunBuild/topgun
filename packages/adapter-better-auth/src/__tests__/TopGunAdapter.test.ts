@@ -3,6 +3,7 @@ import { TopGunClient } from '@topgunbuild/client';
 import { IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
 import { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import type { BetterAuthOptions } from 'better-auth';
+import type { Where } from 'better-auth/adapters';
 
 /**
  * Mock TopGunClient type for testing.
@@ -131,20 +132,25 @@ describe('TopGunAdapter', () => {
 
   it('should create a user', async () => {
     const created = await adapter.create({
+      forceAllowId: true,
       model: 'user',
       data: testUser,
     });
 
     expect(created).toEqual(testUser);
 
-    // Verify in client map
+    // Dates are kept as text, the form that survives the wire
     const map = client.getMap('auth_user');
     const fromMap = map.get('user-1');
-    expect(fromMap).toMatchObject(testUser);
+    expect(fromMap).toEqual({
+      ...testUser,
+      createdAt: testUser.createdAt.toISOString(),
+      updatedAt: testUser.updatedAt.toISOString(),
+    });
   });
 
   it('should find a user by id', async () => {
-    await adapter.create({ model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
 
     const found = await adapter.findOne({
       model: 'user',
@@ -158,7 +164,7 @@ describe('TopGunAdapter', () => {
   });
 
   it('should find a user by email', async () => {
-    await adapter.create({ model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
 
     const found = (await adapter.findOne({
       model: 'user',
@@ -179,7 +185,7 @@ describe('TopGunAdapter', () => {
   });
 
   it('should update a user', async () => {
-    await adapter.create({ model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
 
     const updated = await adapter.update({
       model: 'user',
@@ -194,7 +200,7 @@ describe('TopGunAdapter', () => {
   });
 
   it('should delete a user', async () => {
-    await adapter.create({ model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
 
     await adapter.delete({
       model: 'user',
@@ -211,8 +217,8 @@ describe('TopGunAdapter', () => {
 
   it('should handle complex where clauses (AND)', async () => {
     const user2 = { ...testUser, id: 'user-2', email: 'other@example.com' };
-    await adapter.create({ model: 'user', data: testUser });
-    await adapter.create({ model: 'user', data: user2 });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: user2 });
 
     const found = await adapter.findMany({
       model: 'user',
@@ -228,8 +234,8 @@ describe('TopGunAdapter', () => {
 
   it('should handle IN operator', async () => {
     const user2 = { ...testUser, id: 'user-2', email: 'other@example.com' };
-    await adapter.create({ model: 'user', data: testUser });
-    await adapter.create({ model: 'user', data: user2 });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: user2 });
 
     const found = await adapter.findMany({
       model: 'user',
@@ -240,7 +246,7 @@ describe('TopGunAdapter', () => {
   });
 
   it('should handle join (find user with accounts)', async () => {
-    await adapter.create({ model: 'user', data: testUser });
+    await adapter.create({ forceAllowId: true, model: 'user', data: testUser });
     const account = {
       id: 'acc-1',
       userId: testUser.id,
@@ -248,7 +254,7 @@ describe('TopGunAdapter', () => {
       accountId: testUser.id,
       password: 'hashed-password',
     };
-    await adapter.create({ model: 'account', data: account });
+    await adapter.create({ forceAllowId: true, model: 'account', data: account });
 
     const found = await adapter.findOne({
       model: 'user',
@@ -257,18 +263,11 @@ describe('TopGunAdapter', () => {
     });
 
     expect(found).not.toBeNull();
-    // Expect accounts array attached
-    if (found && typeof found === 'object' && 'accounts' in found) {
-      const accounts = found.accounts as unknown[];
-      expect(accounts).toBeDefined();
-      expect(accounts).toHaveLength(1);
-      expect(accounts[0]).toHaveProperty('providerId', 'credential');
-    } else {
-      throw new Error('Expected found to have accounts property');
-    }
+    // Under the name of the model, as BetterAuth reads it
+    expect(found).toMatchObject({ account: [{ providerId: 'credential' }] });
   });
 
-  it('should handle custom foreign key via foreignKeyMap', async () => {
+  it('should join on the foreign key that a plugin declares', async () => {
     const storage = new MemoryStorageAdapter();
     const customClient = new TopGunClient({
       serverUrl: 'ws://fake-url',
@@ -279,15 +278,29 @@ describe('TopGunAdapter', () => {
 
     const customAdapter = topGunAdapter({
       client: customClient,
-      foreignKeyMap: { document: 'ownerId' },
-    })({} as BetterAuthOptions);
+    })({
+      plugins: [
+        {
+          id: 'documents',
+          schema: {
+            document: {
+              fields: {
+                ownerId: { type: 'string', references: { model: 'user', field: 'id' } },
+                title: { type: 'string' },
+                content: { type: 'string' },
+              },
+            },
+          },
+        },
+      ],
+    });
 
     const owner = {
       id: 'owner-1',
       email: 'owner@example.com',
       name: 'Document Owner',
     };
-    await customAdapter.create({ model: 'user', data: owner });
+    await customAdapter.create({ forceAllowId: true, model: 'user', data: owner });
 
     const document = {
       id: 'doc-1',
@@ -295,7 +308,7 @@ describe('TopGunAdapter', () => {
       title: 'My Document',
       content: 'Some content',
     };
-    await customAdapter.create({ model: 'document', data: document });
+    await customAdapter.create({ forceAllowId: true, model: 'document', data: document });
 
     const found = await customAdapter.findOne({
       model: 'user',
@@ -304,15 +317,10 @@ describe('TopGunAdapter', () => {
     });
 
     expect(found).not.toBeNull();
-    if (found && typeof found === 'object' && 'documents' in found) {
-      const documents = found.documents as unknown[];
-      expect(documents).toBeDefined();
-      expect(documents).toHaveLength(1);
-      expect(documents[0]).toHaveProperty('title', 'My Document');
-      expect(documents[0]).toHaveProperty('ownerId', 'owner-1');
-    } else {
-      throw new Error('Expected found to have documents property');
-    }
+    expect(found).toMatchObject({
+      name: 'Document Owner',
+      document: [{ title: 'My Document', ownerId: 'owner-1' }],
+    });
   });
 });
 
@@ -368,6 +376,7 @@ describe('cold start handling', () => {
       getMap: jest.fn().mockReturnValue({
         set: jest.fn(),
         get: jest.fn(),
+        entries: () => [],
       }),
       query: jest.fn().mockReturnValue({
         subscribe: jest.fn((cb) => {
@@ -375,6 +384,7 @@ describe('cold start handling', () => {
           setTimeout(() => cb([]), 0);
           return () => {};
         }),
+        whenLocalRead: () => Promise.resolve(),
       }),
     };
 
@@ -468,7 +478,7 @@ describe('findManyWithCursor', () => {
 
     // Create 5 users in the adapter
     for (const user of users) {
-      await adapter.create({ model: 'user', data: user });
+      await adapter.create({ forceAllowId: true, model: 'user', data: user });
     }
   });
 
@@ -561,5 +571,632 @@ describe('findManyWithCursor', () => {
     // All 5 users found, sorted by id asc, no duplicates
     expect(allIds).toHaveLength(5);
     expect(allIds).toEqual(['user-a', 'user-b', 'user-c', 'user-d', 'user-e']);
+  });
+});
+
+/**
+ * A store holds a date as ISO text once it has been through JSON or the wire. BetterAuth decides
+ * whether a code or a session is over with `row.expiresAt < new Date()`, which is false for every
+ * text, so a date that reaches it as text never expires.
+ */
+describe('dates stored as text', () => {
+  const EXPIRES = '2024-03-01T10:00:00.000Z';
+  const EXPIRES_MS = Date.parse(EXPIRES);
+  const ISO = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/;
+
+  let client: TopGunClient;
+  let adapter: TopGunDBAdapter;
+
+  const adapterWith = (options: BetterAuthOptions) => topGunAdapter({ client })(options);
+
+  /** Puts a row in the store as it is, past the adapter. */
+  const store = (model: string, row: Record<string, unknown> & { id: string }) =>
+    client.getMap<string, Record<string, unknown>>(`auth_${model}`).set(row.id, row);
+  const stored = (model: string, id: string) =>
+    client.getMap<string, Record<string, unknown>>(`auth_${model}`).get(id);
+
+  const user = (id: string, name: string) => ({
+    id,
+    name,
+    email: `${id}@example.com`,
+    emailVerified: true,
+    image: null,
+    createdAt: '2024-01-01T00:00:00.000Z',
+    updatedAt: '2024-01-02T00:00:00.000Z',
+  });
+  const code = (id: string, expiresAt: unknown) => ({
+    id,
+    identifier: `sign-in-${id}`,
+    value: '123456:0',
+    expiresAt,
+    createdAt: '2024-03-01T09:55:00.000Z',
+    updatedAt: '2024-03-01T09:55:00.000Z',
+  });
+
+  beforeEach(async () => {
+    client = new TopGunClient({
+      serverUrl: 'ws://fake-url',
+      storage: new MemoryStorageAdapter(),
+      nodeId: 'test-dates-node',
+    });
+    await client.start();
+    adapter = adapterWith({});
+  });
+
+  afterEach(async () => {
+    await client.close();
+  });
+
+  const reads: [string, (id: string) => Promise<Record<string, unknown>>][] = [
+    [
+      'findMany',
+      async (id) =>
+        (
+          await adapter.findMany<Record<string, unknown>>({
+            model: 'verification',
+            where: [{ field: 'id', value: id }],
+          })
+        )[0],
+    ],
+    [
+      'findManyWithCursor',
+      async (id) =>
+        (
+          await adapter.findManyWithCursor({
+            model: 'verification',
+            where: [{ field: 'id', value: id }],
+            limit: 1,
+          })
+        ).data[0],
+    ],
+    [
+      'findOne',
+      async (id) =>
+        (await adapter.findOne<Record<string, unknown>>({
+          model: 'verification',
+          where: [{ field: 'id', value: id }],
+        }))!,
+    ],
+    [
+      'update',
+      async (id) =>
+        (await adapter.update<Record<string, unknown>>({
+          model: 'verification',
+          where: [{ field: 'id', value: id }],
+          update: { value: '123456:1' },
+        }))!,
+    ],
+  ];
+
+  it.each(reads)('%s returns the dates as Date objects', async (name, read) => {
+    store('verification', code('c1', EXPIRES));
+
+    const row = await read('c1');
+
+    expect(row.expiresAt).toEqual(new Date(EXPIRES));
+    expect(row.createdAt).toEqual(new Date('2024-03-01T09:55:00.000Z'));
+    // BetterAuth's schema renews it at every update.
+    if (name === 'update') expect((row.updatedAt as Date).getTime()).toBeGreaterThan(EXPIRES_MS);
+    else expect(row.updatedAt).toEqual(new Date('2024-03-01T09:55:00.000Z'));
+    expect(row.identifier).toBe('sign-in-c1');
+  });
+
+  it.each(reads)('%s: a row expires at its millisecond, not before', async (_name, read) => {
+    store('verification', code('c1', EXPIRES));
+
+    const expiresAt = (await read('c1')).expiresAt as Date;
+
+    expect(expiresAt < new Date(EXPIRES_MS + 1)).toBe(true);
+    expect(expiresAt < new Date(EXPIRES_MS)).toBe(false);
+    expect(expiresAt < new Date(EXPIRES_MS - 1)).toBe(false);
+    expect(expiresAt < new Date()).toBe(true);
+  });
+
+  it.each(reads)('%s: a row that ends in the future has not expired', async (_name, read) => {
+    store('verification', code('c1', new Date(Date.now() + 60_000).toISOString()));
+
+    const expiresAt = (await read('c1')).expiresAt as Date;
+
+    expect(expiresAt).toBeInstanceOf(Date);
+    expect(expiresAt < new Date()).toBe(false);
+  });
+
+  it('findOne gives the joined rows Date objects too', async () => {
+    store('user', user('u1', 'Ada'));
+    store('session', {
+      id: 's1',
+      userId: 'u1',
+      token: 't1',
+      expiresAt: EXPIRES,
+      createdAt: '2024-02-01T00:00:00.000Z',
+      updatedAt: '2024-02-01T00:00:00.000Z',
+    });
+
+    const found = (await adapter.findOne<Record<string, unknown>>({
+      model: 'user',
+      where: [{ field: 'id', value: 'u1' }],
+      join: { session: true },
+    }))!;
+
+    expect(found.createdAt).toEqual(new Date('2024-01-01T00:00:00.000Z'));
+    const [session] = found.session as Record<string, unknown>[];
+    expect(session.expiresAt).toEqual(new Date(EXPIRES));
+    expect((session.expiresAt as Date) < new Date()).toBe(true);
+    expect(session.token).toBe('t1');
+  });
+
+  it('reading changes no row of the store', async () => {
+    const ada = user('u1', 'Ada');
+    const session = { id: 's1', userId: 'u1', token: 't1', expiresAt: EXPIRES };
+    store('user', { ...ada });
+    store('session', { ...session });
+
+    await adapter.findOne({
+      model: 'user',
+      where: [{ field: 'id', value: 'u1' }],
+      join: { session: true },
+    });
+    await adapter.findMany({ model: 'user' });
+    await adapter.findManyWithCursor({ model: 'session', limit: 1 });
+
+    expect(stored('user', 'u1')).toStrictEqual(ada);
+    expect(stored('session', 's1')).toStrictEqual(session);
+  });
+
+  it('update writes the other fields back as they were stored', async () => {
+    store('verification', code('c1', EXPIRES));
+
+    await adapter.update({
+      model: 'verification',
+      where: [{ field: 'id', value: 'c1' }],
+      update: { value: '123456:1' },
+    });
+
+    expect(stored('verification', 'c1')).toMatchObject({
+      ...code('c1', EXPIRES),
+      value: '123456:1',
+      updatedAt: expect.stringMatching(ISO),
+    });
+  });
+
+  describe.each(['2024-01-01T05:00', '2024-01-01Tfoo'])('a user named %s', (name) => {
+    const byId = [{ field: 'id', value: 'u1' }];
+    const stays = { ...user('u1', name), updatedAt: expect.stringMatching(ISO) };
+
+    beforeEach(() => {
+      store('user', user('u1', name));
+    });
+
+    it('keeps the name in the store when another field is updated', async () => {
+      await adapter.update({ model: 'user', where: byId, update: { image: 'a.png' } });
+      expect(stored('user', 'u1')).toMatchObject({ ...stays, image: 'a.png' });
+
+      await adapter.updateMany({ model: 'user', where: byId, update: { image: 'b.png' } });
+      expect(stored('user', 'u1')).toMatchObject({ ...stays, image: 'b.png' });
+    });
+
+    it('comes back with the name as a text', async () => {
+      const one = await adapter.findOne<Record<string, unknown>>({ model: 'user', where: byId });
+      const many = await adapter.findMany<Record<string, unknown>>({ model: 'user', where: byId });
+      const page = await adapter.findManyWithCursor({ model: 'user', where: byId });
+      const updated = await adapter.update<Record<string, unknown>>({
+        model: 'user',
+        where: byId,
+        update: { image: 'a.png' },
+      });
+
+      for (const row of [one, many[0], page.data[0], updated]) {
+        expect(row!.name).toBe(name);
+        expect(row!.createdAt).toBeInstanceOf(Date);
+      }
+    });
+  });
+
+  it('reads every form in which a date field can hold a moment', async () => {
+    const date = new Date(EXPIRES);
+    store('verification', code('a', '2024-03-01T12:00:00+02:00'));
+    store('verification', code('b', '2024-03-01T10:00:00Z'));
+    store('verification', code('c', '2024-03-01 10:00:00.000Z'));
+    store('verification', code('d', date));
+
+    const rows = await adapter.findMany<Record<string, unknown>>({ model: 'verification' });
+
+    expect(rows).toHaveLength(4);
+    for (const row of rows) expect(row.expiresAt).toEqual(date);
+  });
+
+  it.each([
+    ['the {} of a lost Date', {}],
+    ['an unreadable text', '2024-13-45T99:00:00.000Z'],
+  ])('an end that holds %s has passed', async (_name, lost) => {
+    store('verification', code('c1', lost));
+    store('account', {
+      id: 'a1',
+      userId: 'u1',
+      accessTokenExpiresAt: lost,
+      refreshTokenExpiresAt: null,
+    });
+
+    for (const [, read] of reads) {
+      expect(((await read('c1')).expiresAt as Date) < new Date()).toBe(true);
+    }
+    const [account] = await adapter.findMany<Record<string, unknown>>({ model: 'account' });
+    expect((account.accessTokenExpiresAt as Date) < new Date()).toBe(true);
+    // Never set: this token has no end.
+    expect(account.refreshTokenExpiresAt).toBeNull();
+  });
+
+  it('gives back the {} of a lost Date that says no end', async () => {
+    store('user', { ...user('u1', 'Ada'), createdAt: {} });
+
+    const [found] = await adapter.findMany<Record<string, unknown>>({ model: 'user' });
+
+    expect(found.createdAt).toEqual({});
+  });
+
+  it('filters and sorts by date', async () => {
+    store('verification', code('past', new Date(Date.now() - 1000).toISOString()));
+    store('verification', code('later', new Date(Date.now() + 90_000).toISOString()));
+    store('verification', code('soon', new Date(Date.now() + 60_000).toISOString()));
+    const ids = async (operator: 'lt' | 'gt') =>
+      (
+        await adapter.findMany<{ id: string }>({
+          model: 'verification',
+          where: [{ field: 'expiresAt', operator, value: new Date() }],
+          sortBy: { field: 'expiresAt', direction: 'asc' },
+        })
+      ).map((row) => row.id);
+
+    expect(await ids('lt')).toEqual(['past']);
+    expect(await ids('gt')).toEqual(['soon', 'later']);
+  });
+
+  it('knows the fields that plugins and the app add', async () => {
+    adapter = adapterWith({
+      user: {
+        additionalFields: {
+          trialEndsAt: { type: 'date', required: false },
+          motto: { type: 'string', required: false },
+        },
+      },
+      plugins: [
+        {
+          id: 'invites',
+          schema: {
+            invite: { fields: { expiresAt: { type: 'date' }, note: { type: 'string' } } },
+            user: { fields: { bannedUntil: { type: 'date' } } },
+          },
+        },
+      ],
+    });
+    store('user', {
+      ...user('u1', 'Ada'),
+      trialEndsAt: EXPIRES,
+      bannedUntil: EXPIRES,
+      motto: EXPIRES,
+    });
+    store('invite', { id: 'i1', expiresAt: EXPIRES, note: EXPIRES });
+
+    const [found] = await adapter.findMany<Record<string, unknown>>({ model: 'user' });
+    const [invite] = await adapter.findMany<Record<string, unknown>>({ model: 'invite' });
+
+    expect(found.trialEndsAt).toEqual(new Date(EXPIRES));
+    expect(found.bannedUntil).toEqual(new Date(EXPIRES));
+    expect(found.motto).toBe(EXPIRES);
+    expect(invite.expiresAt).toEqual(new Date(EXPIRES));
+    expect(invite.note).toBe(EXPIRES);
+  });
+
+  it('BetterAuth itself refuses an expired code and accepts a valid one', async () => {
+    const { betterAuth } = await import('better-auth');
+    const { emailOTP } = await import('better-auth/plugins/email-otp');
+    const auth = betterAuth({
+      secret: 'test-secret-min-32-chars-long-xxx',
+      baseURL: 'http://localhost:3000',
+      database: topGunAdapter({ client }),
+      plugins: [emailOTP({ sendVerificationOTP: async () => {} })],
+    });
+    const body = { email: 'ada@example.com', type: 'sign-in' as const };
+    const otp = await auth.api.createVerificationOTP({ body });
+    const map = client.getMap<string, Record<string, unknown>>('auth_verification');
+    const [[id, row]] = [...map.entries()];
+    const endsIn = (ms: number) =>
+      map.set(id, { ...row, expiresAt: new Date(Date.now() + ms).toISOString() });
+
+    endsIn(60_000);
+    expect(await auth.api.getVerificationOTP({ query: body })).toEqual({ otp });
+
+    endsIn(-1);
+    expect(await auth.api.getVerificationOTP({ query: body })).toEqual({ otp: null });
+  });
+});
+
+describe('the contract of a BetterAuth adapter', () => {
+  let client: TopGunClient;
+
+  const threeUsers = async () => {
+    const adapter = adapterWith({});
+    for (const [id, name] of [
+      ['u1', 'Ada'],
+      ['u2', 'Ada'],
+      ['u3', 'Bob'],
+    ]) {
+      await adapter.create(user(id, name));
+    }
+    return adapter;
+  };
+  const idsOf = async (adapter: TopGunDBAdapter, where?: Where[]) =>
+    (await adapter.findMany<{ id: string }>({ model: 'user', where })).map((row) => row.id).sort();
+
+  const adapterWith = (options: BetterAuthOptions) => topGunAdapter({ client })(options);
+  const user = (id: string, name: string) => ({
+    forceAllowId: true,
+    model: 'user',
+    data: { id, name, email: `${id}@example.com` },
+  });
+  const session = (id: string, userId: string) => ({
+    forceAllowId: true,
+    model: 'session',
+    data: { id, userId, token: id, expiresAt: new Date(Date.now() + 60_000) },
+  });
+
+  beforeEach(async () => {
+    client = new TopGunClient({
+      serverUrl: 'ws://fake-url',
+      storage: new MemoryStorageAdapter(),
+      nodeId: 'test-contract-node',
+    });
+    await client.start();
+  });
+
+  afterEach(async () => {
+    await client.close();
+  });
+
+  // The same whether BetterAuth is told that the database can join or not.
+  it.each([false, true])('joins from either side, experimental.joins %s', async (joins) => {
+    const adapter = adapterWith({ experimental: { joins } });
+    await adapter.create(user('u1', 'Ada'));
+    await adapter.create(user('u2', 'Bob'));
+    for (const id of ['s1', 's2', 's3']) await adapter.create(session(id, 'u1'));
+    const byId = (id: string) => [{ field: 'id', value: id }];
+
+    // The row that holds the foreign key gets one row, or null.
+    expect(
+      await adapter.findOne({ model: 'session', where: byId('s1'), join: { user: true } }),
+    ).toMatchObject({ id: 's1', user: { id: 'u1', name: 'Ada' } });
+    await adapter.create(session('s4', 'nobody'));
+    expect(
+      await adapter.findOne({ model: 'session', where: byId('s4'), join: { user: true } }),
+    ).toMatchObject({ user: null });
+
+    // The row that is pointed at gets a list, cut at the limit.
+    const users = await adapter.findMany<{ id: string; session: unknown[] }>({
+      model: 'user',
+      sortBy: { field: 'id', direction: 'asc' },
+      join: { session: { limit: 2 }, account: true },
+    });
+    expect(users.map((row) => [row.id, row.session.length])).toEqual([
+      ['u1', 2],
+      ['u2', 0],
+    ]);
+    expect(users[0]).toHaveProperty('account', []);
+  });
+
+  it('joins and filters when the app renamed models and fields', async () => {
+    const adapter = adapterWith({
+      user: { modelName: 'members', fields: { email: 'mail' } },
+      session: { fields: { userId: 'member_id' } },
+    });
+    await adapter.create(user('u1', 'Ada'));
+    await adapter.create(session('s1', 'u1'));
+
+    expect(
+      await adapter.findOne({
+        model: 'user',
+        where: [{ field: 'email', value: 'u1@example.com' }],
+        join: { session: true },
+      }),
+    ).toMatchObject({ email: 'u1@example.com', session: [{ userId: 'u1' }] });
+    await adapter.create(user('u2', 'Bob'));
+    const sorted = await adapter.findMany<{ id: string }>({
+      model: 'user',
+      sortBy: { field: 'email', direction: 'desc' },
+    });
+    expect(sorted.map((row) => row.id)).toEqual(['u2', 'u1']);
+    // The map keeps the name of the model, or the one from modelMap.
+    expect(client.getMap('auth_user').get('u1')).toMatchObject({ mail: 'u1@example.com' });
+  });
+
+  it('reads OR clauses as one of them', async () => {
+    const adapter = adapterWith({});
+    for (const id of ['u1', 'u2', 'u3']) await adapter.create(user(id, 'Ada'));
+
+    const found = await adapter.findMany<{ id: string }>({
+      model: 'user',
+      where: [
+        { field: 'name', value: 'Ada' },
+        { field: 'id', value: 'u1', connector: 'OR' },
+        { field: 'id', value: 'u3', connector: 'OR' },
+      ],
+      sortBy: { field: 'id', direction: 'asc' },
+    });
+
+    expect(found.map((row) => row.id)).toEqual(['u1', 'u3']);
+  });
+
+  it('finds the rows without a value by null', async () => {
+    const adapter = adapterWith({});
+    await adapter.create(user('u1', 'Ada'));
+    await adapter.create({ ...user('u2', 'Bob'), data: { ...user('u2', 'Bob').data, image: 'b' } });
+    const ids = async (operator: 'eq' | 'ne') =>
+      (
+        await adapter.findMany<{ id: string }>({
+          model: 'user',
+          where: [{ field: 'image', operator, value: null }],
+        })
+      ).map((row) => row.id);
+
+    expect(await ids('eq')).toEqual(['u1']);
+    expect(await ids('ne')).toEqual(['u2']);
+  });
+
+  it('stores nothing of the query in a row it updates', async () => {
+    const adapter = adapterWith({});
+    await adapter.create(user('u1', 'Ada'));
+    const where = [{ field: 'id', value: 'u1' }];
+
+    await adapter.update({ model: 'user', where, update: { name: 'Eve' } });
+    await adapter.updateMany({ model: 'user', where, update: { image: 'e.png' } });
+
+    const row = client.getMap('auth_user').get('u1');
+    expect(row).toMatchObject({ name: 'Eve', image: 'e.png' });
+    expect(row).not.toHaveProperty('_key');
+  });
+
+  it('writes to no row that was removed after storage was read', async () => {
+    // Storage that is behind memory: it still holds the row when the query reads it.
+    class LateStorageAdapter extends MemoryStorageAdapter {
+      late = false;
+      async commitWrite(...args: Parameters<MemoryStorageAdapter['commitWrite']>) {
+        if (this.late) await new Promise((resolve) => setTimeout(resolve, 20));
+        return super.commitWrite(...args);
+      }
+    }
+    const storage = new LateStorageAdapter();
+    const late = new TopGunClient({ serverUrl: 'ws://fake-url', storage, nodeId: 'late' });
+    const adapter = topGunAdapter({ client: late })({});
+    for (const id of ['s1', 's2']) await adapter.create(session(id, 'u1'));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    storage.late = true;
+    const row = (id: string) => ({ model: 'session', where: [{ field: 'id', value: id }] });
+
+    await adapter.delete(row('s1'));
+    expect(await adapter.update({ ...row('s1'), update: { userAgent: 'x' } })).toBeNull();
+    expect(await adapter.updateMany({ ...row('s1'), update: { userAgent: 'x' } })).toBe(0);
+    expect(late.getMap('auth_session').get('s1')).toBeUndefined();
+
+    const consumed = [await adapter.consumeOne(row('s2')), await adapter.consumeOne(row('s2'))];
+    expect(consumed).toEqual([expect.objectContaining({ id: 's2' }), null]);
+    await late.close();
+  });
+
+  it('pages through every row when no limit is given', async () => {
+    const adapter = adapterWith({ advanced: { database: { defaultFindManyLimit: 2 } } });
+    for (const id of ['u1', 'u2', 'u3']) await adapter.create(user(id, 'Ada'));
+
+    const { data, nextCursor } = await adapter.findManyWithCursor({ model: 'user' });
+
+    expect(data).toHaveLength(3);
+    expect(nextCursor).toBeNull();
+  });
+
+  const named = (name: string): Where[] => [{ field: 'name', value: name }];
+
+  it.each(['delete', 'deleteMany'] as const)('%s removes every row that matches', async (how) => {
+    const adapter = await threeUsers();
+    const count = await adapter[how]({ model: 'user', where: named('Ada') });
+    expect(count).toBe(how === 'delete' ? undefined : 2);
+    expect(await idsOf(adapter)).toEqual(['u3']);
+  });
+
+  it.each(['update', 'updateMany'] as const)('%s changes every row that matches', async (how) => {
+    const adapter = await threeUsers();
+    const args = { model: 'user', where: named('Ada'), update: { name: 'Eve' } };
+    const result = await adapter[how](args);
+    expect(result).toEqual(how === 'update' ? expect.objectContaining({ name: 'Eve' }) : 2);
+    expect(await idsOf(adapter, named('Eve'))).toEqual(['u1', 'u2']);
+    expect(await idsOf(adapter, named('Bob'))).toEqual(['u3']);
+  });
+
+  it('consumeOne takes one row of several', async () => {
+    const adapter = await threeUsers();
+    expect(await adapter.consumeOne({ model: 'user', where: named('Ada') })).toMatchObject({
+      name: 'Ada',
+    });
+    expect(await idsOf(adapter)).toHaveLength(2);
+  });
+
+  it('of requests made at once, one takes a row and one changes it from a value', async () => {
+    const adapter = await threeUsers();
+    const u3 = { model: 'user', where: named('Bob') };
+    const taken = await Promise.all([1, 2, 3].map(() => adapter.consumeOne(u3)));
+    expect(taken.filter(Boolean)).toHaveLength(1);
+
+    const u1 = [{ field: 'id', value: 'u1' }];
+    const rename = { model: 'user', where: [...u1, ...named('Ada')], update: { name: 'Eve' } };
+    const renamed = await Promise.all([1, 2, 3].map(() => adapter.updateMany(rename)));
+    expect(renamed.sort()).toEqual([0, 0, 1]);
+  });
+
+  it('an update does not bring back a row removed at the same time', async () => {
+    const adapter = await threeUsers();
+    const u1 = { model: 'user', where: [{ field: 'id', value: 'u1' }] };
+    const [, updated] = await Promise.all([
+      adapter.delete(u1),
+      adapter.update({ ...u1, update: { name: 'Eve' } }),
+    ]);
+    expect(updated).toBeNull();
+    expect(await idsOf(adapter)).toEqual(['u2', 'u3']);
+  });
+
+  it('knows ne, in and not_in, also with an empty list', async () => {
+    const adapter = await threeUsers();
+    const ids = (operator: Where['operator'], value: Where['value'], field = 'id') =>
+      idsOf(adapter, [{ field, operator, value }]);
+
+    expect(await ids('ne', 'u1')).toEqual(['u2', 'u3']);
+    expect(await ids('in', ['u1', 'u3'])).toEqual(['u1', 'u3']);
+    expect(await ids('in', [])).toEqual([]);
+    expect(await ids('not_in', ['u1', 'u3'])).toEqual(['u2']);
+    expect(await ids('not_in', [])).toEqual(['u1', 'u2', 'u3']);
+  });
+
+  it('a where without its value matches nothing', async () => {
+    const adapter = await threeUsers();
+    // No row has an image, so this would match them all if absent counted as equal.
+    const where = [{ field: 'image', value: undefined as never }];
+
+    expect(await adapter.findOne({ model: 'user', where })).toBeNull();
+    expect(await adapter.updateMany({ model: 'user', where, update: { name: 'x' } })).toBe(0);
+    expect(await adapter.deleteMany({ model: 'user', where })).toBe(0);
+    await adapter.delete({ model: 'user', where });
+    expect(await idsOf(adapter, named('Ada'))).toEqual(['u1', 'u2']);
+  });
+
+  it('cuts by limit and offset after the order', async () => {
+    const adapter = await threeUsers();
+    const page = (limit: number, offset?: number) =>
+      adapter
+        .findMany<{ id: string }>({
+          model: 'user',
+          sortBy: { field: 'id', direction: 'desc' },
+          limit,
+          offset,
+        })
+        .then((rows) => rows.map((row) => row.id));
+    expect(await page(2)).toEqual(['u3', 'u2']);
+    expect(await page(2, 1)).toEqual(['u2', 'u1']);
+    expect(await adapter.count({ model: 'user' })).toBe(3);
+  });
+
+  it('a session without an end has ended', async () => {
+    const adapter = adapterWith({});
+    client.getMap('auth_session').set('s1', { id: 's1', userId: 'u1', token: 't' });
+    const found = await adapter.findOne<{ expiresAt: Date }>({
+      model: 'session',
+      where: [{ field: 'token', value: 't' }],
+    });
+    expect(found!.expiresAt < new Date()).toBe(true);
+  });
+
+  it('two updates of one row at once keep both changes', async () => {
+    const adapter = await threeUsers();
+    const where = [{ field: 'id', value: 'u1' }];
+    await Promise.all([
+      adapter.update({ model: 'user', where, update: { name: 'Eve' } }),
+      adapter.update({ model: 'user', where, update: { image: 'e.png' } }),
+    ]);
+    expect(client.getMap('auth_user').get('u1')).toMatchObject({ name: 'Eve', image: 'e.png' });
   });
 });

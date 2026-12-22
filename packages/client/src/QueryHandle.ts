@@ -374,7 +374,11 @@ export class QueryHandle<T> {
     // we still show something.
     let loaded = false;
     this.runningPreloads++;
-    this.loadInitialLocalData()
+    const read = this.loadInitialLocalData();
+    this.localRead = read.then(() => {});
+    // A handle whose local read nobody awaits must not raise an unhandled rejection.
+    this.localRead.catch(() => {});
+    read
       .then((data) => {
         // Storage can be older than what the server gave, now or to an earlier
         // subscription of this handle, so it is only used while neither is there.
@@ -406,6 +410,20 @@ export class QueryHandle<T> {
         this.discardOverlays();
       }
     };
+  }
+
+  private localRead: Promise<void> = Promise.resolve();
+
+  /**
+   * Resolves once the latest subscription has read local storage, and rejects with the
+   * error when that read failed. Subscribers hear nothing of a failed read, because the
+   * server may still answer; a caller that wants the first list, whatever its source,
+   * needs this to tell a broken storage from a slow one.
+   *
+   * @internal
+   */
+  public whenLocalRead(): Promise<void> {
+    return this.localRead;
   }
 
   private async loadInitialLocalData() {
