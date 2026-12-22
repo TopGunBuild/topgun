@@ -476,6 +476,16 @@ export class SyncEngine {
    * entry exists only for the duration of that restore (TG-LWW-001).
    */
   private readonly lwwRestoreForgotten: Map<string, Set<string>> = new Map();
+  /**
+   * The read of the stored ops has answered or failed. Until then no op is sent:
+   * the server orders writes by arrival, so an op of this session sent before an
+   * earlier one of its key would lose to it on every device (TG-SYNC-004 (f)).
+   */
+  private opLogRead = false;
+  private opLogReadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Latch: a read of the stored ops that does not answer is reported once per engine. */
+  private opLogReadReported = false;
+  private static readonly OP_LOG_READ_REPORT_MS = 30_000;
   private lastSyncTimestamp: number = 0;
   // Highest server epoch this client has confirmed to the server via CLIENT_APPLY_ACK.
   // The confirmed-apply cursor is cumulative-monotonic: a non-advancing epoch is never
@@ -571,7 +581,7 @@ export class SyncEngine {
   private deviceToken: string | null = null;
   private deviceId: string | null = null;
   // Memoized in-flight load of the persisted device credential, so the boot load
-  // (loadOpLog) and the auth path share a single read and the credential is
+  // and the auth path share a single read and the credential is
   // guaranteed available before the first AUTH is presented.
   private deviceCredentialLoadPromise: Promise<void> | null = null;
   // True while a token-less DEVICE_HELLO awaits its DEVICE_ACK. Used to infer a legacy
@@ -828,11 +838,12 @@ export class SyncEngine {
     // Start connection
     this.webSocketManager.connect();
 
-    this.loadOpLog();
+    void this.loadOpLog();
+    void this.loadLastSyncTimestamp();
 
-    // Kick off the device-credential read independently of loadOpLog so it does
-    // not delay the op-log rebuild (loadOpLog resets this.opLog). sendAuth awaits
-    // the same memoized promise before presenting the credential.
+    // Kick off the device-credential read independently of loadOpLog, so neither
+    // waits for the other. sendAuth awaits the same memoized promise before
+    // presenting the credential.
     void this.ensureDeviceCredentialLoaded();
   }
 
@@ -1091,9 +1102,9 @@ export class SyncEngine {
 
   /**
    * Load the persisted server-issued device credential (token + id) from durable
-   * meta storage into memory, at most once. Runs on boot (via loadOpLog) and is
-   * also awaited lazily in sendAuth to close the race where the connection opens
-   * before loadOpLog resolves — so a persisted deviceToken is always presented.
+   * meta storage into memory, at most once. Runs on boot and is also awaited lazily
+   * in sendAuth to close the race where the connection opens before the boot-time
+   * read resolves — so a persisted deviceToken is always presented.
    */
   private ensureDeviceCredentialLoaded(): Promise<void> {
     if (!this.deviceCredentialLoadPromise) {
@@ -1145,15 +1156,64 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * Reads the ops earlier sessions and other tabs stored, once, and adds them to
+   * the op log. Sending starts here, whether the read answered or failed: the rows
+   * a failed read did not return stay stored for the next start.
+   */
   private async loadOpLog(): Promise<void> {
-    const storedTimestamp = await this.storageAdapter.getMeta('lastSyncTimestamp');
-    if (storedTimestamp) {
-      this.lastSyncTimestamp = storedTimestamp;
+    this.watchOpLogRead();
+    try {
+      // One turn later: an application that builds the engine and opens the storage
+      // in the same step would otherwise be answered by a storage not opened yet.
+      await Promise.resolve();
+      this.mergeStoredOps(await this.storageAdapter.getPendingOps());
+    } catch (err) {
+      logger.error(
+        { err },
+        'Failed to read the stored operations; they stay stored for the next start and new writes are sent without them',
+      );
     }
+    this.opLogRead = true;
+    this.stopOpLogReadWatch();
 
-    const pendingOps = await this.storageAdapter.getPendingOps();
-    // Clear and push to existing array (preserves BackpressureController reference)
-    this.opLog.length = 0;
+    // The connection may have authenticated before the read ended, and its flush
+    // then sent nothing.
+    if (this.isAuthenticated()) this.syncPendingOperations();
+  }
+
+  /**
+   * Says once that the read of the stored ops does not answer. Nothing else follows
+   * from the time: sending without the stored ops would let the older of two writes
+   * of a key win, while waiting loses nothing.
+   */
+  private watchOpLogRead(): void {
+    if (this.opLogRead || this.opLogReadReported) return;
+    this.opLogReadTimer = unrefTimer(
+      setTimeout(() => {
+        this.opLogReadTimer = null;
+        this.opLogReadReported = true;
+        logger.error(
+          { waitedMs: SyncEngine.OP_LOG_READ_REPORT_MS },
+          'The storage has not answered the read of the stored operations; no operation is sent until it does',
+        );
+      }, SyncEngine.OP_LOG_READ_REPORT_MS),
+    );
+  }
+
+  private stopOpLogReadWatch(): void {
+    if (this.opLogReadTimer) clearTimeout(this.opLogReadTimer);
+    this.opLogReadTimer = null;
+  }
+
+  /**
+   * Adds stored rows to the op log and removes nothing from it.
+   *
+   * A row of this engine is skipped: its op is in memory, or its own
+   * `recordOperation` is about to put it there, or it was retired. Every other row
+   * goes before the first op of this session with a larger row id.
+   */
+  private mergeStoredOps(rows: Awaited<ReturnType<IStorageAdapter['getPendingOps']>>): void {
     // The OP_BATCH flush is held-set-independent, so a persisted op under a
     // non-injective map name (empty, or holding ":") is the one path that could
     // reach the server despite map-creation being forbidden for such names. Shed
@@ -1169,18 +1229,32 @@ export class SyncEngine {
     const MAX_REPORTED_SHED_NAMES = 10;
     let droppedInvalidName = 0;
     const shedMapNames: string[] = [];
-    // A key's restored op with the largest row id is its latest local op
-    // (TG-LWW-002), whatever order the adapter returns them in, unless a write
-    // committed while the ops were read already marked a newer one. Ids that
-    // cannot be ordered leave the key with no mark: none of its ops is latest.
-    const markedBeforeLoad = new Set(this.lwwLatestOp.keys());
+    const minted = this.opOrigins.takeMinted();
+    const own = [...this.opLog];
+    const ownIds = new Set(own.map((op) => op.id));
+    // An op of this session stays its key's latest local op (TG-LWW-002), and what
+    // the sync state of the key follows.
+    const ownSlots = new Set(own.map((op) => inFlightPutSlot(op.mapName, op.key)));
+    // The loaded ops by the own op they go before; under `undefined`, those after all.
+    const before = new Map<OpLogEntry | undefined, OpLogEntry[]>();
+    let loaded = 0;
+    // Among the loaded ops of a key the one with the largest row id is the latest,
+    // whatever order the adapter returns them in. Ids that cannot be ordered leave
+    // the key with no mark: none of its ops is latest.
     const unordered = new Set<string>();
-    for (const op of pendingOps) {
+    for (const row of rows) {
       const restored = {
-        ...op,
-        id: String(op.id),
+        ...row,
+        id: String(row.id),
         synced: false,
       } as unknown as OpLogEntry;
+      if (
+        (restored.opOrigin !== undefined && minted.has(restored.opOrigin)) ||
+        ownIds.has(restored.id) ||
+        this.retiring.has(restored.id)
+      ) {
+        continue;
+      }
       if (!isRestorableOpMapName(restored.mapName)) {
         droppedInvalidName++;
         // A stored op can hold anything; the log line promises strings.
@@ -1190,13 +1264,16 @@ export class SyncEngine {
         }
         continue;
       }
-      this.opLog.push(restored);
+      loaded++;
+      // An id that cannot be compared is after none, so its row goes first.
+      const next = own.find((op) => !opIdAfter(restored.id, op.id));
+      const group = before.get(next);
+      if (group) group.push(restored);
+      else before.set(next, [restored]);
+
       const slot = inFlightPutSlot(restored.mapName, restored.key);
-      if (
-        isPendingLww(restored, restored.mapName) &&
-        !markedBeforeLoad.has(slot) &&
-        !unordered.has(slot)
-      ) {
+      if (ownSlots.has(slot)) continue;
+      if (isPendingLww(restored, restored.mapName) && !unordered.has(slot)) {
         const marked = this.lwwLatestOp.get(slot);
         if (marked === undefined || opIdAfter(restored.id, marked)) {
           this.lwwLatestOp.set(slot, restored.id);
@@ -1209,9 +1286,13 @@ export class SyncEngine {
       // they project to 'pending' or 'local-only' immediately on engine boot.
       this.recordSyncStateTracker.onAppend(restored);
     }
-    // In the step that ends the load: an own op committed while the load ran was
-    // erased from memory and can never be settled here, so its origin is replaced.
-    this.opOrigins.loadFinished(this.opLog.map((op) => op.id));
+
+    // In place: the BackpressureController holds the same array.
+    this.opLog.length = 0;
+    for (const next of [...own, undefined]) {
+      for (const op of before.get(next) ?? []) this.opLog.push(op);
+      if (next) this.opLog.push(next);
+    }
 
     if (droppedInvalidName > 0) {
       logger.warn(
@@ -1220,13 +1301,20 @@ export class SyncEngine {
       );
     }
 
-    if (this.opLog.length > 0) {
-      logger.info({ count: this.opLog.length }, 'Loaded pending operations from local storage');
+    if (loaded > 0) {
+      logger.info({ count: loaded }, 'Loaded pending operations from local storage');
     }
+  }
 
-    // The connection may have authenticated before the restore finished, and its
-    // flush then found nothing to send.
-    if (this.isAuthenticated()) this.syncPendingOperations();
+  private async loadLastSyncTimestamp(): Promise<void> {
+    try {
+      // One turn later, as the read of the stored ops.
+      await Promise.resolve();
+      const stored = await this.storageAdapter.getMeta('lastSyncTimestamp');
+      if (stored > this.lastSyncTimestamp) this.lastSyncTimestamp = stored;
+    } catch (err) {
+      logger.warn({ err }, 'Failed to load the last sync timestamp');
+    }
   }
 
   private async saveOpLog(): Promise<void> {
@@ -1740,6 +1828,7 @@ export class SyncEngine {
   }
 
   private sendPendingFrames(): void {
+    if (!this.opLogRead) return;
     const now = performance.now();
     // An op with a verdict stays here only until storage has deleted its row; sent in
     // that window, a refused op could be applied after its refusal was reported.
@@ -1956,9 +2045,9 @@ export class SyncEngine {
    * Then every entry none of whose ops can still be sent is deleted. The test is
    * "still in the op log and not synced", which is exactly the set a flush may
    * send, and deliberately NOT "not refused". A permanently refused op whose id
-   * addresses no row, or whose row a load put back, can again be the last op of a
-   * frame. Were its entry deleted here, that later and wider frame would be
-   * recorded afresh instead of intersected with the earlier one, and the late ack
+   * addresses no row stays in the op log and can again be the last op of a frame.
+   * Were its entry deleted here, that later and wider frame would be recorded
+   * afresh instead of intersected with the earlier one, and the late ack
    * of the earlier frame would retire ops that frame never carried (TG-SYNC-004).
    */
   private pruneInFlightBatches(): void {
@@ -2180,7 +2269,7 @@ export class SyncEngine {
 
     // Ensure the persisted device credential is loaded before presenting it, so a
     // cold restart rebinds the same identity even if the socket opened before the
-    // boot-time load resolved. Shares the single memoized read with loadOpLog.
+    // boot-time load resolved. Shares the single memoized read.
     await this.ensureDeviceCredentialLoaded();
     if (stale()) return;
 
@@ -2813,7 +2902,7 @@ export class SyncEngine {
     if (acceptanceSet) {
       for (const result of acceptanceSet) {
         this.answeredSend(result.opId);
-        // By the id the ack names: a load of the op log may have dropped the op.
+        // By the id the ack names, whether or not the op log still holds the op.
         if (result.success === true) this.queryManager.ownWriteAccepted(result.opId);
         const op = this.opLog.find((o) => o.id === result.opId);
         // Only an entry that positively reports success is an acceptance.
@@ -3894,6 +3983,7 @@ export class SyncEngine {
     this.writeRejectionEmitter.clear();
 
     this.clearResendTimer();
+    this.stopOpLogReadWatch();
     this.clearRefresh();
     this.stopExpiryRecovery();
     if (this.floorsTimer) clearTimeout(this.floorsTimer);
@@ -3927,6 +4017,7 @@ export class SyncEngine {
     this.queryManager.onConnectionLost();
     // The engine stays in use after a reset, and so do its open maps.
     this.closed = false;
+    this.watchOpLogRead();
     if ([...this.maps.values()].some((map) => map instanceof LWWMap)) {
       this.startPruneTimer();
     }
@@ -4163,10 +4254,9 @@ export class SyncEngine {
     //     compacting it out of the array, so the captured reference observes the
     //     ack even after the splice.
     //   - When an op leaves opLog UNACKED — backpressure drop-oldest evicting an
-    //     unsynced op, or the opLog being cleared and rebuilt from storage on
-    //     reconnect (`opLog.length = 0`) — its `synced` flag stays false on this
-    //     captured object. So we correctly report timeout/offline, never a false
-    //     'synced'. A re-find-by-id would instead see the op ABSENT and wrongly
+    //     unsynced op, or a full resync discarding it — its `synced` flag stays
+    //     false on this captured object. So we correctly report timeout/offline,
+    //     never a false 'synced'. A re-find-by-id would instead see the op ABSENT and wrongly
     //     conclude it was acked — reporting a write as durable that the server
     //     never confirmed.
     //
@@ -4581,8 +4671,8 @@ export class SyncEngine {
     // Idempotent and retroactive. Flushes are not serialised and the server
     // dispatches frames from several tasks, so the same op can be refused twice.
     // A duplicate must produce no second refusal record and no second durable
-    // delete — but an op a load put back after its row's delete was queued is sent
-    // again once that delete resolved, and is then refused and retired again.
+    // delete. A refused op whose id addresses no row stays in the op log, is sent
+    // again, and is reported here each time it is refused.
     const alreadyRecorded = this.rejectedOps.has(opId);
     const index = this.opLog.findIndex((o) => o.id === opId);
     const op = index === -1 ? undefined : this.opLog[index];
@@ -4600,7 +4690,7 @@ export class SyncEngine {
       op.rejected = true;
     } else {
       // A legitimate race, not an anomaly: the op may have been evicted by
-      // drop-oldest backpressure or the op log cleared and rebuilt on reconnect.
+      // drop-oldest backpressure or discarded by a full resync.
       // The refusal is still true, so it is recorded rather than swallowed —
       // otherwise a later confirmWrite would answer for a write nobody refused.
       logger.debug({ opId, reason, code }, 'Refusal names an op the client no longer holds');

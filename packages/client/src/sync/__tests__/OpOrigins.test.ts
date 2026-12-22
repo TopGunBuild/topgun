@@ -250,16 +250,15 @@ describe('OpOrigins', () => {
       expect(origins.current).toBe(o);
     });
 
-    test('an op erased by the load rotates the current origin; a load that erased nothing does not', () => {
+    test('takeMinted names every origin minted, those no longer tracked included', () => {
       const origins = new OpOrigins();
-      const o = origins.current;
-      commit(origins, 1);
-      commit(origins, 2);
-      origins.accepted(['2']); // acked, delete pending: not erased
-      origins.loadFinished(['1']);
-      expect(origins.current).toBe(o);
-      origins.loadFinished([]);
-      expect(origins.current).not.toBe(o);
+      const all = [origins.current!];
+      for (let id = 1; id <= MAX_TRACKED_ORIGINS + 1; id++) {
+        commit(origins, id);
+        origins.notAccepted(String(id));
+        all.push(origins.current!);
+      }
+      expect([...origins.takeMinted()]).toEqual(all);
     });
 
     test('the 65th origin forgets the oldest non-current one, which is never reported again', () => {

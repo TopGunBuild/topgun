@@ -313,6 +313,8 @@ describe('client-side LWW expiry prune', () => {
 
   it('starts no timer until an LWW map is registered', async () => {
     const e = build(false);
+    // Past the read of the stored ops, whose silence is watched by a timer.
+    await jest.advanceTimersByTimeAsync(0);
     expect(jest.getTimerCount()).toBe(0);
     e.registerMap('tags', new ORMap<string, string>(e.getHLC()));
     await jest.advanceTimersByTimeAsync(0);

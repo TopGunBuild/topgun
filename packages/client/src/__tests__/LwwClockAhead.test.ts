@@ -433,7 +433,10 @@ describe('LWW client against server stamps, whatever its clock', () => {
     ack('1', [stamp('1', T + 10)]);
     await expectEnd('Y');
     expect(map.getRecord(KEY)?.timestamp.nodeId).toBe('device');
-    // Unconfirmed: a server record below the device's own stamp is adopted.
+    // The newer write is still pending, and is acknowledged with no stamp: the key
+    // is unconfirmed, and a server record below the device's own stamp is adopted.
+    send('2');
+    ack('2');
     await leaf('E', T);
     await expectEnd('E');
   });

@@ -241,7 +241,7 @@ describe('op-log rows and the verdicts that delete them', () => {
     store.deletes.map((call) => Math.round((call.at - t0) / 1_000));
 
   describe('which rows', () => {
-    it('an ack during a slow op-log load deletes none of the rows not loaded yet', async () => {
+    it('nothing is sent during a slow op-log load, and an ack after it deletes only its rows', async () => {
       const store = new BatchRowStore();
       store.seed(3);
       store.seed(4);
@@ -250,13 +250,13 @@ describe('op-log rows and the verdicts that delete them', () => {
       await boot(store);
 
       await write();
-      expect(mock.frames).toEqual([['5']]);
-      await deliver(applied('5'));
-      expect(store.ids()).toEqual([3, 4]);
+      expect(mock.frames).toEqual([]);
 
       load.resolve();
       await settle();
-      expect(mock.frames.slice(1)).toEqual([['3', '4']]);
+      expect(mock.frames).toEqual([['3', '4', '5']]);
+      await deliver(ack({ lastId: '5', results: [ok('5')] }));
+      expect(store.ids()).toEqual([3, 4]);
     });
 
     it('an ack does not reach a row whose commit has not returned', async () => {
@@ -649,30 +649,6 @@ describe('op-log rows and the verdicts that delete them', () => {
       pending.resolve();
       await settle();
       expect(privates().opLog).toEqual([]);
-    });
-
-    it('a copy the load put back is sent after its delete resolves', async () => {
-      const store = new BatchRowStore();
-      const load = deferred();
-      const pending = deferred();
-      store.beforeLoad = () => load.promise;
-      store.beforeDelete = () => pending.promise;
-      await boot(store);
-      await write();
-      await deliver(applied('1'));
-      load.resolve();
-      await settle();
-      expect(pendingIds()).toEqual(['1']);
-
-      await advanceTo(100);
-      expect(mock.frames).toEqual([['1']]);
-      pending.resolve();
-      await settle();
-      expect(store.ids()).toEqual([]);
-      await advanceTo(109);
-      expect(mock.frames).toEqual([['1']]);
-      await advanceTo(110);
-      expect(mock.frames).toEqual([['1'], ['1']]);
     });
   });
 

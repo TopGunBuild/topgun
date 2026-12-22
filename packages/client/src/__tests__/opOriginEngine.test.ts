@@ -595,24 +595,27 @@ describe('op origins over the engine', () => {
       },
     );
 
-    it('an op erased by the load keeps its origin floor at or below it', async () => {
+    it('an op committed while the load runs holds its origin floor until its own ack', async () => {
       const store = new RowStore();
       const load = deferred();
       store.afterRead = () => load.promise;
       const { engine, mock } = await boot(store);
-      await put(engine, 'erased'); // 1: the load read the store before it
+      await put(engine, 'meanwhile'); // 1: the load read the store before it
       const o = store.row(1).opOrigin!;
       load.resolve();
       await settle();
-      expect(opLog(engine).map((op) => op.id)).toEqual([]);
+      expect(opLog(engine).map((op) => op.id)).toEqual(['1']);
       await put(engine, 'b'); // 2
       await mock.deliver(applied('2'));
       await jest.advanceTimersByTimeAsync(2_000);
       note(store.rows, o);
       expect(reported(mock.sent, o).every((v) => v <= 1)).toBe(true);
+      await mock.deliver(applied('1'));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(lastFloors(mock.sent)).toEqual({ [o]: 3 });
     });
 
-    it('an ack or delete reported for an id before it is issued settles nothing', async () => {
+    it('an ack for an id before it is issued settles nothing', async () => {
       const store = new RowStore();
       const load = deferred();
       store.getPendingOps = async () => {
@@ -624,21 +627,20 @@ describe('op origins over the engine', () => {
       const { engine, mock } = await boot(store);
       const slow = put(engine, 'slow'); // row 1 stored, commit not returned
       await settle();
-      // The load reads row 1 as it is now: it already holds its origin.
+      // The load reads row 1, which its own commit is about to put in memory.
       load.resolve();
       await settle();
       const o = store.row(1).opOrigin!;
       note(o);
-      // The load-race copy goes out on its own and is acked and deleted.
-      expect(sentOps(mock.sent).map((op) => op.id)).toEqual(['1']);
-      await mock.deliver(applied('1'));
+      expect(sentOps(mock.sent)).toEqual([]);
+      const results = [{ opId: '1', success: true, achievedLevel: 'APPLIED' }];
+      await mock.deliver({ type: 'OP_ACK', payload: { lastId: '1', results } });
       await settle();
-      expect(store.rows.size).toBe(0);
+      expect(store.rows.size).toBe(1);
       commit.resolve();
       await slow;
       await jest.advanceTimersByTimeAsync(2_000);
-      // The original entry was sent again; before its ack, nothing passes 1.
-      expect(sentOps(mock.sent).map((op) => op.id)).toEqual(['1', '1']);
+      expect(sentOps(mock.sent).map((op) => op.id)).toEqual(['1']);
       expect(reported(mock.sent, o).every((v) => v <= 1)).toBe(true);
       await mock.deliver(applied('1'));
       await jest.advanceTimersByTimeAsync(2_000);
@@ -763,23 +765,23 @@ describe('op origins over the engine', () => {
       expect(two).not.toBe(one);
     });
 
-    it('an op erased by the load rotates the current origin when the load finishes', async () => {
+    it('a write committed while the load runs keeps its op and the current origin', async () => {
       const store = new RowStore();
       const load = deferred();
       store.afterRead = () => load.promise;
       const { engine } = await boot(store);
-      await put(engine, 'erased'); // 1
+      await put(engine, 'meanwhile'); // 1
       load.resolve();
       await settle();
+      expect(opLog(engine).map((op) => op.id)).toEqual(['1']);
       await put(engine, 'b'); // 2
       const [one, two] = [store.row(1).opOrigin, store.row(2).opOrigin];
       note(one, two);
       expect(one).toMatch(HEX32);
-      expect(two).toMatch(HEX32);
-      expect(two).not.toBe(one);
+      expect(two).toBe(one);
     });
 
-    it('a load that erased nothing does not rotate', async () => {
+    it("a load that reads this engine's own row does not rotate", async () => {
       const store = new RowStore();
       const load = deferred();
       store.getPendingOps = async () => {
