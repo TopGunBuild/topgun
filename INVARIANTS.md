@@ -3196,9 +3196,9 @@ weaker than a test.
   dropped or discarded id never settles, and retiring an op of the current origin that way replaces
   the origin, as does a rejected commit of a row of the current origin. While a commit of an origin
   is unreturned its floor is at most `M₀ + 1`, `M₀` the largest id issued to the engine before the
-  oldest such commit started; a commit that rejects freezes its origin's floor for the engine's life, because the adapter may have written the row all
-  the same. Origins of loaded rows are never reported, at most 64 own origins are tracked, and a
-  reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
+  oldest such commit started; a commit that rejects freezes its origin's floor for the engine's
+  life, because the adapter may have written the row all the same. Origins of loaded rows are never
+  reported, at most 64 own origins are tracked, and a reported floor never decreases. The server reads both fields (`TG-SYNC-005`); this
   meaning is fixed for every client that sends it.
   (f) *Client.* The stored ops of an engine are kept, ordered and sent. *Load:* the one read of the
   stored ops adds to the op log and removes nothing from it. A row whose `opOrigin` this engine
