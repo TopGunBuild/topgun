@@ -11,6 +11,8 @@
 import { monitorEventLoopDelay } from 'perf_hooks';
 import { SortedMap } from '@topgunbuild/core';
 import { QueryHandle, QueryFilter, QueryResultItem } from '../QueryHandle';
+import type { IStorageAdapter } from '../IStorageAdapter';
+import { QueryManager } from '../sync/QueryManager';
 import type { SyncEngine } from '../SyncEngine';
 
 // Counts comparator calls without a hook in production code: every SortedMap
@@ -378,6 +380,39 @@ describe('QueryHandle burst', () => {
     expect(small.max).toBeLessThanOrEqual(small.bound);
     expect(large.max).toBeLessThanOrEqual(large.bound);
     expect(large.mean / small.mean).toBeLessThanOrEqual(1.5);
+  });
+
+  test('5b. own writes in one turn: one emission, O(log N) comparator calls each', async () => {
+    const Counting = SortedMap as unknown as { comparatorCalls: number };
+    const n = 10_000;
+    const { seedRows, ops } = workload(n, 5_000, 11);
+    const manager = new QueryManager({
+      storageAdapter: {} as IStorageAdapter,
+      sendMessage: () => true,
+      isAuthenticated: () => false,
+    });
+    const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' } });
+    manager.subscribeToQuery(handle);
+    let emissions = 0;
+    let deltaCalls = 0;
+    handle.subscribe(() => emissions++);
+    handle.onDelta(() => deltaCalls++);
+    handle.onResult(seedRows, 'server');
+    await nextTurn();
+    emissions = 0;
+    deltaCalls = 0;
+    let max = 0;
+    for (const op of ops) {
+      const before = Counting.comparatorCalls;
+      manager.ownWriteMade('m', op.key, op.value);
+      max = Math.max(max, Counting.comparatorCalls - before);
+    }
+    expect(emissions).toBe(0);
+    await nextTurn();
+    await nextTurn();
+    expect({ emissions, deltaCalls }).toEqual({ emissions: 1, deltaCalls: 1 });
+    expect(max).toBeGreaterThan(0);
+    expect(max).toBeLessThanOrEqual(4 * Math.ceil(Math.log2(n)));
   });
 
   test('6. a listener that mutates its array changes neither getSnapshot() nor later emissions', async () => {
