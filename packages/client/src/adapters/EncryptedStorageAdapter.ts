@@ -369,15 +369,19 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   /**
    * Encrypts the sensitive op-log fields (value, record, orRecord). 'key', 'op', 'mapName',
    * 'orTag', 'hlc', 'synced' remain plaintext for indexing. Shared by appendOpLog + commitWrite.
+   *
+   * Every field is taken before the first await: a caller may change its entry once the
+   * call is made.
    */
   private async encryptOpEntry(entry: Omit<OpLogEntry, 'id'>): Promise<Omit<OpLogEntry, 'id'>> {
+    const plain = { ...entry };
     const [value, record, orRecord] = await Promise.all(
       [entry.value, entry.record, entry.orRecord].map((field) =>
         field === undefined ? undefined : this.seal(field),
       ),
     );
     return {
-      ...entry,
+      ...plain,
       ...(value && { value }),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record field is typed as LWWRecord<any> in OpLogEntry; cast to any to replace with encrypted blob shape
       ...(record && { record: record as any }),

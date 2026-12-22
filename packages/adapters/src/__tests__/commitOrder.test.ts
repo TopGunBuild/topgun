@@ -4,14 +4,18 @@
  * Everything here runs over the real `IDBAdapter`.
  */
 import { webcrypto } from 'node:crypto';
+import { deserialize, serialize } from '@topgunbuild/core';
 import type { LWWRecord } from '@topgunbuild/core';
 import {
   EncryptedStorageAdapter,
   IStorageAdapter,
   OpLogEntry,
+  SyncEngine,
+  SyncEngineConfig,
   TopGunClient,
 } from '@topgunbuild/client';
 import { EncryptionManager } from '../../../client/src/crypto/EncryptionManager';
+import { logger } from '../../../client/src/utils/logger';
 import { IDBAdapter } from '../IDBAdapter';
 
 const MAP = 'm';
@@ -48,6 +52,12 @@ function newAdapter(): IDBAdapter {
   opened.push(adapter);
   return adapter;
 }
+
+const aesKey = async () =>
+  (await webcrypto.subtle.importKey('raw', new Uint8Array(32).fill(7), 'AES-GCM', false, [
+    'encrypt',
+    'decrypt',
+  ])) as CryptoKey;
 
 const opOf = (key: string, value: unknown): Omit<OpLogEntry, 'id'> =>
   ({ mapName: MAP, opType: 'PUT', key, value, synced: 0 }) as unknown as Omit<OpLogEntry, 'id'>;
@@ -150,18 +160,119 @@ describe('writes queued while the database opens', () => {
       expect(await early).toHaveLength(10);
     },
   );
+});
 
-  it('an engine built before `initialize` is called still reads the stored ops', async () => {
-    // The documented start: the client is constructed, then `start()` opens the storage.
-    const first = newAdapter();
-    await first.initialize(dbName);
-    await first.appendOpLog(opOf('stored', 1));
+describe('an engine built before its storage is opened', () => {
+  const engines: SyncEngine[] = [];
+  afterEach(() => {
+    jest.useRealTimers();
+    for (const engine of engines.splice(0)) engine.close();
+  });
+
+  /** An engine whose connection is admitted at once, the ids it sends, and its writes. */
+  function build(storageAdapter: IStorageAdapter) {
+    const listeners = new Map<string, (...args: unknown[]) => void>();
+    const sent: string[] = [];
+    const provider = {
+      connect: async () => {
+        queueMicrotask(() => {
+          listeners.get('connected')!('node');
+          const ack = serialize({ type: 'AUTH_ACK' });
+          listeners.get('message')!('node', new Uint8Array(ack).buffer);
+        });
+      },
+      getConnection: () => undefined,
+      getAnyConnection: () => undefined,
+      isConnected: () => true,
+      getConnectedNodes: () => ['node'],
+      on: (event: string, handler: (...args: unknown[]) => void) => listeners.set(event, handler),
+      off: () => undefined,
+      send: (data: Uint8Array) => {
+        const message = deserialize(data) as { type: string; payload: { ops: OpLogEntry[] } };
+        if (message.type === 'OP_BATCH') sent.push(...message.payload.ops.map((op) => op.key));
+      },
+      forceReconnect: () => undefined,
+      close: async () => undefined,
+      transport: 'websocket',
+    };
+    const engine = new SyncEngine({
+      nodeId: 'late',
+      connectionProvider: provider as unknown as SyncEngineConfig['connectionProvider'],
+      storageAdapter,
+      heartbeat: { enabled: false },
+    });
+    engines.push(engine);
+    const write = (key: string) => {
+      const timestamp = engine.getHLC().now();
+      const record = { value: key, timestamp };
+      return engine.recordOperation(MAP, 'PUT', key, { record, timestamp });
+    };
+    return { engine, sent, write };
+  }
+
+  /** Leaves one unsent op of an earlier session in the database. */
+  async function storeOne(wrap: (inner: IDBAdapter) => IStorageAdapter): Promise<void> {
+    const adapter = wrap(newAdapter());
+    await adapter.initialize(dbName);
+    await adapter.appendOpLog(opOf('stored', 1));
+  }
+
+  it.each([
+    ['in the same step', 0],
+    ['1 turn later', 1],
+    ['2 turns later', 2],
+    ['3 turns later', 3],
+    ['10 turns later', 10],
+    ['a macrotask later', -1],
+  ])('opened %s: the stored op is loaded, and sent before a new one', async (_name, turns) => {
+    await storeOne((inner) => inner);
     const adapter = newAdapter();
-    const client = new TopGunClient({ nodeId: 'late', storage: adapter });
+    const { engine, sent, write } = build(adapter);
+    const written = write('new');
+    if (turns < 0) await macrotask();
+    for (let n = 0; n < turns; n++) await undefined;
     void adapter.initialize(dbName);
+    await written;
     await settle();
-    expect(client.getPendingOpsCount()).toBe(1);
-    client.close();
+    expect(sent).toEqual(['stored', 'new']);
+    expect(engine.getPendingOpsCount()).toBe(2);
+  });
+
+  it('built by an awaited factory over an encrypting adapter: the same', async () => {
+    const key = await aesKey();
+    const wrap = (inner: IDBAdapter) => new EncryptedStorageAdapter(inner, key);
+    await storeOne(wrap);
+    const create = async () => {
+      await aesKey();
+      const storage = wrap(newAdapter());
+      return { ...build(storage), start: () => storage.initialize(dbName) };
+    };
+    const { sent, write, start } = await create();
+    await start();
+    await write('new');
+    await settle();
+    expect(sent).toEqual(['stored', 'new']);
+  });
+
+  it('a database that does not open ends the read, before or after the open failed', async () => {
+    jest.spyOn(indexedDB, 'open').mockImplementation(() => {
+      throw new Error('the open failed');
+    });
+    const adapter = newAdapter();
+    const early = expect(adapter.getPendingOps()).rejects.toThrow('the open failed');
+    await adapter.initialize(dbName);
+    await early;
+    await expect(adapter.getPendingOps()).rejects.toThrow('the open failed');
+  });
+
+  it('never opened: one ERROR after 30 s', async () => {
+    jest.useFakeTimers();
+    const errors = jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
+    build(newAdapter());
+    await jest.advanceTimersByTimeAsync(29_999);
+    expect(errors).toHaveBeenCalledTimes(0);
+    await jest.advanceTimersByTimeAsync(600_000);
+    expect(errors).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -174,14 +285,7 @@ describe('writes behind a slow encryption', () => {
   beforeEach(async () => {
     inner = newAdapter();
     await inner.initialize(dbName);
-    const key = (await webcrypto.subtle.importKey(
-      'raw',
-      new Uint8Array(32).fill(7),
-      'AES-GCM',
-      false,
-      ['encrypt', 'decrypt'],
-    )) as CryptoKey;
-    sealed = new EncryptedStorageAdapter(inner, key);
+    sealed = new EncryptedStorageAdapter(inner, await aesKey());
     started = [];
     const encrypt = EncryptionManager.encrypt.bind(EncryptionManager);
     jest.spyOn(EncryptionManager, 'encrypt').mockImplementation(async (k, data) => {
@@ -314,6 +418,23 @@ describe('writes behind a slow encryption', () => {
     await Promise.all(calls);
     expect(await sealed.get('z')).toBe(3);
   });
+
+  it.each(['appendOpLog', 'commitWrite'] as const)(
+    'an entry changed right after %s is stored as it was at the call',
+    async (kind) => {
+      const timestamp = { millis: 1, counter: 0, nodeId: 'n' };
+      const orRecord = { value: 'o', timestamp, tag: 't' };
+      const entry = { ...opOf('k', 'a'), record: { value: 'a', timestamp }, orRecord };
+      const made = { ...entry };
+      const call =
+        kind === 'appendOpLog' ? sealed.appendOpLog(entry) : sealed.commitWrite([], entry);
+      Object.assign(entry, { key: 'changed', value: 'changed', mapName: 'changed', orTag: 'new' });
+      Object.assign(entry, { record: undefined, orRecord: undefined });
+      await endInReverse();
+      const id = await call;
+      expect(await sealed.getPendingOps()).toEqual([{ ...made, id }]);
+    },
+  );
 
   it('a write is handed over while the one before it is still being stored', async () => {
     let stored!: () => void;

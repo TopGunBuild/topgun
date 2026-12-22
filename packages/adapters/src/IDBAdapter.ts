@@ -17,6 +17,9 @@ export class IDBAdapter implements IStorageAdapter {
   /** The writes made before the database is open, oldest first. */
   private queuedWrites: Array<() => void> = [];
   private initPromise?: Promise<void>;
+  private markInitialized!: () => void;
+  /** Resolves when `initialize()` is called, not when the database is open. */
+  private readonly initialized = new Promise<void>((resolve) => (this.markInitialized = resolve));
 
   /**
    * Initializes IndexedDB in the background.
@@ -26,6 +29,7 @@ export class IDBAdapter implements IStorageAdapter {
   async initialize(dbName: string): Promise<void> {
     // Start initialization but don't await it — non-blocking by design
     this.initPromise = this.initializeInternal(dbName);
+    this.markInitialized();
     // Return immediately
   }
 
@@ -33,38 +37,33 @@ export class IDBAdapter implements IStorageAdapter {
    * Internal initialization that actually opens IndexedDB.
    */
   private async initializeInternal(dbName: string): Promise<void> {
-    try {
-      this.dbPromise = openDB(dbName, 2, {
-        // Additive-only invariant: this upgrade MUST NOT drop, clear, or rewrite
-        // existing kv_store/meta_store keys. The map-name → storage-key scheme is
-        // kept injective for new data by forbidding ':' in map names at creation
-        // (no destructive key migration); legacy colon-named record data
-        // re-converges from the server, so an existing colon-free store simply
-        // opens and restores all prior records with no data loss.
-        upgrade(db) {
-          if (!db.objectStoreNames.contains('kv_store')) {
-            db.createObjectStore('kv_store', { keyPath: 'key' });
-          }
-          if (!db.objectStoreNames.contains('op_log')) {
-            db.createObjectStore('op_log', { keyPath: 'id', autoIncrement: true });
-          }
-          if (!db.objectStoreNames.contains('meta_store')) {
-            db.createObjectStore('meta_store', { keyPath: 'key' });
-          }
-        },
-      });
+    this.dbPromise = openDB(dbName, 2, {
+      // Additive-only invariant: this upgrade MUST NOT drop, clear, or rewrite
+      // existing kv_store/meta_store keys. The map-name → storage-key scheme is
+      // kept injective for new data by forbidding ':' in map names at creation
+      // (no destructive key migration); legacy colon-named record data
+      // re-converges from the server, so an existing colon-free store simply
+      // opens and restores all prior records with no data loss.
+      upgrade(db) {
+        if (!db.objectStoreNames.contains('kv_store')) {
+          db.createObjectStore('kv_store', { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains('op_log')) {
+          db.createObjectStore('op_log', { keyPath: 'id', autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains('meta_store')) {
+          db.createObjectStore('meta_store', { keyPath: 'key' });
+        }
+      },
+    });
 
-      this.db = await this.dbPromise;
-      // One synchronous step: every queued write has created its transaction before
-      // any later call can create one, and IndexedDB runs overlapping write
-      // transactions in creation order (TG-SYNC-004 (f)). Nothing is awaited in
-      // between, or a write made meanwhile would overtake the queued ones.
-      this.isReady = true;
-      for (const issue of this.queuedWrites.splice(0)) issue();
-    } catch (error) {
-      // Re-throw to allow error handling
-      throw error;
-    }
+    this.db = await this.dbPromise;
+    // One synchronous step: every queued write has created its transaction before
+    // any later call can create one, and IndexedDB runs overlapping write
+    // transactions in creation order (TG-SYNC-004 (f)). Nothing is awaited in
+    // between, or a write made meanwhile would overtake the queued ones.
+    this.isReady = true;
+    for (const issue of this.queuedWrites.splice(0)) issue();
   }
 
   /**
@@ -114,6 +113,10 @@ export class IDBAdapter implements IStorageAdapter {
   }
 
   async getPendingOps(): Promise<OpLogEntry[]> {
+    // An application may open the storage any time after it built the client. An empty
+    // answer until then would say that no op is stored, and the client would send new
+    // writes before the stored ones (TG-SYNC-004 (f)).
+    await this.initialized;
     await this.waitForReady();
     const all = await this.db?.getAll('op_log');
     // The published 2.0.0 kept acknowledged rows and marked them `synced: 1`. No load

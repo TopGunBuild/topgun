@@ -1164,9 +1164,6 @@ export class SyncEngine {
   private async loadOpLog(): Promise<void> {
     this.watchOpLogRead();
     try {
-      // One turn later: an application that builds the engine and opens the storage
-      // in the same step would otherwise be answered by a storage not opened yet.
-      await Promise.resolve();
       this.mergeStoredOps(await this.storageAdapter.getPendingOps());
     } catch (err) {
       logger.error(
@@ -1308,8 +1305,6 @@ export class SyncEngine {
 
   private async loadLastSyncTimestamp(): Promise<void> {
     try {
-      // One turn later, as the read of the stored ops.
-      await Promise.resolve();
       const stored = await this.storageAdapter.getMeta('lastSyncTimestamp');
       if (stored > this.lastSyncTimestamp) this.lastSyncTimestamp = stored;
     } catch (err) {
