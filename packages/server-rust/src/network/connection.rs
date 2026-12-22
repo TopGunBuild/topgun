@@ -90,8 +90,11 @@ impl OutboundMessage {
 /// whole message would use: `rmpv`'s own encoder writes some values (a string
 /// that is not UTF-8) differently.
 ///
-/// `stamp` is the payload's `stamp` field, the timestamp of the LWW put that
-/// produced the delta (TG-LIVE-001); `None` omits the field.
+/// `stamp` is the payload's `stamp` field: the stamp `OP_ACK.stamps` names for
+/// the LWW write that produced the delta (an own REMOVE's included, on the
+/// queries of its writer) or, for a replayed op, its cover stamp from
+/// `OP_ACK.replayStamps`, which is no record's timestamp. A merged frame
+/// carries the highest (TG-LIVE-001, TG-LIVE-008); `None` omits the field.
 ///
 /// # Panics
 ///
