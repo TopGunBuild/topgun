@@ -90,11 +90,15 @@ class Scene {
     return id;
   }
 
-  /** The page `loadMore` asked for: its temporary handle subscribes in the same step. */
-  async loadPage(view: View, rows: Rows): Promise<void> {
+  /**
+   * The page `loadMore` asked for: its temporary handle subscribes in the same step.
+   * `meanwhile` runs after the server read the page and before the page arrives.
+   */
+  async loadPage(view: View, rows: Rows, meanwhile = () => {}): Promise<void> {
     const loaded = view.handle.loadMore();
     const page = this.lastSub!;
     expect(page).not.toBe(view.handle);
+    meanwhile();
     this.respond(page, rows, {});
     await loaded;
     view.note();
@@ -209,6 +213,11 @@ class View {
         return [...new Map(shown.map((row) => [JSON.stringify(row), row])).values()];
       },
     };
+  }
+
+  /** The keys whose row the handle knows not to be the live stream's. */
+  marked(): string[] {
+    return [...(this.handle as unknown as { sources: Map<string, unknown> }).sources.keys()];
   }
 
   /** How many own writes the handle still holds. */
@@ -589,6 +598,53 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
     });
   });
 
+  describe('a page that arrives late', () => {
+    const window: QueryFilter = { sort: { n: 'asc' }, limit: 2 };
+    const first = { a: { n: 1 }, b: { n: 2 } };
+    const stale = { n: 3, v: 'stale' };
+    const live = { n: 0, v: 'live' };
+
+    test('replaces no row the live stream gave after the page was read', async () => {
+      const view = answered(first, window, { hasMore: true, nextCursor: 'page-2' });
+      await scene.loadPage(view, { c: stale, d: { n: 4 } }, () => {
+        view.frame('c', live, at(20), 'ENTER');
+      });
+      expect(view.rows()).toEqual([
+        ['c', live],
+        ['a', { n: 1 }],
+        ['b', { n: 2 }],
+        ['d', { n: 4 }],
+      ]);
+      // Nor does it make the row a loaded one: the window's LEAVE still takes it out.
+      scene.ack(scene.write('c', { n: 5 }), at(21));
+      view.leave('c', at(21));
+      expect(view.row('c')).toBeUndefined();
+    });
+
+    test('nor the one below an own write that is resolved after the page', async () => {
+      const view = answered(first, window, { hasMore: true, nextCursor: 'page-2' });
+      let op = '';
+      await scene.loadPage(view, { c: stale }, () => {
+        op = scene.write('c', live);
+        view.frame('c', live, at(20), 'ENTER');
+      });
+      scene.ack(op, at(20));
+      expect(view.held()).toBe(0);
+      expect(view.row('c')).toEqual(live);
+    });
+
+    test('a loaded row that was removed is no loaded row when its key is written again', async () => {
+      const view = answered(first, window, { hasMore: true, nextCursor: 'page-2' });
+      await scene.loadPage(view, { c: { n: 3 } });
+      scene.ack(scene.write('c'), at(20));
+      view.leave('c', at(20));
+      expect(view.marked()).toEqual([]);
+      scene.ack(scene.write('c', { n: 9 }), at(21));
+      view.leave('c', at(21));
+      expect(view.row('c')).toBeUndefined();
+    });
+  });
+
   describe('the pre-load from storage', () => {
     test('the first emission holds the stored rows and the own write, not its stored value', async () => {
       scene.online = false;
@@ -629,6 +685,49 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
       await turn();
       await turn();
       expect(view.emissions).toEqual([[['k', W]]]);
+    });
+
+    test.each([
+      ['by a server that confirms no write', false],
+      ['on a query the server refused', true],
+    ])('a scan older than an own write accepted %s does not undo it', async (_, refused) => {
+      scene.kv.set(`${MAP}:a`, F).set(`${MAP}:k`, V0).set(`${MAP}:removed`, V0);
+      let release = () => {};
+      scene.storageGate = new Promise((resolve) => (release = resolve));
+      const view = scene.view();
+      if (refused) view.snapshot({}, { code: 'QUERY_FAILED', error: 'not allowed' });
+      const stamp = refused ? at(20) : undefined;
+      scene.ack(scene.write('k', W), stamp);
+      scene.ack(scene.write('removed'), stamp);
+      expect(view.held()).toBe(0);
+      release();
+      await turn();
+      const rows = [
+        ['a', F],
+        ['k', W],
+      ];
+      expect(view.emissions).toEqual([rows]);
+      // The REMOVE leaves nothing behind once no scan can bring its row back.
+      expect(view.marked()).toEqual(['k', 'a']);
+      scene.kv.delete(`${MAP}:removed`);
+      view.subscribe();
+      await turn();
+      expect(view.rows()).toEqual(rows);
+    });
+
+    test('a second listener waits for the first list too', async () => {
+      scene.online = false;
+      scene.kv.set(`${MAP}:a`, F);
+      const view = scene.view();
+      scene.write('k', W);
+      const second: string[][] = [];
+      view.handle.subscribe((rows) => second.push(rows.map((row) => row._key)));
+      expect(second).toEqual([]);
+      await turn();
+      expect(second.length).toBeGreaterThan(0);
+      for (const keys of [...second, ...view.emissions.map((rows) => rows.map(([key]) => key))]) {
+        expect(keys).toEqual(['a', 'k']);
+      }
     });
 
     test("the server's answer ends the wait and the pre-load after it", async () => {
@@ -734,6 +833,17 @@ describe('own writes in a live query (TG-LIVE-008)', () => {
         jest.useRealTimers();
       }
     });
+  });
+
+  test('own rows made and removed on a server that confirms no write leave no trace', async () => {
+    const view = answered({});
+    for (let i = 0; i < 100; i++) {
+      scene.ack(scene.write(`k${i}`, W));
+      scene.ack(scene.write(`k${i}`));
+    }
+    await turn();
+    expect(view.rows()).toEqual([]);
+    expect(view.marked()).toEqual([]);
   });
 
   describe('a lost connection', () => {

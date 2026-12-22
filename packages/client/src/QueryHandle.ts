@@ -294,10 +294,12 @@ export class QueryHandle<T> {
   private watermark: Timestamp | undefined;
   // Whether a snapshot answered the subscription made by the current first listener.
   private answered: boolean = false;
-  // Keys whose stream row the live query did not give: `page` was loaded by
-  // loadMore, and stays so while the server only sends stamped LEAVEs for the key,
-  // `local` comes from storage or from an own write the server will not confirm.
-  private sources: Map<string, 'page' | 'local'> = new Map();
+  // Where a key's stream row comes from, when not from the live stream: `page` was
+  // loaded by loadMore, `storage` by a pre-load, `own` is an own write the server
+  // will not confirm. A row without an entry is the live stream's. An entry goes
+  // with its row; only an own REMOVE leaves one behind, until no pre-load runs that
+  // may have read the key before the REMOVE.
+  private sources: Map<string, 'page' | 'storage' | 'own'> = new Map();
 
   // Pagination info
   private _paginationInfo: PaginationInfo = { hasMore: false, cursorStatus: 'none' };
@@ -358,10 +360,11 @@ export class QueryHandle<T> {
     if (this.listeners.size === 1) {
       this.answered = false;
       this.syncEngine.subscribeToQuery(this);
-    } else {
+    } else if (!this.emitOwed || !this.firstListIsDue()) {
       // Immediately invoke with cached results, carrying the current settled
       // state so a late subscriber sees the same { settled } it would have on
-      // the next emission.
+      // the next emission. While the first list is still held back for the
+      // pre-load, a late subscriber waits for it like the others.
       callback(this.getSnapshot().slice(), { settled: this.settled });
     }
 
@@ -386,6 +389,7 @@ export class QueryHandle<T> {
       })
       .then(() => {
         this.runningPreloads--;
+        for (const key of this.sources.keys()) this.dropSourceOfNothing(key);
         if (this.emitOwed) this.scheduleFlush();
       });
 
@@ -600,7 +604,11 @@ export class QueryHandle<T> {
     const newKeys = new Set<string>();
     for (const item of items) {
       newKeys.add(item.key);
-      if (source === 'local') this.sources.set(item.key, 'local');
+      if (source === 'local') {
+        // The scan may have read the key before that write was stored.
+        if (this.sources.get(item.key) === 'own') continue;
+        this.sources.set(item.key, 'storage');
+      }
       const overlay = this.overlays.get(item.key);
       if (overlay) {
         overlay.row = item.value;
@@ -729,10 +737,14 @@ export class QueryHandle<T> {
    * compares stamps may outlive the last one. The rows shown stay.
    */
   private discardOverlays(): void {
-    for (const [key, overlay] of this.overlays) {
-      if (overlay.row === undefined) this.sources.set(key, 'local');
+    for (const key of this.overlays.keys()) {
+      // The own value stays shown and is now the key's row. Over a row the server
+      // gave it keeps that row's source: the handle still holds more than storage.
+      if (!this.rows.has(key) || !this.isServerRow(key)) this.sources.set(key, 'own');
     }
+    const keys = [...this.overlays.keys()];
     this.overlays.clear();
+    keys.forEach((key) => this.dropSourceOfNothing(key));
     this.watermark = undefined;
   }
 
@@ -767,7 +779,7 @@ export class QueryHandle<T> {
       if (op.cover === 'none') {
         // No frame will show the write, so its own row stands in for the stream's.
         overlay.row = this.ownRow(op);
-        this.sources.set(key, 'local');
+        this.sources.set(key, 'own');
       } else if (this.isLoadedRowConfirm(op, overlay)) {
         overlay.row = this.ownRow(op);
       }
@@ -818,15 +830,34 @@ export class QueryHandle<T> {
     this.publish(change ? [change] : []);
   }
 
-  /** Whether the handle holds a row the server gave, also one under an own write. */
+  /** Whether the key has a stream row: the one below its own writes, if there are any. */
+  private hasStreamRow(key: string): boolean {
+    const overlay = this.overlays.get(key);
+    return overlay ? overlay.row !== undefined : this.rows.has(key);
+  }
+
+  /** Whether the server gave the key's stream row, live or in a loaded page. */
+  private isServerRow(key: string): boolean {
+    const source = this.sources.get(key);
+    return this.hasStreamRow(key) && (source === undefined || source === 'page');
+  }
+
   private holdsServerRow(): boolean {
-    for (const key of this.rows.keys()) {
-      if (!this.overlays.has(key) && this.sources.get(key) !== 'local') return true;
-    }
-    for (const [key, overlay] of this.overlays) {
-      if (overlay.row !== undefined && this.sources.get(key) !== 'local') return true;
-    }
+    for (const key of this.rows.keys()) if (this.isServerRow(key)) return true;
+    for (const key of this.overlays.keys()) if (this.isServerRow(key)) return true;
     return false;
+  }
+
+  /** Forgets the source of a key that has neither a row nor an own write (see `sources`). */
+  private dropSourceOfNothing(key: string): void {
+    if (this.rows.has(key) || this.overlays.has(key)) return;
+    if (this.sources.get(key) === 'own' && this.runningPreloads > 0) return;
+    this.sources.delete(key);
+  }
+
+  /** Whether the first emission is held back for a running pre-load. */
+  private firstListIsDue(): boolean {
+    return !this.hasEmitted && this.runningPreloads > 0;
   }
 
   /**
@@ -913,9 +944,10 @@ export class QueryHandle<T> {
 
   /** Sets the key's row, or removes it when there is none; returns the change, if any. */
   private show(key: string, row: T | undefined, timestamp: number): ChangeEvent<T> | null {
-    return row === undefined
-      ? this.applyRemove(key, timestamp)
-      : this.applyValue(key, row, timestamp);
+    if (row !== undefined) return this.applyValue(key, row, timestamp);
+    const change = this.applyRemove(key, timestamp);
+    this.dropSourceOfNothing(key);
+    return change;
   }
 
   /** Sets one row; returns its change, or null when the value is deep-equal to the stored one. */
@@ -984,7 +1016,7 @@ export class QueryHandle<T> {
   private scheduleFlush(): void {
     this.emitOwed = true;
     // The pre-load, or the server's answer, delivers what is owed.
-    if (!this.hasEmitted && this.runningPreloads > 0) return;
+    if (this.firstListIsDue()) return;
     // A running flush delivers what its listeners record before it returns.
     if (this.flushTimer !== null || this.flushing) return;
     this.flushTimer = setTimeout(() => {
@@ -1139,6 +1171,9 @@ export class QueryHandle<T> {
     const timestamp = Date.now();
     const changes: ChangeEvent<T>[] = [];
     for (const { key, value } of items) {
+      // The page was read by another query and may be older than a row the live
+      // stream gave meanwhile; that row is kept current by the stream.
+      if (this.hasStreamRow(key) && !this.sources.has(key)) continue;
       this.sources.set(key, 'page');
       const overlay = this.overlays.get(key);
       if (overlay) {

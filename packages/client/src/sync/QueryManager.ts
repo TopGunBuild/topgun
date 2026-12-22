@@ -75,6 +75,10 @@ export class QueryManager implements IQueryManager {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry; typed handles are created in TopGunClient
   private queries: Map<string, QueryHandle<any>> = new Map();
 
+  /** The same handles by map, so an own write visits the queries of its map only. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
+  private queriesByMap: Map<string, Set<QueryHandle<any>>> = new Map();
+
   /** Hybrid queries with FTS support (single source of truth) */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
   private hybridQueries: Map<string, HybridQueryHandle<any>> = new Map();
@@ -152,6 +156,8 @@ export class QueryManager implements IQueryManager {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at subscription time; actual type lives in the handle's internal state
   public subscribeToQuery(query: QueryHandle<any>): void {
     this.queries.set(query.id, query);
+    const mapName = query.getMapName();
+    this.queriesByMap.set(mapName, (this.queriesByMap.get(mapName) ?? new Set()).add(query));
     if (this.config.isAuthenticated()) {
       // A second subscribe without an unsubscribe (StrictMode) would leave the
       // earlier send registered on the server under its own id.
@@ -195,6 +201,9 @@ export class QueryManager implements IQueryManager {
         this.cancelTimer(state);
         state.overflows = 0;
       }
+      const ofMap = this.queriesByMap.get(query.getMapName());
+      ofMap?.delete(query);
+      if (ofMap?.size === 0) this.queriesByMap.delete(query.getMapName());
     }
     this.queries.delete(queryId);
     this.holds.delete(queryId);
@@ -359,9 +368,7 @@ export class QueryManager implements IQueryManager {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
   private liveHandles(mapName: string): QueryHandle<any>[] {
-    return [...this.queries.values()].filter(
-      (query) => query.getMapName() === mapName && query.showsOwnWrites(),
-    );
+    return [...(this.queriesByMap.get(mapName) ?? [])].filter((query) => query.showsOwnWrites());
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at the routing layer
