@@ -18,7 +18,7 @@ import type {
   BackpressureThresholdEvent,
   OperationDroppedEvent,
 } from '../BackpressureConfig';
-import type { QueryHandle, QueryFilter } from '../QueryHandle';
+import type { OwnWrite, QueryHandle, QueryFilter } from '../QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { IStorageAdapter } from '../IStorageAdapter';
 import type { TopicHandle } from '../TopicHandle';
@@ -28,6 +28,7 @@ import type {
   LWWRecord,
   QueryRespPayload,
   QueryUpdatePayload,
+  Timestamp,
 } from '@topgunbuild/core';
 
 /**
@@ -355,6 +356,42 @@ export interface IQueryManager {
    * @param payload - The QUERY_UPDATE payload
    */
   handleQueryUpdate(payload: QueryUpdatePayload): void;
+
+  /**
+   * Show an own LWW write (a PUT with a record, or a REMOVE) in every live query of
+   * the map. Called in the synchronous step of the write, before anything is awaited.
+   * @param value - The record's value; undefined for a REMOVE
+   * @returns The write, for the calls below; undefined when no live query shows it
+   */
+  ownWriteMade(mapName: string, key: string, value: unknown): OwnWrite | undefined;
+
+  /**
+   * The write entered the op log under `opId`. Called in the step that pushes the op,
+   * before the op can be sent. A write that never gets here ends in `ownWriteFailed`.
+   */
+  ownWriteLogged(write: OwnWrite | undefined, opId: string): void;
+
+  /** The write ended without its op in the op log: the commit failed or back-pressure threw. */
+  ownWriteFailed(write: OwnWrite | undefined): void;
+
+  /**
+   * An OP_ACK names the op in `stamps`, or in `replayStamps` (`replay` true). Every
+   * stamp of an ack is reported before any `ownWriteAccepted` of the same ack. Not
+   * called in cluster mode, where the op and the query may live on different nodes.
+   */
+  ownWriteStamped(opId: string, stamp: Timestamp, replay: boolean): void;
+
+  /**
+   * An OP_ACK accepts the op. Without an earlier `ownWriteStamped` the server will
+   * confirm it on no query, and its row is kept as the query's own.
+   */
+  ownWriteAccepted(opId: string): void;
+
+  /** The op was permanently refused, or dropped under back-pressure. */
+  ownWriteRefused(opId: string): void;
+
+  /** The connection was lost: called before the next one can answer anything. */
+  onConnectionLost(): void;
 
   /**
    * The handle whose current QUERY_SUB send carried `wireId`.

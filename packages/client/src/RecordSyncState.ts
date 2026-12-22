@@ -8,7 +8,7 @@ import { SyncState } from './SyncState';
  * in msgpackr ESM and breaks downstream jest jsdom environments). Returns
  * negative if a < b, positive if a > b, 0 if equal.
  */
-function compareTimestamps(a: Timestamp, b: Timestamp): number {
+export function compareTimestamps(a: Timestamp, b: Timestamp): number {
   if (a.millis !== b.millis) return a.millis - b.millis;
   if (a.counter !== b.counter) return a.counter - b.counter;
   if (a.nodeId === b.nodeId) return 0;

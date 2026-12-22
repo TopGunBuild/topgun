@@ -8,11 +8,12 @@
  */
 
 import { evaluatePredicate } from '@topgunbuild/core';
-import type { QueryRespPayload, QueryUpdatePayload } from '@topgunbuild/core';
+import type { QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbuild/core';
 import { logger } from '../utils/logger';
 import { QueryError } from '../errors/QueryError';
 import type { QueryErrorCode } from '../errors/QueryError';
-import type { QueryHandle, QueryFilter } from '../QueryHandle';
+import { matchesFilter, projectFields } from '../QueryHandle';
+import type { OwnWrite, OwnWriteCover, QueryFilter, QueryHandle } from '../QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { IQueryManager, LiveSearchSubscription, QueryManagerConfig } from './types';
 
@@ -100,6 +101,13 @@ export class QueryManager implements IQueryManager {
 
   /** The hold of each live handle whose current send has not been answered, by handle id. */
   private holds: Map<string, QueryHold> = new Map();
+
+  /**
+   * The shown own writes the server has not answered yet, by op id. An answer takes
+   * the write out, so whatever names the id after it (the ack's `results`, the answer
+   * to a second copy) changes nothing.
+   */
+  private unansweredWrites: Map<string, OwnWrite> = new Map();
 
   constructor(config: QueryManagerConfig) {
     this.config = config;
@@ -291,7 +299,69 @@ export class QueryManager implements IQueryManager {
       hold.updates.push(payload);
       return;
     }
-    query.onUpdate(payload.key, payload.changeType === 'LEAVE' ? null : payload.value);
+    query.onUpdate(
+      payload.key,
+      payload.changeType === 'LEAVE' ? null : payload.value,
+      payload.stamp,
+    );
+  }
+
+  // ============================================
+  // Own Writes (TG-LIVE-008)
+  // ============================================
+
+  /** Show an own LWW write in the live queries of its map. */
+  public ownWriteMade(mapName: string, key: string, value: unknown): OwnWrite | undefined {
+    const handles = this.liveHandles(mapName);
+    if (handles.length === 0) return undefined;
+    const write: OwnWrite = { mapName, key };
+    this.eachLogged(handles, (h) => h.showOwnWrite(write, value), 'showing an own write failed');
+    return write;
+  }
+
+  /** The write reached the op log under `opId`; the server's answers name it by that id. */
+  public ownWriteLogged(write: OwnWrite | undefined, opId: string): void {
+    if (write) this.unansweredWrites.set(opId, write);
+  }
+
+  /** The write never reached the op log. */
+  public ownWriteFailed(write: OwnWrite | undefined): void {
+    if (write) this.liveHandles(write.mapName).forEach((h) => h.dropOwnWrite(write));
+  }
+
+  /** An acknowledgement names the op in `stamps`, or in `replayStamps` (`replay`). */
+  public ownWriteStamped(opId: string, stamp: Timestamp, replay: boolean): void {
+    this.answerOwnWrite(opId, { stamp, replay });
+  }
+
+  /** The op was accepted; if no stamp was reported for it before, none will come. */
+  public ownWriteAccepted(opId: string): void {
+    this.answerOwnWrite(opId, 'none');
+  }
+
+  /** The op was permanently refused, or dropped under back-pressure. */
+  public ownWriteRefused(opId: string): void {
+    this.ownWriteFailed(this.unansweredWrites.get(opId));
+    this.unansweredWrites.delete(opId);
+  }
+
+  /** The connection is gone, and with it every stamp it gave. */
+  public onConnectionLost(): void {
+    for (const query of this.queries.values()) query.onConnectionLost();
+  }
+
+  private answerOwnWrite(opId: string, cover: OwnWriteCover): void {
+    const write = this.unansweredWrites.get(opId);
+    if (!write) return;
+    this.unansweredWrites.delete(opId);
+    this.liveHandles(write.mapName).forEach((h) => h.coverOwnWrite(write, cover));
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
+  private liveHandles(mapName: string): QueryHandle<any>[] {
+    return [...this.queries.values()].filter(
+      (query) => query.getMapName() === mapName && query.showsOwnWrites(),
+    );
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at the routing layer
@@ -311,7 +381,8 @@ export class QueryManager implements IQueryManager {
     }
 
     const { results, nextCursor, hasMore, cursorStatus, merkleRootHash } = payload;
-    query.onResult(results, 'server', merkleRootHash);
+    const { watermark, ownStamps } = payload;
+    query.onResult(results, 'server', merkleRootHash, { watermark, ownStamps });
     query.updatePaginationInfo({ nextCursor, hasMore, cursorStatus });
   }
 
@@ -495,26 +566,7 @@ export class QueryManager implements IQueryManager {
         // Extract actual key from "mapName:key"
         const actualKey = fullKey.slice(mapName.length + 1);
 
-        let matches = true;
-
-        // Apply 'where' (equality)
-        if (filter.where) {
-          for (const [k, v] of Object.entries(filter.where)) {
-            if (record.value[k] !== v) {
-              matches = false;
-              break;
-            }
-          }
-        }
-
-        // Apply 'predicate'
-        if (matches && filter.predicate) {
-          if (!evaluatePredicate(filter.predicate, record.value)) {
-            matches = false;
-          }
-        }
-
-        if (matches) {
+        if (matchesFilter(filter, record.value)) {
           results.push({ key: actualKey, value: record.value });
         }
       }
@@ -527,10 +579,9 @@ export class QueryManager implements IQueryManager {
       const sort = filter.sort;
       results.sort((a, b) => this.compareBySort(a, b, sort));
     }
-    if (filter.limit) {
-      return results.slice(0, filter.limit);
-    }
-    return results;
+    const windowed = filter.limit ? results.slice(0, filter.limit) : results;
+    // Last, as on the server: a sort field need not be among `fields`.
+    return windowed.map(({ key, value }) => ({ key, value: projectFields(filter.fields, value) }));
   }
 
   /**
@@ -710,13 +761,17 @@ export class QueryManager implements IQueryManager {
     this.eachLogged(this.liveSearches, (handle) => handle.resubscribe());
   }
 
-  /** Runs `subscribe` for every item; one that throws is logged and the rest go on. */
-  private eachLogged<T>(items: Iterable<T>, subscribe: (item: T) => void): void {
+  /** Runs `step` for every item; one that throws is logged as `failure` and the rest go on. */
+  private eachLogged<T>(
+    items: Iterable<T>,
+    step: (item: T) => void,
+    failure = 'resubscribe failed',
+  ): void {
     for (const item of items) {
       try {
-        subscribe(item);
+        step(item);
       } catch (err) {
-        logger.error({ err }, 'QueryManager: resubscribe failed');
+        logger.error({ err }, `QueryManager: ${failure}`);
       }
     }
   }
