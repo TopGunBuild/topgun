@@ -2921,11 +2921,11 @@ weaker than a test.
   `ORMapSyncHandler.onConnectionLost`; not when `ClusterClient.forceReconnect()` drops its
   connections, which reports no loss, TODO-1158), and every handler
   reads it at entry and again after each await that precedes a request, a count change, a push or
-  a confirm, and after each await inside the loop that merges a response's entries: a response
-  resumed under a changed generation applies nothing more (no record, tombstone or attribution),
-  so a snapshot served before the loss cannot be written over a map the next connection has
-  replaced by a full resync; it likewise sends, counts and confirms nothing on
-  the next connection, and the sync start (`SyncEngine.startMerkleSync`) checks the engine's
+  a confirm; the entries of a response are merged, and every storage entry they change is named to
+  the storage, in one step before the first await, so a response resumed under a changed generation
+  has nothing left to apply, a snapshot served before the loss cannot be written over a map the next
+  connection has replaced by a full resync, and no change is left that storage does not know of; it
+  sends, counts and confirms nothing on the next connection, and the sync start (`SyncEngine.startMerkleSync`) checks the engine's
   connection generation after each await, so it sends no sync init on a connection it did not
   start on; (2) a handler is entered synchronously when its frame arrives. A
   server-sent `BATCH` would break (2): `SyncEngine.handleBatch` awaits each inner message, so a
@@ -2935,8 +2935,11 @@ weaker than a test.
   confirms nothing (fail closed). An epoch reported while the map loads, is being reset or owes a
   storage entry (`TG-SYNC-004` (g)) waits, the highest of them, and is confirmed once nothing is owed;
   a lost connection and a full resync drop it. **An OR-Map's sync init** is sent once per connection,
-  after the held-map snapshot is taken or has failed and once the map's load has ended, each map for
-  itself; a map whose load never ends is not synced, and the device then confirms no epoch. **A full
+  after the held-map snapshot is taken or has failed, once the read of the stored ops has answered or
+  failed (a full resync must know the pending ones, or it drops the tombstone that keeps an add of
+  theirs removed) and once the map's load has ended, each map for itself; a map whose load never ends
+  is not synced, nor is any OR-Map while that read has not ended, and the device then confirms no
+  epoch. **A full
   resync** drops what the map held before that init, in memory and on disk, and keeps what came after
   it and every pending op: the server answers from a snapshot no older than the init, so whatever is
   acknowledged or pushed to the client after the init may be missing from it, and no later walk of
@@ -2996,8 +2999,8 @@ weaker than a test.
   `a full-resync root still discarding local state when the connection is lost opens no walk on the next connection`,
   `a zero root still clearing stale attribution when the connection is lost opens no walk on the next connection`,
   `a response still being applied when the connection is lost sends and confirms nothing afterwards`,
-  `a leaf still being applied when the connection is lost applies nothing more once the next connection has replaced the map`,
-  `a diff response still being applied when the connection is lost applies nothing more`;
+  `a leaf still being stored when the connection is lost leaves nothing in a map the next connection has replaced`,
+  `a diff response still being stored when the connection is lost pushes and confirms nothing`;
   and in `packages/client/src/__tests__/SyncEngine.test.ts`,
   `a sync start still enumerating held maps when the connection is lost sends no sync init afterwards`.
   TS, the waiting epoch, the init and the full resync
@@ -3274,8 +3277,8 @@ weaker than a test.
   acknowledged and before its entries were paid, and the acknowledged writes to an entry that could
   not be read: this device lacks them until its next walk; the same for a crash inside a full resync,
   whose noted changes are either pending, and keep their rows, or known to the server; a commit that
-  fails, whose change stays in memory and may be stored with a later change of its entry, without an
-  op; two tabs, each of which writes a list from its own memory (TODO-1096); a removed value that shows until the op log is read,
+  fails, whose change stays in memory, is owed like any other and is stored with the next change of
+  the map, without an op; two tabs, each of which writes a list from its own memory (TODO-1096); a removed value that shows until the op log is read,
   when only its row knows of the remove and the map's load ends first, and a pending add that shows
   until the stored tombstones are read, when the removal reached this device before its ack; a
   removed record left in its stored list by a crash between the write of the tombstone set and that

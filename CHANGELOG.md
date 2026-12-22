@@ -117,8 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   been read; an entry that cannot be read is left as it is and shown again when it can. Offline
   writes of an earlier session are in their map from the start, also if the server confirms them
   before the map is opened. `getORMap()` no longer replaces a map the sync had already opened, which
-  lost what the server had sent it. The server is told that removes were applied only once they are
-  stored.
+  lost what the server had sent it. A key must be a string: `add()` with an object, a function or a
+  symbol as its key throws a `TypeError`, where all such keys used to share one stored entry. The
+  server is told that removes were applied only once they are stored.
   **After a long absence** the server has the client replace its OR-Maps by the server's. That full
   resync used to discard the OR-Map writes made before it that the server had not acknowledged, and
   whatever was written or received while it ran. Now they stay and are sent: a real offline write
