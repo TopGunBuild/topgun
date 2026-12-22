@@ -20136,13 +20136,14 @@ mod tests {
             /// A replay by `alice`, on another connection whose live query
             /// matches every row, of an op of hers already applied by `ops`:
             /// the writer and the op of each earlier write, in order, their
-            /// frames drained before the replay. Asserts one `replayStamps` entry
-            /// `r`, no `stamps` and an unchanged record, and returns the
-            /// frames the query got, each with whether it is stamped `r`.
+            /// frames drained before the replay. Asserts one `replayStamps`
+            /// entry `r`, above the stored record's stamp, no `stamps` and an
+            /// unchanged record; returns whether the key holds a record and
+            /// the frames the query got, each with whether it is stamped `r`.
             async fn frames_of_a_replay_after(
                 ops: &[(&str, ClientOp)],
                 replayed: ClientOp,
-            ) -> Vec<(ChangeEventType, String, rmpv::Value, bool)> {
+            ) -> (bool, Vec<(ChangeEventType, String, rmpv::Value, bool)>) {
                 let rig = rig();
                 let (a, _a_rx) = rig.connect();
                 let (b, mut b_rx) = rig.connect();
@@ -20166,16 +20167,20 @@ mod tests {
                 let replay = ack.replay_stamps.clone().expect("a cover stamp");
                 assert_eq!(replay.len(), 1, "{replay:?}");
                 let r = stamp_of(&replay[0]);
+                if let Some(RecordValue::Lww { timestamp, .. }) = &stored {
+                    assert!(r > *timestamp, "r {r:?} is above {timestamp:?}");
+                }
                 assert_eq!(
                     rig.stored_lww(MAP_LWW, &key).await,
                     stored,
                     "the replay changed no record"
                 );
                 let (updates, _) = rig.sent(b, &mut b_rx).await;
-                updates
+                let frames = updates
                     .into_iter()
                     .map(|u| (u.change_type, u.key, u.value, u.stamp.as_ref() == Some(&r)))
-                    .collect()
+                    .collect();
+                (stored.is_some(), frames)
             }
 
             /// A put replayed after another writer's newer put of its key is
@@ -20186,8 +20191,9 @@ mod tests {
             async fn tg_live_008_an_overtaken_put_replay_carries_the_newer_value() {
                 let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
                 let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
-                let frames =
+                let (held, frames) =
                     frames_of_a_replay_after(&[("alice", put.clone()), ("bob", newer)], put).await;
+                assert!(held, "bob's record is stored");
                 assert_eq!(
                     frames,
                     [(
@@ -20206,9 +20212,33 @@ mod tests {
             async fn tg_live_008_a_remove_replay_of_an_absent_key_is_a_stamped_leave() {
                 let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
                 let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
-                let frames =
+                let (held, frames) =
                     frames_of_a_replay_after(&[("alice", put), ("alice", remove.clone())], remove)
                         .await;
+                assert!(!held, "the key is absent");
+                assert_eq!(
+                    frames,
+                    [(
+                        ChangeEventType::LEAVE,
+                        "k".to_string(),
+                        rmpv::Value::Nil,
+                        true
+                    )],
+                    "one LEAVE stamped r"
+                );
+            }
+
+            /// A put replayed after its key was removed is confirmed with a
+            /// `LEAVE`, not with the value it once wrote, and does not bring
+            /// the key back.
+            #[tokio::test]
+            async fn tg_live_008_a_put_replay_of_a_removed_key_is_a_stamped_leave() {
+                let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
+                let (held, frames) =
+                    frames_of_a_replay_after(&[("alice", put.clone()), ("alice", remove)], put)
+                        .await;
+                assert!(!held, "the key is absent");
                 assert_eq!(
                     frames,
                     [(
@@ -20229,11 +20259,12 @@ mod tests {
                 let put = op(Kind::LwwPut, "k", Some("5"), ORIGIN_A, "v");
                 let remove = op(Kind::LwwRemove, "k", Some("6"), ORIGIN_A, "");
                 let newer = op(Kind::LwwPut, "k", Some("9"), ORIGIN_B, "newer");
-                let frames = frames_of_a_replay_after(
+                let (held, frames) = frames_of_a_replay_after(
                     &[("alice", put), ("alice", remove.clone()), ("bob", newer)],
                     remove,
                 )
                 .await;
+                assert!(held, "bob's record is stored");
                 assert_eq!(
                     frames,
                     [(

@@ -826,8 +826,17 @@ async fn stored_row(cluster: &SimCluster, map: &str, key: &str) -> rmpv::Value {
     )
 }
 
+/// The rows node 0 stores for `keys`, in their order.
+async fn stored_rows(cluster: &SimCluster, map: &str, keys: &[String]) -> Vec<rmpv::Value> {
+    let mut rows = Vec::new();
+    for key in keys {
+        rows.push(stored_row(cluster, map, key).await);
+    }
+    rows
+}
+
 /// One replayed op after its replay: its key, its cover stamp `r` and the row
-/// stored for the key.
+/// stored for the key before the replays.
 struct Covered {
     key: String,
     r: Timestamp,
@@ -884,18 +893,18 @@ fn assert_confirmed_at_cover(frames: &[Message], covered: &[Covered], iteration:
 
 const REPLAY_ORIGIN: &str = "0123456789abcdef0123456789abcdef";
 
-/// On node 0, with nodes 1 and 2 partitioned, a writer `w` and a second
-/// writer `x` write the same keys, the odd ones at once and the even ones
-/// `x` after `w`, so some replays are always of an overtaken write; then `w`'s connection drops and
-/// its client, on a new connection `h` holding an unfiltered live query and
-/// the query no write matches, replays every op of `w` with the lanes parked.
-/// Each replay is acknowledged with a cover stamp `r` and no record stamp, and
-/// ends confirmed at `r` by rule (1) of the client end rule — a `QUERY_UPDATE`
-/// of `h`'s subscription for the key stamped at least `r` — on each query;
-/// each also receives one frame of the key stamped exactly `r`, which carries
-/// the row the map holds, `x`'s where `x` wrote last. No write of a
-/// replayed key follows its replay, so only its own frame can meet the rule
-/// (TG-LIVE-008 (c)).
+/// On node 0, with nodes 1 and 2 partitioned, a writer `w` and a second writer
+/// `x` write the same keys, the odd ones at once and the even ones `x` after
+/// `w`, so some replays are always of an overtaken write; then `w`'s connection
+/// drops and its client, on a new connection `h` holding an unfiltered live
+/// query and the query no write matches, replays every op of `w` with the lanes
+/// parked. Each replay is acknowledged with a cover stamp `r` and no record
+/// stamp, and ends confirmed at `r` by rule (1) of the client end rule — a
+/// `QUERY_UPDATE` of `h`'s subscription for the key stamped at least `r` — on
+/// each query; each also receives one frame of the key stamped exactly `r`,
+/// which carries the row the map held before the replays, `x`'s where `x` wrote
+/// last; the replays change no row. No write of a replayed key follows its
+/// replay, so only its own frame can meet the rule (TG-LIVE-008 (c)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
     let mut cluster = SimCluster::new(3, 31);
@@ -965,10 +974,18 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
         }
         let mut frames = snapshots(&mut h_rx, &[LIVE, MISS]).await;
 
+        let rows = stored_rows(&cluster, &map, &keys).await;
+        for i in (0..KEYS).step_by(2) {
+            assert_eq!(
+                row_id(&rows[i]),
+                Some(format!("x-{iteration}-{i}")),
+                "x wrote k{i} last"
+            );
+        }
         registry.park_fanout_lanes();
         let replays = spawn_replayable_writes(&crdt, &map, h.id, &keys, iteration);
         let mut covered = Vec::new();
-        for (key, task) in keys.iter().zip(replays) {
+        for ((key, row), task) in keys.iter().zip(&rows).zip(replays) {
             let (stamped, cover) = task.await.expect("the replay task");
             assert_eq!(
                 stamped, None,
@@ -977,7 +994,7 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
             covered.push(Covered {
                 key: key.clone(),
                 r: cover.expect("a replay over a connection has a cover stamp"),
-                row: stored_row(&cluster, &map, key).await,
+                row: row.clone(),
             });
         }
         registry.release_fanout_lanes();
@@ -985,6 +1002,11 @@ async fn sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition() {
         drain(&mut h_rx, &mut frames);
 
         assert_confirmed_at_cover(&frames, &covered, iteration);
+        assert_eq!(
+            stored_rows(&cluster, &map, &keys).await,
+            rows,
+            "iteration {iteration}: the replays changed no row"
+        );
         let _ = connections.remove(h.id);
         let _ = connections.remove(x.id);
     }
