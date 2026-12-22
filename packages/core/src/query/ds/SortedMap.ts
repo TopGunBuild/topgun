@@ -7,8 +7,12 @@
  * - greaterThan/lessThan queries
  */
 
-import BTree from 'sorted-btree';
+import SortedBTree from 'sorted-btree';
 import { Comparator, RangeOptions, defaultComparator } from './types';
+
+// A CommonJS package that says `exports.default`. Imported from an ES module, Node and
+// most bundlers hand over the whole exports object as the default; others the class.
+const BTree = (SortedBTree as unknown as { default?: typeof SortedBTree }).default ?? SortedBTree;
 
 /**
  * A sorted map implementation backed by a B+ tree.
@@ -18,7 +22,7 @@ import { Comparator, RangeOptions, defaultComparator } from './types';
  * @template V - Value type
  */
 export class SortedMap<K, V> {
-  private readonly tree: BTree<K, V>;
+  private readonly tree: SortedBTree<K, V>;
   private readonly comparator: Comparator<K>;
 
   // Test-only op-count instrumentation. undefined in production = zero overhead (V8 inlines no-op optional-chain call).
