@@ -44,6 +44,27 @@ describe('QueryHandle', () => {
     expect(lastCall[2]._key).toBe('A');
   });
 
+  test('whenLocalRead tells a failed local read from a finished one', async () => {
+    const reading = (runLocalQuery: () => Promise<unknown>) =>
+      new QueryHandle<any>(
+        { ...mockSyncEngine, runLocalQuery } as unknown as SyncEngine,
+        'items',
+        {},
+      );
+    const broken = reading(() => Promise.reject(new Error('the disk is gone')));
+    const callback = jest.fn();
+    broken.subscribe(callback);
+    await expect(broken.whenLocalRead()).rejects.toThrow('the disk is gone');
+    // The server may still answer.
+    expect(callback).not.toHaveBeenCalled();
+    broken.onResult([{ key: 'A', value: { id: 'A' } }], 'server');
+    expect(callback).toHaveBeenCalled();
+
+    const fine = reading(() => Promise.resolve([]));
+    fine.subscribe(callback);
+    await expect(fine.whenLocalRead()).resolves.toBeUndefined();
+  });
+
   test('should maintain sort order on updates', async () => {
     const handle = new QueryHandle<any>(mockSyncEngine, 'items', {
       sort: { score: 'desc' },

@@ -118,6 +118,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In cluster mode the client does not reconnect after `resetConnection()` (TODO-1158).
 - **Fixed (client): a key removed while its map is being restored from local storage stays removed**,
   also when the stored record carries a later timestamp than the remove (`TG-LWW-001`).
+- **Fixed (adapter-better-auth): signing in and sessions work.** With better-auth 1.4.17 and later,
+  `signInEmail` answered "Invalid email or password" for the right password and `getSession`
+  returned `null`, because the adapter gave joined rows under names better-auth does not read. The
+  adapter is now built on better-auth's own `createAdapterFactory`, so joins, default values, ids
+  and renamed fields follow better-auth's schema, plugins included. Tested with 1.4.17, 1.6.11,
+  1.6.35 and 1.7.31, whose `consumeOne` and `incrementOne` (magic links, database rate limiter) are
+  supported. Also fixed: `delete` and `update` act on every row that matches, not on the first, so
+  a used code is refused and wrong attempts are counted when several codes were sent; `OR` clauses
+  were read as `AND`; a `where` with `null` missed rows without the field, and one without a value
+  matched them; an update stored the query's `_key` in the row.
+- **Fixed (adapter-better-auth): a request sees what earlier requests did.** The adapter read only
+  the client's storage, which is behind its memory. With a slow storage, a session was still accepted
+  after sign-out, the old password after a change, and a code twice. Reads now go by memory first,
+  and two updates of one row at once keep both changes. When the storage cannot be read, the request
+  fails; it used to hang.
+- **Fixed (adapter-better-auth): sessions and one-time codes expire.** A date is now stored as ISO
+  text, because a `Date` arrives on the server as `{}`, and better-auth always gets a `Date` back.
+  Before, `findMany` could hand it a text; better-auth checks `row.expiresAt < new Date()`, which
+  is never true for a text, so an expired code from `emailOTP` was accepted. A stored `expiresAt`
+  (or `…ExpiresAt`) that is `{}` or not a readable date now counts as expired: its users sign in
+  again. So does one that is missing where better-auth requires it. Filters on dates, such as
+  better-auth's cleanup of expired codes, now find their rows, those of earlier versions included.
+- **Changed (breaking, adapter-better-auth): the adapter follows better-auth's contract.**
+  - Joined rows are under the model's name (`user.session`, not `user.sessions`): one row or `null`
+    on the side that holds the foreign key, a list on the other.
+  - The option `foreignKeyMap` is gone. Declare the key in better-auth's schema instead:
+    `references: { model: 'user', field: 'id' }`.
+  - Called directly, `create` ignores an `id` unless you pass `forceAllowId: true`, `findMany`
+    returns at most 100 rows unless you give a `limit`, and a model that better-auth does not know
+    is an error.
+  - A field renamed in better-auth's options (`user.fields.email: 'mail'`) is stored under the new
+    name; rows stored before under the old name are not found. Map names do not change.
+  - `advanced.database.generateId: 'serial'` is refused: devices that write offline cannot share a
+    counter.
+
 - **Fixed (client): a live query shows the client's own writes at once, offline too
   (`TG-LIVE-008`).** `client.query(...).subscribe` and `useQuery` showed a write their own client made
   only when the server's update of it came back: one round trip later online, never offline. A
