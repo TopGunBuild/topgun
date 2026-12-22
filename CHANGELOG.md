@@ -107,11 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP `topgun_subscribe` feed carry an own write when it is made and, if it is refused, its reversal;
   editing a row loaded by `loadMore()` keeps it in the list; rows a query reads from local storage
   before the server answers hold only the `fields` asked for, and arrive together with writes made
-  meanwhile. Not covered: queries with a
-  `cursor`, hybrid queries and live searches, which show an own write at the server's update, and
-  OR-Map entries, which are no query rows. Against a server that does not confirm writes (every
-  published 2.x), over HTTP `/sync` and in cluster mode the own value stays after the acknowledgement
-  until the key's next change or the next snapshot.
+  meanwhile; a page of `loadMore()` that arrives late no longer replaces a newer live row. Not covered:
+  queries with a `cursor`, hybrid queries and live searches, which show an own write at the server's
+  update; OR-Map entries, which are no query rows; and a write that changes only a `Date`, a `Map` or
+  a `Set` inside the value, which does not show at once. After several quick writes of one key the
+  query may end on an earlier one of them, if that is the one the server applied last. Against a server
+  that does not confirm writes (every published 2.x) and in cluster mode the own value stays after the
+  acknowledgement until the key's next change or the next snapshot; over HTTP `/sync`, where no
+  server row reaches a live query yet, it stays for the session.
 
 - **Fixed (client): a device whose clock is ahead of or behind the server no longer keeps a losing
   write as synced (`TG-LWW-002`).** The server keeps the last LWW write of a key to reach it, but a

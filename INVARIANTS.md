@@ -5613,10 +5613,11 @@ weaker than a test.
   failed commit. No stamp of one connection is compared on the next. (4) With an unresolved write of
   the key left, the query shows the newest one, with that write's own value; with none left it shows
   the stream row, so by `TG-LIVE-001` (b) it ends on the server's row — with two exceptions, in
-  which it shows the own value until the key's next delivery: a write accepted without a stamp or on
-  a query the server does not serve, and an own edit of a row loaded by `loadMore` whose confirm
+  which it shows the own value until the key's next delivery (a pre-load from storage is none): a
+  write accepted without a stamp or on a query the server does not serve, and an own edit of a row loaded by `loadMore` whose confirm
   `LEAVE` is the last thing the stream said of the key (that LEAVE says that the first page, the
-  server's window, does not hold the row). The stamps only order: none reaches the map, storage or
+  server's window, does not hold the row). A page of `loadMore` gives a stream row only to a key that
+  has none from the live stream: the page may have been read before it. The stamps only order: none reaches the map, storage or
   the clock (`TG-LWW-002`).
 - **How it is enforced:** `apply_op_under_writer` (`crdt.rs`) gives the lane entry its confirm —
   the writing connection and `c` — exactly when the op's `ack_stamp` is `Some` and the op came over
@@ -5720,10 +5721,18 @@ weaker than a test.
   - (d) for cursor, hybrid and live-search queries and one-shot reads (an own write shows at its
     frame), and for OR entries, which no live query shows (TODO-993).
   - (d), that the row is the server's while a write is accepted without a stamp — by a server without
-    `OP_ACK.stamps`, over HTTP `/sync`, in cluster mode: another client's change applied after the
+    `OP_ACK.stamps`, in cluster mode: another client's change applied after the
     write but delivered before its ack, or a snapshot scanned before the write, is not corrected until
     the key's next change or the next snapshot; the same for a query the server does not serve, beside
-    its error.
+    its error. Over HTTP `/sync` neither reaches a live query today (TODO-986), so there the own value
+    stays for the session.
+  - (d)(1) for a write that changes only a `Date`, a `Map` or a `Set` inside the value: the change
+    check sees two equal values, so the row keeps the old one (TODO-1082).
+  - (d), that the last of several own writes of one key made in quick succession is the row the query
+    ends on: they travel in separate frames, which the server may apply in another order (TODO-478).
+    The query ends on what the server applied last, which may be an older own value.
+  - (d), a page of `loadMore` read before an own write of a key it holds and received after that write
+    was resolved: the page's older row shows, as any loaded row is not live.
   - (d), a write the server acknowledged and lost (`TG-SYNC-005`, TODO-653): the query ends on the
     server's rows, without it, while the map and storage still hold it.
   - (d), a refused write in the map: the query drops it, the map and storage keep it (TODO-919), so
@@ -5736,7 +5745,7 @@ weaker than a test.
   - (d) for a write in flight when the query is opened, or made while the query had no listener
     (TODO-1147): a snapshot scanned before the write shows the old row until its frame.
   - (d), the rows a limited query holds beyond the server's: a write that leaves the window offline
-    leaves it one row short; one that sorts last among the rows held is shown until its `LEAVE`
+    leaves it one row short, also when an own write that sorted past the limit would now fit; one that sorts last among the rows held is shown until its `LEAVE`
     (TODO-1005).
   - (d), a loaded row whose own edit brought it onto the first page and which another client removed
     or moved off before the frame was sent arrives as one `LEAVE` at the write's stamp, which the
@@ -5772,8 +5781,8 @@ weaker than a test.
   branch of `deliver_mutation`'s body); `network/handlers/websocket.rs` — `ack_stamps` and the
   `OP_ACK` fold; `service/operation.rs` — `OpOutcome.replay_stamps`; `core-rust/src/messages/sync.rs`
   — `OpAckPayload.replay_stamps`. (d): `packages/client/src/QueryHandle.ts` — `showOwnWrite`,
-  `coverOwnWrite`, `dropOwnWrite`, `resolve`, `isPassed`, `isLoadedRowConfirm`, `ownRow`, `onResult`,
-  `onUpdate`, `mergePageResults`, `setServerError`, `onConnectionLost`;
+  `coverOwnWrite`, `dropOwnWrite`, `resolve`, `isPassed`, `isLoadedRowConfirm`, `ownRow`, `sources`,
+  `onResult`, `onUpdate`, `mergePageResults`, `setServerError`, `onConnectionLost`;
   `packages/client/src/sync/QueryManager.ts` — the `ownWrite*` calls, `onConnectionLost`, `runLocalQuery`;
   `packages/client/src/SyncEngine.ts` — `recordOperation`, `applyOpAck`, `handleOpRejected`, the
   back-pressure drop, `handleConnectionLost`, `resetConnection`; `packages/core/src/schemas` — `stamp`,
@@ -5817,6 +5826,8 @@ weaker than a test.
   Against a running server: `tests/integration-rust/own-write-confirm.test.ts`.
   The client's compatibility: `packages/client/src/__tests__/QueryManager.confirmCompat.test.ts`.
   (d): `packages/client/src/__tests__/QueryHandle.ownWrites.test.ts` (the rules of one query),
+  `packages/client/src/__tests__/QueryHandle.ownWrites.model.test.ts` (random schedules against a model
+  of the server),
   `packages/client/src/__tests__/TopGunClient.ownWrites.test.ts` (the engine's reports),
   `packages/client/src/__tests__/QueryHandle.burst.test.ts` (its cost),
   `packages/react/src/__tests__/useQuery.ownWrites.test.tsx`, and against a running server
@@ -5851,8 +5862,10 @@ weaker than a test.
 | `QueryHandle.ownWrites`, "the frame that passes a write" | (d)(2), (3): older frames never show in any emission or change event; the frame at exactly the stamp resolves the write; a frame, a merged `LEAVE` or a confirm `LEAVE` that beats the ack is remembered and the ack resolves the write. Shown red on the trees where a delivery changes the shown row (M7) and where a stamp seen before the ack is not kept (M8) | CI (`pnpm test`) |
 | `QueryHandle.ownWrites`, "the snapshot that passes a write" | (d)(3), the bounds: `ownStamps` at the stamp, `watermark` above it and not at it, a snapshot scanned before the write, an answer without `watermark`, an overflow that will be resubscribed, a limited answer that covers the write and lacks the key. Shown red on the trees where any snapshot passes a write (M9a) and where `ownStamps` is not read (M9b) | CI (`pnpm test`) |
 | `QueryHandle.ownWrites`, "several own writes of one key" | (d)(3), (4): the `LEAVE` of an earlier write never takes out the row a later one put back; a passed write takes the unanswered ones before it; the server applying two of them in the other order shows the last applied. Shown red on the tree where a passed write closes the overlay under a newer one (M11) | CI (`pnpm test`) |
+| `QueryHandle.ownWrites.model` (`packages/client`) | (d)(2)-(4) over 8 000 seeded random schedules of a filtered query with two keys: own and foreign writes, any apply order, merged and overtaking frames, acks apart from frames, refusals, replays, resubscribes, `ownStamps` and `watermark`, lost connections with the clock set back, a pre-load. After every step the row is the newest own write's that was not refused or a later one of the server's log; at the end the rows are the server's, and no write or op id is held. No `limit`, no `loadMore`. A failure prints its seed and steps. Shown red on M11, M7, M8, M9a and on the seen stamp kept across a lost connection (Mloss-seen) | CI (`pnpm test`) |
 | `QueryHandle.ownWrites`, "an own edit of a loaded row" | (d)(4), the second exception and its limits. Shown red without it (M18a) and with the looser test "no stream row, and the highest stamp seen is the write's" (M18b), which brings back a row another client removed | CI (`pnpm test`) |
-| `QueryHandle.ownWrites`, "the pre-load from storage" | (d)(1), (4) beside stored rows: the first emission holds the stored rows and the own write; a failed pre-load ends the wait; stored rows replace no row the server gave. Shown red with the guard "the query holds no row" (M19a), a first emission that does not wait (M19b), a failed pre-load that does not end the wait (M19c), and each half of the guard left out (M19d, M19e) | CI (`pnpm test`) |
+| `QueryHandle.ownWrites`, "a page that arrives late" | (d)(4): a page read before the live stream gave a key's row replaces it neither when it is shown nor below an own write, and does not make it a loaded row; a loaded row that was removed is no loaded row when its key is written again. Shown red with a page that always gives its row (M-page) and with a source kept after its row (M-source) | CI (`pnpm test`) |
+| `QueryHandle.ownWrites`, "the pre-load from storage" | (d)(1), (4) beside stored rows: the first emission holds the stored rows and the own write; a failed pre-load ends the wait; stored rows replace no row the server gave, and undo no own write accepted without a stamp or on a refused query while storage was read, a `REMOVE` included; a second listener waits for the first list too. Shown red with the guard "the query holds no row" (M19a), a first emission that does not wait (M19b), a failed pre-load that does not end the wait (M19c), each half of the guard left out (M19d, M19e), own values not told apart from stored ones (M-own), the mark of an own `REMOVE` dropped while storage is read (M-own-remove), and a second listener called at once (M-listener) | CI (`pnpm test`) |
 | `QueryHandle.ownWrites`, "a query the server does not serve", "a lost connection", "events that must not resolve or replace" | (d)(3): the query's error resolves every answered write and holds none after it, an overflow with a resubscribe left does not; a lost connection; the last listener's leaving; a loaded page under an overlay; a second stamp; a refusal after an acceptance. Shown red with a coded answer that changes no overlay (M25, and each half, M25b, M25c), with the cover, the `watermark` or the seen stamp kept across the loss (Mloss-cover, Mloss-watermark, Mloss-seen), with the `watermark` or the overlays kept after the last listener (M26a, M26a-overlays), with a page that changes the shown row (M26b) and with a later stamp that wins (M26c) | CI (`pnpm test`) |
 | `QueryHandle.burst` "5b. own writes in one turn …" | (d)(1), the cost: 5 000 own writes in one turn on a sorted query of 10 000 rows make one emission, at a live update's bound of comparator calls each. Shown red with a write that flushes at once (M17) | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "what a write shows", "which queries a write reaches" | (d)(1) through the public client and the real engine: a client that never connected shows each write in its own step, before the commit; every live query of the map by its own rules, no cursor or one-shot query, no OR write; a filter that throws fails neither the write nor another query. Shown red with the feed left out (M1) or after the first `await` (M1b), a row that keeps the caller's object (M4), only the first query fed (M5), OR writes (M5-or), cursor queries (M5-cursor) or one-shot queries (M5-one-shot) fed, and an unguarded feed (M6) | CI (`pnpm test`) |
@@ -5861,7 +5874,7 @@ weaker than a test.
 | `TopGunClient.ownWrites`, "a write accepted with no stamp" | (d)(4), the first exception: an older server's ack, cluster mode, an op a load of the op log erased from memory (by the ack's ids, by its batch, and by a stamp of an ack that matches no batch). Shown red ending on the stream row (M14a), with stamps used as covers in cluster mode (M14b), with the accepted ids taken from the op log (M14c) and with stamps read after the batch match (M14d) | CI (`pnpm test`) |
 | `TopGunClient.ownWrites`, "a lost connection" | (d)(3): the next snapshot resolves an accepted write whatever its stamps and no unanswered one; no `watermark` or seen stamp of the old connection passes a write of the new one, also after `resetConnection()`. Shown red with the cover kept (M15a), the `watermark` or the seen stamp kept (M15b), the loss not reported by the engine (M15c) and `resetConnection()` not reporting it (M15d) | CI (`pnpm test`) |
 | `useQuery.ownWrites` (`packages/react`) | (d)(1): a component re-renders with its client's own `set` and `remove`, never connected. Shown red on M1 | CI (`pnpm test`) |
-| `own-write-live-query` (`tests/integration-rust`) | (d) against the release binary, over every emission and change event: a limited window entered, re-sorted and left, equal to a fresh `queryOnce` after each; a write a policy denies; writes made offline, through the reconnect; 20 bursts of five writes of one key; five connections cut right after a write was sent. Shown red on M1 (window, offline and more), M12b (the denied write) and M7 (the bursts) | CI (`pnpm test:integration-rust`) |
+| `own-write-live-query` (`tests/integration-rust`) | (d) against the release binary, over every emission and change event: a limited window entered, re-sorted and left, equal to a fresh `queryOnce` after each; a write a policy denies; writes made offline, through the reconnect; twenty rounds of five writes of one key, each made at the ack of the one before, and ten turns of five writes made at once, which end on the server's row whichever write it applied last; five connections cut right after a write was sent. Shown red on M1 (window, offline and more), M12b (the denied write) and M7 (the rounds) | CI (`pnpm test:integration-rust`) |
 | `tg_live_008_query_service_mints_from_the_write_admission_clock` (`bootstrap.rs`) | (b), the clock: `build_services` records the clocks it wires; the `QueryService` clock is `Arc::ptr_eq` to the `WriteAdmission` clock and not to the `OperationService` clock. Shown red on the tree that gives `QueryService` the `OperationService` clock (M5d) | CI (`cargo test`) |
 | `tg_live_008_a_subscribe_watermark_is_minted_before_its_fence`, `tg_live_008_a_resnapshot_watermark_is_minted_before_its_fence` (`query.rs`) | (b), the two mint-before-fence sites: the watermark is above every stamp the scan read and below every write admitted after the fence began, and every write below it is in the snapshot (a write parked between apply and enqueue included). Shown red on the trees that mint after the fence (M5a, at either site) and from the wall clock (M5b) | CI (`cargo test`) |
 | `tg_live_008_an_empty_live_snapshot_carries_a_watermark`, `tg_live_008_a_cursored_live_snapshot_carries_a_watermark`, `tg_live_008_a_one_shot_answer_carries_no_watermark`, `tg_live_008_every_non_success_live_answer_sets_code_and_no_watermark`, `tg_live_008_a_subscribe_overflow_pair_leads_without_a_watermark` (`query.rs`); `query_resp_payload_default_has_no_watermark_and_no_own_stamps` (`core-rust`) | (b), which answers carry the fields: an empty map and a filter matching nothing, a cursored page; not a one-shot answer, nor any coded live answer (failed, overflow of a subscribe and of a re-snapshot, live aggregate refusal), nor the leading frame of a subscribe overflow pair, nor the default payload the shed pair is built from. Shown red on M5c, M5e, M5f, M5g, M5h and M5i | CI (`cargo test`) |
