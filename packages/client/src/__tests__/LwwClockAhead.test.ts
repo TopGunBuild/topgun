@@ -790,4 +790,61 @@ describe('resetConnection() with a write pending', () => {
     await say({ type: 'AUTH_ACK' });
     expect(sent.map((m) => m.type)).toEqual(['AUTH', 'SYNC_INIT']);
   });
+
+  it('the sync state of a record and the refusal listeners go on after the reset', async () => {
+    await setUp();
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    const write = (key: string) => {
+      const record = map.set(key, 'v');
+      return engine.recordOperation(MAP, 'PUT', key, { record, timestamp: record.timestamp });
+    };
+    const refuse = (opId: string) =>
+      say({
+        type: 'OP_REJECTED',
+        payload: { opId, reason: 'refused', code: 403, permanent: true },
+      });
+    const tracker = engine.getRecordSyncStateTracker();
+    const refused: string[] = [];
+    engine.onWriteRejected(({ key }) => refused.push(key!));
+    const changes: unknown[] = [];
+    tracker.onChange(MAP, (states) => changes.push(states.get('before')));
+    const before = await write('before');
+    expect(tracker.get(MAP, 'before')).toBe('pending');
+
+    engine.resetConnection();
+    expect(tracker.get(MAP, 'before')).toBe('local-only');
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    expect(tracker.get(MAP, 'before')).toBe('pending');
+    const after = await write('after');
+    expect(tracker.get(MAP, 'after')).toBe('pending');
+    await refuse(before);
+    await refuse(after);
+    expect([tracker.get(MAP, 'before'), tracker.get(MAP, 'after')]).toEqual([
+      'conflicted',
+      'conflicted',
+    ]);
+    expect(refused).toEqual(['before', 'after']);
+    expect([...new Set(changes)]).toEqual(['pending', 'local-only', 'conflicted']);
+  });
+
+  it('close() ends both, and tells no listener of it', async () => {
+    await setUp();
+    await open();
+    await say({ type: 'AUTH_ACK' });
+    const record = map.set(KEY, 'v');
+    await engine.recordOperation(MAP, 'PUT', KEY, { record, timestamp: record.timestamp });
+    const tracker = engine.getRecordSyncStateTracker();
+    const listener = jest.fn();
+    engine.onWriteRejected(listener);
+    tracker.onChange(MAP, listener);
+    engine.close();
+    expect(tracker.get(MAP, KEY)).toBe('synced');
+    await say({
+      type: 'OP_REJECTED',
+      payload: { opId: '1', reason: 'refused', code: 403, permanent: true },
+    });
+    expect(listener).not.toHaveBeenCalled();
+  });
 });

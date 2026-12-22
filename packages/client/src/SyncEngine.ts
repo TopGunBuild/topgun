@@ -3926,9 +3926,21 @@ export class SyncEngine {
   }
 
   /**
-   * Closes the WebSocket connection and cleans up resources.
+   * Closes the engine for good.
    */
   public close(): void {
+    // What the application registered goes first, so a closed engine tells nobody
+    // anything and keeps none of the application's closures alive.
+    this.recordSyncStateTracker.dispose();
+    this.writeRejectionEmitter.clear();
+    this.closeConnection();
+  }
+
+  /**
+   * Closes the connection and ends what runs on it. After it the engine is either
+   * closed for good or, by `resetConnection()`, goes on with a new connection.
+   */
+  private closeConnection(): void {
     this.closed = true;
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
@@ -3968,15 +3980,6 @@ export class SyncEngine {
     // Clean up HybridSearchClient
     this.hybridSearchClient.close(new Error('SyncEngine closed'));
 
-    // Tear down per-record sync-state tracker — disposes its registered
-    // state-change + rejection subscriptions and clears internal tables.
-    this.recordSyncStateTracker.dispose();
-
-    // Drop refusal listeners with the engine that feeds them: a closed engine
-    // emits nothing, and a retained listener set would keep the application's
-    // closures alive for no reason.
-    this.writeRejectionEmitter.clear();
-
     this.clearResendTimer();
     this.stopOpLogReadWatch();
     this.clearRefresh();
@@ -4006,8 +4009,8 @@ export class SyncEngine {
    * Use after fatal errors to start fresh.
    */
   public resetConnection(): void {
-    this.close();
-    // close() detaches the socket before closing it, so no disconnect event reports
+    this.closeConnection();
+    // Closing detaches the socket before closing it, so no disconnect event reports
     // the loss.
     this.handleConnectionLost();
     // The engine stays in use after a reset, and so do its open maps.
