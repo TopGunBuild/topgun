@@ -231,8 +231,8 @@ describe('SPEC-343 SyncEngine map-name folds', () => {
     });
   });
 
-  // AC5b — longest-held-name restore-guard inside instantiateAndRestoreOrMap.
-  describe('AC5b — instantiateAndRestoreOrMap skips a key owned by a LONGER held name', () => {
+  // AC5b — longest-held-name guard in the load of an OR-Map.
+  describe('AC5b — the load of an OR-Map skips a key owned by a LONGER held name', () => {
     it('restoring "a" with both "a" and "a:b" held does NOT absorb "a:b:k"', async () => {
       const storage = new MemAdapter();
       storage.kv.set('a:k1', orRecord('own', 't-own'));
@@ -241,14 +241,15 @@ describe('SPEC-343 SyncEngine map-name folds', () => {
       syncEngine = new SyncEngine(makeConfig(storage));
       await jest.runAllTimersAsync();
 
-      // Reset the registry so instantiateAndRestoreOrMap runs a fresh restore (the
-      // boot-time connection flow may already have instantiated "a" under a held-set
-      // that did not yet include the longer name).
+      // Both names are held: they have a marker in the store, which is what a load reads.
+      storage.meta.set('__sys__:a:ormap', 1);
+      storage.meta.set('__sys__:a:b:ormap', 1);
+      // Reset the registry so the map is loaded anew (the boot-time connection flow may
+      // already have opened "a" before the longer name had its marker).
       (syncEngine as any).maps.clear();
-      // Drive the shared discriminator: both names held for this connection.
-      (syncEngine as any).heldOrMapNames = new Set(['a', 'a:b']);
 
-      const mapA = await (syncEngine as any).instantiateAndRestoreOrMap('a');
+      const mapA = syncEngine.openORMap('a');
+      await jest.runAllTimersAsync();
 
       expect(mapA.get('k1')).toEqual(['own']);
       // "b:k" belongs to the LONGER held name "a:b" → skipped, not merged into "a".

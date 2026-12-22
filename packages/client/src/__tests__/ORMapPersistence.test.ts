@@ -5,7 +5,6 @@ import {
   orMapKeyTombstonesBucketKey,
   orMapKeyTombstonesBucketKeys,
   orMapKeyTombstonesBucketOf,
-  OrMapKeyTombstonesWriteHolds,
   restoreOrMapKeyTombstones,
   serializeOrMapKeyTombstonesBucket,
 } from '../utils/orMapKeyTombstones';
@@ -325,11 +324,11 @@ describe('ORMap per-key tombstone attribution persistence', () => {
     return created;
   }
 
-  // The two seams that load a persisted OR-Map: the application opening it, and
-  // the sync engine instantiating a held map nobody opened this session.
+  // The two ways a persisted OR-Map is opened: by the application, and by the sync
+  // engine for a held map nobody opened this session.
   const restorePaths = [
     [
-      'TopGunClient.restoreORMap',
+      'TopGunClient.getORMap',
       async (reloaded: TopGunClient) => {
         const map = reloaded.getORMap<string, string>(MAP);
         await settle(50);
@@ -337,12 +336,15 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       },
     ],
     [
-      'SyncEngine.instantiateAndRestoreOrMap',
-      async (reloaded: TopGunClient) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the second restore seam is private to the engine and only reachable from a sync start
-        (await (reloaded as any).syncEngine.instantiateAndRestoreOrMap(MAP)) as ReturnType<
+      'SyncEngine.openORMap',
+      async (reloaded: TopGunClient) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
+        const map = (reloaded as any).syncEngine.openORMap(MAP) as ReturnType<
           typeof reloaded.getORMap<string, string>
-        >,
+        >;
+        await settle(50);
+        return map;
+      },
     ],
   ] as const;
 
@@ -541,7 +543,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       ).toEqual(['arrived', 'kept']);
     });
 
-    test('commits its own tags in the bucket even when a server response dropped them from the key during the wait', async () => {
+    test('stores its own tags in the bucket even when a server response dropped them from the key during the wait', async () => {
       const client = newClient();
       const map = client.getORMap<string, string>(MAP);
       map.add('K', 'removed');
@@ -576,16 +578,11 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       release();
       await settle();
 
-      // The commit that makes the removes durable carries their attribution,
-      // whatever the key's attribution in memory was reduced to in between.
+      // Once the commit has returned the removes are in the op log, and what the
+      // response took back is attributed again, in memory and on disk.
       const removeCommits = commitWrite.mock.calls.filter(([, op]) => isRemoveOp(op));
       expect(removeCommits).toHaveLength(1);
-      const committedBucket = new Map(
-        removeCommits[0][0].find((m) => m.key === bucketKeyOf('K'))?.value as Array<
-          [string, string[]]
-        >,
-      );
-      expect(sorted(committedBucket.get('K') ?? [])).toEqual(sorted(tags));
+      expect(sorted(map.getKeyTombstones('K'))).toEqual(sorted(tags));
       const stored = new Map(
         (await storage.getMeta(bucketKeyOf('K'))) as Array<[string, string[]]>,
       );
@@ -594,7 +591,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
   });
 
   describe('a local remove that commits while the map is being reset', () => {
-    test('does not refill a bucket the reset has already emptied', async () => {
+    test('is in its bucket once the reset is over', async () => {
       const keys = keysInDistinctBuckets(2);
       const client = newClient();
       const map = client.getORMap<string, string>(MAP);
@@ -603,7 +600,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
         map.add(key, 'kept');
       }
       await settle();
-      for (const key of keys) map.remove(key, 'gone');
+      const goneTags = new Map(keys.map((key) => [key, map.remove(key, 'gone')[0]]));
       await settle();
       for (const key of keys) {
         expect((await storage.getMeta(bucketKeyOf(key))) as unknown[]).toHaveLength(1);
@@ -626,7 +623,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
         return setMeta(key, value);
       });
 
-      const replaced = engine.replaceOrMapFromSnapshot(MAP, undefined);
+      const replaced = engine.replaceOrMapFromSnapshot(MAP);
       await settle();
       const emptied: string[] = [];
       for (const key of keys) {
@@ -637,18 +634,21 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       expect(emptied).toHaveLength(1);
 
       // A local remove of a key in the bucket that is already emptied commits now.
-      const commitWrite = jest.spyOn(storage, 'commitWrite');
-      expect(map.remove(emptied[0], 'kept')).toHaveLength(1);
+      const [keptTag] = map.remove(emptied[0], 'kept');
       await settle();
-      expect(commitWrite.mock.calls.filter(([, op]) => isRemoveOp(op))).toHaveLength(1);
+      const stored = (await storage.getPendingOps()) as Array<{ orTag?: string }>;
+      expect(stored.filter((op) => op.orTag === keptTag)).toHaveLength(1);
 
       releaseReset();
       await replaced;
       await settle();
 
-      // The map is wiped, and nothing on disk attributes a tombstone any more.
-      expect(map.getSnapshot().keyTombstones.size).toBe(0);
-      expect(sorted((await persistedAttribution()).keys())).toEqual([]);
+      // What is attributed afterwards, in memory and on disk, is the pending removes.
+      for (const key of keys) {
+        const tags = [goneTags.get(key) as string, ...(key === emptied[0] ? [keptTag] : [])];
+        expect(sorted(map.getKeyTombstones(key))).toEqual(sorted(tags));
+        expect(sorted((await persistedAttribution()).get(key) ?? [])).toEqual(sorted(tags));
+      }
     });
   });
 
@@ -685,7 +685,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       });
       jest.spyOn(logger, 'error').mockImplementation(() => undefined);
 
-      const replaced = engine.replaceOrMapFromSnapshot(MAP, undefined);
+      const replaced = engine.replaceOrMapFromSnapshot(MAP);
       const outcome = replaced.then(
         () => 'resolved',
         (err: Error) => err.message,
@@ -724,83 +724,24 @@ describe('ORMap per-key tombstone attribution persistence', () => {
     });
   });
 
-  describe('attribution write holds', () => {
-    test('a map is held until every overlapping hold has ended, and only then are the deferred buckets handed back', async () => {
-      const holds = new OrMapKeyTombstonesWriteHolds();
-      expect(holds.isHeld('m')).toBe(false);
-      await holds.whenReleased('m');
-
-      holds.begin('m');
-      holds.begin('m');
-      holds.defer('m', 'ab');
-      holds.defer('m', 'ab');
-      holds.defer('m', 'cd');
-      // Another map is not affected, and deferring for it records nothing.
-      expect(holds.isHeld('other')).toBe(false);
-      holds.defer('other', 'ef');
-      expect(holds.end('other', true)).toEqual([]);
-
-      let released = false;
-      void holds.whenReleased('m').then(() => {
-        released = true;
-      });
-
-      expect(holds.end('m', true)).toEqual([]);
-      await Promise.resolve();
-      expect(holds.isHeld('m')).toBe(true);
-      expect(released).toBe(false);
-
-      expect(holds.end('m', true).sort()).toEqual(['ab', 'cd']);
-      expect(holds.isHeld('m')).toBe(false);
-      await Promise.resolve();
-      expect(released).toBe(true);
-      // Ending a hold that is not there is harmless.
-      expect(holds.end('m', true)).toEqual([]);
-    });
-
-    test('a holder that ends with nothing worth writing discards what was deferred up to then', () => {
-      const holds = new OrMapKeyTombstonesWriteHolds();
-      holds.begin('m');
-      holds.begin('m');
-      holds.defer('m', 'ab');
-      expect(holds.end('m', false)).toEqual([]);
-      holds.defer('m', 'cd');
-      expect(holds.end('m', true)).toEqual(['cd']);
-    });
-  });
-
-  describe('the bucket value committed with a local remove', () => {
-    test('lists the remove tags under its key once, whether the map attributes all, some or none of them', () => {
+  describe('the value of a bucket', () => {
+    test('lists the attribution of every key of the bucket as the map holds it', () => {
       const map = new ORMap<string, string>(new HLC('n1'));
       const mate = bucketMateOf('K');
       const bucket = orMapKeyTombstonesBucketOf('K');
       map.addKeyTombstones([
         [mate, ['mate-tag']],
-        ['K', ['t1']],
+        ['K', ['t1', 't2']],
       ]);
-
-      const some = new Map(
-        serializeOrMapKeyTombstonesBucket(map, bucket, { key: 'K', tags: ['t1', 't2'] }),
+      expect(new Map(serializeOrMapKeyTombstonesBucket(map, bucket))).toEqual(
+        new Map([
+          [mate, ['mate-tag']],
+          ['K', ['t1', 't2']],
+        ]),
       );
-      expect(some.get('K')).toEqual(['t1', 't2']);
-      expect(some.get(mate)).toEqual(['mate-tag']);
-
-      const all = new Map(
-        serializeOrMapKeyTombstonesBucket(map, bucket, { key: 'K', tags: ['t1'] }),
-      );
-      expect(all.get('K')).toEqual(['t1']);
 
       map.setKeyTombstones('K', []);
-      const none = serializeOrMapKeyTombstonesBucket(map, bucket, { key: 'K', tags: ['t1', 't2'] });
-      expect(none.filter(([key]) => key === 'K')).toEqual([['K', ['t1', 't2']]]);
-
-      // The map itself is only read.
-      expect(map.getKeyTombstones('K').size).toBe(0);
-      // Without a remove, and for a remove that took no tag, the value is the map's own.
       expect(serializeOrMapKeyTombstonesBucket(map, bucket)).toEqual([[mate, ['mate-tag']]]);
-      expect(serializeOrMapKeyTombstonesBucket(map, bucket, { key: 'K', tags: [] })).toEqual([
-        [mate, ['mate-tag']],
-      ]);
     });
   });
 
@@ -925,6 +866,8 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       for (const key of keys) map.remove(key, 'v');
       await settle();
       const rootBefore = map.getMerkleTree().getRootHash();
+      // Acknowledged: a pending op would make the next client open the map by itself.
+      await storage.markOpsSynced(Infinity);
 
       const reloaded = newClient();
       // Let the new client's own start-up reads finish before counting.
@@ -1054,8 +997,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
         if (key === bucketKeyOf(failing)) throw new Error('simulated bucket read failure');
         return getMeta(key);
       });
-      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
-      jest.spyOn(logger, 'error').mockImplementation(() => undefined);
+      const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
 
       const restored = await reload(newClient());
 
@@ -1065,9 +1007,9 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       for (const key of [intactA, intactB]) {
         expect(sorted(restored.getKeyTombstones(key))).toEqual([`tag-of-${key}`]);
       }
-      // One warning for the one bucket that could not be read, naming it.
-      const reported = warn.mock.calls.filter(
-        ([context]) => (context as { bucketKey?: string })?.bucketKey === bucketKeyOf(failing),
+      // One line for the one bucket that could not be read, naming it.
+      const reported = error.mock.calls.filter(
+        ([context]) => (context as { storageKey?: string })?.storageKey === bucketKeyOf(failing),
       );
       expect(reported).toHaveLength(1);
     });
@@ -1190,8 +1132,8 @@ describe('ORMap per-key tombstone attribution persistence', () => {
   describe('an attribution write that lands while the map is still loading', () => {
     /**
      * Storage as a first session leaves it: two keys of one bucket hold an
-     * attributed tombstone each, and a third key of that bucket (`K`) holds a
-     * live record.
+     * attributed tombstone each, a third key of that bucket (`K`) holds a live
+     * record, and so does `last`, whose list a load reads after that of `K`.
      */
     const firstSession = async () => {
       const [k1, k2] = bucketMatesOf('K', 2);
@@ -1199,6 +1141,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       map.add(k1, 'gone');
       map.add(k2, 'gone');
       const live = map.add('K', 'live');
+      map.add('last', 'live');
       await settle();
       const [t1] = map.remove(k1, 'gone');
       const [t2] = map.remove(k2, 'gone');
@@ -1211,23 +1154,21 @@ describe('ORMap per-key tombstone attribution persistence', () => {
           [k2, [t2]],
         ]),
       );
+      // Acknowledged: a pending op would make the next client open the map by itself.
+      await storage.markOpsSynced(Infinity);
       return { k1, k2, t1, t2, liveTag: live.tag };
     };
 
-    /**
-     * Holds every listing of the meta keys open. A load lists them once, after
-     * the records and before it reads the attribution buckets, so the map then
-     * holds its records but none of its persisted attribution.
-     */
-    const holdAttributionLoad = (): (() => void) => {
+    /** Holds a load at its last read: `K` is in, and the map still loads. */
+    const holdLoad = (): (() => void) => {
       let release: () => void = () => undefined;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const getAllMetaKeys = storage.getAllMetaKeys.bind(storage);
-      jest.spyOn(storage, 'getAllMetaKeys').mockImplementation(async () => {
-        await gate;
-        return getAllMetaKeys();
+      const get = storage.get.bind(storage);
+      jest.spyOn(storage, 'get').mockImplementation(async (key) => {
+        if (key === `${MAP}:last`) await gate;
+        return get(key);
       });
       return release;
     };
@@ -1240,14 +1181,13 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       const before = await bucketOnDisk();
 
       const reloaded = newClient();
-      // Let the new client's own start-up reads finish before holding the listing.
+      // Let the new client's own start-up reads finish before holding the load.
       await settle(50);
-      const release = holdAttributionLoad();
+      const release = holdLoad();
       const map = reloaded.getORMap<string, string>(MAP);
       await settle(50);
-      // The records are in, the attribution is not.
       expect(map.get('K')).toEqual(['live']);
-      expect(map.getSnapshot().keyTombstones.size).toBe(0);
+      expect(map.get('last')).toEqual([]);
 
       const commitWrite = jest.spyOn(storage, 'commitWrite');
       const [t3] = map.remove('K', 'live');
@@ -1255,7 +1195,7 @@ describe('ORMap per-key tombstone attribution persistence', () => {
 
       // The remove itself is durable at once; it does not wait for the load.
       expect(commitWrite.mock.calls.filter(([, op]) => isRemoveOp(op))).toHaveLength(1);
-      // But the bucket is not written from a map that has not read it yet.
+      // But the bucket is not written from a map that still loads.
       expect(await bucketOnDisk()).toEqual(before);
 
       release();
@@ -1272,58 +1212,54 @@ describe('ORMap per-key tombstone attribution persistence', () => {
       }
     });
 
-    test('a load whose attribution cannot be listed leaves the bucket as it was, and does not keep later writes held', async () => {
-      await firstSession();
+    test('a load whose attribution cannot be listed writes no bucket in this session; the other entries are written', async () => {
+      const { t1, t2, liveTag } = await firstSession();
       const before = await bucketOnDisk();
 
       const reloaded = newClient();
       await settle(50);
-      let fail: () => void = () => undefined;
-      const gate = new Promise<void>((resolve) => {
-        fail = resolve;
-      });
-      const listing = jest.spyOn(storage, 'getAllMetaKeys').mockImplementation(async () => {
-        await gate;
-        throw new Error('simulated listing failure');
-      });
+      const listing = jest
+        .spyOn(storage, 'getAllMetaKeys')
+        .mockRejectedValue(new Error('simulated listing failure'));
       jest.spyOn(logger, 'error').mockImplementation(() => undefined);
       const map = reloaded.getORMap<string, string>(MAP);
       await settle(50);
+      listing.mockRestore();
+      expect(map.get('K')).toEqual(['live']);
       map.add('K', 'second');
       await settle();
 
+      const commitWrite = jest.spyOn(storage, 'commitWrite');
       map.remove('K', 'live');
       await settle();
-      fail();
-      await settle(50);
-      listing.mockRestore();
-
-      // The map never received what the bucket holds, so the bucket the remove
-      // left out of its commit is not written from it.
-      expect(map.getSnapshot().keyTombstones.size).toBe(1);
-      expect(await bucketOnDisk()).toEqual(before);
-
-      // The hold ended with the load: the next remove commits its bucket.
-      const commitWrite = jest.spyOn(storage, 'commitWrite');
-      map.remove('K', 'second');
+      const [secondTag] = map.remove('K', 'second');
       await settle();
+
+      // The map never received what the bucket holds, so it is not written from it.
+      expect(await bucketOnDisk()).toEqual(before);
       const removeCommits = commitWrite.mock.calls.filter(([, op]) => isRemoveOp(op));
-      expect(removeCommits).toHaveLength(1);
-      expect(removeCommits[0][0].map((m) => m.key)).toContain(bucketKeyOf('K'));
+      expect(removeCommits.map(([mutations]) => mutations.map((m) => m.key))).toEqual([
+        [`${MAP}:K`, TOMBSTONES_META],
+        [`${MAP}:K`, TOMBSTONES_META],
+      ]);
+      expect(await storage.get(`${MAP}:K`)).toBeUndefined();
+      expect(sorted((await storage.getMeta(TOMBSTONES_META)) as string[])).toEqual(
+        sorted([t1, t2, liveTag, secondTag]),
+      );
     });
 
     test.each([
       [
-        'TopGunClient.restoreORMap',
+        'TopGunClient.getORMap',
         (reloaded: TopGunClient) => {
           reloaded.getORMap<string, string>(MAP);
         },
       ],
       [
-        'SyncEngine.instantiateAndRestoreOrMap',
+        'SyncEngine.openORMap',
         (reloaded: TopGunClient) => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the second restore seam is private to the engine and only reachable from a sync start
-          void (reloaded as any).syncEngine.instantiateAndRestoreOrMap(MAP);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
+          (reloaded as any).syncEngine.openORMap(MAP);
         },
       ],
     ])(
@@ -1334,30 +1270,22 @@ describe('ORMap per-key tombstone attribution persistence', () => {
 
         const reloaded = newClient();
         await settle(50);
-        const release = holdAttributionLoad();
+        const release = holdLoad();
         startLoad(reloaded);
         await settle(50);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the test delivers a server event straight to the engine
         const engine = (reloaded as any).syncEngine;
         const map = engine.maps.get(MAP) as ORMap<string, string>;
         expect(map.get('K')).toEqual(['live']);
-        expect(map.getSnapshot().keyTombstones.size).toBe(0);
+        expect(map.get('last')).toEqual([]);
 
-        // Not awaited here: the event's persist may wait for the load to finish.
-        const applied = engine.applyServerEvent(
-          MAP,
-          'OR_REMOVE',
-          'K',
-          undefined,
-          undefined,
-          liveTag,
-        );
+        // The handler goes on: it does not wait for the load.
+        await engine.applyServerEvent(MAP, 'OR_REMOVE', 'K', undefined, undefined, liveTag);
         await settle();
         expect(map.get('K')).toEqual([]);
         expect(await bucketOnDisk()).toEqual(before);
 
         release();
-        await applied;
         await settle(50);
 
         const expected = new Map([

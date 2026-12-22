@@ -780,7 +780,8 @@ describe('resetConnection() with a write pending', () => {
     await open();
     await say({ type: 'AUTH_ACK' });
     expect(keys).toHaveBeenCalledTimes(1);
-    expect(sent.map((m) => m.type)).toEqual(['AUTH']);
+    // The init of an LWW map does not wait for the listing; what waits is the rest.
+    expect(sent.map((m) => m.type)).toEqual(['AUTH', 'SYNC_INIT']);
 
     engine.resetConnection();
     await open();

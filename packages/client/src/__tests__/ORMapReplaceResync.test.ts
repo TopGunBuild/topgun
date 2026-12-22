@@ -8,13 +8,12 @@ import {
   orMapKeyTombstonesBucketKey,
   orMapKeyTombstonesBucketOf,
 } from '../utils/orMapKeyTombstones';
+import { bucketEntry, listEntry } from '../utils/orMapStorage';
 
 /**
- * SPEC-342c AC15 — on an authoritative REPLACE resync the client discards pending
- * oplog OR ops whose HLC PRECEDES the snapshot boundary (subsumed by the server
- * snapshot; replaying them would resurrect a pruned tag via the write path) while
- * KEEPING ops at-or-after the boundary (re-driven through the normal gated push).
- * The comparable is the pending op's own HLC vs the snapshot's HLC boundary.
+ * An authoritative REPLACE resync drops what the map held before its sync init, in
+ * memory and on disk, and no pending op: the ops were sent before the snapshot was
+ * asked for or are still owed to the server, whatever their stamps say.
  */
 class MemoryAdapter implements IStorageAdapter {
   public kv = new Map<string, unknown>();
@@ -22,8 +21,6 @@ class MemoryAdapter implements IStorageAdapter {
   public ops: StorageOpLogEntry[] = [];
   private nextId = 1;
   public deletedOpIds: number[] = [];
-  // Op ids whose durable delete must FAIL (to exercise the fail-closed abort path).
-  public failDeleteOpIds = new Set<number>();
   // Storage keys whose durable `remove` must FAIL (to exercise the materialized-key
   // fail-closed abort path).
   public failRemoveKeys = new Set<string>();
@@ -74,9 +71,6 @@ class MemoryAdapter implements IStorageAdapter {
     this.ops = this.ops.filter((o) => (o.id ?? 0) > lastId);
   }
   async deleteOp(id: number): Promise<void> {
-    if (this.failDeleteOpIds.has(id)) {
-      throw new Error(`simulated durable deleteOp failure for id ${id}`);
-    }
     this.deletedOpIds.push(id);
     this.ops = this.ops.filter((o) => o.id !== id);
   }
@@ -149,21 +143,25 @@ function holdResetAtSecondBucket(adapter: MemoryAdapter): () => void {
   return release;
 }
 
+/** Stores the attribution of `keys` as the map holds it. */
+const persistAttribution = (engine: SyncEngine, keys: string[]): Promise<void> =>
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine's OR-Map storage is private
+  (engine as any).persistOrMap('tags', keys.map(bucketEntry));
+
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * While a reset of map `tags` is held between two of its bucket writes, the
  * server changes the attribution of a key whose bucket is already emptied and
- * the change is persisted. Whatever `reset` then wipes, no bucket may be left
- * attributing a tombstone on disk.
+ * the change is persisted. It came after the snapshot, so it outlives the reset.
+ * Returns the key.
  */
 async function persistDuringReset(
   adapter: MemoryAdapter,
   engine: SyncEngine,
-  map: ORMap<string, string>,
   keys: string[],
   reset: () => Promise<void>,
-): Promise<void> {
+): Promise<string> {
   const release = holdResetAtSecondBucket(adapter);
   const resetDone = reset();
   await tick();
@@ -173,13 +171,20 @@ async function persistDuringReset(
   });
   expect(emptied).toHaveLength(1);
 
-  map.applyTombstone('server-tag', emptied[0]);
-  const persisted = engine.persistORMapKeyTombstones('tags', emptied);
-  await tick();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a server event is delivered straight to the engine
+  await (engine as any).applyServerEvent(
+    'tags',
+    'OR_REMOVE',
+    emptied[0],
+    undefined,
+    undefined,
+    'server-tag',
+  );
 
   release();
   await resetDone;
-  await persisted;
+  await tick();
+  return emptied[0];
 }
 
 function orOp(id: string, key: string, tag: string, ts: Timestamp): OpLogEntry {
@@ -195,17 +200,14 @@ function orOp(id: string, key: string, tag: string, ts: Timestamp): OpLogEntry {
   };
 }
 
-describe('SyncEngine REPLACE resync — pending-oplog HLC discard (AC15)', () => {
-  test('discards pre-boundary OR ops, keeps at-or-after ops', async () => {
+describe('SyncEngine REPLACE resync — pending ops', () => {
+  test('every pending op stays in the op log and on disk, whatever its stamp, and the map holds its effect and nothing else', async () => {
     const adapter = new MemoryAdapter();
     const engine = new SyncEngine({
       nodeId: 'n1',
       connectionProvider: new NullConnectionProvider(),
       storageAdapter: adapter,
     });
-
-    // The constructor kicks off an async loadOpLog() that resets opLog; let it
-    // settle before seeding controlled pending ops so they are not cleared.
     await new Promise((r) => setTimeout(r, 25));
 
     const hlc = new HLC('n1');
@@ -214,82 +216,34 @@ describe('SyncEngine REPLACE resync — pending-oplog HLC discard (AC15)', () =>
     const postTs = hlc.now(); // strictly after boundary
 
     const map = new ORMap<string, string>(hlc);
-    map.add('kPre', 'stale'); // local materialized state to discard
+    map.add('kOld', 'stale'); // state from before the resync
     engine.registerMap('tags', map);
 
-    // Inject two pending OR ops: one before the snapshot boundary (subsumed) and
-    // one at-or-after it (must survive to be re-driven through the gated push).
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test reaches into the private opLog to seed controlled-HLC pending ops
+    // One op stamped before the snapshot boundary and one after it.
+    const ops = [orOp('1', 'kPre', '10:0:n1', preTs), orOp('2', 'kPost', '30:0:n1', postTs)];
+    for (const op of ops) {
+      await engine.recordOperation('tags', 'OR_ADD', op.key, {
+        orRecord: op.orRecord,
+        timestamp: op.timestamp,
+      });
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the test drives the engine's private sync handler
     const eng = engine as any;
-    eng.opLog.push(orOp('1', 'kPre', '10:0:n1', preTs));
-    eng.opLog.push(orOp('2', 'kPost', '30:0:n1', postTs));
-    adapter.ops.push({ id: 1 } as StorageOpLogEntry, { id: 2 } as StorageOpLogEntry);
-
-    await eng.replaceOrMapFromSnapshot('tags', boundary);
-
-    const remainingIds = eng.opLog.map((o: OpLogEntry) => o.id);
-    expect(remainingIds).toEqual(['2']); // pre-boundary op discarded, at-or-after kept
-    expect(adapter.deletedOpIds).toEqual([1]); // durably removed too
-    // Local materialized state was discarded (REPLACE), pending snapshot pull.
-    expect(map.allKeys()).toEqual([]);
-  });
-
-  test('with no snapshot boundary, all pending OR ops for the map are discarded (conservative REPLACE)', async () => {
-    const adapter = new MemoryAdapter();
-    const engine = new SyncEngine({
-      nodeId: 'n1',
-      connectionProvider: new NullConnectionProvider(),
-      storageAdapter: adapter,
+    await eng.orMapSyncHandler.handleORMapSyncRespRoot({
+      mapName: 'tags',
+      rootHash: 12345,
+      fullResync: true,
+      timestamp: boundary,
     });
-    await new Promise((r) => setTimeout(r, 25));
-    const hlc = new HLC('n1');
-    const map = new ORMap<string, string>(hlc);
-    engine.registerMap('tags', map);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const eng = engine as any;
-    eng.opLog.push(orOp('1', 'a', '1:0:n1', hlc.now()));
-    eng.opLog.push(orOp('2', 'b', '2:0:n1', hlc.now()));
-    // A pending op for ANOTHER map must be untouched.
-    eng.opLog.push({ ...orOp('3', 'c', '3:0:n1', hlc.now()), mapName: 'other' });
+    await tick();
 
-    await eng.replaceOrMapFromSnapshot('tags', undefined);
-
-    const remaining = eng.opLog.map((o: OpLogEntry) => `${o.mapName}:${o.id}`);
-    expect(remaining).toEqual(['other:3']);
-  });
-
-  test('a subsumed op whose durable delete FAILS aborts the resync (op survives in BOTH memory and disk — never dropped-from-memory-but-kept-on-disk)', async () => {
-    const adapter = new MemoryAdapter();
-    const engine = new SyncEngine({
-      nodeId: 'n1',
-      connectionProvider: new NullConnectionProvider(),
-      storageAdapter: adapter,
-    });
-    await new Promise((r) => setTimeout(r, 25));
-
-    const hlc = new HLC('n1');
-    const preTs = hlc.now();
-    const boundary = hlc.now(); // strictly after preTs
-
-    const map = new ORMap<string, string>(hlc);
-    engine.registerMap('tags', map);
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test seeds the private opLog
-    const eng = engine as any;
-    eng.opLog.push(orOp('1', 'kPre', '10:0:n1', preTs));
-    adapter.ops.push({ id: 1 } as StorageOpLogEntry);
-    // Force the durable delete of the subsumed op to fail.
-    adapter.failDeleteOpIds.add(1);
-
-    await expect(eng.replaceOrMapFromSnapshot('tags', boundary)).rejects.toThrow();
-
-    // Fail-closed: the subsumed op must NOT have been dropped from memory while
-    // surviving on disk — it stays recoverable in BOTH layers so the retried resync
-    // re-attempts its durable delete rather than resurrecting it on the next restart.
-    const remainingIds = eng.opLog.map((o: OpLogEntry) => o.id);
-    expect(remainingIds).toContain('1');
-    expect(adapter.ops.some((o) => o.id === 1)).toBe(true);
-    expect(adapter.deletedOpIds).not.toContain(1);
+    expect(eng.opLog.map((o: OpLogEntry) => o.id)).toEqual(['1', '2']);
+    expect(adapter.ops.map((o) => o.id)).toEqual([1, 2]);
+    expect(adapter.deletedOpIds).toEqual([]);
+    expect(map.allKeys().sort()).toEqual(['kPost', 'kPre']);
+    expect([...adapter.kv.keys()].sort()).toEqual(['tags:kPost', 'tags:kPre']);
+    engine.close();
   });
 
   test('a materialized-key durable remove FAILURE aborts the resync (in-memory state + tombstones intact — no orphan-on-disk after clearing the tombstone)', async () => {
@@ -303,7 +257,8 @@ describe('SyncEngine REPLACE resync — pending-oplog HLC discard (AC15)', () =>
 
     const hlc = new HLC('n1');
     const map = new ORMap<string, string>(hlc);
-    map.add('kOrphan', 'stale'); // local materialized state to discard
+    map.add('kOrphan', 'stale'); // local materialized state to drop
+    adapter.kv.set('tags:kOrphan', map.getRecords('kOrphan'));
     engine.registerMap('tags', map);
 
     // Force the durable removal of the materialized record to fail.
@@ -311,7 +266,7 @@ describe('SyncEngine REPLACE resync — pending-oplog HLC discard (AC15)', () =>
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test reaches the private REPLACE
     const eng = engine as any;
-    await expect(eng.replaceOrMapFromSnapshot('tags', hlc.now())).rejects.toThrow();
+    await expect(eng.replaceOrMapFromSnapshot('tags')).rejects.toThrow();
 
     // Fail-closed: the in-memory map must NOT have been cleared while the durable
     // record survives — clearing first would strand an un-removable orphan on disk
@@ -320,44 +275,15 @@ describe('SyncEngine REPLACE resync — pending-oplog HLC discard (AC15)', () =>
     // the retried resync re-discovers the key and re-attempts its removal.
     expect(map.allKeys()).toContain('kOrphan');
   });
-
-  test('a subsumed op with a non-numeric id is a HARD failure (abort), not a silent skip that leaves it durably retained', async () => {
-    const adapter = new MemoryAdapter();
-    const engine = new SyncEngine({
-      nodeId: 'n1',
-      connectionProvider: new NullConnectionProvider(),
-      storageAdapter: adapter,
-    });
-    await new Promise((r) => setTimeout(r, 25));
-
-    const hlc = new HLC('n1');
-    const preTs = hlc.now();
-    const boundary = hlc.now();
-
-    const map = new ORMap<string, string>(hlc);
-    engine.registerMap('tags', map);
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test seeds the private opLog
-    const eng = engine as any;
-    eng.opLog.push(orOp('not-a-number', 'kPre', '10:0:n1', preTs));
-
-    await expect(eng.replaceOrMapFromSnapshot('tags', boundary)).rejects.toThrow();
-
-    // The un-addressable op stays in memory (not silently spliced) — it is never
-    // dropped-from-memory-but-kept-on-disk.
-    const remainingIds = eng.opLog.map((o: OpLogEntry) => o.id);
-    expect(remainingIds).toContain('not-a-number');
-  });
 });
 
 /**
  * Per-key tombstone attribution across an authoritative REPLACE resync.
  *
- * REPLACE wipes the map, so every key's attribution goes with it, in memory and
- * on disk. What survives is a local remove the server has not acknowledged and
- * that REPLACE retains: its tag is not stored with the map but read from the op
- * log each time a response rebuilds a key's attribution, so it comes back as
- * soon as the snapshot pull reaches that key.
+ * REPLACE drops the attribution held before the map's sync init, in memory and on
+ * disk. What survives is the tag of a local remove the server has not acknowledged:
+ * it stays tombstoned and attributed to its key, and the snapshot pull adds the
+ * server's own tags to it.
  */
 describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
   const KEY_TOMBSTONES_META = attributionBucketKeyOf('K');
@@ -382,9 +308,8 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
   /**
    * Key K holds the value `removed-value` under tag tR and the client removes
    * it; the remove is committed to the op log but not acknowledged. The server
-   * then forces a full resync whose snapshot boundary PRECEDES that remove, so
-   * REPLACE retains the op while wiping the map (items, map-wide tombstones and
-   * attribution alike).
+   * then forces a full resync, which keeps the op and its effect and drops
+   * everything else.
    */
   async function replaceRetainingUnackedRemove() {
     const ctx = await makeEngine();
@@ -400,7 +325,7 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       orTag: tR,
       timestamp: hlc.now(),
     });
-    await engine.persistORMapKeyTombstones('tags', ['K']);
+    await persistAttribution(engine, ['K']);
     expect(ctx.adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([['K', [tR]]]);
 
     await eng.orMapSyncHandler.handleORMapSyncRespRoot({
@@ -410,18 +335,21 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       timestamp: boundary,
     });
 
+    await tick();
+
     const retained = eng.opLog.map((o: OpLogEntry) => o.id);
     expect(retained).toEqual([opId]);
     return { ...ctx, tR, removedRecord };
   }
 
-  test('after REPLACE and before the snapshot pull, no attribution is left in memory or on disk', async () => {
-    const { adapter, engine, map } = await replaceRetainingUnackedRemove();
+  test('after REPLACE and before the snapshot pull, memory and disk attribute the pending remove and nothing else', async () => {
+    const { adapter, engine, map, tR } = await replaceRetainingUnackedRemove();
 
-    expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([]);
-    expect(nonEmptyAttributionEntries(adapter)).toEqual([]);
-    expect(map.getKeyTombstones('K').size).toBe(0);
-    expect(map.getSnapshot().keyTombstones.size).toBe(0);
+    expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([['K', [tR]]]);
+    expect(nonEmptyAttributionEntries(adapter)).toEqual([KEY_TOMBSTONES_META]);
+    expect(adapter.meta.get('__sys__:tags:tombstones')).toEqual([tR]);
+    expect(map.getTombstones()).toEqual([tR]);
+    expect([...map.getSnapshot().keyTombstones]).toEqual([['K', new Set([tR])]]);
     engine.close();
   });
 
@@ -448,10 +376,11 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
   test('the snapshot leaf re-delivering the removed record never renders it: attribution is applied before the merge', async () => {
     const { engine, eng, map, tR, removedRecord } = await replaceRetainingUnackedRemove();
 
-    // Precondition: REPLACE wiped the map-wide tombstone set, so nothing but the
+    // Precondition: the map-wide tombstone set is empty, so nothing but the
     // attribution step can keep the record out. Without this the test could not
     // tell the two orders apart, because a tag already suppressed map-wide is
     // skipped by the merge in either order.
+    map.clear();
     expect(map.getTombstones()).not.toContain(tR);
 
     const rendered: Array<Array<[string, string[]]>> = [];
@@ -478,10 +407,10 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
     map.add('K', 'kept');
     map.add('K', 'gone');
     map.remove('K', 'gone');
-    await engine.persistORMapKeyTombstones('tags', ['K']);
+    await persistAttribution(engine, ['K']);
     expect((adapter.meta.get(KEY_TOMBSTONES_META) as unknown[]).length).toBe(1);
 
-    await eng.replaceOrMapFromSnapshot('tags', undefined);
+    await eng.replaceOrMapFromSnapshot('tags');
 
     expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([]);
     expect(map.getKeyTombstones('K').size).toBe(0);
@@ -495,7 +424,7 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       map.add(key, 'gone');
       map.remove(key, 'gone');
     }
-    await engine.persistORMapKeyTombstones('tags', [first, second, third]);
+    await persistAttribution(engine, [first, second, third]);
     // A bucket written by an earlier session for a key this session never saw.
     adapter.meta.set(attributionBucketKeyOf(onDiskOnly), [[onDiskOnly, ['older-tag']]]);
     // Another map's bucket must not be touched.
@@ -510,18 +439,18 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       order.push(`setMeta ${key}`);
       adapter.meta.set(key, value);
     });
-    jest.spyOn(map, 'clear').mockImplementation(() => {
-      order.push('clear');
-      ORMap.prototype.clear.call(map);
+    jest.spyOn(map, 'retain').mockImplementation((tags) => {
+      order.push('retain');
+      ORMap.prototype.retain.call(map, tags);
     });
 
-    await eng.replaceOrMapFromSnapshot('tags', undefined);
+    await eng.replaceOrMapFromSnapshot('tags');
     setMeta.mockRestore();
 
     expect(nonEmptyAttributionEntries(adapter)).toEqual([]);
     expect(adapter.meta.get(foreign)).toEqual([[first, ['foreign-tag']]]);
-    // All four buckets are emptied before the map is cleared.
-    const clearedAt = order.indexOf('clear');
+    // All four buckets are emptied before the map in memory drops anything.
+    const clearedAt = order.indexOf('retain');
     const bucketWrites = [first, second, third, onDiskOnly].map((key) =>
       order.indexOf(`setMeta ${attributionBucketKeyOf(key)}`),
     );
@@ -532,7 +461,7 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
     engine.close();
   });
 
-  test('a reset that fails part-way aborts before the clear and leaves disk with no more attribution than memory', async () => {
+  test('a reset that fails part-way aborts with memory whole, and the entries it had emptied are stored again', async () => {
     const { adapter, engine, eng, map } = await makeEngine();
     const keys = keysInDistinctBuckets(3);
     const tags = new Map<string, string>();
@@ -540,10 +469,10 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       map.add(key, 'gone');
       tags.set(key, map.remove(key, 'gone')[0]);
     }
-    await engine.persistORMapKeyTombstones('tags', keys);
+    await persistAttribution(engine, keys);
     const before = new Map(keys.map((key) => [key, adapter.meta.get(attributionBucketKeyOf(key))]));
 
-    // Fail on the second bucket the reset reaches, whichever that is.
+    // Fail on the second bucket the reset reaches, whichever that is, and only once.
     let bucketWrites = 0;
     const setMeta = jest.spyOn(adapter, 'setMeta').mockImplementation(async (key, value) => {
       if (key.startsWith('__sys__:tags:keyTombstones:') && ++bucketWrites === 2) {
@@ -551,41 +480,39 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
       }
       adapter.meta.set(key, value);
     });
-    const clear = jest.spyOn(map, 'clear');
+    const retain = jest.spyOn(map, 'retain');
 
-    await expect(eng.replaceOrMapFromSnapshot('tags', undefined)).rejects.toThrow(
+    await expect(eng.replaceOrMapFromSnapshot('tags')).rejects.toThrow(
       'simulated durable setMeta failure',
     );
     setMeta.mockRestore();
 
-    expect(clear).not.toHaveBeenCalled();
+    expect(retain).not.toHaveBeenCalled();
+    await tick();
     for (const key of keys) {
       expect([...map.getKeyTombstones(key)]).toEqual([tags.get(key)]);
-      // Each bucket is either emptied or exactly what it was: never anything
-      // memory does not hold.
-      const onDisk = adapter.meta.get(attributionBucketKeyOf(key));
-      expect([[], before.get(key)]).toContainEqual(onDisk);
+      expect(adapter.meta.get(attributionBucketKeyOf(key))).toEqual(before.get(key));
     }
-    expect(nonEmptyAttributionEntries(adapter)).toHaveLength(2);
     engine.close();
   });
 
-  test('an attribution persist that lands during the reset does not refill a bucket already emptied', async () => {
+  test('a server remove that lands during the reset stays, and the attribution held before is gone', async () => {
     const { adapter, engine, eng, map } = await makeEngine();
     const keys = keysInDistinctBuckets(2);
     for (const key of keys) {
       map.add(key, 'gone');
       map.remove(key, 'gone');
     }
-    await engine.persistORMapKeyTombstones('tags', keys);
+    await persistAttribution(engine, keys);
     expect(nonEmptyAttributionEntries(adapter)).toHaveLength(2);
 
-    await persistDuringReset(adapter, engine, map, keys, () =>
-      eng.replaceOrMapFromSnapshot('tags', undefined),
+    const key = await persistDuringReset(adapter, engine, keys, () =>
+      eng.replaceOrMapFromSnapshot('tags'),
     );
 
-    expect(map.getSnapshot().keyTombstones.size).toBe(0);
-    expect(nonEmptyAttributionEntries(adapter)).toEqual([]);
+    expect([...map.getSnapshot().keyTombstones]).toEqual([[key, new Set(['server-tag'])]]);
+    expect(nonEmptyAttributionEntries(adapter)).toEqual([attributionBucketKeyOf(key)]);
+    expect(adapter.meta.get(attributionBucketKeyOf(key))).toEqual([[key, ['server-tag']]]);
     engine.close();
   });
 
@@ -594,21 +521,21 @@ describe('SyncEngine REPLACE resync — per-key tombstone attribution', () => {
     map.add('K', 'kept');
     map.add('K', 'gone');
     const [tag] = map.remove('K', 'gone');
-    await engine.persistORMapKeyTombstones('tags', ['K']);
+    await persistAttribution(engine, ['K']);
     const persistedBefore = adapter.meta.get(KEY_TOMBSTONES_META);
     expect(persistedBefore).toEqual([['K', [tag]]]);
 
-    const clear = jest.spyOn(map, 'clear');
+    const retain = jest.spyOn(map, 'retain');
     adapter.failSetMetaKeys.add(KEY_TOMBSTONES_META);
 
-    await expect(eng.replaceOrMapFromSnapshot('tags', engine.getHLC().now())).rejects.toThrow(
+    await expect(eng.replaceOrMapFromSnapshot('tags')).rejects.toThrow(
       'simulated durable setMeta failure',
     );
 
     // Fail-closed: the durable reset comes first, so its failure leaves the
     // in-memory attribution untouched instead of clearing it while disk still
     // claims the old one.
-    expect(clear).not.toHaveBeenCalled();
+    expect(retain).not.toHaveBeenCalled();
     expect(map.get('K')).toEqual(['kept']);
     expect([...map.getKeyTombstones('K')]).toEqual([tag]);
     expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual(persistedBefore);
@@ -643,8 +570,9 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
     map.add('K', 'kept');
     map.add('K', 'gone');
     const [tag] = map.remove('K', 'gone');
-    await engine.persistORMapKey('tags', 'K');
-    await engine.persistORMapKeyTombstones('tags', ['K']);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine's OR-Map storage is private
+    await (engine as any).persistOrMap('tags', [listEntry('K')]);
+    await persistAttribution(engine, ['K']);
     expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([['K', [tag]]]);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the reset is private to the engine and only reachable from a server reset message
@@ -668,12 +596,12 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
   test('a FAILED attribution reset aborts the map reset before the map is cleared (memory and disk both keep the old attribution)', async () => {
     const { adapter, engine, eng, map, tag } = await engineWithAttributedTombstone();
     const persistedBefore = adapter.meta.get(KEY_TOMBSTONES_META);
-    const clear = jest.spyOn(map, 'clear');
+    const retain = jest.spyOn(map, 'retain');
     adapter.failSetMetaKeys.add(KEY_TOMBSTONES_META);
 
     await expect(eng.resetMap('tags')).rejects.toThrow('simulated durable setMeta failure');
 
-    expect(clear).not.toHaveBeenCalled();
+    expect(retain).not.toHaveBeenCalled();
     expect(map.get('K')).toEqual(['kept']);
     expect([...map.getKeyTombstones('K')]).toEqual([tag]);
     expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual(persistedBefore);
@@ -689,7 +617,7 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
       map.add(key, 'gone');
       map.remove(key, 'gone');
     }
-    await engine.persistORMapKeyTombstones('tags', [first, second]);
+    await persistAttribution(engine, [first, second]);
     adapter.meta.set(attributionBucketKeyOf(onDiskOnly), [[onDiskOnly, ['older-tag']]]);
     const foreign = orMapKeyTombstonesBucketKey('other', orMapKeyTombstonesBucketOf(first));
     adapter.meta.set(foreign, [[first, ['foreign-tag']]]);
@@ -700,9 +628,9 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
       order.push(`setMeta ${key}`);
       adapter.meta.set(key, value);
     });
-    jest.spyOn(map, 'clear').mockImplementation(() => {
-      order.push('clear');
-      ORMap.prototype.clear.call(map);
+    jest.spyOn(map, 'retain').mockImplementation((tags) => {
+      order.push('retain');
+      ORMap.prototype.retain.call(map, tags);
     });
 
     await eng.resetMap('tags');
@@ -711,7 +639,7 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
     expect(nonEmptyAttributionEntries(adapter)).toEqual([]);
     expect(map.getSnapshot().keyTombstones.size).toBe(0);
     expect(adapter.meta.get(foreign)).toEqual([[first, ['foreign-tag']]]);
-    const clearedAt = order.indexOf('clear');
+    const clearedAt = order.indexOf('retain');
     expect(clearedAt).toBeGreaterThan(0);
     for (const key of ['K', first, second, onDiskOnly]) {
       const at = order.indexOf(`setMeta ${attributionBucketKeyOf(key)}`);
@@ -721,20 +649,20 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
     engine.close();
   });
 
-  test('an attribution persist that lands during the reset does not refill a bucket already emptied', async () => {
+  test('a server remove that lands during the reset stays, and the attribution held before is gone', async () => {
     const { adapter, engine, eng, map } = await engineWithAttributedTombstone();
     const [other] = keysInDistinctBuckets(2).filter(
       (key) => attributionBucketKeyOf(key) !== KEY_TOMBSTONES_META,
     );
     map.add(other, 'gone');
     map.remove(other, 'gone');
-    await engine.persistORMapKeyTombstones('tags', [other]);
+    await persistAttribution(engine, [other]);
     expect(nonEmptyAttributionEntries(adapter)).toHaveLength(2);
 
-    await persistDuringReset(adapter, engine, map, ['K', other], () => eng.resetMap('tags'));
+    const key = await persistDuringReset(adapter, engine, ['K', other], () => eng.resetMap('tags'));
 
-    expect(map.getSnapshot().keyTombstones.size).toBe(0);
-    expect(nonEmptyAttributionEntries(adapter)).toEqual([]);
+    expect([...map.getSnapshot().keyTombstones]).toEqual([[key, new Set(['server-tag'])]]);
+    expect(nonEmptyAttributionEntries(adapter)).toEqual([attributionBucketKeyOf(key)]);
     engine.close();
   });
 
@@ -745,7 +673,7 @@ describe('SyncEngine map reset — per-key tombstone attribution', () => {
     adapter.failSetMetaKeys.clear();
 
     map.applyTombstone('server-tag', 'K');
-    const persisted = engine.persistORMapKeyTombstones('tags', ['K']).then(() => 'persisted');
+    const persisted = persistAttribution(engine, ['K']).then(() => 'persisted');
     expect(await Promise.race([persisted, tick(200).then(() => 'still held')])).toBe('persisted');
     expect(adapter.meta.get(KEY_TOMBSTONES_META)).toEqual([['K', [tag, 'server-tag']]]);
     engine.close();

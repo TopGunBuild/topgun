@@ -155,7 +155,7 @@ export class OpOrigins {
   }
 
   /**
-   * The op was retired without an acceptance (refused, dropped, discarded). Its
+   * The op was retired without an acceptance (refused or dropped). Its
    * id never settles; if it belongs to the current origin, the origin is
    * replaced, so later floors are not held at it.
    */

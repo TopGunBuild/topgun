@@ -3,7 +3,8 @@
  * newer write of its key, however late the storage answers (TG-SYNC-004 (f)).
  *
  * The server orders LWW writes by arrival (TG-KEY-001), so the last one to reach
- * it is the value of the key on every device. Runs the binary named by
+ * it is the value of the key on every device. And a write made while an OR-Map loads
+ * keeps what an earlier session stored (TG-SYNC-004 (g)). Runs the binary named by
  * RUST_SERVER_BINARY. Waits poll with a ceiling.
  */
 
@@ -14,6 +15,7 @@ import { spawnRustServer, createTestToken, MemoryStorageAdapter, SpawnedServer }
 
 const WAIT_MS = 15_000;
 const MAP = 'stored-writes';
+const TAGS = 'stored-tags';
 const KEYS = ['k1', 'k2', 'k3'];
 const token = createTestToken('admin-1', ['admin']);
 
@@ -29,13 +31,24 @@ async function until(what: string, probe: () => boolean | Promise<boolean>): Pro
   }
 }
 
-/** Its read of the stored ops is taken when it is asked for, and answered when a test says so. */
+/**
+ * One slow read, of the stored ops or of the entry `slowKey`: taken when it is asked for,
+ * and answered when a test says so.
+ */
 class SlowReadStorage extends MemoryStorageAdapter {
   answer: Promise<void> = Promise.resolve();
+  slowKey: string | undefined;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stored values have any shape
+  override async get(key: string): Promise<any> {
+    const read = await super.get(key);
+    if (key === this.slowKey) await this.answer;
+    return read;
+  }
 
   override async getPendingOps(): Promise<OpLogEntry[]> {
     const read = [...(await super.getPendingOps())];
-    await this.answer;
+    if (this.slowKey === undefined) await this.answer;
     return read;
   }
 }
@@ -107,5 +120,74 @@ describe('Integration: writes stored by an earlier session', () => {
     for (const key of KEYS) {
       expect(((await storage.get(`${MAP}:${key}`)) as { value: Value }).value).toEqual({ v: 'b' });
     }
+  });
+
+  test('an OR add and a remove made while the map loads keep what was stored, here and everywhere', async () => {
+    const storage = new SlowReadStorage();
+    const tagsOf = (client: TopGunClient) => {
+      const map = client.getORMap<string, string>(TAGS);
+      return { a: map.get('a').sort(), z: map.get('z').sort() };
+    };
+    const acknowledged = async (client: TopGunClient) =>
+      client.getPendingOpsCount() === 0 && (await storage.getPendingOps()).length === 0;
+
+    const first = await start(storage);
+    const earlier = first.getORMap<string, string>(TAGS);
+    earlier.add('a', 'doomed');
+    earlier.add('a', 'kept');
+    earlier.add('z', 'old');
+    await until('the first writes are acknowledged', () => acknowledged(first));
+    await first.close();
+
+    // `a` is read, and the load waits for the list of `z`. Offline, because a walk would
+    // bring back from the server what the writes took from the storage.
+    storage.answer = new Promise(() => undefined);
+    storage.slowKey = `${TAGS}:z`;
+    const second = await start(storage, false);
+    const map = second.getORMap<string, string>(TAGS);
+    await until('the first list is loaded', () => map.get('a').length === 2);
+    map.add('z', 'fresh');
+    map.remove('a', 'doomed');
+    await until(
+      'the writes are stored during the load',
+      async () => (await storage.getPendingOps()).length === 2,
+    );
+    expect(map.get('z')).toEqual(['fresh']);
+    await second.close();
+    storage.slowKey = undefined;
+    storage.answer = Promise.resolve();
+
+    const expected = { a: ['kept'], z: ['fresh', 'old'] };
+    const hasAll = (client: TopGunClient) =>
+      JSON.stringify(tagsOf(client)) === JSON.stringify(expected);
+    const offline = async () => {
+      const client = await start(storage, false);
+      client.getORMap<string, string>(TAGS);
+      await sleep(50);
+      expect(tagsOf(client)).toEqual(expected);
+      await client.close();
+    };
+    await offline();
+
+    const third = await start(storage);
+    third.getORMap<string, string>(TAGS);
+    await until('the writes are acknowledged', () => acknowledged(third));
+    // A reloaded device may be answered with a full resync, whose walk brings the older
+    // values back a moment later.
+    await until('the reloaded device has everything', () => hasAll(third));
+
+    const fresh = new TopGunClient({
+      storage: new MemoryStorageAdapter(),
+      serverUrl: `ws://localhost:${server.port}/ws`,
+      auth: { getToken: async () => token },
+    });
+    opened.push(fresh);
+    // Open before the connection, whose sync start pulls the open maps.
+    fresh.getORMap<string, string>(TAGS);
+    await fresh.start();
+    await until('the fresh client is synced', () => hasAll(fresh));
+
+    await third.close();
+    await offline();
   });
 });

@@ -202,13 +202,14 @@ describe('Map-name validation guard (getMap/getORMap)', () => {
   describe('AC5b — TopGunClient restore path skips a key owned by a LONGER held name', () => {
     it('restoring map "a" does NOT absorb "a:b:k" when both "a" and "a:b" are held', async () => {
       // Seed a legacy store: sibling "a" holds key "k1"; a colon-named "a:b" holds
-      // key "k" (storage key "a:b:k"). Both are surfaced in the connection held-set.
+      // key "k" (storage key "a:b:k").
       const ts = { millis: Date.now(), counter: 0, nodeId: 'A' };
       storage.kvStore.set('a:k1', [{ value: 'own', timestamp: ts, tag: 't-own' }]);
       storage.kvStore.set('a:b:k', [{ value: 'sibling', timestamp: ts, tag: 't-sib' }]);
 
-      // Drive the shared discriminator: both names held for this connection.
-      (client as any).syncEngine.heldOrMapNames = new Set(['a', 'a:b']);
+      // Both names are held: they have a marker in the store, which is what a load reads.
+      storage.metaStore.set('__sys__:a:ormap', 1);
+      storage.metaStore.set('__sys__:a:b:ormap', 1);
 
       const mapA = client.getORMap<string, string>('a');
       await new Promise((r) => setTimeout(r, 50));

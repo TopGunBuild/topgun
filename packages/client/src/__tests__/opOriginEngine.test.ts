@@ -455,7 +455,7 @@ describe('op origins over the engine', () => {
       expect(Math.max(...reported(mock.sent, o))).toBe(1);
     });
 
-    it('a REPLACE-discarded id pins its origin floor', async () => {
+    it('REPLACE leaves a pending op and its origin alone: the floor passes the id once its row is deleted', async () => {
       const store = new RowStore();
       const { engine, mock } = await boot(store);
       await engine.recordOperation('tags', 'OR_ADD', 'b', {
@@ -468,10 +468,16 @@ describe('op origins over the engine', () => {
       await (
         engine as unknown as { replaceOrMapFromSnapshot: (m: string) => Promise<void> }
       ).replaceOrMapFromSnapshot('tags');
-      expect(store.rows.has(1)).toBe(false);
+      expect(store.rows.has(1)).toBe(true);
       await mock.deliver(applied('2'));
       await jest.advanceTimersByTimeAsync(2_000);
       expect(Math.max(...reported(mock.sent, o))).toBe(1);
+      await mock.deliver(applied('1'));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(store.rows.has(1)).toBe(false);
+      expect(Math.max(...reported(mock.sent, o))).toBe(3);
+      await put(engine, 'y');
+      expect(store.row(3).opOrigin).toBe(o);
     });
 
     it('a delete resolved for an id this engine did not see accepted settles nothing', async () => {

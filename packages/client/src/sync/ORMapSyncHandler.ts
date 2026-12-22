@@ -41,26 +41,26 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         // Authoritative REPLACE resync: the server has FORGOTTEN or found this
         // client REGRESSED, so an incremental delta could re-admit a record whose
         // tombstone was already pruned (the server no longer holds the per-tag
-        // epoch to suppress it). DISCARD the materialized local OR-Map AND every
-        // pending pre-snapshot op, then pull the full server snapshot: the now-empty
-        // local tree makes the merkle walk transfer the server's entire state. The
+        // epoch to suppress it). Drop what the map held before its sync init, then
+        // pull the full server snapshot: the walk of the now almost empty local tree
+        // transfers the server's entire state. Pending ops all stay: they are in the
+        // server's hands or still owed to it, and the snapshot does not say which. The
         // covering epoch is deliberately NOT confirmed here — it is confirmed only
         // after the snapshot leaves are durably applied, which is what re-enables
         // this client's ACKs server-side (delivered_conn set on resync completion).
-        await this.config.onFullResync(mapName, timestamp);
+        await this.config.onFullResync(mapName);
         if (this.outlivedItsConnection(mapName, generationAtEntry)) {
           // The connection this root arrived on was replaced while the local
-          // state was being discarded. A request sent now would reach the next
+          // state was being dropped. A request sent now would reach the next
           // connection outside the walk its own root opens, and its answer
           // would be taken for one of that walk's, ending the count one
-          // response early (TG-MRK-002). The next root finds the map empty and
-          // pulls the snapshot itself.
+          // response early (TG-MRK-002). The next connection syncs the map anew.
           logger.info({ mapName }, 'ORMap full-resync root outlived its connection; not pulling');
           return;
         }
         logger.info(
           { mapName },
-          'ORMap full-resync REPLACE: discarded local state, pulling snapshot',
+          'ORMap full-resync REPLACE: dropped local state, pulling snapshot',
         );
         this.openWalk(mapName, coveringEpoch);
         this.config.sendMessage({
@@ -72,6 +72,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         }
         return;
       }
+      this.config.onIncrementalRoot?.(mapName);
       const localTree = map.getMerkleTree();
       if (rootHash === 0) {
         // A zero root means the server holds no leaf for this map at all, so it
@@ -394,62 +395,17 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     const { mapName, path, coveringEpoch, entries } = payload;
     const map = this.config.getMap(mapName);
     if (map instanceof ORMap) {
-      let totalAdded = 0;
-      let totalUpdated = 0;
-      const changedKeys: string[] = [];
-      const pendingFor = this.pendingRemoveLookup(mapName);
-      // Keys the server serves a record for under a tag this client has
-      // tombstoned: each is pushed below even if it holds no live record here.
-      const healedKeys = new Set<string>();
-
-      // The keys this client holds under the leaf's path, taken before the
-      // merge so that a key the response introduces is not mistaken for one
-      // the server left out. Without a path the response's scope is unknown and
-      // no absence can be inferred from it.
+      // The keys this client holds under the leaf's path. A leaf response lists every
+      // key the server holds there, so a local key it leaves out has no leaf on the
+      // server and therefore no server-attributed tombstone. Without a path the
+      // response's scope is unknown and no absence can be inferred from it.
       const localKeysInScope =
         typeof path === 'string' ? localKeysUnder(map.getMerkleTree(), path) : [];
-
-      // After every await below the generation is read again, and a leaf whose
-      // connection was replaced meanwhile stops there: it merges, attributes,
-      // persists and pushes nothing more. What it carries is the server's state
-      // as of the lost connection. The next connection may have been answered
-      // with a full resync and have discarded the map since, precisely so that
-      // a record whose tombstone the server has pruned is not held here; merged
-      // now, such a record would differ from the server and be pushed back to
-      // it (TG-MRK-002). Nothing is lost by dropping the rest: it came from the
-      // server, and the current walk fetches whatever still differs.
-
-      for (const entry of entries) {
-        const { key, records, tombstones } = entry;
-        const mirrored = this.mirrorKeyTombstones(map, key, tombstones, pendingFor, records);
-        if (mirrored.changed) changedKeys.push(key);
-        if (mirrored.healed) healedKeys.add(key);
-        const result = map.mergeKey(key, records, tombstones);
-        totalAdded += result.added;
-        totalUpdated += result.updated;
-        // Persist server-origin merge so it survives an offline reload (symmetric with LWW).
-        await this.config.persistKey(mapName, key);
-        if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
-      }
-
-      // A leaf response lists every key the server holds under its path, so a
-      // local key it leaves out has no leaf on the server and therefore no
-      // server-attributed tombstone.
-      const listed = new Set(entries.map((e: { key: string }) => e.key));
-      const omitted = localKeysInScope.filter((key) => !listed.has(key));
-      this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
-
-      await this.persistAttributionIfChanged(mapName, changedKeys);
+      const healedKeys = await this.mergeAndStore(map, mapName, entries, localKeysInScope);
+      // What was merged is the server's state as of a connection that is gone: it is
+      // stored, or dropped by the full resync that answered the next one, and this
+      // response pushes and confirms nothing more.
       if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
-
-      if (totalAdded > 0 || totalUpdated > 0) {
-        await this.config.persistTombstones(mapName);
-        if (this.outlivedItsConnection(mapName, walkEntry.generation)) return;
-        logger.info(
-          { mapName, added: totalAdded, updated: totalUpdated },
-          'Synced ORMap records from server',
-        );
-      }
 
       // The leaf entries (including their tombstone tags) are now durably
       // applied. Their epoch is not confirmed here: it only lowers the walk's
@@ -459,7 +415,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       // Now push any local records that server might not have. A healed key is
       // one of the response's keys, so it goes out in this same single push,
       // once, whether or not it holds a live record.
-      const keysToCheck = Array.from(listed);
+      const keysToCheck = Array.from(new Set(entries.map((entry) => entry.key)));
       await this.pushORMapDiff(mapName, keysToCheck, map, healedKeys);
     }
   }
@@ -479,38 +435,8 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     if (map instanceof ORMap) {
       // Read before the first await, as the bucket and leaf handlers do.
       const generationAtEntry = this.walkFor(mapName).generation;
-      let totalAdded = 0;
-      let totalUpdated = 0;
-      const changedKeys: string[] = [];
-      const pendingFor = this.pendingRemoveLookup(mapName);
-      const healedKeys = new Set<string>();
-
-      for (const entry of entries) {
-        const { key, records, tombstones } = entry;
-        const mirrored = this.mirrorKeyTombstones(map, key, tombstones, pendingFor, records);
-        if (mirrored.changed) changedKeys.push(key);
-        if (mirrored.healed) healedKeys.add(key);
-        const result = map.mergeKey(key, records, tombstones);
-        totalAdded += result.added;
-        totalUpdated += result.updated;
-        // Persist server-origin merge so it survives an offline reload (symmetric with LWW).
-        await this.config.persistKey(mapName, key);
-        // As in the leaf handler: once its connection was replaced, a response
-        // applies nothing more, confirms nothing and pushes nothing.
-        if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
-      }
-
-      await this.persistAttributionIfChanged(mapName, changedKeys);
+      const healedKeys = await this.mergeAndStore(map, mapName, entries);
       if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
-
-      if (totalAdded > 0 || totalUpdated > 0) {
-        await this.config.persistTombstones(mapName);
-        if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
-        logger.info(
-          { mapName, added: totalAdded, updated: totalUpdated },
-          'Merged ORMap diff from server',
-        );
-      }
 
       // The diff entries (including tombstone tags) are now durably applied —
       // confirm the covering epoch so the server's cursor advances.
@@ -524,6 +450,61 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         await this.pushORMapDiff(mapName, Array.from(healedKeys), map, healedKeys);
       }
     }
+  }
+
+  /**
+   * Merges the entries of one response, in one step, and stores what they changed.
+   *
+   * Every change is handed to the storage in that step too, before anything is awaited.
+   * Left for later it would be lost to it: once the connection is replaced a response
+   * stops, memory already equals the server, and the next root confirms an epoch whose
+   * tombstones no storage entry holds (TG-MRK-002). For the same reason a listener of the
+   * map that throws ends the merge, but not the storing of what was merged.
+   *
+   * @param covered the keys the response speaks for; one it has no entry for is held by
+   * the server in no form
+   * @returns the keys the server serves a record for under a tag this client has
+   * tombstoned: each is pushed even if it holds no live record here
+   */
+  private async mergeAndStore(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
+    map: ORMap<any, any>,
+    mapName: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as above, for the records of the response
+    entries: Array<{ key: string; records: any[]; tombstones: string[] }>,
+    covered: string[] = [],
+  ): Promise<Set<string>> {
+    const pendingFor = this.pendingRemoveLookup(mapName);
+    const healedKeys = new Set<string>();
+    const mergedKeys = new Set<string>();
+    const changedKeys: string[] = [];
+    let added = 0;
+    let updated = 0;
+    const thrown: unknown[] = [];
+    try {
+      for (const { key, records, tombstones } of entries) {
+        mergedKeys.add(key);
+        if (this.mirrorKeyTombstones(map, key, tombstones, pendingFor, changedKeys, records)) {
+          healedKeys.add(key);
+        }
+        const result = map.mergeKey(key, records, tombstones);
+        added += result.added;
+        updated += result.updated;
+      }
+      const omitted = covered.filter((key) => !mergedKeys.has(key));
+      this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
+    } catch (err) {
+      thrown.push(err);
+    }
+    await Promise.all([
+      this.persistAttributionIfChanged(mapName, changedKeys),
+      ...Array.from(mergedKeys, (key) => this.config.persistKey(mapName, key)),
+    ]);
+    if (thrown.length > 0) throw thrown[0];
+    if (added > 0 || updated > 0) {
+      logger.info({ mapName, added, updated }, 'Merged ORMap records from server');
+    }
+    return healedKeys;
   }
 
   /**
@@ -575,8 +556,10 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * the pending ones), and a remove the server simply has not received yet
    * would be mistaken for one it lost.
    *
-   * @returns `changed`: whether the key's attributed set changed; `healed`:
-   * whether a tag was kept because the server serves it live
+   * The key is appended to `changedKeys` if its attributed set changes, before the map's
+   * listeners hear of it: one that throws must not hide the change.
+   *
+   * @returns whether a tag was kept because the server serves it live
    */
   private mirrorKeyTombstones(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
@@ -584,8 +567,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     key: string,
     serverTombstones: Iterable<string>,
     pendingFor: PendingRemoveLookup,
+    changedKeys: string[],
     serverLiveRecords: ReadonlyArray<{ tag: string }> = [],
-  ): { changed: boolean; healed: boolean } {
+  ): boolean {
     const next = new Set(serverTombstones);
     for (const tag of pendingFor(key)) {
       next.add(tag);
@@ -597,9 +581,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         healed = true;
       }
     }
-    const previous = map.getKeyTombstones(key);
+    if (!sameTags(map.getKeyTombstones(key), next)) changedKeys.push(key);
     map.setKeyTombstones(key, next);
-    return { changed: !sameTags(previous, next), healed };
+    return healed;
   }
 
   /**
@@ -618,9 +602,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     changedKeys: string[],
   ): void {
     for (const key of keys) {
-      if (this.mirrorKeyTombstones(map, key, [], pendingFor).changed) {
-        changedKeys.push(key);
-      }
+      this.mirrorKeyTombstones(map, key, [], pendingFor, changedKeys);
     }
   }
 
@@ -631,13 +613,22 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * at all. Only the changed keys are handed over, so that storage is rewritten
    * for them and not for the whole map.
    *
+   * The map-wide tombstone set always goes with it, named first: a response brings a
+   * tombstone only as part of a key's attribution, and the attribution goes again once
+   * the server has pruned the tombstone. Held by the bucket alone, the tag would then
+   * leave the disk, and after a restart a pending add of it would show the removed
+   * value and push it back to everyone (TG-OR-009).
+   *
    * A rejection is not caught here: it propagates out of the handler exactly as
    * a failed record or tombstone persist does, so the covering epoch that
    * follows is not confirmed on top of attribution that never reached disk.
    */
   private async persistAttributionIfChanged(mapName: string, changedKeys: string[]): Promise<void> {
     if (changedKeys.length > 0) {
-      await this.config.persistKeyTombstones(mapName, changedKeys);
+      await Promise.all([
+        this.config.persistTombstones(mapName),
+        this.config.persistKeyTombstones(mapName, changedKeys),
+      ]);
     }
   }
 
@@ -698,32 +689,32 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
   /**
    * Send ORMAP_SYNC_INIT message to server to start sync.
    * Encapsulates sync init message construction.
+   * @returns whether an init was handed to the transport
    */
-  public sendSyncInit(mapName: string, lastSyncTimestamp: number): void {
+  public sendSyncInit(mapName: string, lastSyncTimestamp: number): boolean {
     this.lastSyncTimestamp = lastSyncTimestamp;
     // A sync init starts a new walk: nothing of an earlier connection or round
     // survives it, and a response still being handled from before it is stale.
     this.walks.set(mapName, newWalkState((this.walks.get(mapName)?.generation ?? 0) + 1));
     const map = this.config.getMap(mapName);
-    if (map instanceof ORMap) {
-      logger.info({ mapName }, 'Starting Merkle sync for ORMap');
-      const tree = map.getMerkleTree();
-      const rootHash = tree.getRootHash();
+    if (!(map instanceof ORMap)) return false;
+    logger.info({ mapName }, 'Starting Merkle sync for ORMap');
+    const tree = map.getMerkleTree();
+    const rootHash = tree.getRootHash();
 
-      // Build bucket hashes for all non-empty buckets at depth 0
-      const bucketHashes: Record<string, number> = tree.getBuckets('');
+    // Build bucket hashes for all non-empty buckets at depth 0
+    const bucketHashes: Record<string, number> = tree.getBuckets('');
 
-      this.config.sendMessage({
-        type: 'ORMAP_SYNC_INIT',
-        mapName,
-        rootHash,
-        bucketHashes,
-        lastSyncTimestamp,
-        // Report the client's confirmed-apply cursor so the server can detect a
-        // REGRESSED replica (claim < stored cursor) and route it to a full resync.
-        claimedEpoch: this.config.getClaimedEpoch(),
-      });
-    }
+    return this.config.sendMessage({
+      type: 'ORMAP_SYNC_INIT',
+      mapName,
+      rootHash,
+      bucketHashes,
+      lastSyncTimestamp,
+      // Report the client's confirmed-apply cursor so the server can detect a
+      // REGRESSED replica (claim < stored cursor) and route it to a full resync.
+      claimedEpoch: this.config.getClaimedEpoch(),
+    });
   }
 
   /**

@@ -155,8 +155,8 @@ export function assertValidMapName(name: string): void {
 }
 
 /**
- * Longest-held-name restore discriminator (shared by both OR-Map restore seams:
- * `TopGunClient.restoreORMap` and `SyncEngine.instantiateAndRestoreOrMap`).
+ * Longest-held-name discriminator for the stored keys of an OR-Map, read by its load
+ * and its reset.
  *
  * The flat `${mapName}:${key}` scheme is not injective for legacy colon-named
  * stores, so a key matched by prefix `${mapName}:` may actually belong to a
@@ -164,8 +164,8 @@ export function assertValidMapName(name: string): void {
  * `keyPart` is owned by a longer map iff some colon-prefix of `keyPart`, joined
  * back onto `mapName`, is itself a held name (e.g. remainder `b:k` under `a`
  * yields candidate `a:b` — if `a:b` is held, `a:b:k` belongs to `a:b`, not `a`).
- * The held-set is the discriminator; when it is `null` (before the first sync of
- * a connection) no longer name is known and nothing is skipped.
+ * The held-set is the discriminator: the names that have a marker or a tombstone set
+ * in the store. When it is `null` no longer name is known and nothing is skipped.
  */
 export function keyBelongsToLongerHeldName(
   mapName: string,

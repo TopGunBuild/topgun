@@ -2782,6 +2782,15 @@ weaker than a test.
     key's tombstone. From a device with no live claim it stays, unless a healing client syncs the
     map again — one that carries the `mirrorKeyTombstones` heal of the TS client and keeps its
     tombstones in persistent storage.
+  - A replay the server skips by its mark (`TG-SYNC-005`) is acknowledged like a first copy. A device
+    that was away until it was forgotten and the tombstone pruned therefore keeps such an add over a
+    full resync, and its next walk pushes the removed value back for everyone; that walk can also
+    push the add before the server has answered its resend (TODO-1160). A device that confirmed the
+    tombstone keeps it in its stored set, whatever the server prunes, and is not affected.
+  - An add delivered for the first time after its tombstone was pruned is applied like any other. On a
+    forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
+    the key; if a full resync comes first (a reload under active protection is answered with one,
+    TODO-739), it drops the tombstone and the value is back for everyone.
   - Two live clients configured with one `nodeId` can mint one tag for two adds: equal values
     collapse into one entry, and an add of a tag the other removed is suppressed.
   - A released client whose configured `nodeId` holds `|` or `#` makes inadmissible tags; its adds
@@ -2912,18 +2921,29 @@ weaker than a test.
   `ORMapSyncHandler.onConnectionLost`; not when `ClusterClient.forceReconnect()` drops its
   connections, which reports no loss, TODO-1158), and every handler
   reads it at entry and again after each await that precedes a request, a count change, a push or
-  a confirm, and after each await inside the loop that merges a response's entries: a response
-  resumed under a changed generation applies nothing more (no record, tombstone or attribution),
-  so a snapshot served before the loss cannot be written over a map the next connection has
-  replaced by a full resync; it likewise sends, counts and confirms nothing on
-  the next connection, and the sync start (`SyncEngine.startMerkleSync`) checks the engine's
+  a confirm; the entries of a response are merged, and every storage entry they change is named to
+  the storage, in one step before the first await, so a response resumed under a changed generation
+  has nothing left to apply, a snapshot served before the loss cannot be written over a map the next
+  connection has replaced by a full resync, and no change is left that storage does not know of; it
+  sends, counts and confirms nothing on the next connection, and the sync start (`SyncEngine.startMerkleSync`) checks the engine's
   connection generation after each await, so it sends no sync init on a connection it did not
   start on; (2) a handler is entered synchronously when its frame arrives. A
   server-sent `BATCH` would break (2): `SyncEngine.handleBatch` awaits each inner message, so a
   later frame of the batch could enter after the connection changed. The Rust server sends no
   outbound `BATCH` today. A walk whose handling failed, whose
   root or one of whose leaves conveyed no epoch, or one of whose requests is never answered,
-  confirms nothing (fail closed). **Reload limit:** a reloaded device claims epoch 0 (its confirmed
+  confirms nothing (fail closed). An epoch reported while the map loads, is being reset or owes a
+  storage entry (`TG-SYNC-004` (g)) waits, the highest of them, and is confirmed once nothing is owed;
+  a lost connection and a full resync drop it. **An OR-Map's sync init** is sent once per connection,
+  after the held-map snapshot is taken or has failed, once the read of the stored ops has answered or
+  failed (a full resync must know the pending ones, or it drops the tombstone that keeps an add of
+  theirs removed) and once the map's load has ended, each map for itself; a map whose load never ends
+  is not synced, nor is any OR-Map while that read has not ended, and the device then confirms no
+  epoch. **A full
+  resync** drops what the map held before that init, in memory and on disk, and keeps what came after
+  it and every pending op: the server answers from a snapshot no older than the init, so whatever is
+  acknowledged or pushed to the client after the init may be missing from it, and no later walk of
+  the connection brings it. It takes no op out of the op log and deletes no op row. **Reload limit:** a reloaded device claims epoch 0 (its confirmed
   epoch is not persisted), so under active protection it is answered with a full resync, not the
   in-sync branch; tracker TODO-739.
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
@@ -2979,10 +2999,18 @@ weaker than a test.
   `a full-resync root still discarding local state when the connection is lost opens no walk on the next connection`,
   `a zero root still clearing stale attribution when the connection is lost opens no walk on the next connection`,
   `a response still being applied when the connection is lost sends and confirms nothing afterwards`,
-  `a leaf still being applied when the connection is lost applies nothing more once the next connection has replaced the map`,
-  `a diff response still being applied when the connection is lost applies nothing more`;
+  `a leaf still being stored when the connection is lost leaves nothing in a map the next connection has replaced`,
+  `a diff response still being stored when the connection is lost pushes and confirms nothing`;
   and in `packages/client/src/__tests__/SyncEngine.test.ts`,
   `a sync start still enumerating held maps when the connection is lost sends no sync init afterwards`.
+  TS, the waiting epoch, the init and the full resync
+  (`packages/client/src/__tests__/orMapStoredState.test.ts`, describes
+  `the covering epoch of a map that owes`, `the sync init and the full resync` and
+  `what a full resync keeps`; shown red with a walk that counts only its own writes (M4), with an
+  init sent before the load ended (M5b) or before the held-map snapshot (M5e), with a reset that does
+  not look at the values it removes (M5d), with a note begun at the root (M6a) or without a handed-over
+  init (M6d)), the model of `TG-SYNC-004` (g), and `ORMap.retain`
+  (`packages/core/src/__tests__/ORMap.retain.test.ts`).
   TS, per-key tombstones (`packages/client/src/sync/__tests__/ORMapKeyTombstones.test.ts`) — under
   `pushORMapDiff`: `the entry for key B carries no tag that was removed from key A` and
   `the entry for key B carries the tag that was removed from key B`; under
@@ -3192,9 +3220,9 @@ weaker than a test.
   first admission of every socket and, while authenticated, within a second of a rise (otherwise at
   the next admission): every op whose row carries that origin and whose id is a decimal id below the
   floor was accepted by the server on an ack this engine received. An issued id settles only when an
-  ack of this engine flipped its op and the adapter call that deleted its row resolved; a refused,
-  dropped or discarded id never settles, and retiring an op of the current origin that way replaces
-  the origin, as does a rejected commit of a row of the current origin. While a commit of an origin
+  ack of this engine flipped its op and the adapter call that deleted its row resolved; a refused or
+  dropped id never settles, and retiring an op of the current origin that way replaces the origin,
+  as does a rejected commit of a row of the current origin. While a commit of an origin
   is unreturned its floor is at most `M₀ + 1`, `M₀` the largest id issued to the engine before the
   oldest such commit started; a commit that rejects freezes its origin's floor for the engine's
   life, because the adapter may have written the row all the same. Origins of loaded rows are never
@@ -3233,6 +3261,28 @@ weaker than a test.
   `crypto.getRandomValues`, or an adapter that drops the field), which only its id tells apart: one
   whose commit is still running when the read answers can be in the op log twice, and one dropped
   during the read whose delete has already finished comes back with it.
+  (g) *Client.* The op row is the durable form of an OR write until the entries derived from its map
+  are stored: the key's list of records, the map-wide tombstone set and the key's attribution
+  bucket. *Apply:* a pending OR op is in memory from the step in which it enters the op log. The
+  loaded ops are applied in the step in which the read of the stored ops settles, before any op can
+  be sent and without waiting for a map's load; the maps they name are opened for it, except a name
+  that is in use for an LWW map. A remove tombstones its tag and attributes it to its key, an add
+  puts its record unless the tag is tombstoned; after a write's commit returned, what a response or
+  a reset took back meanwhile is put back. *Store:* an entry is written only from a memory that holds
+  what the entry stored: not while the map loads or is being reset, and never in a session in which
+  its read failed, until a full resync can read it. A write commits its row at once in any case and
+  carries the entries that may be written; every other change of an entry is owed and paid by one
+  function, one run per map: the existence marker, then the tombstone set, the buckets, the lists. A
+  loaded op owes only what the stored entries lack. **Not claimed:** a crash after an op was
+  acknowledged and before its entries were paid, and the acknowledged writes to an entry that could
+  not be read: this device lacks them until its next walk; the same for a crash inside a full resync,
+  whose noted changes are either pending, and keep their rows, or known to the server; a commit that
+  fails, whose change stays in memory, is owed like any other and is stored with the next change of
+  the map, without an op; two tabs, each of which writes a list from its own memory (TODO-1096); a removed value that shows until the op log is read,
+  when only its row knows of the remove and the map's load ends first, and a pending add that shows
+  until the stored tombstones are read, when the removal reached this device before its ack; a
+  removed record left in its stored list by a crash between the write of the tombstone set and that
+  of the list: it is suppressed, and goes with the next change of the key or a full resync.
 - **Stated residue — the id-less `"unknown"`.** When the answered message offers no op id to name,
   the ack still goes out, with the literal `"unknown"` in `lastId`: a client that sends id-less
   ops has no other acknowledgement to wait for, and the string names no operation. The SDK always
@@ -3249,7 +3299,8 @@ weaker than a test.
   that carried ops (`service/domain/crdt.rs`); the sent-batch registry — recorded when a batch is
   handed to the transport, or reported per frame by a provider that splits a flush across nodes —
   together with the ack handler's decision and the registry's prune, the load of the op log, the gate
-  in `sendPendingFrames` and `removeFromOpLog`, and the retirement queue
+  in `sendPendingFrames` and `removeFromOpLog`, the OR entries (`applyLoadedOrOps` there and
+  `packages/client/src/utils/orMapStorage.ts`), and the retirement queue
   (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
   (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
   `packages/adapters/src/IDBAdapter.ts`); the order of the writes (`queueOrExecute` and
@@ -3258,7 +3309,7 @@ weaker than a test.
   speaks for it, so a dropped socket cannot deliver a frame under the node's new connection
   (`packages/client/src/cluster/ConnectionPool.ts`). Citations are kept line-number-free on
   purpose, per `TG-OR-004`.
-- **Clauses (b) to (f) are enforced client-side, not by the Rust fns cited below,** and the gate
+- **Clauses (b) to (g) are enforced client-side, not by the Rust fns cited below,** and the gate
   does not check them. Clause (b) is covered by four `packages/client` unit tests
   (`packages/client/src/__tests__/SyncEngine.test.ts`), each of which injects, byte for byte, a
   frame an already-released server really sends:
@@ -3309,15 +3360,24 @@ weaker than a test.
   `packages/client/src/__tests__/opLogLoad.test.ts` (the load, the gate, the failing and the silent
   read, the paused writes; shown red with loaded rows all first (M1), with the gate on the write
   path only (M2), with rows told apart by id alone (M3a) or by the tracked origins (M3b), with the
-  gate waiting for the last sync time (M4a), with the 30 s timer opening it (M4b), with a paused
-  write leaving the line when it is released (M9a) and with a full resync that does not check the low
-  mark (M9b)), by `packages/adapters/src/__tests__/commitOrder.test.ts` over the real `IDBAdapter`
+  gate waiting for the last sync time (M4a), with the 30 s timer opening it (M4b), and with a paused
+  write leaving the line when it is released (M9a)), by `packages/adapters/src/__tests__/commitOrder.test.ts` over the real `IDBAdapter`
   (a write in every step from the open on, and the encrypting adapter; shown red with the replay
   that awaited each write, with a `remove` that takes no turn (M8a) and with a turn that waits for
   the storage (M8b); an engine built up to a macrotask before its storage is opened, shown red with
   a read that does not wait for `initialize()` (M10); an op entry changed after the call, shown red
   with its plain fields read after the encryption (M11)), and end to end by `tests/integration-rust/stored-writes.test.ts`, which without
-  the clause ends on the older value on the server. `check-invariants.sh` greps only
+  the clause ends on the older value on the server; clause (g) by
+  `packages/client/src/__tests__/orMapStoredState.test.ts` over a storage whose calls a test holds,
+  fails or cuts (shown red on the client before the clause, and with owed entries paid while the map
+  loads (M1a), with the marker written last (M1c), with the loaded ops applied when the map's load
+  ends (M2a) or to registered maps only (M2b), with a remove looked for by its tombstone alone (M2c),
+  with an unreadable entry written by a later commit (M3), with an LWW map replaced by the loaded ops
+  (M8), with an entry owed although its commit carried it (M9a) and with loaded ops that owe without
+  a look at storage (M9b)), by `packages/client/src/__tests__/orMapStoredState.model.test.ts`, seeded
+  schedules against a model of the server, by `packages/adapters/src/__tests__/loadWindow.test.ts`
+  over the real `IDBAdapter`, plain and encrypting, and end to end by
+  `tests/integration-rust/stored-writes.test.ts`. `check-invariants.sh` greps only
   `packages/server-rust/src` and `packages/server-rust/benches`, so a client citation cannot live
   in the field below.
 - **Enforcing test:** clause (a) — `empty_op_batch_emits_no_frame`,
@@ -3332,7 +3392,7 @@ weaker than a test.
 - **Discovered by:** TODO-738 (a search unsubscribe or an OR-Map push diff, answered with an
   `OP_ACK` carrying a dispatcher counter, retired writes made offline); closed by SPEC-380;
   witnessed end-to-end by `tests/integration-rust/stray-op-ack.test.ts`.
-- **Status:** decided, **enforced** (clauses (b) to (f) client-side, as stated above).
+- **Status:** decided, **enforced** (clauses (b) to (g) client-side, as stated above).
 
 ### TG-SYNC-005: A client op the server has already applied is acknowledged and not applied again while the server runs
 

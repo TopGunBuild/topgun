@@ -9,6 +9,7 @@ import {
   orMapKeyTombstonesBucketKey,
   orMapKeyTombstonesBucketOf,
 } from '../../utils/orMapKeyTombstones';
+import { bucketEntry } from '../../utils/orMapStorage';
 
 /**
  * Per-key tombstone scoping in the OR-Map sync handler.
@@ -49,7 +50,7 @@ function makeHarness() {
     .mockResolvedValue(undefined);
   const persistTombstones = jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined);
   const persistKey = jest.fn<Promise<void>, [string, string]>().mockResolvedValue(undefined);
-  const onFullResync = jest.fn<Promise<void>, [string, unknown]>().mockResolvedValue(undefined);
+  const onFullResync = jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined);
   const confirmedEpochs: number[] = [];
   const handler = new ORMapSyncHandler({
     getMap: () => map,
@@ -489,9 +490,12 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
 
       expect(persistKeyTombstones).toHaveBeenCalledTimes(1);
       expect(persistKeyTombstones).toHaveBeenCalledWith(MAP_NAME, ['K']);
-      // Nothing was added or updated, so the map-wide tombstone persist, which
-      // is tied to record changes, did not run.
-      expect(persistTombstones).not.toHaveBeenCalled();
+      // The set goes with it, and first: the bucket alone loses the tag once the
+      // server prunes the tombstone.
+      expect(persistTombstones).toHaveBeenCalledTimes(1);
+      expect(persistTombstones.mock.invocationCallOrder[0]).toBeLessThan(
+        persistKeyTombstones.mock.invocationCallOrder[0],
+      );
     });
 
     test('a diff replace that adds and updates no record still persists the attribution', async () => {
@@ -535,7 +539,8 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
         await trigger(harness);
 
         expect(harness.persistKeyTombstones).toHaveBeenCalledTimes(1);
-        expect(harness.persistTombstones).not.toHaveBeenCalled();
+        // The bucket is about to lose the tags; the set has to hold them.
+        expect(harness.persistTombstones).toHaveBeenCalledTimes(1);
       },
     );
 
@@ -1350,7 +1355,8 @@ describe('SyncEngine per-key tombstone attribution', () => {
     const { engine, handler, map, meta, takeBucketWrites } = await makeEngine();
     const keys = Array.from({ length: 40 }, (_, i) => `key-${i}`);
     for (const key of keys) addThenRemove(map, key, 'v');
-    await engine.persistORMapKeyTombstones(MAP_NAME, keys);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine's OR-Map storage is private
+    await (engine as any).persistOrMap(MAP_NAME, keys.map(bucketEntry));
     const buckets = new Set(keys.map(bucketKeyOf));
     expect(buckets.size).toBeGreaterThanOrEqual(3);
     expect(new Set(takeBucketWrites())).toEqual(buckets);

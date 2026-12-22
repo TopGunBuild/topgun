@@ -998,16 +998,19 @@ describe('Integration: a converged client reconnects in sync', () => {
       return originalCoverage.call(this, mapName, epoch);
     });
 
-    const originalEndRestore = SyncEngine.prototype.endOrMapRestore;
-    jest.spyOn(SyncEngine.prototype, 'endOrMapRestore').mockImplementation(function (
+    const originalOpen = SyncEngine.prototype.openORMap;
+    jest.spyOn(SyncEngine.prototype, 'openORMap').mockImplementation(function (
       this: SyncEngine,
       mapName,
-      attributionRestored,
+      listing,
     ) {
-      const capture = { owner: ownerOf(this), seq: ++seq, mapName };
-      const done = originalEndRestore.call(this, mapName, attributionRestored);
-      restores.record({ ...capture, done });
-      return done;
+      const map = originalOpen.call(this, mapName, listing);
+      const { orMapStorage } = this as unknown as {
+        orMapStorage: { busy(name: string): Promise<void> | undefined };
+      };
+      const done = orMapStorage.busy(mapName) ?? Promise.resolve();
+      restores.record({ owner: ownerOf(this), seq: ++seq, mapName, done });
+      return map;
     });
 
     recordedOps = jest.spyOn(SyncEngine.prototype, 'recordOperation');

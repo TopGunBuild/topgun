@@ -108,8 +108,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more places kept the wrong order: `IDBAdapter`, for a write made just after the database opened;
   `EncryptedStorageAdapter`, for a small write or a `remove` made after a larger write, whose
   encryption took longer; and back-pressure `pause`, for a write made while earlier ones were paused.
-  A paused write also goes on after a full OR-Map resync has discarded the pending operations. A
-  custom storage adapter must give writes effect in the order of the calls.
+  A custom storage adapter must give writes effect in the order of the calls.
+- **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),
+  `TG-MRK-002`).** A value added or removed right after `getORMap()`, before the map had been read
+  from local storage, replaced the stored values of its key and the stored removes of the map with
+  this session's part; so did every write after a read that failed, for the rest of the session. Now
+  the write itself is stored and sent at once, and what is stored of the map changes only once it has
+  been read; an entry that cannot be read is left as it is and shown again when it can. Offline
+  writes of an earlier session are in their map from the start, also if the server confirms them
+  before the map is opened. `getORMap()` no longer replaces a map the sync had already opened, which
+  lost what the server had sent it. A key must be a string: `add()` with an object, a function or a
+  symbol as its key throws a `TypeError`, where all such keys used to share one stored entry. The
+  server is told that removes were applied only once they are stored.
+  **After a long absence** the server has the client replace its OR-Maps by the server's. That full
+  resync used to discard the OR-Map writes made before it that the server had not acknowledged, and
+  whatever was written or received while it ran. Now they stay and are sent: a real offline write
+  goes before the risk that a value removed long ago returns.
 - **Fixed (client): `resetConnection()` treats the old connection as lost.** On a connection to a
   single server, pending writes are sent on the new connection as soon as it is admitted, where they
   waited up to 10 s, and a server record older than a pending write no longer replaces it after the

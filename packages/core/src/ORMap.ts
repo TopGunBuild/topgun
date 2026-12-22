@@ -218,6 +218,38 @@ export class ORMap<K, V> {
   }
 
   /**
+   * Keeps what the map holds under `tags` and drops everything else, in one
+   * step with one notification: listeners never see a map that lacks a value
+   * which stays. A tag that is live keeps its record; a tag that is a tombstone
+   * stays one, attributed to the key given for it and to no other. A tag the
+   * map does not hold is ignored.
+   *
+   * @internal
+   */
+  public retain(tags: ReadonlyMap<string, K>): void {
+    const dropped: string[] = [];
+    for (const tag of this.liveTagKey.keys()) {
+      if (!tags.has(tag)) dropped.push(tag);
+    }
+    this.purgeLiveTags(dropped);
+
+    const before = this.tombstones;
+    this.tombstones = new Set();
+    this.keyTombstones.clear();
+    for (const [tag, key] of tags) {
+      if (!before.has(tag)) continue;
+      this.tombstones.add(tag);
+      this.attribute(key, tag);
+    }
+
+    this.merkleTree = new ORMapMerkleTree();
+    for (const key of new Set([...this.items.keys(), ...this.keyTombstones.keys()])) {
+      this.updateMerkleTree(key);
+    }
+    this.notify();
+  }
+
+  /**
    * Returns all active values for a key.
    * Filters out expired records.
    */
@@ -534,6 +566,15 @@ export class ORMap<K, V> {
       extraKeys?.delete(key);
     }
     if (extraKeys && extraKeys.size === 0) this.liveTagExtraKeys.delete(tag);
+  }
+
+  /**
+   * Whether a live record carries `tag`, whatever key it lives under.
+   *
+   * @internal
+   */
+  public isLive(tag: string): boolean {
+    return this.liveTagKey.has(tag);
   }
 
   /**
