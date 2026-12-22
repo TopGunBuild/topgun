@@ -4500,8 +4500,8 @@ weaker than a test.
 
 - **Scope:** a live (`snapshot_only = false`) query subscription served by one node: its
   snapshot `QUERY_RESP`, the `QUERY_UPDATE`s of that registration, and the writes whose fan-out
-  entry is enqueued on the fan-out lane (`TG-FAN-001`) from `CrdtService`'s two write fan-out sites, or by a replay's own-only entry
-  (`TG-LIVE-008` (c)).
+  entry is enqueued on the fan-out lane (`TG-FAN-001`) from `CrdtService`'s two
+  write fan-out sites, and a replay's own-only entry (`TG-LIVE-008` (c)).
 - **Statement:** for a live subscription served by one node:
   (a) its snapshot `QUERY_RESP` is enqueued on the connection before every `QUERY_UPDATE` of that
   registration;
@@ -4647,7 +4647,8 @@ weaker than a test.
   continuation form a live delivery pushes in, `QuerySubscription::apply_and_project_then`);
   `network/connection.rs` (`ConnectionRegistry::shed_if_over_budget`); `query/sub_index.rs` (a capturing subscription
   is a candidate of every write, `TG-LIVE-005`); the fan-out sites of `service/domain/crdt.rs`
-  (`apply_op_under_writer`, `handle_expire_record`); `service/domain/fanout_lane.rs` (the lane the
+  (`apply_op_under_writer`, `handle_expire_record`, `cover_replay`);
+  `service/domain/fanout_lane.rs` (the lane the
   fan-out is delivered from, its tickets and the fence); `network/handlers/websocket.rs`
   (`dispatch_one_message`, the timeout and shed answer of (c)); for (i), `network/delta_stage.rs`
   (the fold's stamp), `network/connection.rs` (`encode_query_update`) and
