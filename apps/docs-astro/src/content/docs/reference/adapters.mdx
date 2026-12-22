@@ -97,7 +97,7 @@ adapter.initialize('my-app');
 const client = new TopGunClient({ storage: adapter });
 ```
 
-The first call decides. A call made after the client was created has no effect, and `IDBAdapter` warns about it in the console.
+The first call decides. A call made after the client was created has no effect, and `IDBAdapter` warns about it in the console. The name you chose stays: a client built later on the same adapter opens that database again, never the default one. If you want `topgun_offline_db` after all, create a new `IDBAdapter`.
 
 ### Non-blocking initialization
 
@@ -113,7 +113,7 @@ client.getMap('todos').set('task-1', { text: 'Hello' });
 
 Read operations (`get`, `getMeta`, `getPendingOps`, `getAllKeys`) wait until the database is open — they always see the latest state including queued writes. To find out whether it is open, use [`client.start()`](/docs/reference/client#start).
 
-If the database cannot be opened, the queued writes and every later read and write reject with the error of the open. After `close()` every read and write rejects too. In both cases `initialize()` opens the database again. Where there is no IndexedDB (Node, a server-side render) the open fails with an error named `NotSupportedError`.
+If the database cannot be opened, the queued writes and every later read and write reject with the error of the open. After `close()` every read and write rejects too. In both cases `initialize()` opens the database again for the adapter. A client that was built on it does not try again: reload the page, or create a new client. `close()` stores the queued writes first, so it ends only after the database has opened or failed to open; another tab that holds an older version of the database can delay that. Where there is no IndexedDB (Node, a server-side render) the open fails with an error named `NotSupportedError`.
 
 ### Methods
 

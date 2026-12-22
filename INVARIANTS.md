@@ -3259,7 +3259,9 @@ weaker than a test.
   older stored write is sent in a later session, after a newer one of its key, and wins (TODO-1159);
   that a read that never answers lets anything be sent before a next start; that the server applies
   quick writes of one key, sent in separate frames, in the order they were sent (TODO-478); two tabs
-  that both load a row (TODO-1096); under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
+  that both load a row (TODO-1096); that a connected client shows everything the server sends while
+  the open runs: an LWW record is stored before the next one of its leaf or batch is applied, so of
+  each only the first shows until the open has ended; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
   which can reach the storage before the write that caused the drop; a row without an origin (no
   `crypto.getRandomValues`, or an adapter that drops the field), which only its id tells apart: one
   whose commit is still running when the read answers can be in the op log twice, and one dropped

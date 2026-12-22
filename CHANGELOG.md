@@ -114,12 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `initialize` line, and it stays there.* The first `initialize` of an `IDBAdapter` decides the
   name of its database; a later one is ignored while that database is open or opening, with one
   warning in the console, where it used to open a second database. After `close()` every read and
-  write of an `IDBAdapter` rejects until `initialize` is called again.
+  write of an `IDBAdapter` rejects until `initialize` is called again. The client's own call never
+  replaces a name you chose, also after `close()` or an open that failed.
 - **Changed (client): what a custom storage adapter must do.** The client calls `initialize` in its
   constructor. It may be called again on a storage that is open or opening: that call opens nothing
   and ends as the first. Any other method may be called before the storage is open; it waits for the
   open, and rejects if the open failed. If `initialize` returns before the storage is open, the
-  adapter needs `waitForReady`; `EncryptedStorageAdapter` has it now and passes it on.
+  adapter needs `waitForReady`; `EncryptedStorageAdapter` has it now and passes it on. An adapter that
+  opens again on a second `initialize` now ends in `topgun_offline_db` also in an app that opened it
+  itself under another name and never called `client.start()`: that app's data then looks gone, until
+  the adapter ignores the second call.
 - **Fixed (client): stored writes are kept, ordered and sent in the order they were made
   (`TG-SYNC-004` (f)).** While the client read the writes an earlier session had stored, it already
   sent new ones. A newer write of a key could reach the server before the stored older one, and the
