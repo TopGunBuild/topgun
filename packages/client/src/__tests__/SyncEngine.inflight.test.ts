@@ -612,6 +612,23 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
     expect(pendingIds()).toEqual([]);
   });
 
+  test('case 18b: an op that falls due while its early timer runs is re-sent at once, not 10 s later', async () => {
+    const mock = providerMock();
+    await boot(mock);
+    issueOpIdsFrom(1);
+    const t0 = performance.now();
+    await write('a');
+
+    await advanceTo(t0, 9_999);
+    // A real timer may fire a little early. The op is due between two readings of the clock.
+    let reading = t0 + 9_999.5;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => reading++);
+    await jest.advanceTimersByTimeAsync(1);
+    clock.mockRestore();
+    await jest.advanceTimersByTimeAsync(10);
+    expect(mock.frames()).toEqual([['1'], ['1']]);
+  });
+
   test('case 19: a reconnect moves an armed timer earlier', async () => {
     const mock = providerMock();
     await boot(mock);

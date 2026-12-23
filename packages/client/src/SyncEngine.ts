@@ -1799,18 +1799,20 @@ export class SyncEngine {
    */
   private syncPendingOperations(): void {
     if (!this.opLogRead) return;
+    // One time for both: an op that falls due between two readings would not be sent
+    // now, and would then be taken for one that failed and wait 10 s more.
+    const now = performance.now();
     try {
       this.outgoing.retry(true);
-      this.sendAgain();
+      this.sendAgain(now);
     } finally {
-      this.armResendTimer();
+      this.armResendTimer(now);
     }
     // After them: an op that was in no frame never joins one that is sent again.
     this.sendReady();
   }
 
-  private sendAgain(): void {
-    const now = performance.now();
+  private sendAgain(now: number): void {
     const ops = this.opLog.filter(
       (op) => this.outgoing.wasSent(op) && !this.isOver(op) && !this.isOnWire(op, now),
     );
@@ -1956,8 +1958,7 @@ export class SyncEngine {
    * from now, so a transport that keeps refusing is retried at that pace rather
    * than in a loop.
    */
-  private armResendTimer(): void {
-    const now = performance.now();
+  private armResendTimer(now: number): void {
     const unsent = this.isAuthenticated() ? SyncEngine.RESEND_DELAYS_MS[0] : Infinity;
     let delay = Infinity;
     for (const op of this.opLog) {
