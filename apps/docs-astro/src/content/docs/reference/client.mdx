@@ -173,7 +173,7 @@ users.set('u1', { name: 'Alice' });
 const user = users.get('u1');
 ```
 
-Your own device sees every `set` at once. Other devices see fast writes of one key at most once per round trip to the server, and always end on the last one. For a faster stream, such as the position of a dragged object, use [`topic`](#topicname).
+Your own device sees every `set` at once. Other devices see fast writes of one key at most once per round trip to the server, and always end on the last one. If the answer to a write is lost, or the server refuses it for a moment, later writes of that key wait about 10 seconds, until it is sent again; writes of other keys go on. Waiting writes count as pending, and once 1,000 are pending (`maxPendingOps` in the `backpressure` option) new writes wait before they are stored. For a faster stream, such as the position of a dragged object, use [`topic`](#topicname).
 
 #### What you can store
 

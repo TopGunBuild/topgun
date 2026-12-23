@@ -3253,11 +3253,15 @@ weaker than a test.
   while fewer than two frames are open, a frame being open while it has an op without an answer that
   was first handed over less than 30 s ago, over all connections. A frame sent again keeps its ops
   (clause (c)); those left when its last op has its answer go again together and never with an op that
-  was in no frame. An answer starts a flush in the same step if the last one left an op unsent. An op
-  whose frame alone is above 2 MiB − 64 KiB is not sent: the client refuses it itself, with the
+  was in no frame. An answer starts a flush in the same step if the last one left an op unsent. What a
+  provider with several nodes does not take of a frame stays behind with the later ops of its slots,
+  and the others go on; it is tried again with the next flush, and after a second failure when the
+  resend timer fires or a connection is admitted. An op whose frame alone is above 2 MiB − 64 KiB is not sent: the client refuses it itself, with the
   effects of a permanent refusal of code 413 (clauses (d) and (e) hold for it), once the frames of the
   flush are sent. `ORMAP_PUSH_DIFF` goes in parts of at most 128 KiB without the records above that
-  size, and no message above 2 MiB is handed to a connection. `IDBAdapter` for itself answers a
+  size and those whose op the client would refuse, and no message above 2 MiB is handed to a
+  connection. Over HTTP a 413 is a verdict on an op only when it was the whole request: with sync maps,
+  floors or queries beside it, it is sent once more without them. `IDBAdapter` for itself answers a
   read of the stored ops made before `initialize()` once the database is open, and rejects it when
   the open failed or the adapter was closed. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
@@ -3327,9 +3331,11 @@ weaker than a test.
   handlers, the only domain code that answers with an `OP_ACK` message, and only for a message
   that carried ops (`service/domain/crdt.rs`); the sent-batch registry — recorded when a batch is
   handed to the transport, or reported per frame by a provider that splits a flush across nodes —
-  together with the ack handler's decision and the registry's prune, the load of the op log, the gate,
-  the hold and the pace in `sendPendingFrames` with the bounds in
-  `packages/client/src/sync/opFrames.ts`, and `removeFromOpLog`, the OR entries (`applyLoadedOrOps` there and
+  together with the ack handler's decision and the registry's prune, and the load of the op log; the op
+  log itself with the hold and the pace, which are kept and not derived
+  (`packages/client/src/sync/OutgoingOps.ts`, whose comment states what holds between two calls), the
+  gate in `sendReady` and `syncPendingOperations`, and the bounds
+  (`packages/client/src/sync/opFrames.ts`); the OR entries (`applyLoadedOrOps` there and
   `packages/client/src/utils/orMapStorage.ts`), and the retirement queue
   (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
   (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
@@ -3413,7 +3419,10 @@ weaker than a test.
   with a place that is never freed (M3a), a first hand-over time that starts anew on each connection
   (M3b), a refusal for the moment that frees the key (M3c), no limit of open frames (M3d) and an
   answer that starts no flush (M3e), with a refusal told at every flush (M4a) or before the frames go
-  (M4b), and with every op measured (M5)), by "no message of a push is above the bound of a frame" in
+  (M4b), and with every op measured (M5)), by `packages/client/src/__tests__/backlog.random.test.ts`,
+  which after every step of random schedules over a WebSocket, two nodes and HTTP compares what
+  `OutgoingOps` keeps with what the op log and the sent frames say (shown red with a released slot
+  whose waiters are forgotten, and with a frame that keeps its place), by "no message of a push is above the bound of a frame" in
   `packages/client/src/sync/__tests__/ORMapKeyTombstones.test.ts` (shown red with a push cut between
   keys only (M6)), by "what goes into one request" in
   `packages/client/src/__tests__/HttpSyncRecovery.test.ts`, and end to end by
