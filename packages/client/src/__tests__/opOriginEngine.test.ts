@@ -10,6 +10,7 @@
 import { serialize, deserialize } from '@topgunbuild/core';
 import { SyncEngine, SyncEngineConfig, OpLogEntry } from '../SyncEngine';
 import { IStorageAdapter } from '../IStorageAdapter';
+import type { OutgoingOps } from '../sync/OutgoingOps';
 import { logger } from '../utils/logger';
 
 const HEX32 = /^[0-9a-f]{32}$/;
@@ -345,7 +346,7 @@ describe('op origins over the engine', () => {
           record: { value: 1, timestamp: ts },
           timestamp: ts,
         });
-        await engine.recordOperation('users', 'REMOVE', 'a', {
+        await engine.recordOperation('users', 'REMOVE', 'b', {
           record: { value: null, timestamp: ts },
           timestamp: ts,
         });
@@ -353,7 +354,7 @@ describe('op origins over the engine', () => {
           orRecord: { value: 1, timestamp: ts, tag: 't1' },
           timestamp: ts,
         });
-        await engine.recordOperation('tags', 'OR_REMOVE', 'b', { orTag: 't1', timestamp: ts });
+        await engine.recordOperation('tags', 'OR_REMOVE', 'b', { orTag: 't2', timestamp: ts });
         const rows = [1, 2, 3, 4].map((id) => store.row(id));
         note(rows);
         const origin = rows[0].opOrigin;
@@ -762,7 +763,8 @@ describe('op origins over the engine', () => {
       const store = new RowStore();
       const { engine, mock } = await boot(store);
       await put(engine, 'a'); // 1
-      opLog(engine).splice(0, 1);
+      const { outgoing } = engine as unknown as { outgoing: OutgoingOps };
+      outgoing.removed([...opLog(engine)]);
       await mock.deliver(refusal('1'));
       await put(engine, 'b'); // 2
       const [one, two] = [store.row(1).opOrigin, store.row(2).opOrigin];

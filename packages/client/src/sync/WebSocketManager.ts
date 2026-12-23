@@ -18,6 +18,7 @@ import type {
 import { SyncState } from '../SyncState';
 import { logger } from '../utils/logger';
 import { unrefTimer } from '../utils/unrefTimer';
+import { isTooLarge } from './opFrames';
 import type { IWebSocketManager, WebSocketManagerConfig } from './types';
 
 /**
@@ -308,12 +309,15 @@ export class WebSocketManager implements IWebSocketManager {
   }
 
   /**
-   * Send a message through the current connection.
+   * Send a message through the current connection. One above the server's bound is not
+   * handed over: the server would end the connection on it, and nothing else would be
+   * synced.
+   *
+   * @param data the encoded message, when it was encoded already
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- message shape varies by operation type; serialized to msgpack binary before sending so the type is erased at this layer
-  sendMessage(message: any, key?: string): boolean {
-    const data = serialize(message);
-
+  sendMessage(message: any, key?: string, data = serialize(message)): boolean {
+    if (isTooLarge(data, message.type)) return false;
     try {
       this.connectionProvider.send(data, key);
       return true;

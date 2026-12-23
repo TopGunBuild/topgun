@@ -49,6 +49,8 @@ interface OriginState {
   pinned: Set<number>;
   /** The largest issued id, or -1. */
   maxIssued: number;
+  /** Every id was issued after a smaller one, so `unsettled` is in their order. */
+  isAscending: boolean;
   /** An issued id that is not a decimal id: the origin is never reported. */
   undecimal: boolean;
   /** Unreturned commits, oldest first, each with M₀ at its start (undefined: no id yet). */
@@ -110,6 +112,7 @@ export class OpOrigins {
     }
     if (this.engineMax === undefined || n > this.engineMax) this.engineMax = n;
     if (n > state.maxIssued) state.maxIssued = n;
+    else state.isAscending = false;
     state.unsettled.add(n);
     this.issuedBy.set(id, handle.origin);
     this.recompute(state);
@@ -210,6 +213,7 @@ export class OpOrigins {
       acked: new Set(),
       pinned: new Set(),
       maxIssued: -1,
+      isAscending: true,
       undecimal: false,
       inFlight: new Map(),
       frozen: false,
@@ -246,7 +250,11 @@ export class OpOrigins {
       candidate = Math.min(candidate, m0 + 1);
     }
     // A loop, not a spread: an origin may hold more unsettled ids than a call takes arguments.
-    for (const n of state.unsettled) if (n < candidate) candidate = n;
+    for (const n of state.unsettled) {
+      if (n < candidate) candidate = n;
+      // The first is the smallest, however many wait behind it.
+      if (state.isAscending) break;
+    }
     // A reported floor never decreases; under increasing row ids nothing above
     // computes a lower one, so this only guards against an adapter that breaks it.
     if (state.floor !== undefined && candidate <= state.floor) return;

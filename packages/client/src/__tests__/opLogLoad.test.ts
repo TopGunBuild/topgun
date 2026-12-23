@@ -560,6 +560,8 @@ describe('the load of the op log', () => {
     /** Both writes of `k` are stored and sent in the order made, and nobody waits. */
     async function expectAB(...writes: Array<Promise<string>>) {
       await settle();
+      // The later write is sent once the first has its answer.
+      await accept(...ids().slice(0, -1));
       await accept(...ids());
       const [a, b] = await Promise.all(writes);
       const values = (ops: Array<{ key: string; record?: unknown }>) =>

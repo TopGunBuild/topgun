@@ -14,7 +14,8 @@ export type WriteRejectionListener = (rejection: WriteRejection) => void;
  * `SchemaInvalid` (422).
  * Everything else the server can fail with is either transient — in which case
  * the operation stays pending and is retried, never reaching this map — or a
- * batch-level error that names no operation.
+ * batch-level error that names no operation. The client uses 413 itself for a
+ * write it does not send, because no message to the server can carry it.
  */
 const CAUSE_BY_WIRE_CODE: Readonly<Record<number, WriteRejectionCause>> = {
   400: 'invalid_map_name',

@@ -69,6 +69,15 @@ function createMockStorage(): IStorageAdapter {
   };
 }
 
+/** An ack of a frame that carried every pending op, as a server without a level sends it. */
+function acknowledgeAll(engine: SyncEngine): void {
+  const priv = engine as any;
+  const ids = priv.opLog.map((op: any) => op.id);
+  priv.recordSentBatch(ids);
+  priv.handleOpAck({ payload: { lastId: ids[ids.length - 1], achievedLevel: 'APPLIED' } });
+  expect(engine.getPendingOpsCount()).toBe(0);
+}
+
 describe('Backpressure', () => {
   let originalWebSocket: typeof WebSocket;
   const enginesToClean: SyncEngine[] = [];
@@ -167,11 +176,8 @@ describe('Backpressure', () => {
       expect(resolved).toBe(false);
       expect(engine.isBackpressurePaused()).toBe(true);
 
-      // Simulate ACKs to free up capacity (mark all as synced)
-      // Access internal opLog to simulate ACK
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      // Simulate ACKs to free up capacity
+      acknowledgeAll(engine);
       (engine as any).backpressureController.checkLowWaterMark();
 
       // Now the write should resolve
@@ -232,9 +238,7 @@ describe('Backpressure', () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Simulate ACKs
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      acknowledgeAll(engine);
       (engine as any).backpressureController.checkLowWaterMark();
 
       expect(resumedHandler).toHaveBeenCalled();
@@ -270,9 +274,7 @@ describe('Backpressure', () => {
       expect(engine.isBackpressurePaused()).toBe(true);
 
       // Simulate ACKs
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      acknowledgeAll(engine);
       (engine as any).backpressureController.checkLowWaterMark();
 
       // All should resolve
@@ -357,9 +359,7 @@ describe('Backpressure', () => {
       ).rejects.toThrow(BackpressureError);
 
       // Simulate ACKs
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      acknowledgeAll(engine);
 
       // Now it should work
       const opId = await engine.recordOperation('map1', 'PUT', 'key-success', {
@@ -526,9 +526,7 @@ describe('Backpressure', () => {
       expect(engine.isBackpressurePaused()).toBe(true);
 
       // Simulate ACKs
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      acknowledgeAll(engine);
       (engine as any).backpressureController.checkLowWaterMark();
 
       expect(lowHandler).toHaveBeenCalled();
@@ -653,9 +651,7 @@ describe('Backpressure', () => {
 
       // Reset high water mark flag
       (engine as any).highWaterMarkEmitted = false;
-      (engine as any).opLog.forEach((op: any) => {
-        op.synced = true;
-      });
+      acknowledgeAll(engine);
 
       // Trigger again
       for (let i = 0; i < 2; i++) {

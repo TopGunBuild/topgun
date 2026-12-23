@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import { ConnectionReadyState } from './WebSocketConnection';
 import { logger } from '../utils/logger';
+import { MAX_FRAME_BYTES } from '../sync/opFrames';
 
 /**
  * No-op IConnection for HTTP mode. Delegates send() to the provider's
@@ -65,6 +66,13 @@ interface Session {
   endRequest?: (reason: Error) => void;
 }
 
+/** One engine frame of operations, and the bytes it was handed over in. */
+interface OpsFrame {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type (PUT, REMOVE, OR_ADD, etc.); serialized to msgpack before sending
+  ops: any[];
+  size: number;
+}
+
 /** The ids of `ops`; an op without one is left out. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type; only the id is read
 const idsOf = (ops: any[]): string[] =>
@@ -107,13 +115,14 @@ export class HttpSyncProvider implements IConnectionProvider {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
   /**
-   * Queued operations to send on next poll, one array per OP_BATCH (or CLIENT_OP)
+   * Queued operations to send on next poll, one entry per OP_BATCH (or CLIENT_OP)
    * the engine handed over. The boundaries are kept because the server answers a
    * whole request with one ack naming its last op, while the engine matches an
    * ack to the frame it sent; see the ack translation in doSyncRequest.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type (PUT, REMOVE, OR_ADD, etc.); serialized to msgpack before sending
-  private pendingFrames: any[][] = [];
+  private pendingFrames: OpsFrame[] = [];
+  /** The op that goes next got a 413 with other things beside it: now it goes without them. */
+  private firstGoesAlone = false;
   /**
    * Op origin floors to report, the largest value seen per origin. Kept until a
    * request that carried a value at least as high succeeded: a floor is a promise
@@ -240,14 +249,14 @@ export class HttpSyncProvider implements IConnectionProvider {
       switch (message.type) {
         case 'OP_BATCH':
           if (message.payload?.ops?.length > 0) {
-            this.queueFrame(message.payload.ops);
+            this.queueFrame(message.payload.ops, data.byteLength);
           }
           this.keepFloors(message.payload?.opOriginFloors);
           break;
 
         case 'CLIENT_OP':
           if (message.payload) {
-            this.queueFrame([message.payload]);
+            this.queueFrame([message.payload], data.byteLength);
           }
           break;
 
@@ -299,11 +308,11 @@ export class HttpSyncProvider implements IConnectionProvider {
    * was meanwhile answered without a verdict.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type (PUT, REMOVE, OR_ADD, etc.)
-  private queueFrame(ops: any[]): void {
+  private queueFrame(ops: any[], size: number): void {
     const ids = idsOf(ops);
     if (ids.length === ops.length && ids.every((id) => this.heldOpIds.has(id))) return;
     ids.forEach((id) => this.heldOpIds.add(id));
-    this.pendingFrames.push(ops);
+    this.pendingFrames.push({ ops, size });
   }
 
   /**
@@ -329,6 +338,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.stopPolling();
     this.pendingFrames = [];
     this.pendingQueries = [];
+    this.firstGoesAlone = false;
     this.heldOpIds.clear();
     this.connected = false;
     this.wasConnected = false;
@@ -343,41 +353,69 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.authToken = token;
   }
 
-  /** The request in flight, or a new one with everything queued. */
-  private request(session: Session): Promise<void> {
+  /**
+   * The request in flight, or a new one.
+   *
+   * @param follows made at once after an answered one, and not by the poll
+   */
+  private request(session: Session, follows = false): Promise<void> {
     if (this.session !== session) return Promise.reject(new Error('HttpSyncProvider closed'));
-    return (session.inFlight ??= this.doSyncRequest(session));
+    return (session.inFlight ??= this.doSyncRequest(session, follows));
   }
 
   /**
    * Send an HTTP sync request with queued operations and receive deltas.
+   *
+   * A request carries at least one frame and as many as stay within the bound of one
+   * together: the server refuses a body above 2 MiB whole, and the same frames would
+   * go first in the next request. One large op leaves no room for the queries.
    */
-  private async doSyncRequest(session: Session): Promise<void> {
-    // Drain queued operations and queries
-    const frames = this.pendingFrames.splice(0);
-    const operations = frames.flat();
-    const queries = this.pendingQueries.splice(0);
-    const floors = Object.fromEntries(this.pendingFloors);
+  private async doSyncRequest(session: Session, follows: boolean): Promise<void> {
+    const isAlone = this.firstGoesAlone;
+    let size = 0;
+    const past = this.pendingFrames.findIndex(
+      (frame, i) => ((size += frame.size) > MAX_FRAME_BYTES || isAlone) && i > 0,
+    );
+    const frames = this.pendingFrames.splice(0, past < 0 ? Infinity : past);
+    const operations = frames.flatMap((frame) => frame.ops);
+    const queries =
+      isAlone || frames[0]?.size > MAX_FRAME_BYTES ? [] : this.pendingQueries.splice(0);
+    // What the bound left out goes at once after the answer.
+    let goesOn = this.pendingFrames.length + this.pendingQueries.length > 0;
+    const floors = isAlone ? {} : Object.fromEntries(this.pendingFloors);
+    const syncMaps = isAlone ? [] : this.syncMaps;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
     let syncResponse: any;
     try {
-      syncResponse = await this.exchange(session, operations, queries, floors);
+      syncResponse = await this.exchange(session, operations, queries, floors, syncMaps);
     } catch (err) {
       if (this.session === session) {
+        const [opId] = operations.length + queries.length === 1 ? idsOf(operations) : [];
+        const is413 = opId !== undefined && (err as { status?: number }).status === 413;
+        // The rest of the body may be what was too much. Without it the op is judged.
+        const isTooLarge = is413 && syncMaps.length + Object.keys(floors).length === 0;
+        this.firstGoesAlone = isAlone ? !isTooLarge : is413 && !isTooLarge;
         // The same ops go first in the next request. The server refuses a request
         // over its budget without taking tokens, so repeating it whole is what
         // gets it through; an empty probe in its place would spend them.
-        this.pendingFrames.unshift(...frames);
+        if (!isTooLarge) this.pendingFrames.unshift(...frames);
         // Before the events, here and below: a connect() from one of their
         // handlers must not join a request that is over.
         session.inFlight = undefined;
-        this.loseConnection(session);
+        if (isTooLarge) {
+          // Too large alone, the op would be refused for ever, whoever has the smaller
+          // limit: the server or a proxy before it.
+          this.heldOpIds.delete(opId);
+          this.emitRefusal(session, opId, `HTTP 413 for a write of ${frames[0].size} bytes`, 413);
+        }
+        if (this.session === session) this.loseConnection(session);
       }
       throw err;
     }
 
     if (this.session === session) {
+      this.firstGoesAlone = false;
       // A floor that rose while the request was in flight stays for the next one.
       for (const [origin, floor] of Object.entries(floors)) {
         if ((this.pendingFloors.get(origin) ?? Infinity) <= floor)
@@ -385,8 +423,12 @@ export class HttpSyncProvider implements IConnectionProvider {
       }
       // What was answered is the engine's again: an op the answer gives no
       // verdict on is handed over once more when it is due.
-      this.heldOpIds = new Set(this.pendingFrames.flatMap(idsOf));
+      this.heldOpIds = new Set(this.pendingFrames.flatMap((frame) => idsOf(frame.ops)));
+      const queued = this.pendingFrames.length;
       this.translate(session, syncResponse, frames, operations, queries);
+      // What the engine sends upon an ack goes at once too, once per poll: an application
+      // that writes one key all the time would else make request after request.
+      goesOn ||= !follows && this.pendingFrames.length > queued;
     }
     if (this.session !== session) throw new Error('HttpSyncProvider closed');
 
@@ -398,6 +440,20 @@ export class HttpSyncProvider implements IConnectionProvider {
       this.emit(session, 'connected', 'http');
       if (recovered) this.emit(session, 'reconnected', 'http');
     }
+    if (goesOn && this.session === session && !session.inFlight) this.poll(session, true);
+  }
+
+  /** Makes a request that nobody waits for. */
+  private poll(session: Session, follows = false): void {
+    this.request(session, follows).catch((err) => {
+      logger.debug({ err }, 'HTTP sync poll failed');
+    });
+  }
+
+  /** Tells the engine that an op was refused for good, as the WebSocket transport does. */
+  private emitRefusal(session: Session, opId: string, reason: string, code?: number): void {
+    const payload = { opId, reason, permanent: true, ...(code !== undefined && { code }) };
+    this.emit(session, 'message', 'http', serialize({ type: 'OP_REJECTED', payload }));
   }
 
   /**
@@ -412,10 +468,11 @@ export class HttpSyncProvider implements IConnectionProvider {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
     queries: any[],
     floors: Record<string, number>,
+    mapNames: string[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
   ): Promise<any> {
     // Build syncMaps with lastSyncTimestamp per map
-    const syncMaps = this.syncMaps.map((mapName) => ({
+    const syncMaps = mapNames.map((mapName) => ({
       mapName,
       lastSyncTimestamp: this.lastSyncTimestamps.get(mapName) || {
         millis: 0,
@@ -460,7 +517,10 @@ export class HttpSyncProvider implements IConnectionProvider {
         signal: controller.signal,
       });
       if (!response.ok) {
-        throw new Error(`HTTP sync request failed: ${response.status} ${response.statusText}`);
+        throw Object.assign(
+          new Error(`HTTP sync request failed: ${response.status} ${response.statusText}`),
+          { status: response.status },
+        );
       }
       const decoded = deserialize(new Uint8Array(await response.arrayBuffer()));
       if (typeof decoded !== 'object' || decoded === null) {
@@ -501,8 +561,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     session: Session,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields; type is narrowed by checking each field below
     syncResponse: any,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type
-    frames: any[][],
+    frames: OpsFrame[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type
     operations: any[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
@@ -568,15 +627,12 @@ export class HttpSyncProvider implements IConnectionProvider {
             continue;
           }
           if (!sentOpIds.has(opId)) continue;
-          const payload: { opId: string; reason: string; permanent: true; code?: number } = {
+          this.emitRefusal(
+            session,
             opId,
-            reason: typeof error.message === 'string' ? error.message : 'Rejected by server',
-            permanent: true,
-          };
-          if (typeof error.code === 'number') {
-            payload.code = error.code;
-          }
-          this.emit(session, 'message', 'http', serialize({ type: 'OP_REJECTED', payload }));
+            typeof error.message === 'string' ? error.message : 'Rejected by server',
+            typeof error.code === 'number' ? error.code : undefined,
+          );
         }
       }
     });
@@ -595,12 +651,12 @@ export class HttpSyncProvider implements IConnectionProvider {
         typeof ack.lastId === 'string' &&
         ack.lastId === operations[operations.length - 1]?.id
       ) {
-        for (const frame of frames) {
+        for (const { ops } of frames) {
           this.emit(
             session,
             'message',
             'http',
-            serialize({ type: 'OP_ACK', payload: { ...ack, lastId: frame[frame.length - 1]?.id } }),
+            serialize({ type: 'OP_ACK', payload: { ...ack, lastId: ops[ops.length - 1]?.id } }),
           );
         }
       } else if (ack) {
@@ -689,10 +745,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     // listens for changes would exit in the gap between two polls. close()
     // clears it (stopPolling), and then nothing of this provider is left.
     this.pollTimer = setInterval(() => {
-      if (session.inFlight) return;
-      this.request(session).catch((err) => {
-        logger.debug({ err }, 'HTTP sync poll failed');
-      });
+      if (!session.inFlight) this.poll(session);
     }, this.pollIntervalMs);
   }
 

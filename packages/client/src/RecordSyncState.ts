@@ -300,6 +300,8 @@ export class RecordSyncStateTracker {
       bucket = new Set();
       this.listeners.set(mapName, bucket);
     }
+    // What changed is found by comparing with the snapshot the listener starts from.
+    if (bucket.size === 0) this.getMapSnapshot(mapName);
     bucket.add(cb);
     return () => {
       bucket?.delete(cb);
@@ -354,6 +356,12 @@ export class RecordSyncStateTracker {
    * their projection in lockstep.
    */
   private notifyMapChange(mapName: string, changedKey: string | null): void {
+    const bucket = this.listeners.get(mapName);
+    // A snapshot costs a pass over the map's keys, and nobody waits for this one.
+    if (!bucket) {
+      this.snapshots.delete(mapName);
+      return;
+    }
     const fresh = this.buildSnapshot(mapName);
     const prev = this.snapshots.get(mapName);
     if (prev && this.snapshotsEqual(prev, fresh)) {
@@ -364,8 +372,6 @@ export class RecordSyncStateTracker {
       return;
     }
     this.snapshots.set(mapName, fresh);
-    const bucket = this.listeners.get(mapName);
-    if (!bucket || bucket.size === 0) return;
     for (const listener of bucket) {
       try {
         listener(fresh);

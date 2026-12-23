@@ -30,7 +30,7 @@ export type MapNameViolation = 'empty' | 'reserved_backup_suffix' | 'contains_nu
  * `getMap` and `query`, and an encoder is not a global in every runtime an app
  * ships to — a missing one must not turn "open a map" into a ReferenceError.
  */
-function utf8ByteLength(name: string): number {
+export function utf8ByteLength(name: string): number {
   let bytes = 0;
   for (let i = 0; i < name.length; i++) {
     const unit = name.charCodeAt(i);

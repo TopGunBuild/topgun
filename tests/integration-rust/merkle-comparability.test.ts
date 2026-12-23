@@ -118,8 +118,7 @@ describe('Integration: OR-Map push scoping during a forced-divergence walk', () 
 
   const roots = new Captured<RootPayload>();
   const leaves = new Captured<LeafInvocation>();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- outbound frames have no single static shape
-  let outbound: jest.SpyInstance<boolean, [message: any, key?: string]>;
+  let outbound: jest.SpyInstance<boolean, Parameters<WebSocketManager['sendMessage']>>;
   let recordedOps: jest.SpyInstance;
 
   let tagRemovedFromA: string;

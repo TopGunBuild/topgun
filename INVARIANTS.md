@@ -3346,7 +3346,26 @@ weaker than a test.
   is one `ERROR`, this session's ops are then sent, and the unread rows stay stored for the next
   start; one that has not answered after 30 s is one `ERROR` per engine and nothing else, and its
   late answer is loaded and sent as usual. A failed open counts as a read that failed; the one `ERROR`
-  is then the open's own (a `WARN` where there is no IndexedDB). `IDBAdapter` for itself answers a
+  is then the open's own (a `WARN` where there is no IndexedDB). *Order and size:* two ops conflict
+  when they are LWW ops of one map and key, or OR ops of one map, key and tag. An op that is in no
+  frame waits while an op it conflicts with is in one, named by a sent-batch record or on the wire,
+  and has no answer, a frame of the same flush included; an answer is an acknowledgement, a permanent
+  refusal, or the op's leaving the op log, while a refusal for the moment and an `ERROR` are none.
+  Conflicting ops may share a frame, in op-log order. An op waits for its own slot only: those behind
+  it are sent. The ops in no frame go in one frame when they fit it, at most 500 ops and 128 KiB
+  encoded, one larger op alone; otherwise they are cut in op-log order, and a cut frame goes only
+  while fewer than two frames are open, a frame being open while it has an op without an answer that
+  was first handed over less than 30 s ago, over all connections. A frame sent again keeps its ops
+  (clause (c)); those left when its last op has its answer go again together and never with an op that
+  was in no frame. An answer starts a flush in the same step if the last one left an op unsent. What a
+  provider with several nodes does not take of a frame stays behind with the later ops of its slots,
+  and the others go on; it is tried again with the next flush, and after a second failure when the
+  resend timer fires or a connection is admitted. An op whose frame alone is above 2 MiB − 64 KiB is not sent: the client refuses it itself, with the
+  effects of a permanent refusal of code 413 (clauses (d) and (e) hold for it), once the frames of the
+  flush are sent. `ORMAP_PUSH_DIFF` goes in parts of at most 128 KiB without the records above that
+  size and those whose op the client would refuse, and no message above 2 MiB is handed to a
+  connection. Over HTTP a 413 is a verdict on an op only when it was the whole request: with sync maps,
+  floors or queries beside it, it is sent once more without them. `IDBAdapter` for itself answers a
   read of the stored ops made before `initialize()` once the database is open, and rejects it when
   the open failed or the adapter was closed. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
@@ -3361,8 +3380,17 @@ weaker than a test.
   Whatever takes an op out of the op log checks the low mark, so a paused write goes on once room is
   made, whatever made it. **Not claimed:** the order after an op log that could not be read: an
   older stored write is sent in a later session, after a newer one of its key, and wins (TODO-1159);
-  that a read that never answers lets anything be sent before a next start; that the server applies
-  quick writes of one key, sent in separate frames, in the order they were sent (TODO-478); two tabs
+  that a read that never answers lets anything be sent before a next start; the order of two writes
+  of one key where the first was sent twice, its first copy is answered, and the server applies the
+  second copy after the later write because it does not recognise it: `TOPGUN_NO_AUTH`, anonymous
+  HTTP, an op without an origin, evicted evidence, a server without `TG-SYNC-005`, another node of a
+  cluster; where both share a frame and the first alone is refused for the moment; and under
+  `drop-oldest`, which takes the first out of the op log while its frame may be under way. A raw
+  client, or one of an earlier version, that sends them in separate frames has no order: the server
+  works on the frames of one connection at once (TODO-478). An op the server answers with `ERROR` for
+  ever holds later writes of its key, and of the keys in its frame, for as long (TODO-1168). An op
+  changed in place after it was sent, whose frame has grown above 2 MiB, is tried again for ever and
+  holds its key; two tabs
   that both load a row (TODO-1096); that a connected client shows everything the server sends while
   the open runs: an LWW record is stored before the next one of its leaf or batch is applied, so of
   each only the first shows until the open has ended; under `drop-oldest`, a write made synchronously by an `operation:dropped` listener,
@@ -3407,8 +3435,11 @@ weaker than a test.
   handlers, the only domain code that answers with an `OP_ACK` message, and only for a message
   that carried ops (`service/domain/crdt.rs`); the sent-batch registry — recorded when a batch is
   handed to the transport, or reported per frame by a provider that splits a flush across nodes —
-  together with the ack handler's decision and the registry's prune, the load of the op log, the gate
-  in `sendPendingFrames` and `removeFromOpLog`, the OR entries (`applyLoadedOrOps` there and
+  together with the ack handler's decision and the registry's prune, and the load of the op log; the op
+  log itself with the hold and the pace, which are kept and not derived
+  (`packages/client/src/sync/OutgoingOps.ts`, whose comment states what holds between two calls), the
+  gate in `sendReady` and `syncPendingOperations`, and the bounds
+  (`packages/client/src/sync/opFrames.ts`); the OR entries (`applyLoadedOrOps` there and
   `packages/client/src/utils/orMapStorage.ts`), and the retirement queue
   (`retireRows` and its drain; `packages/client/src/SyncEngine.ts`) with the calls it makes
   (`packages/client/src/utils/deleteOpRows.ts`, and `deleteOps` of
@@ -3484,7 +3515,22 @@ weaker than a test.
   the real `IDBAdapter` (shown red with queued writes that stay pending after a failed open (M3c), and
   with an error of a missing IndexedDB that has no name (M4)), and end to end by
   `tests/integration-rust/stored-writes.test.ts`, which without
-  the clause ends on the older value on the server; clause (g) by
+  the clause ends on the older value on the server; its order and size by
+  `packages/client/src/__tests__/backlog.test.ts` over a server that ends a connection on a message
+  above 2 MiB and applies frames in the reverse of their arrival (shown red on the client before the
+  rule, with a cut by count alone (M1), with no hold inside one flush (M2a), with cut frames alone
+  holding (M2b), with only an op on the wire holding (M2c), with the key as the unit of OR ops (M2d),
+  with a place that is never freed (M3a), a first hand-over time that starts anew on each connection
+  (M3b), a refusal for the moment that frees the key (M3c), no limit of open frames (M3d) and an
+  answer that starts no flush (M3e), with a refusal told at every flush (M4a) or before the frames go
+  (M4b), and with every op measured (M5)), by `packages/client/src/__tests__/backlog.random.test.ts`,
+  which after every step of random schedules over a WebSocket, two nodes and HTTP compares what
+  `OutgoingOps` keeps with what the op log and the sent frames say (shown red with a released slot
+  whose waiters are forgotten, and with a frame that keeps its place), by "no message of a push is above the bound of a frame" in
+  `packages/client/src/sync/__tests__/ORMapKeyTombstones.test.ts` (shown red with a push cut between
+  keys only (M6)), by "what goes into one request" in
+  `packages/client/src/__tests__/HttpSyncRecovery.test.ts`, and end to end by
+  `tests/integration-rust/backlog.test.ts`; clause (g) by
   `packages/client/src/__tests__/orMapStoredState.test.ts` over a storage whose calls a test holds,
   fails or cuts (shown red on the client before the clause, and with owed entries paid while the map
   loads (M1a), with the marker written last (M1c), with the loaded ops applied when the map's load
@@ -5975,9 +6021,9 @@ weaker than a test.
     the key's next change or the next snapshot; the same for a query the server does not serve, beside
     its error. Over HTTP `/sync` neither reaches a live query today (TODO-986), so there the own value
     stays for the session.
-  - (d), that the last of several own writes of one key made in quick succession is the row the query
-    ends on: they travel in separate frames, which the server may apply in another order (TODO-478).
-    The query ends on what the server applied last, which may be an older own value.
+  - (d), that the last of several own writes of one key is the row the query ends on where the server
+    applies an earlier one after it: a second copy it does not recognise, a cluster, or another tab
+    (`TG-SYNC-004` (f), Not claimed). The query ends on what the server applied last.
   - (d), a page of `loadMore` read before an own write of a key it holds and received after that write
     was resolved: the page's older row shows, as any loaded row is not live.
   - (d), a write the server acknowledged and lost (`TG-SYNC-005`, TODO-653): the query ends on the
@@ -7798,12 +7844,13 @@ weaker than a test.
      would order by the acknowledgement's stamp.
   10. The test clock (`setClockOffset`) skews only a participant's HLC — stamps, tags and expiry —
       not its timers, heartbeat or token checks.
-  11. Two ops on one key reordered by the server, the later-sent one replayed across a reconnect: X1
-      acknowledged with a stamp on the old connection, X2 applied there too but acknowledged only as
+  11. Two ops on one key applied by the server in another order than they were made, the later-made
+      one replayed across a reconnect. One client's ops of a key do not leave side by side
+      (`TG-SYNC-004` (f)), so this needs a copy the server does not recognise, two tabs that sent the
+      same rows, or a cluster: X1 acknowledged with a stamp on the old connection, X2 applied there too but acknowledged only as
       a replay on the new one. The held records are dropped at the reconnect (6), so the key settles
       *unconfirmed* on the local X2; if the server holds X1, the client shows X2 until the key's next
-      server record, which it adopts whatever its stamp (TODO-478: frames of one connection run
-      concurrently).
+      server record, which it adopts whatever its stamp.
   12. A late stamp entry whose op is no longer kept (its unanswered sends reached zero, or the
       connection generation changed) is ignored.
   13. The writer's own REMOVE: its acknowledgement settles the key on a tombstone under the server's

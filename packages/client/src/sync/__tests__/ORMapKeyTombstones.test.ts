@@ -1,4 +1,4 @@
-import { HLC, ORMap, hashORMapLeaf } from '@topgunbuild/core';
+import { HLC, ORMap, hashORMapLeaf, serialize } from '@topgunbuild/core';
 import type { ORMapRecord } from '@topgunbuild/core';
 import { ORMapSyncHandler } from '../ORMapSyncHandler';
 import { SyncEngine } from '../../SyncEngine';
@@ -9,6 +9,7 @@ import {
   orMapKeyTombstonesBucketKey,
   orMapKeyTombstonesBucketOf,
 } from '../../utils/orMapKeyTombstones';
+import { logger } from '../../utils/logger';
 import { bucketEntry } from '../../utils/orMapStorage';
 
 /**
@@ -196,6 +197,117 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
       await handler.pushORMapDiff(MAP_NAME, ['A'], map);
 
       expect(sent).toEqual([]);
+    });
+
+    describe('no message of a push is above the bound of a frame', () => {
+      const BOUND = 128 * 1024;
+      const value = (n: number) => `${n}-`.padEnd(10_000, 'x');
+
+      /** What a server holds after the pushes: it adds what comes to what it has. */
+      function pushed({ sent }: ReturnType<typeof makeHarness>) {
+        const held = new Map<string, { records: Set<string>; tombstones: Set<string> }>();
+        const messages = sent.filter((msg) => msg.type === 'ORMAP_PUSH_DIFF');
+        for (const { payload } of messages) {
+          for (const { key, records, tombstones } of payload.entries) {
+            const slot = held.get(key) ?? { records: new Set(), tombstones: new Set() };
+            held.set(key, slot);
+            for (const { tag } of records) slot.records.add(tag);
+            for (const tag of tombstones) slot.tombstones.add(tag);
+          }
+        }
+        return { held, sizes: messages.map((msg) => serialize(msg).length) };
+      }
+
+      /** The server holds of `keys` exactly what the map does. */
+      function expectAllHeld(harness: ReturnType<typeof makeHarness>, keys: string[]) {
+        const { held, sizes } = pushed(harness);
+        expect(Math.max(...sizes)).toBeLessThanOrEqual(BOUND);
+        for (const key of keys) {
+          const tags = [...(harness.map.getRecordsMap(key)?.keys() ?? [])];
+          expect(sorted(held.get(key)?.records ?? [])).toEqual(sorted(tags));
+          expect(sorted(held.get(key)?.tombstones ?? [])).toEqual(
+            sorted(harness.map.getKeyTombstones(key)),
+          );
+        }
+        return sizes;
+      }
+
+      test('a walk that pushes one key with 300 records of 10 KB and its tombstones', async () => {
+        const harness = makeHarness();
+        const { map, handler } = harness;
+        for (let n = 0; n < 300; n++) map.add('K', value(n));
+        for (let n = 0; n < 2_000; n++) {
+          map.add('K', `gone-${n}`);
+          map.remove('K', `gone-${n}`);
+        }
+        await handler.handleORMapSyncRespLeaf({
+          mapName: MAP_NAME,
+          path: leafPathOf(map, 'K'),
+          entries: [
+            { key: 'K', records: [], tombstones: Array.from(map.getKeyTombstones('K')).slice(1) },
+          ],
+        });
+        const sizes = expectAllHeld(harness, ['K']);
+        // About 12 records in each, not one message per record.
+        expect(sizes.length).toBeLessThan(30);
+      });
+
+      test('400 keys of 10 KB, each whole in one message', async () => {
+        const harness = makeHarness();
+        const keys = Array.from({ length: 400 }, (_, n) => `key-${n}`);
+        for (const [n, key] of keys.entries()) {
+          harness.map.add(key, value(n));
+          harness.map.add(key, 'second');
+        }
+        await harness.handler.pushORMapDiff(MAP_NAME, keys, harness.map);
+        expectAllHeld(harness, keys);
+        for (const key of keys) expect(harness.pushedEntriesFor(key)).toHaveLength(1);
+      });
+
+      test('a record of 3 MiB is left out, with one WARN per key, and the others arrive', async () => {
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const harness = makeHarness();
+        const { map, handler } = harness;
+        const large = 'x'.repeat(3 * 1024 * 1024);
+        const { tag } = map.add('K', large);
+        map.add('K', 'small');
+        map.add('only-large', large);
+        map.add('J', 'other');
+        for (let walk = 0; walk < 2; walk++) {
+          harness.sent.length = 0;
+          await handler.pushORMapDiff(MAP_NAME, ['K', 'only-large', 'J'], map);
+          const { held, sizes } = pushed(harness);
+          expect(Math.max(...sizes)).toBeLessThanOrEqual(BOUND);
+          expect([...held.keys()]).toEqual(['K', 'J']);
+          expect(held.get('K')?.records.size).toBe(1);
+          expect(held.get('K')?.records).not.toContain(tag);
+        }
+        const named = warn.mock.calls.map(([fields]) => (fields as unknown as { key: string }).key);
+        expect(named).toEqual(['K', 'only-large']);
+        warn.mockRestore();
+      });
+
+      test('a record whose op the client refuses is not pushed either', async () => {
+        jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const bytes = (value: unknown) => serialize(value).length;
+        const LARGEST_OP = 2 * 1024 * 1024 - 64 * 1024;
+        const key = 'k'.repeat(300);
+        const pushedBeside = new Map<number, boolean>();
+        for (const room of [0, 100, 300, 600, 800, 10_000]) {
+          const { map, handler, pushedEntriesFor } = makeHarness();
+          const spare = LARGEST_OP - bytes(map.add('probe', ''));
+          const orRecord = map.add(key, 'x'.repeat(spare - room));
+          const { timestamp } = orRecord;
+          const op = { id: '1234567', mapName: MAP_NAME, opType: 'OR_ADD', key, orRecord };
+          const row = { ...op, timestamp, synced: false, opOrigin: 'a'.repeat(32) };
+          const frame = bytes({ type: 'OP_BATCH', payload: { ops: [row] } });
+          await handler.pushORMapDiff(MAP_NAME, [key], map);
+          const isPushed = pushedEntriesFor(key).length > 0;
+          if (frame > LARGEST_OP) expect([room, isPushed]).toEqual([room, false]);
+          pushedBeside.set(room, isPushed);
+        }
+        expect(pushedBeside.get(10_000)).toBe(true);
+      });
     });
   });
 
