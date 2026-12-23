@@ -8,6 +8,10 @@
  * restart, a clean one and `kill -9` alike. The device is then answered with a
  * full resync instead of an ordinary walk, whose push would bring the value
  * back for everyone.
+ *
+ * The server waits for an absent device over a restart, so the tombstone goes only
+ * where a start finds more of them than it waits for. With one tombstone an epoch a
+ * test can get there; at the default width the tombstone is simply still held.
  */
 
 import * as fs from 'fs';
@@ -23,6 +27,8 @@ import { createTestToken, MemoryStorageAdapter, spawnRustServer, SpawnedServer }
 import { merkleLeaves, sleep } from './helpers/two-binary';
 
 const WAIT_MS = 20_000;
+/** A pass over the tombstones of two bursts, each stored with an fsync of its own. */
+const LONG_PRUNE_MS = 90_000;
 const MAP = 'prune_restart_or';
 const KEY = 'removed-and-kept';
 const FILLER = 'filler';
@@ -89,8 +95,12 @@ let server: SpawnedServer | null = null;
 let devices: Device[] = [];
 let dir = '';
 
-async function until(what: string, holds: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + WAIT_MS;
+async function until(
+  what: string,
+  holds: () => boolean | Promise<boolean>,
+  waitMs = WAIT_MS,
+): Promise<void> {
+  const deadline = Date.now() + waitMs;
   while (!(await holds())) {
     if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await sleep(50);
@@ -182,6 +192,41 @@ const acknowledged = async (device: Device) => {
 const firstSyncEnded = (device: Device) =>
   until('the first sync of the device has ended', () => engineOf(device).lastAckedEpoch > 0);
 
+/** Moves on by one epoch and lets a prune pass run after `device` confirmed the one before. */
+async function anotherRound(device: Device, round: number): Promise<void> {
+  device.map.add(FILLER, `f${round}`);
+  device.map.remove(FILLER, `f${round}`);
+  await acknowledged(device);
+  await reconnect(device);
+}
+
+/**
+ * Two restarts, each after 600 removes of `device`, so that the second start finds more
+ * tombstones than it keeps waiting for absent devices with (1002 at one tombstone an epoch).
+ *
+ * Nobody confirms after a burst before its restart. The counter then falls back to the last
+ * confirmed epoch, and the absent device is never 1000 epochs behind, where the server would
+ * delete its row: with the row there, only the boundary tells it from a device in good order.
+ */
+async function restartUntilTheAbsentAreGivenUp(device: Device): Promise<void> {
+  for (const burst of [1, 2]) {
+    for (let n = 0; n < 600; n++) {
+      device.map.add(`burst-${burst}-${n}`, 'b');
+      device.map.remove(`burst-${burst}-${n}`, 'b');
+    }
+    await acknowledged(device);
+    device.link.cut();
+    await stopServer('clean');
+    await startServer('1');
+    const before = engineOf(device).lastAckedEpoch;
+    await reconnect(device);
+    await until(
+      'the first sync after the start is confirmed',
+      () => engineOf(device).lastAckedEpoch !== before && engineOf(device).lastAckedEpoch > 0,
+    );
+  }
+}
+
 beforeAll(() => {
   const original = ORMapSyncHandler.prototype.handleORMapSyncRespRoot;
   jest.spyOn(ORMapSyncHandler.prototype, 'handleORMapSyncRespRoot').mockImplementation(function (
@@ -240,30 +285,35 @@ test.each([
     await acknowledged(alice);
     expect(await stored(KEY)).toEqual(['Y']);
 
-    // Carol's cursor holds the prune back in this process; after a restart
-    // only the devices that came back do.
-    alice.link.cut();
-    await stopServer('clean');
-    await startServer(width);
-    alice.link.connect();
-    let round = 0;
-    await until("X's tombstone is pruned", async () => {
-      round += 1;
-      alice.map.add(FILLER, `f${round}`);
-      alice.map.remove(FILLER, `f${round}`);
-      await acknowledged(alice);
-      await reconnect(alice);
-      return (await slot(KEY)).tombstones.length === 0;
-    });
+    const pruned = width === '1';
+    if (pruned) {
+      await restartUntilTheAbsentAreGivenUp(alice);
+      let round = 0;
+      await until(
+        "X's tombstone is pruned",
+        async () => {
+          await anotherRound(alice, ++round);
+          return (await slot(KEY)).tombstones.length === 0;
+        },
+        LONG_PRUNE_MS,
+      );
+    } else {
+      alice.link.cut();
+      await stopServer('clean');
+      await startServer(width);
+      alice.link.connect();
+      for (let round = 1; round <= 5; round++) await anotherRound(alice, round);
+      expect((await slot(KEY)).tombstones).toHaveLength(1);
+    }
 
     alice.link.cut();
     await stopServer(lastStop);
     await startServer(width);
-    expect(await slot(KEY)).toMatchObject({ tombstones: [] });
+    expect((await slot(KEY)).tombstones).toHaveLength(pruned ? 0 : 1);
     expect(values(carol, KEY)).toEqual(['X', 'Y']);
 
     const root = await reconnect(carol);
-    expect(root.fullResync).toBe(true);
+    if (pruned) expect(root.fullResync).toBe(true);
     // The resync drops her map before the server's records arrive, so for a
     // moment she holds neither value.
     await until(
@@ -282,7 +332,7 @@ test.each([
     expect(values(fresh, 'mine')).toHaveLength(1);
     expect(values(fresh, KEY)).toEqual(['Y']);
   },
-  180_000,
+  240_000,
 );
 
 /**
@@ -318,8 +368,8 @@ test('a server that pruned nothing sends no device into a full resync after rest
 }, 120_000);
 
 /**
- * The same when the removed value was all its key held. The server then has no trace of
- * the key, and a walk hands back what the server lacks (TG-MRK-002), so here nothing but
+ * The same when the removed value was all its key held. Once the server pruned it has no trace
+ * of the key, and a walk hands back what the server lacks (TG-MRK-002), so here nothing but
  * the full resync stands between the device and a removed value that is back.
  */
 test.each([
@@ -347,23 +397,30 @@ test.each([
     alice.map.remove(KEY, 'X');
     await acknowledged(alice);
 
-    alice.link.cut();
-    await stopServer('clean');
-    await startServer(width);
-    alice.link.connect();
-    let round = 0;
-    await until('the server has forgotten the key', async () => {
-      round += 1;
-      alice.map.add(FILLER, `f${round}`);
-      alice.map.remove(FILLER, `f${round}`);
-      await acknowledged(alice);
-      await reconnect(alice);
-      return (await slot(KEY)) === undefined;
-    });
+    const pruned = width === '1';
+    if (pruned) {
+      await restartUntilTheAbsentAreGivenUp(alice);
+      let round = 0;
+      await until(
+        'the server has forgotten the key',
+        async () => {
+          await anotherRound(alice, ++round);
+          return (await slot(KEY)) === undefined;
+        },
+        LONG_PRUNE_MS,
+      );
+    } else {
+      alice.link.cut();
+      await stopServer('clean');
+      await startServer(width);
+      alice.link.connect();
+      for (let round = 1; round <= 5; round++) await anotherRound(alice, round);
+    }
     alice.link.cut();
     await stopServer(lastStop);
     await startServer(width);
-    expect(await slot(KEY)).toBeUndefined();
+    if (pruned) expect(await slot(KEY)).toBeUndefined();
+    else expect((await slot(KEY)).tombstones).toHaveLength(1);
     expect(values(carol, KEY)).toEqual(['X']);
 
     await reconnect(carol);
@@ -382,5 +439,5 @@ test.each([
     expect(values(fresh, 'mine')).toHaveLength(2);
     expect(values(fresh, KEY)).toEqual([]);
   },
-  180_000,
+  240_000,
 );
