@@ -52,8 +52,8 @@ use applied_ops::{AppliedOps, ReplayCheck, ReplayEvidence, ReplayKey, ReplayScop
 /// Every live data event goes through here, so a connection that holds no
 /// subscription on a map — and so was never authorized to read it — receives
 /// none of its events (TG-AUTHZ-001). The one `SERVER_EVENT` that does not is
-/// part of an answer: it names to its sender the tag of its own add that is
-/// removed (TG-OR-009 (e)).
+/// part of an answer: it names to the sender of an add the tag that add
+/// carries, when that tag is removed (TG-OR-009 (e)).
 ///
 /// An LWW event (`PUT`, `REMOVE`) is staged in each target's delta stage,
 /// folded per key (TG-LIVE-004), so all events of one LWW key take one path.
@@ -1264,10 +1264,10 @@ impl CrdtService {
         drop(key_guard);
         #[cfg(test)]
         self.after_release_park.pass(&op.map_name, &op.key).await;
-        if let (SlotEffect::Suppressed, Some(tag)) =
-            (effect, nameable_or_add_tag(op, exclude_connection_id))
-        {
-            return Ok(WriterOutcome::Removed(tag.to_string()));
+        if matches!(effect, SlotEffect::Suppressed) {
+            if let Some(tag) = nameable_or_add_tag(op, exclude_connection_id) {
+                return Ok(WriterOutcome::Removed(tag.to_string()));
+            }
         }
         Ok(WriterOutcome::Applied(sanitized_ts))
     }
@@ -1760,8 +1760,9 @@ fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
 
 /// The tag of `op` that its sender is told of once it is removed (TG-OR-009
 /// (e)): of an OR add that came over a connection. A tag the leaf cannot take
-/// is not told of: its value is stored under a minted tag, so the slot lacks
-/// the op's tag while the value lives.
+/// is never told of: for a skipped replay its absence proves nothing, because
+/// the value was stored under a minted tag. The rule holds for a suppressed add
+/// too, whose tag an old slot holds as a tombstone.
 fn nameable_or_add_tag(op: &ClientOp, connection: Option<ConnectionId>) -> Option<&str> {
     connection?;
     match (classify_op(op), &op.or_record) {

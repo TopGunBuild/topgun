@@ -35,10 +35,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
 use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
-use topgun_core::messages::sync::OpStamp;
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
-    OpAckMessage, OpAckPayload, ServerEventPayload, WriteConcern,
+    OpAckMessage, OpAckPayload, WriteConcern,
 };
 use topgun_core::{hash_to_partition, PARTITION_COUNT};
 use tracing::{debug, warn};
@@ -1984,13 +1983,13 @@ pub(crate) async fn attribute_permanent_failure_per_op(
         });
     }
 
-    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, SubBatchAnswer)> = Vec::new();
+    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, OperationResponse)> = Vec::new();
     let mut permanent_failures: Vec<(u32, Vec<ClientOp>, OperationError)> = Vec::new();
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((partition_id, ops, Ok(resp))) => {
-                accepted_groups.push((partition_id, ops, sub_batch_answer(resp)));
+                accepted_groups.push((partition_id, ops, resp));
             }
             Ok((partition_id, ops, Err(e))) => match e.disposition() {
                 ErrorDisposition::Transient => {
@@ -2016,9 +2015,13 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     // a task-completion race.
     permanent_failures.sort_by_key(|(partition_id, _, _)| *partition_id);
     accepted_groups.sort_by_key(|(partition_id, _, _)| *partition_id);
-    for (_, _, answer) in &mut accepted_groups {
-        add_answer(&mut outcome, std::mem::take(answer));
-    }
+    let accepted_ops: Vec<Vec<ClientOp>> = accepted_groups
+        .into_iter()
+        .map(|(_, ops, resp)| {
+            add_answer(&mut outcome, resp);
+            ops
+        })
+        .collect();
 
     let mut singleton_accepted: Vec<String> = Vec::new();
     for (partition_id, ops, error) in permanent_failures {
@@ -2046,7 +2049,7 @@ pub(crate) async fn attribute_permanent_failure_per_op(
             match cx.dispatcher.dispatch(singleton).await {
                 Ok(resp) => {
                     singleton_accepted.push(op_id);
-                    add_answer(&mut outcome, sub_batch_answer(resp));
+                    add_answer(&mut outcome, resp);
                 }
                 Err(e) => match e.disposition() {
                     ErrorDisposition::Permanent => {
@@ -2076,9 +2079,9 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     // id with no `results` at all, so materializing the per-operation vector
     // there would be hot-path cost for something no caller reads.
     if !outcome.refused.is_empty() {
-        outcome.accepted = accepted_groups
+        outcome.accepted = accepted_ops
             .into_iter()
-            .flat_map(|(_, ops, _)| ops)
+            .flatten()
             .filter_map(|op| op.id)
             .chain(singleton_accepted)
             .map(accepted_result)
@@ -2088,47 +2091,31 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     outcome
 }
 
-/// What the CRDT service answered an accepted sub-batch with, beside the
-/// acceptance: the `stamps` and `replayStamps` of its `OP_ACK`, and the
-/// removes that stood ahead of it.
-#[derive(Default)]
-struct SubBatchAnswer {
-    stamps: Vec<OpStamp>,
-    replay_stamps: Vec<OpStamp>,
-    removed_adds: Vec<ServerEventPayload>,
-}
-
-/// Reads an accepted sub-batch's answer; empty for any other answer.
-fn sub_batch_answer(resp: OperationResponse) -> SubBatchAnswer {
-    let frames = match resp {
-        OperationResponse::Message(frame) => vec![*frame],
-        OperationResponse::Messages(frames) => frames,
+/// Adds what an accepted sub-batch or singleton was answered with to the
+/// outcome: the `stamps` and `replayStamps` of its `OP_ACK`, and the removes
+/// that stood ahead of it. Both passes of the fold go through here, so neither
+/// can keep the acknowledgement and lose what stood ahead of it.
+fn add_answer(outcome: &mut OpOutcome, resp: OperationResponse) {
+    let mut add_frame = |frame: TopGunMessage| match frame {
+        TopGunMessage::OpAck(ack) => {
+            outcome
+                .stamps
+                .extend(ack.payload.stamps.unwrap_or_default());
+            outcome
+                .replay_stamps
+                .extend(ack.payload.replay_stamps.unwrap_or_default());
+        }
+        TopGunMessage::ServerEvent { payload } => outcome.removed_adds.push(payload),
+        // The CRDT service answers a write with nothing else.
+        _ => {}
+    };
+    match resp {
+        OperationResponse::Message(frame) => add_frame(*frame),
+        OperationResponse::Messages(frames) => frames.into_iter().for_each(add_frame),
         // `Empty`, `NotImplemented` and the other non-message shapes are not
         // the CRDT service's answer to a batch.
-        _ => Vec::new(),
-    };
-    let mut answer = SubBatchAnswer::default();
-    for frame in frames {
-        match frame {
-            TopGunMessage::OpAck(ack) => {
-                answer.stamps = ack.payload.stamps.unwrap_or_default();
-                answer.replay_stamps = ack.payload.replay_stamps.unwrap_or_default();
-            }
-            TopGunMessage::ServerEvent { payload } => answer.removed_adds.push(payload),
-            // The service answers a write with nothing else.
-            _ => {}
-        }
+        _ => {}
     }
-    answer
-}
-
-/// Adds one accepted sub-batch's or singleton's answer to the outcome. Both
-/// passes of the fold go through here, so neither can keep the
-/// acknowledgement and lose what stood ahead of it.
-fn add_answer(outcome: &mut OpOutcome, answer: SubBatchAnswer) {
-    outcome.stamps.extend(answer.stamps);
-    outcome.replay_stamps.extend(answer.replay_stamps);
-    outcome.removed_adds.extend(answer.removed_adds);
 }
 
 /// The `lastId` of a partial acknowledgement: the numeric maximum of the
@@ -3299,6 +3286,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use topgun_core::messages::base::Query;
     use topgun_core::messages::search::SearchOptions;
+    use topgun_core::messages::sync::OpStamp;
     use topgun_core::messages::{
         BatchMessage, ClientOp, OpBatchMessage, OpBatchPayload, ServerEventType,
     };
