@@ -320,6 +320,49 @@ describe('RecordSyncStateTracker', () => {
     });
   });
 
+  describe('a map without a listener', () => {
+    const builds = (tracker: RecordSyncStateTracker) =>
+      jest.spyOn(tracker as unknown as { buildSnapshot(name: string): unknown }, 'buildSnapshot');
+
+    it('builds no snapshot for a change, and one that is right when asked', () => {
+      const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);
+      const build = builds(tracker);
+      tracker.onAppend(makeOp('todos', 'a', ts(1)));
+      expect(build).not.toHaveBeenCalled();
+      expect(tracker.getMapSnapshot('todos')).toEqual(new Map([['a', 'pending']]));
+      expect(tracker.getMapSnapshot('todos')).toBe(tracker.getMapSnapshot('todos'));
+      expect(build).toHaveBeenCalledTimes(1);
+
+      tracker.onAcknowledge(makeOp('todos', 'a', ts(1), true));
+      tracker.onAppend(makeOp('todos', 'b', ts(2)));
+      tracker.onConnectionStateChange(SyncState.DISCONNECTED);
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(tracker.getMapSnapshot('todos')).toEqual(
+        new Map([
+          ['a', 'synced'],
+          ['b', 'local-only'],
+        ]),
+      );
+    });
+
+    it('a listener added later is told of the changes from then on, and of no other', () => {
+      const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);
+      tracker.onAppend(makeOp('todos', 'a', ts(1)));
+      const told = jest.fn();
+      const stop = tracker.onChange('todos', told);
+      // Still pending: nothing changed.
+      tracker.onAppend(makeOp('todos', 'a', ts(2)));
+      expect(told).not.toHaveBeenCalled();
+      tracker.onAcknowledge(makeOp('todos', 'a', ts(2), true));
+      expect(told.mock.calls).toEqual([[new Map([['a', 'synced']])]]);
+
+      stop();
+      tracker.onAppend(makeOp('todos', 'a', ts(3)));
+      expect(told).toHaveBeenCalledTimes(1);
+      expect(tracker.getMapSnapshot('todos')).toEqual(new Map([['a', 'pending']]));
+    });
+  });
+
   describe('AC #4 late-arrival branch — dual assertion', () => {
     it('rejection > latest local write -> conflicted; rejection < latest local write -> NOT conflicted', () => {
       const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);
