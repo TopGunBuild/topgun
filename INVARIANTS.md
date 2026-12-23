@@ -2791,6 +2791,11 @@ weaker than a test.
     forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
     the key; if a full resync comes first (a reload under active protection is answered with one,
     TODO-739), it drops the tombstone and the value is back for everyone.
+  - The walk of the TS client pushes every live record the server lacks (`TG-MRK-002`), not only
+    those of a key the server lists. So a device that never heard of a remove brings the value back
+    in every case where the server lost both the add and the remove, or was restored from before
+    both, also when nothing of the key is left there. Nothing in that store contradicts the device.
+    It ends when a device that holds the tombstone syncs again.
   - Two live clients configured with one `nodeId` can mint one tag for two adds: equal values
     collapse into one entry, and an add of a tag the other removed is suppressed.
   - A released client whose configured `nodeId` holds `|` or `#` makes inadmissible tags; its adds
@@ -2870,7 +2875,7 @@ weaker than a test.
   - Tombstones that go without a prune: a whole-key remove or an LWW write on an OR key, and the
     deletion of a tenant. Live values go with them, and `P` says nothing.
   - A store restored from before both the add and the remove of a value: a device that has the value
-    and never heard of the remove pushes it back.
+    and never heard of the remove pushes it back, whatever the server still holds of the key.
   - A full resync drops what its device holds beyond its pending ops and the server does not hold.
     Every reloaded device gets one while the gate is active (TODO-739).
   - A device that never returns holds the prune back until it is more than the lag limit behind
@@ -2887,7 +2892,8 @@ weaker than a test.
   - Each new device counts from its first ACK, so devices that come once and never return keep up to
     the lag limit of tombstones in memory (about a million at the default epoch width).
   - A client that does not send a refused ACK's epoch again stays in full resyncs until the epoch
-    moves on or it is started again.
+    moves on or it is started again. The TS client sends it again after every full resync
+    (`TG-MRK-002`).
   - The boundary is each node's own.
 - **Maintaining code:** `store_boundary_or_hand_back`, `forget_lagging`, `highest_epoch`, the
   `ConnectionProgress` of a connection with `set_delivered` and `reset_delivered`, and the
@@ -3052,6 +3058,23 @@ weaker than a test.
   epoch is not persisted), so under active protection it is answered with a full resync, not the
   in-sync branch; tracker TODO-739. The ACK that ends the resync admits the device again
   (`TG-OR-010`).
+- **Statement (what a walk hands back):** in an ordinary walk the TS client pushes every key with a
+  live record that the server lacks: all keys below a child the server does not list, at any depth;
+  all keys of a leaf's path the leaf does not list; and all keys of the map when the server's root is
+  0. The keys a leaf lists are pushed too. One response gives at most one push, in bounded messages,
+  after what it brought is stored and only while its connection is the same. A key without a live
+  record is pushed only if the server serves live a tag this client holds as a tombstone. In a full
+  resync nothing the server left out is pushed.
+- **Statement (a root of 0):** it is followed by no request, in an ordinary walk and in a full resync
+  alike, because the server answers a request for an empty tree with no message. The server then
+  holds no tombstone the device could lack (legacy `OrTombstones` slots excepted, as above), so the
+  epoch the root conveys is confirmed, unless the map still owes storage an entry. A full resync
+  forgets the epoch the device sent last, before it drops anything: an ACK that was lost or refused
+  is sent again with the same epoch.
+- **Not claimed (the repair):** a store restored from before both the add and the remove of a value.
+  A device that has the value and never heard of the remove hands it back, see `TG-OR-009`. Nor is
+  the repair guaranteed: a device answered with a full resync drops what only it holds
+  (`TG-OR-010`), and every reloaded device is while tombstones are protected (TODO-739).
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
   map and kind inside `MerkleSession`, `map_data_store.rs`); the on-demand flat fold of the
   in-memory fallback (`MerkleSyncManager::aggregate_lww_root_hash` / `aggregate_ormap_root_hash` /
@@ -3126,6 +3149,14 @@ weaker than a test.
   every test of the describe `a remove the server lost is handed back to it for the key it belongs to`,
   with its real-server counterpart `tests/integration-rust/lost-remove-heal.test.ts` (describe
   `Integration: a server that lost an acknowledged OR-Map remove`).
+  TS, what a walk hands back and a root of 0
+  (`packages/client/src/sync/__tests__/ORMapWalkRepair.test.ts`, every test), with its real-server
+  counterparts `tests/integration-rust/or-walk-repair.test.ts` and, in
+  `tests/integration-rust/or-prune-restart.test.ts`,
+  `a device that was away brings no key back that the server has forgotten`. Shown red with: only
+  the keys directly in a child's leaf pushed, only the keys a leaf lists, nothing on a root of 0,
+  a push per child, a push in a full resync, a push or a confirm after the connection was lost, a
+  request on a root of 0, and the last sent epoch kept over a full resync.
 - **Violation consequence:** a mismatch between roots that should be equal ⇒ a full walk on every
   sync, O(keys × tombstones) rewrites. A false match ⇒ a covering epoch confirmed without its
   tombstones ⇒ a prune drops a tombstone that client never applied, and the removed value can be
