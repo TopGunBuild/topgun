@@ -69,26 +69,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   although nothing had been dropped; and a device the server did not know could be admitted while the
   first tombstones went during its sync. A device more than 1000 epochs (a million removes at the
   default `TOPGUN_EPOCH_WIDTH`) behind no longer keeps tombstones from being dropped; up to that
-  distance every device does, a new one from its first sync, so a server with many one-time visitors
-  holds up to about a million tombstones in memory. A device that lost the answer to its own add and
-  was away until the tombstone was dropped is covered by the next entry, within the limits it names.
+  distance every device does, a new one from its first add or sync, so a server with many one-time
+  visitors holds up to about a million tombstones in memory.
 
   A 2.0.x client keeps its own writes and live updates with a 3.0.0 server, but once a removed OR-Map
   value has been stored the server no longer takes back OR-Map records that only this client holds,
   and the client can go on showing a value that was removed while it was away; upgrade the client.
+- **Fixed (server): a removed OR-Map value no longer returns when the server restarts while a device
+  that added it is away (`TG-OR-010`).** A device that lost the answer to its add sends the add again
+  when it returns, and the server tells that from a new add by its record of the remove. It dropped
+  that record as soon as the other devices had confirmed it: after a restart in every case, and without
+  one if the device had never finished a sync. The server now waits for a device from its first add on,
+  and goes on waiting for the same devices after a restart. An add made offline arrives as before.
+  - **Limits.** It does not wait for a device that is more than 1000 epochs (a million removes at the
+    default `TOPGUN_EPOCH_WIDTH`) behind, for a client that uses HTTP `/sync` only, or for a published
+    2.0.x client. A start that finds more than about a million of these records gives up the devices
+    that are away and resyncs every device, with a `WARN`. Nor does it wait for a device whose first
+    add came milliseconds before the server was killed.
+  - **Memory.** Up to about two million records of removed values, about 400 MB by estimate, outside
+    `TOPGUN_MAX_RAM_MB`, however often the server restarts; and about 300 bytes for each device that
+    added or synced, without a bound on their number.
 - **Fixed (server, client): a removed OR-Map value no longer comes back because the answer to its add
   was lost (`TG-OR-009`).** When the answer to an add was lost, the client sends it again. The server
   recognises it and does not add the value twice, but it answered as if the value were still there. It
   now sends an ordinary `SERVER_EVENT` `OR_REMOVE` for that value to this client, ahead of the
   `OP_ACK`; earlier clients understand it too. The client in turn no longer offers a value in a sync
   while the add of it has no answer: until then the value is only sent as that add. Before, a device
-  that had been away kept the value and gave it back to everyone. The limits that remain: the server
-  cannot tell once it has dropped the tombstone and no longer knows that it applied the add, for
-  example after a restart: it then stores the value as a new one (TODO-1160). An add that is not in
-  the client's op log is not held back: one still being stored, or waiting for room there, and one
-  that was given up by `drop-oldest` or refused after its first copy was applied. A client that uses
-  HTTP `/sync` is not told, and shows the value until it next starts over WebSocket. A second tab that
-  still holds an add the first tab got the answer for can bring the value back.
+  that had been away kept the value and gave it back to everyone. The limits that remain: where the
+  server did not wait for the device (the limits above) it may have dropped its record of the remove,
+  and if it no longer knows either that it applied the add, for example after a restart, it stores the
+  value as a new one. An add that is not in the client's op log is not held back: one still being
+  stored, or waiting for room there, and one that was given up by `drop-oldest` or refused after its
+  first copy was applied. A client that uses HTTP `/sync` is not told, and shows the value until it next
+  starts over WebSocket. A second tab that still holds an add the first tab got the answer for can bring
+  the value back.
 - **Fixed (client): a device gives back OR-Map records the server lost (`TG-MRK-002`).** After a
   power loss, or when the server's store was restored from a backup, a sync gave back only records of
   keys the server still had, or almost had: a lost key, a lost part of a map or a whole lost map

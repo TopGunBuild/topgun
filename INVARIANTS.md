@@ -2807,7 +2807,9 @@ weaker than a test.
   the answer to its resend comes before, during or after its walk: while the op has no answer it does
   not push the record, and with the answer it has the remove.
 - **Not claimed:**
-  - An add replayed after its tombstone was pruned is applied again. From a device whose claim is
+  - An add replayed after its tombstone was pruned is applied again. The prune waits for the device
+    that made the add, over restarts too, unless it is one of those listed under Not claimed of
+    `TG-OR-010`. From a device whose claim is
     live (it confirmed the covering epoch on equal roots while the add was pending) it is fanned
     out and journaled and stays live until that device's next walk pushes the tag back as the
     key's tombstone. From a device with no live claim it stays, unless a healing client syncs the
@@ -2901,12 +2903,14 @@ weaker than a test.
   nothing), TODO-1069 (a replayed client op applied twice).
 - **Status:** decided, **enforced**; the residues above are stated, not prevented.
 
-### TG-OR-010: How far the tombstone prune got is on disk before the first tombstone goes, and a device below it comes back only through a full resync
+### TG-OR-010: The tombstone prune waits for every device that added or confirmed, over restarts too; how far it got is on disk before the first tombstone goes, and a device below that comes back only through a full resync
 
 - **Scope:** `TombstoneFrontier` (`tombstone_frontier_impl.rs`): `drain_prunable_tombstones`,
-  `rebuild_from_durable_store`, `advance_on_ack`, `is_protection_active` and the cursor worker;
-  `ReclamationRegistry::{end_sweep, restore_executed_watermark}`; `MapDataStore::{prune_boundary,
-  raise_prune_boundary}` in the engine store and through the write-behind store.
+  `rebuild_from_durable_store`, `advance_on_ack`, `hold_tombstones_for`, `is_protection_active` and
+  the cursor worker; `ReclamationRegistry::{end_sweep, restore_executed_watermark, restore_claims}`;
+  `MapDataStore::{prune_boundary, raise_prune_boundary}` in the engine store and through the
+  write-behind store; `handle_client_op` and `handle_op_batch` (`crdt.rs`), `handle_ormap_push_diff`
+  (`sync.rs`).
 - **Statement:** the prune boundary `P` is one past the highest epoch whose tombstones a prune
   pass took, 1 while none did. A device whose confirmed epoch lies below `P` may hold a value
   whose removal nothing records any more, so its claim is refused.
@@ -2918,19 +2922,43 @@ weaker than a test.
   2. *What was taken.* The executed watermark in memory rises to the same value in the lock
      section that takes the epochs out, before the call: a claim that arrives during the write is
      measured against it. A pass that takes nothing refuses nobody. Before the sweep, in the same
-     lock section, a pass forgets every tracked device the re-admission gate refuses for its lag.
+     lock section, a pass forgets every device whose claim is more than the lag limit (1000 epochs)
+     behind: claim, cursor and row.
   3. *The start.* The row with 1 is stored, synced, before the first cursor row of a store.
-     Before the server listens, the watermark is restored from the row, and the recovery epoch
-     lies above `P` and above every stored cursor. Cursors without a row come from an earlier
-     version: the highest of them becomes `P` and is stored. A failed read or write refuses the
-     start.
+     Before the server listens, the watermark is restored from the row. Every stored tombstone goes
+     into the recovery epoch, which lies above `P`, every stored cursor and every stored pin (6) and
+     is closed at once: the counter starts one above it. Every row at or above `P` comes back as a
+     claim and as nothing else, so its device is waited for and not yet known. Cursors without a
+     boundary row come from an earlier version: the highest of them becomes `P` and is stored; pins
+     have no part in that. If more tombstones are stored than (lag limit + 2) × epoch width, `P` is
+     raised to the recovery epoch, in the store first, synced, with one `WARN`: every row then lies
+     below it, also when its device connects later, and the first claim after the start lets all of
+     them go. A failed read or write refuses the start.
   4. *The gate* is active while the durability watermark is above 0 or `P` is above 1.
   5. *Re-admission.* A gated init notes the current epoch for its connection, the lowest of them if
      there are several. An ACK at or above it tracks the device at that epoch, or leaves a higher
      cursor, and admits the connection's pushes; an ACK below it changes nothing, nor does one
      whose noted epoch was pruned meanwhile. Once something was pruned, the ACK of an untracked
      device on a connection that had an OR response without the gate changes nothing either: no claim
-     of its own kept the tombstones while it walked.
+     of its own kept the tombstones while it walked. While the gate is active, each entry of a push is
+     merged only if its connection still owns its device identity, asked under the key's writer.
+  6. *The first add.* Before the server applies an admitted OR add that came over a WebSocket
+     connection with a device identity, that device has a claim within the lag limit. If it had none,
+     it gets one at the current epoch, a *pin*. It holds the prune and nothing else: the device stays
+     unknown to the gate. The device's first accepted ACK puts the claim at its cursor, also where the
+     claim was higher; a refused one leaves it. A stored cursor below the claim is not taken back.
+  7. *The row.* Cursor and pin are one row per device in the cursor map, the later replacing the
+     other; a pin's value is not 8 bytes long, so a reader of cursors sees none in it. The worker
+     keeps the latest row the store refused and offers it again about once a second until it is stored
+     or the device is forgotten.
+- **Why a removed value stays removed:** a value cannot be removed before it was added, so its
+  tombstone gets the epoch of its device's claim or a later one, and after a start the recovery epoch,
+  above every row. A pass takes only epochs strictly below the lowest claim. So the tombstone stays
+  until the device confirms, falls behind the lag limit, or a start finds too many.
+- **The bound:** at most 2 × lag limit × epoch width tombstones and three epochs are held, however
+  often the server restarts: about two million at the defaults, about 400 MB by an estimate of 200
+  bytes each, outside `TOPGUN_MAX_RAM_MB`. Not in it: tombstones that came by a push, until the next
+  start, and a server on which nobody confirms or adds, which prunes nothing.
 - **What a refused ACK means:** the server answers nothing. On the open connection the device's own
   writes and the live events go on; its walk pushes are dropped. The next connection is a full
   resync again. A resync is overtaken only if its epoch is closed and every tracked device has
@@ -2945,26 +2973,47 @@ weaker than a test.
     and never heard of the remove pushes it back, whatever the server still holds of the key.
   - A full resync drops what its device holds beyond its pending ops and the server does not hold.
     Every reloaded device gets one while the gate is active (TODO-739).
-  - A device that never returns holds the prune back until it is more than the lag limit behind
-    (1000 epochs); expiry by silence is TODO-669, its cursor row TODO-581.
+  - A device the prune does not wait for: one more than the lag limit behind its last confirmation or
+    its pin; one that was away when a start found too many tombstones; an HTTP-only client, a
+    published 2.0.x client and a connection whose device binding failed, which have no device
+    identity; one whose pin was not on disk when the process ended (milliseconds before a `kill -9`,
+    the fsync window of a power loss, the time the store refused rows), if it had no cursor; one whose
+    add first arrived by a push, or before this version. Its resend can bring its removed value back
+    (`TG-OR-009`). An add the server never saw is applied from every one of them.
+  - Exact protection beyond the lag limit or at a start above the bound: it needs a durable epoch per
+    tombstone (TODO-669).
+  - A start that raises `P` resyncs every device at about the same time. After a power loss under the
+    `batched` fsync policy it also drops acknowledged OR writes, removes included, that the server
+    lost and only their device still held.
+  - A device that opens a map only after it connected stays pinned until a connection of its ends with
+    an ACK. An op still unanswered when its device confirms past the remove is not waited for any more;
+    the device holds the tombstone by then. A guest gets a new device identity after a restart, so its
+    old pin stays until the lag limit (TODO-1044).
+  - A device that never returns holds the prune back until it is more than the lag limit behind;
+    expiry by silence is TODO-669, a cursor row below the boundary TODO-581.
+  - A bound on the number of devices: every one that adds or confirms has an entry in memory, about 150
+    bytes and as much again once it connects, until it falls behind the lag limit, and each ACK and
+    prune pass walks them (TODO-669, TODO-1044).
   - Clients that know no `CLIENT_APPLY_ACK` or no `claimedEpoch` are gated at every init once
     something was pruned; safe, and never back to normal until they are upgraded.
   - For cursors without a row: a prune of the earlier version whose allowing cursor never reached the
     store.
-  - The op path has no gate (TODO-1160). A device the server does not know adds a value and loses the
-    ack; the value is removed and its tombstone pruned. When the device returns, the answer to its
+  - The op path has no gate (`TG-OR-009`). A device the prune did not wait for adds a value and loses
+    the ack; the value is removed and its tombstone pruned. When the device returns, the answer to its
     resend names the value as removed, and until then no walk pushes it (`TG-OR-009` (e), (f)). The
     value comes back where the server cannot name it: its mark is lost (a restart, an eviction,
     another node of a cluster). A 2.0.x client sends no origin, so it never has a mark.
-  - Each new device counts from its first ACK, so devices that come once and never return keep up to
-    the lag limit of tombstones in memory (about a million at the default epoch width).
+  - Each new device counts from its first add or ACK, so devices that come once and never return keep
+    up to the lag limit of tombstones in memory (about a million at the default epoch width).
   - A client that does not send a refused ACK's epoch again stays in full resyncs until the epoch
     moves on or it is started again. The TS client sends it again after every full resync
     (`TG-MRK-002`).
   - The boundary is each node's own.
-- **Maintaining code:** `store_boundary_or_hand_back`, `forget_lagging`, `highest_epoch`, the
-  `ConnectionProgress` of a connection with `set_delivered` and `reset_delivered`, and the
-  `PersistMsg::Advance` arm of `cursor_persist_worker` (`tombstone_frontier_impl.rs`);
+- **Maintaining code:** `store_boundary_or_hand_back`, `forget_lagging`, `pin`, `highest_epoch`,
+  `most_tombstones_waited_for`, the `ConnectionProgress` of a connection with `set_delivered` and
+  `reset_delivered`, `DeviceRow`, and `DeviceRows` with `cursor_persist_worker`
+  (`tombstone_frontier_impl.rs`); `hold_tombstones_for_adder` (`crdt.rs`); the ownership check of
+  `handle_ormap_push_diff` (`sync.rs`);
   `raise_prune_boundary` (`engine_store.rs`, `write_behind.rs`).
 - **Enforcing test:** `tombstone_frontier_impl.rs::prune_boundary_tests` —
   `a_restart_keeps_the_boundary_and_licenses_nothing_with_it`,
@@ -2978,8 +3027,17 @@ weaker than a test.
   `the_recovery_epoch_is_above_a_stored_boundary`,
   `restarts_of_a_store_that_never_pruned_refuse_nobody`,
   `cursors_of_an_older_version_give_the_highest_as_boundary`,
-  `a_pass_forgets_the_devices_the_gate_refuses_for_their_lag`; and
-  `a_pass_that_takes_nothing_refuses_no_claim`. `sim/tombstone_gc_proof.rs::prune_boundary` —
+  `a_pass_forgets_the_devices_the_gate_refuses_for_their_lag`,
+  `rows_come_back_as_claims_and_nothing_else`,
+  `a_start_waits_for_the_rows_at_or_above_the_boundary`,
+  `the_tombstones_stay_bounded_whatever_the_restarts`,
+  `a_start_above_the_limit_gives_the_absent_devices_up`, `a_device_that_adds_is_waited_for`,
+  `a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add`, `the_row_of_a_pin`,
+  `a_refused_device_row_is_stored_once_there_is_room`; and
+  `a_pass_that_takes_nothing_refuses_no_claim`. `claims_are_counted_without_a_fold`
+  (`reclamation_registry.rs`); `a_device_that_adds_is_waited_for` (`crdt.rs`);
+  `a_push_stops_where_its_connection_loses_the_device` (`sync.rs`).
+  `sim/tombstone_gc_proof.rs::prune_boundary` —
   `a_refused_device_is_readmitted_by_its_full_resync`,
   `a_first_prune_during_an_unknown_devices_walk_does_not_admit_it`,
   `a_later_gated_init_does_not_make_up_for_an_ungated_one`,
@@ -2990,9 +3048,11 @@ weaker than a test.
   `a_store_that_pruned_gates_without_a_tombstone_in_it`, `a_lone_boundary_locks_nobody_out`,
   `a_forgotten_device_whose_row_stayed_is_resynced`,
   `a_removed_value_stays_removed_across_node_kills` (a node killed at random points of its prune
-  passes). `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down`
+  passes), `a_displaced_connections_push_changes_nothing`,
+  `a_start_above_the_limit_resyncs_the_devices_that_were_away`,
+  `a_node_killed_while_the_device_is_away_brings_nothing_back`. `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down`
   (`engine_store_tests.rs`). Integration, real server:
-  `tests/integration-rust/or-prune-restart.test.ts`.
+  `tests/integration-rust/or-prune-restart.test.ts` and `or-restart-waits.test.ts`.
   Shown red with: the write-behind store not forwarding the calls; the watermark not restored, or
   the boundary passed as the boot floor; the boundary without the "one past", or the durability
   watermark reported to `end_sweep`; the boundary written after the slots, its error ignored, its
@@ -3001,10 +3061,17 @@ weaker than a test.
   epoch; every ACK after a gated init admitting, the last init's epoch counting instead of the
   lowest, the ACK after an ungated init tracking; a pass that forgets nobody, or a device at the
   limit; no row before the first cursor, or the cursors winning over the row; a lower value
-  overwriting the row.
+  overwriting the row; no claims at the start, no pin; a pin left out of the recovery epoch, a row
+  below the boundary counted, the recovery epoch left open, a restored device tracked; no limit at the
+  start, the old limit without the two epochs, the limit without the epoch width, the claims left out
+  without raising the boundary; a pin that admits, that a later add moves, that is set after the ops,
+  that survives the ACK, or that gives way to an old cursor; a pin stored like a cursor, dropped when
+  refused, or hidden behind an older cursor; a fold per new claimant; the ownership asked once per
+  push; the highest number taken as a boundary.
 - **Violation consequence:** a device that was away while a value was removed and its tombstone
-  pruned brings the value back for everyone after a restart; or a refused device never comes back.
-- **Discovered by:** TODO-1182.
+  pruned brings the value back for everyone, after a restart or without one; or a refused device never
+  comes back; or tombstones grow without bound.
+- **Discovered by:** TODO-1182, TODO-1160.
 - **Status:** decided, **enforced**; the residues above are stated, not prevented.
 
 ### TG-MRK-001: The OR-Map Merkle leaf hash is set-canonical (order-independent)
@@ -6904,7 +6971,7 @@ weaker than a test.
   together (both present is refused at open), and a mark holding anything but `[0x01]` is
   refused. The prune boundary `prune_boundary` (u64 BE, `TG-OR-010`) is written only by
   `raise_prune_boundary`, in a synced batch of its own, and never lowered; a value that is not
-  8 bytes, or 0, is refused at open. A binary built before that row refuses a store that holds
+  8 bytes, 0, or the highest u64, above which no recovery epoch fits, is refused at open. A binary built before that row refuses a store that holds
   it as unknown metadata, which is wanted: it would prune without raising the boundary.
 - **Maintaining code:** `engine_store.rs` — `read_store_metadata`, `format_rows`, `open`,
   `open_for_migration`, `read_migration_mark`, `write_records` (the `SetMigrationMark(None)` and
