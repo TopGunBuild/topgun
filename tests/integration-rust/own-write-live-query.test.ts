@@ -252,9 +252,7 @@ describe('Integration: own writes in live queries (TG-LIVE-008)', () => {
     const view = await View.open(client, mapName, {});
     const map = client.getMap<string, Row>(mapName);
 
-    // Each write is made in the step of the ack of the one before: the server may apply
-    // two frames of one connection in either order, and then an older write shown last
-    // is its result. The older write's frame mostly comes after its ack, so it finds the
+    // Each write is made in the step of the ack of the one before. The older write's frame mostly comes after its ack, so it finds the
     // next write unresolved.
     let round = 0;
     let made = 0;
@@ -277,14 +275,14 @@ describe('Integration: own writes in live queries (TG-LIVE-008)', () => {
     }
     stop();
 
-    // Written in one turn, in whatever order the server applies them, the query ends
-    // on the server's row.
+    // Written in one turn, the last one wins on the server and in the query.
     for (let turn = 0; turn < 10; turn++) {
       for (let i = 1; i <= 5; i++) map.set('k', { v: `turn-${turn}-${i}` });
       await sleep(0);
       await until('the writes are acknowledged', () => client.getPendingOpsCount() === 0);
-      const rows = JSON.stringify(await onServer(mapName));
-      await until("the server's row", () => JSON.stringify(view.rows()) === rows);
+      const rows = [['k', { v: `turn-${turn}-5` }]];
+      expect(await onServer(mapName)).toEqual(rows);
+      await until("the server's row", () => JSON.stringify(view.rows()) === JSON.stringify(rows));
     }
     await view.resolved();
     expect(view.rows()).toEqual(await onServer(mapName));
