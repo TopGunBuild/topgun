@@ -167,10 +167,13 @@ const slot = async (key: string) => (await merkleLeaves(server!.port, MAP, true)
 const stored = async (key: string): Promise<unknown[]> =>
   ((await slot(key))?.records ?? []).map((r: { value: unknown }) => r.value).sort();
 
-const acknowledged = (device: Device) =>
-  until('every write is acknowledged', () =>
+const acknowledged = async (device: Device) => {
+  // A write counts as pending only once its commit resolved, after the current turn.
+  await sleep(0);
+  await until('every write is acknowledged', () =>
     engineOf(device).opLog.every((op: { synced?: boolean | number }) => op.synced),
   );
+};
 
 beforeAll(() => {
   const original = ORMapSyncHandler.prototype.handleORMapSyncRespRoot;
