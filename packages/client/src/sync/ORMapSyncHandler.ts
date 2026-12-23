@@ -1,7 +1,16 @@
-import { ORMap } from '@topgunbuild/core';
+import { ORMap, serialize } from '@topgunbuild/core';
 import type { ORMapMerkleTree, ORMapRecord } from '@topgunbuild/core';
 import type { IORMapSyncHandler, ORMapSyncHandlerConfig } from './types';
 import { logger } from '../utils/logger';
+import { MAX_FRAME_BYTES, MAX_OP_BYTES } from './opFrames';
+
+/** What a push carries of one key. */
+interface PushEntry {
+  key: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMapRecord value type is erased at the diff protocol layer; records are passed through to the server without inspection
+  records: ORMapRecord<any>[];
+  tombstones: string[];
+}
 
 /**
  * ORMapSyncHandler
@@ -15,6 +24,8 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
   private lastSyncTimestamp: number = 0;
   /** The Merkle walk in progress per map name; see {@link WalkState}. */
   private readonly walks = new Map<string, WalkState>();
+  /** The keys with a record that no push can carry, by map. */
+  private readonly leftOut = new Set<string>();
 
   constructor(config: ORMapSyncHandlerConfig) {
     this.config = config;
@@ -639,6 +650,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * A key with no live record is skipped unless it is in `alwaysPush`: its
    * entry then carries no record and only the key's attributed tombstones,
    * which is what lets the server drop a record it should no longer hold.
+   *
+   * It goes in bounded messages. A key that does not fit one is spread over several:
+   * the server adds what comes to what it has, so each may carry any part of the key.
    */
   public async pushORMapDiff(
     mapName: string,
@@ -647,43 +661,75 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     map: ORMap<any, any>,
     alwaysPush?: ReadonlySet<string>,
   ): Promise<void> {
-    const entries: Array<{
-      key: string;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMapRecord value type is erased at the diff protocol layer; records are passed through to the server without inspection
-      records: ORMapRecord<any>[];
-      tombstones: string[];
-    }> = [];
+    const push = (list: PushEntry[]) => ({
+      type: 'ORMAP_PUSH_DIFF',
+      payload: { mapName, entries: list },
+    });
+    // Sizes add up, but for the 4 bytes by which the header of a long list is longer.
+    const sizeOf = (value: unknown) => serialize(value).length;
+    const emptySize = sizeOf(push([])) + 4;
+    let entries: PushEntry[] = [];
+    let size = emptySize;
+    const send = () => {
+      if (entries.length > 0) this.config.sendMessage(push(entries));
+      entries = [];
+      size = emptySize;
+    };
 
     for (const key of keys) {
-      const recordsMap = map.getRecordsMap(key);
-      const hasLiveRecords = recordsMap !== undefined && recordsMap.size > 0;
-      if (hasLiveRecords || alwaysPush?.has(key)) {
-        const records = recordsMap ? Array.from(recordsMap.values()) : [];
+      const live = [...(map.getRecordsMap(key)?.values() ?? [])];
+      const records = live
+        .map((record) => ({ record, bytes: sizeOf(record) }))
+        .filter(({ bytes }) => bytes <= MAX_OP_BYTES || this.leaveOut(mapName, key, bytes));
+      // Only the tombstones attributed to this key. The server unions whatever
+      // an entry carries into that key's own set without filtering, so sending
+      // the map-wide set would make every key's set depend on push history,
+      // which no client can reproduce.
+      const tombstones = Array.from(map.getKeyTombstones(key), (tag) => ({
+        tag,
+        bytes: sizeOf(tag),
+      }));
+      if (!alwaysPush?.has(key) && (live.length === 0 || records.length + tombstones.length === 0))
+        continue;
 
-        // Only the tombstones attributed to this key. The server unions whatever
-        // an entry carries into that key's own set without filtering, so sending
-        // the map-wide set would make every key's set depend on push history,
-        // which no client can reproduce.
-        const tombstones = Array.from(map.getKeyTombstones(key));
-
-        entries.push({
-          key,
-          records,
-          tombstones,
-        });
+      const items = [...records, ...tombstones];
+      const entrySize = sizeOf({ key, records: [], tombstones: [] }) + 8;
+      if (size + items.reduce((sum, { bytes }) => sum + bytes, entrySize) > MAX_FRAME_BYTES) send();
+      const start = () => {
+        const entry: PushEntry = { key, records: [], tombstones: [] };
+        entries.push(entry);
+        size += entrySize;
+        return entry;
+      };
+      let entry = start();
+      for (const item of items) {
+        if (
+          size + item.bytes > MAX_FRAME_BYTES &&
+          entry.records.length + entry.tombstones.length > 0
+        ) {
+          send();
+          entry = start();
+        }
+        if ('tag' in item) entry.tombstones.push(item.tag);
+        else entry.records.push(item.record);
+        size += item.bytes;
       }
     }
+    send();
+    logger.debug({ mapName, keyCount: keys.length }, 'Pushed ORMap diff to server');
+  }
 
-    if (entries.length > 0) {
-      this.config.sendMessage({
-        type: 'ORMAP_PUSH_DIFF',
-        payload: {
-          mapName,
-          entries,
-        },
-      });
-      logger.debug({ mapName, keyCount: entries.length }, 'Pushed ORMap diff to server');
+  /** Says once per key that a record stays on this device: no message can carry it. */
+  private leaveOut(mapName: string, key: string, size: number): false {
+    const slot = `${mapName}\0${key}`;
+    if (!this.leftOut.has(slot)) {
+      this.leftOut.add(slot);
+      logger.warn(
+        { mapName, key, size, limit: MAX_OP_BYTES },
+        'A record larger than the server takes was left out of the sync of its map',
+      );
     }
+    return false;
   }
 
   /**
