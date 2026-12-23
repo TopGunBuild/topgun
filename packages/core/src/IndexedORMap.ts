@@ -495,11 +495,11 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
   public add(key: K, value: V, ttlMs?: number): ORMapRecord<V> {
     const record = super.add(key, value, ttlMs);
     const compositeKey = this.createCompositeKey(key, record.tag);
-    this.indexRegistry.onRecordAdded(compositeKey, value);
+    this.indexRegistry.onRecordAdded(compositeKey, record.value);
 
     // Update full-text index
     if (this.fullTextIndex) {
-      this.fullTextIndex.onSet(compositeKey, value as Record<string, unknown>);
+      this.fullTextIndex.onSet(compositeKey, record.value as Record<string, unknown>);
     }
 
     return record;
@@ -509,13 +509,14 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * Remove a value (with index updates).
    */
   public remove(key: K, value: V): string[] {
-    const records = this.getRecords(key);
-    const matchingRecords = records.filter((r) => r.value === value);
+    // Before the remove, which drops them, and not by `getRecords`, which hides an
+    // expired record that is still indexed.
+    const records = new Map(this.getSnapshot().items.get(key));
     const result = super.remove(key, value);
 
-    for (const record of matchingRecords) {
-      const compositeKey = this.createCompositeKey(key, record.tag);
-      this.indexRegistry.onRecordRemoved(compositeKey, record.value);
+    for (const tag of result) {
+      const compositeKey = this.createCompositeKey(key, tag);
+      this.indexRegistry.onRecordRemoved(compositeKey, records.get(tag)!.value);
 
       // Update full-text index
       if (this.fullTextIndex) {

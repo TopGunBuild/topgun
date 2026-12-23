@@ -33,6 +33,11 @@ export function deserialize<T = unknown>(data: Uint8Array | ArrayBuffer): T {
 /**
  * Recursively strips `undefined` values from objects before MsgPack serialization.
  * msgpackr encodes `undefined` as ext type 0 which Rust rmp_serde cannot decode.
+ *
+ * It also takes the plain form of an object that has a `toJSON`, such as a Date, whose
+ * own fields say nothing. What a map stores is plain already (`toStorable`); this is for
+ * a value that comes another way. It refuses nothing: an op that cannot be encoded would
+ * keep every later one from being sent.
  */
 function stripUndefined(value: unknown): unknown {
   if (value === undefined) {
@@ -51,6 +56,11 @@ function stripUndefined(value: unknown): unknown {
     return new Uint8Array(value);
   }
   if (value !== null && typeof value === 'object') {
+    const { toJSON } = value as { toJSON?: unknown };
+    if (typeof toJSON === 'function') {
+      const plain: unknown = toJSON.call(value);
+      if (plain !== value) return stripUndefined(plain);
+    }
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v !== undefined) {

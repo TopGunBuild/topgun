@@ -73,6 +73,7 @@ export type { WriteRejection, WriteRejectionCause } from './WriteRejection';
 
 export * from './utils/hash';
 export * from './serializer';
+export { MAX_VALUE_LEVELS, toStorable } from './storable';
 export * from './predicate';
 export * from './security';
 export * from './schemas';

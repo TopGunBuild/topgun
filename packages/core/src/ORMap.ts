@@ -1,6 +1,8 @@
 import { HLC, Timestamp } from './HLC';
 import { ORMapMerkleTree } from './ORMapMerkleTree';
 import { compareTimestamps } from './ORMapMerkle';
+import { valuesEqual } from './LWWMap';
+import { toStorable } from './storable';
 
 /**
  * A record in the OR-Map (Observed-Remove Map).
@@ -144,14 +146,18 @@ export class ORMap<K, V> {
   /**
    * Adds a value to the set associated with the key.
    * Generates a unique tag for this specific addition.
+   *
+   * Stores a copy, as `LWWMap.set` does, and throws the same `TypeError` for a value
+   * that cannot be stored without loss.
    */
   public add(key: K, value: V, ttlMs?: number): ORMapRecord<V> {
+    const stored = toStorable(value);
     const timestamp = this.hlc.now();
     // Tag must be unique globally. HLC.toString() provides unique string per node+time.
     const tag = HLC.toString(timestamp);
 
     const record: ORMapRecord<V> = {
-      value,
+      value: stored,
       timestamp,
       tag,
     };
@@ -172,19 +178,25 @@ export class ORMap<K, V> {
   /**
    * Removes a specific value from the set associated with the key.
    * Marks all *currently observed* instances of this value as removed (tombstones).
+   * An object that `get` returned removes just itself. Any other object, such as the one
+   * given to `add`, removes every value equal to it.
    * Returns the list of tags that were removed (useful for sync).
    */
   public remove(key: K, value: V): string[] {
     const keyMap = this.items.get(key);
     if (!keyMap) return [];
 
-    // Find all tags for this value
-    const tagsToRemove: string[] = [];
+    const tagsWhere = (matches: (stored: V) => boolean) =>
+      [...keyMap].filter(([, record]) => matches(record.value)).map(([tag]) => tag);
 
-    for (const [tag, record] of keyMap.entries()) {
-      // Using strict equality. For objects, this requires the exact instance.
-      if (record.value === value) {
-        tagsToRemove.push(tag);
+    // By identity first: an equal value beside the one the caller shows stays.
+    let tagsToRemove = tagsWhere((stored) => stored === value);
+    if (tagsToRemove.length === 0) {
+      try {
+        const given = toStorable(value);
+        tagsToRemove = tagsWhere((stored) => valuesEqual(stored, given));
+      } catch {
+        // No map stores such a value now, so nothing it holds is equal to it.
       }
     }
 

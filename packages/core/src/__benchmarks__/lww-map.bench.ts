@@ -9,6 +9,7 @@
 
 import { bench, describe } from 'vitest';
 import { LWWMap, HLC } from '../index';
+import { list100KB, row1KB } from './values';
 
 const N = 10_000;
 
@@ -39,6 +40,16 @@ describe('LWWMap', () => {
   bench('set() - new key', () => {
     const key = `new-key-${Date.now()}-${Math.random()}`;
     map.set(key, { value: 42 });
+  });
+
+  // On the same map: the hash, the leaf and the clock cost what they cost above.
+  const rows = map as unknown as LWWMap<string, unknown>;
+  bench('set() - 1 KB value', () => {
+    rows.set(`key-${Math.floor(Math.random() * N)}`, row1KB);
+  });
+
+  bench('set() - 100 KB value', () => {
+    rows.set(`key-${Math.floor(Math.random() * N)}`, list100KB);
   });
 
   bench('get() - existing key', () => {

@@ -582,18 +582,20 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
   public set(key: K, value: V, ttlMs?: number): LWWRecord<V> {
     const oldValue = this.get(key);
     const result = super.set(key, value, ttlMs);
+    // What the map stored, which need not be what was given.
+    const stored = result.value as V;
 
     // Apply default indexing on first record
     if (this.defaultIndexingStrategy && !this.defaultIndexingStrategy.isApplied()) {
-      this.defaultIndexingStrategy.applyToMap(this, value);
+      this.defaultIndexingStrategy.applyToMap(this, stored);
     }
 
     if (oldValue !== undefined) {
-      this.indexRegistry.onRecordUpdated(key, oldValue, value);
-      this.liveQueryManager.onRecordUpdated(key, oldValue, value);
+      this.indexRegistry.onRecordUpdated(key, oldValue, stored);
+      this.liveQueryManager.onRecordUpdated(key, oldValue, stored);
     } else {
-      this.indexRegistry.onRecordAdded(key, value);
-      this.liveQueryManager.onRecordAdded(key, value);
+      this.indexRegistry.onRecordAdded(key, stored);
+      this.liveQueryManager.onRecordAdded(key, stored);
     }
 
     return result;

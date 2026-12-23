@@ -1,5 +1,6 @@
 import { HLC, Timestamp } from './HLC';
 import { MerkleTree } from './MerkleTree';
+import { MAX_VALUE_LEVELS, toStorable } from './storable';
 
 /**
  * A record in the LWW-Map.
@@ -16,9 +17,10 @@ export interface LWWRecord<V> {
  * server record changed what a reader sees or only re-stamped it. Order-stable
  * over object keys so two structurally-equal values that survived a serialize/
  * deserialize round-trip compare equal regardless of key insertion order.
+ * Two `NaN` are equal: `ORMap.remove` finds a value by its content.
  */
 export function valuesEqual(a: unknown, b: unknown, depth = 0): boolean {
-  if (a === b) return true;
+  if (Object.is(a, b) || a === b) return true;
   if (a === null || b === null || a === undefined || b === undefined) {
     return a === b;
   }
@@ -28,7 +30,12 @@ export function valuesEqual(a: unknown, b: unknown, depth = 0): boolean {
   // rejects cycles), but a pathological or cyclic in-memory value must not
   // stack-overflow the sync handler. Treat over-deep structures as "not
   // equal": the caller then notifies once more than needed rather than crash.
-  if (depth > 64) return false;
+  // No stored value is deeper, so nothing `set` accepted is cut here.
+  if (depth > MAX_VALUE_LEVELS) return false;
+
+  // A Map, or a buffer without bytes, has no more keys than `{}` and is not equal to it.
+  const { toString } = Object.prototype;
+  if (toString.call(a) !== toString.call(b)) return false;
 
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -93,10 +100,17 @@ export class LWWMap<K, V> {
   /**
    * Sets a value for a key.
    * Generates a new timestamp using the local HLC.
+   *
+   * The map stores a copy, as JSON would: a `Date` becomes its ISO text, an instance a
+   * plain object. The returned record holds that copy, and so does every reader.
+   *
+   * @throws TypeError when a part of the value cannot be stored without loss, such as a
+   *   `Map` or a function; nothing is written then.
    */
   public set(key: K, value: V, ttlMs?: number): LWWRecord<V> {
+    const stored = toStorable(value);
     const timestamp = this.hlc.now();
-    const record: LWWRecord<V> = { value, timestamp };
+    const record: LWWRecord<V> = { value: stored, timestamp };
 
     if (ttlMs !== undefined) {
       if (typeof ttlMs !== 'number' || ttlMs <= 0 || !Number.isFinite(ttlMs)) {

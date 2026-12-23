@@ -10,6 +10,7 @@
 
 import { bench, describe } from 'vitest';
 import { ORMap, HLC } from '../index';
+import { list100KB, row1KB } from './values';
 
 const N = 5_000;
 
@@ -29,6 +30,18 @@ describe('ORMap', () => {
   bench('add() - existing key', () => {
     const key = `item-${Math.floor(Math.random() * N)}`;
     map.add(key, { name: 'Additional Value' });
+  });
+
+  // Emptied after each add: a list that grows would be what is measured.
+  const rows = new ORMap<string, unknown>(hlc);
+  bench('add() - 1 KB value', () => {
+    rows.add('row', row1KB);
+    rows.clear();
+  });
+
+  bench('add() - 100 KB value', () => {
+    rows.add('row', list100KB);
+    rows.clear();
   });
 
   bench('get() - existing key', () => {
