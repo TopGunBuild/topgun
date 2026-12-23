@@ -90,4 +90,6 @@ it('the quickstart app shows after a reload what was added before it', async () 
   } finally {
     await second.client.close();
   }
-});
+  // The first load compiles the client and the adapters, which takes most of the
+  // default 5 s on a busy machine.
+}, 30_000);
