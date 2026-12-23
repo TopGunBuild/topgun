@@ -287,7 +287,8 @@ interface Snapshot {
  * The OR half of a server: per map its records and tombstones, one epoch per tombstone,
  * and per connection and map a snapshot taken when the sync init is handled, which the
  * whole walk is served from. It keeps a mark of every op it applied and acknowledges a
- * resend of one without applying it (TG-SYNC-005).
+ * resend of one without applying it (TG-SYNC-005), and it names a removed tag to the
+ * sender of its add (TG-OR-009 (e)).
  */
 export class ServerModel {
   readonly maps = new Map<string, ORMap<string, unknown>>();
@@ -295,16 +296,8 @@ export class ServerModel {
   epoch = 1;
   private readonly marks = new Set<string>();
   private snapshots = new Map<string, Snapshot>();
-  /** Adds acknowledged as replays, whose tag this server holds in no form any more. */
-  readonly skippedPruned = new Set<string>();
-  /** Adds applied for the first time after the tombstone of their tag was pruned. */
-  readonly appliedLate = new Set<string>();
-  private readonly pruned = new Set<string>();
-  /**
-   * Tags whose tombstone was pruned although the device never confirmed it, because the
-   * device was forgotten.
-   */
-  readonly forgotten = new Set<string>();
+  /** Tags named as removed to the sender of their add after their tombstone was pruned. */
+  readonly namedPruned = new Set<string>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -330,7 +323,7 @@ export class ServerModel {
   }
 
   /** Forgets a tombstone: no device it waits for is left. */
-  prune(mapName: string, tag: string, isForgotten = false): void {
+  prune(mapName: string, tag: string): void {
     const old = this.map(mapName);
     const pruned = new ORMap<string, unknown>(this.hlc);
     const { items, keyTombstones } = old.getSnapshot();
@@ -340,30 +333,28 @@ export class ServerModel {
     }
     this.maps.set(mapName, pruned);
     this.tombstoneEpochs.delete(tag);
-    this.pruned.add(tag);
-    if (isForgotten) this.forgotten.add(tag);
   }
 
-  /** Applies an op once. */
-  apply(op: Frame): void {
+  /**
+   * Applies an op once. Returns what its sender is told ahead of the ack: the tag of an add
+   * that is accepted and not stored, because it was removed.
+   */
+  apply(op: Frame): Frame | undefined {
     const mark = `${op.opOrigin}/${op.id}`;
-    const map = this.map(op.mapName);
-    if (this.marks.has(mark)) {
-      if (op.opType === 'OR_ADD') {
-        const { tag } = op.orRecord;
-        const isGone = !map.isTombstoned(tag) && !map.isLive(tag);
-        if (isGone && this.forgotten.has(tag)) {
-          this.skippedPruned.add(tag);
-        }
-      }
-      return;
-    }
+    const { mapName, key } = op;
+    const map = this.map(mapName);
+    const isReplay = this.marks.has(mark);
     this.marks.add(mark);
-    if (op.opType === 'OR_ADD') {
-      if (this.pruned.has(op.orRecord.tag)) this.appliedLate.add(op.orRecord.tag);
-      map.apply(op.key, op.orRecord);
-    }
-    if (op.opType === 'OR_REMOVE') this.tombstone(op.mapName, op.key, op.orTag);
+    if (op.opType === 'OR_REMOVE' && !isReplay) this.tombstone(mapName, key, op.orTag);
+    if (op.opType !== 'OR_ADD') return undefined;
+    const { tag } = op.orRecord;
+    if (!isReplay) map.apply(key, op.orRecord);
+    if (map.isLive(tag)) return undefined;
+    if (!map.isTombstoned(tag)) this.namedPruned.add(tag);
+    return {
+      type: 'SERVER_EVENT',
+      payload: { mapName, eventType: 'OR_REMOVE', key, orTag: tag },
+    };
   }
 
   newConnection(): void {

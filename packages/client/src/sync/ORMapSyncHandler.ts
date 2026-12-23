@@ -2,7 +2,7 @@ import { ORMap, serialize } from '@topgunbuild/core';
 import type { ORMapMerkleTree, ORMapRecord } from '@topgunbuild/core';
 import type { IORMapSyncHandler, ORMapSyncHandlerConfig } from './types';
 import { logger } from '../utils/logger';
-import { MAX_FRAME_BYTES, MAX_OP_BYTES } from './opFrames';
+import { MAX_FRAME_BYTES, MAX_OP_BYTES, orderSlot } from './opFrames';
 
 /**
  * What an op holds beside its record, key and map name, and more. A record whose op the
@@ -638,7 +638,12 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * Push local ORMap diff to server for the given keys.
    * Sends local records, and for each key only the tombstones attributed to it.
    *
-   * A key with no live record is skipped unless it is in `alwaysPush`: its
+   * A record whose op has no answer yet is left out: its op brings it. The server
+   * recognizes the op when it comes again, but not the record, and would store a value
+   * that was removed meanwhile anew, for everyone (TG-OR-009). Once the op has ended,
+   * whichever way, the next walk pushes the record if the server lacks it.
+   *
+   * A key with no record to push is skipped unless it is in `alwaysPush`: its
    * entry then carries no record and only the key's attributed tombstones,
    * which is what lets the server drop a record it should no longer hold.
    *
@@ -671,8 +676,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       const largest = MAX_OP_BYTES - OP_FIELDS_BYTES - emptySize - sizeOf(key);
       // Without the expired ones: the server stamps what it stores anew, so one that it
       // lost would come back for everyone with its whole TTL ahead of it.
-      const live = map.getRecords(key);
-      const records = live
+      const records = map
+        .getRecords(key)
+        .filter(({ tag }) => !this.config.isPending?.(orderSlot({ mapName, key, orTag: tag })))
         .map((record) => ({ record, bytes: sizeOf(record) }))
         .filter(({ bytes }) => bytes <= largest || this.leaveOut(mapName, key, bytes));
       // Only the tombstones attributed to this key. The server unions whatever
@@ -683,8 +689,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         tag,
         bytes: sizeOf(tag),
       }));
-      if (!alwaysPush?.has(key) && (live.length === 0 || records.length + tombstones.length === 0))
-        continue;
+      if (records.length === 0 && !alwaysPush?.has(key)) continue;
 
       const items = [...records, ...tombstones];
       const entrySize = sizeOf({ key, records: [], tombstones: [] }) + 8;
