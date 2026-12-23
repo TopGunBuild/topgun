@@ -4,6 +4,12 @@ import type { IORMapSyncHandler, ORMapSyncHandlerConfig } from './types';
 import { logger } from '../utils/logger';
 import { MAX_FRAME_BYTES, MAX_OP_BYTES } from './opFrames';
 
+/**
+ * What an op holds beside its record, key and map name, and more. A record whose op the
+ * client refused as too large must not reach the others in a push instead.
+ */
+const OP_FIELDS_BYTES = 1024;
+
 /** What a push carries of one key. */
 interface PushEntry {
   key: string;
@@ -677,10 +683,11 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     };
 
     for (const key of keys) {
+      const largest = MAX_OP_BYTES - OP_FIELDS_BYTES - emptySize - sizeOf(key);
       const live = [...(map.getRecordsMap(key)?.values() ?? [])];
       const records = live
         .map((record) => ({ record, bytes: sizeOf(record) }))
-        .filter(({ bytes }) => bytes <= MAX_OP_BYTES || this.leaveOut(mapName, key, bytes));
+        .filter(({ bytes }) => bytes <= largest || this.leaveOut(mapName, key, bytes));
       // Only the tombstones attributed to this key. The server unions whatever
       // an entry carries into that key's own set without filtering, so sending
       // the map-wide set would make every key's set depend on push history,

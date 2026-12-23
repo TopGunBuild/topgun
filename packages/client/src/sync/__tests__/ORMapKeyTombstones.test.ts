@@ -286,6 +286,28 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
         expect(named).toEqual(['K', 'only-large']);
         warn.mockRestore();
       });
+
+      test('a record whose op the client refuses is not pushed either', async () => {
+        jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+        const bytes = (value: unknown) => serialize(value).length;
+        const LARGEST_OP = 2 * 1024 * 1024 - 64 * 1024;
+        const key = 'k'.repeat(300);
+        const pushedBeside = new Map<number, boolean>();
+        for (const room of [0, 100, 300, 600, 800, 10_000]) {
+          const { map, handler, pushedEntriesFor } = makeHarness();
+          const spare = LARGEST_OP - bytes(map.add('probe', ''));
+          const orRecord = map.add(key, 'x'.repeat(spare - room));
+          const { timestamp } = orRecord;
+          const op = { id: '1234567', mapName: MAP_NAME, opType: 'OR_ADD', key, orRecord };
+          const row = { ...op, timestamp, synced: false, opOrigin: 'a'.repeat(32) };
+          const frame = bytes({ type: 'OP_BATCH', payload: { ops: [row] } });
+          await handler.pushORMapDiff(MAP_NAME, [key], map);
+          const isPushed = pushedEntriesFor(key).length > 0;
+          if (frame > LARGEST_OP) expect([room, isPushed]).toEqual([room, false]);
+          pushedBeside.set(room, isPushed);
+        }
+        expect(pushedBeside.get(10_000)).toBe(true);
+      });
     });
   });
 
