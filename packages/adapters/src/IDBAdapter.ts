@@ -1,3 +1,4 @@
+import { toStorable } from '@topgunbuild/core';
 import type { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import { IStorageAdapter, OpLogEntry, StorageMutation } from '@topgunbuild/client';
 import { openDB } from 'idb';
@@ -5,6 +6,18 @@ import type { IDBPDatabase } from 'idb';
 
 /** The name the client opens its storage with. */
 const CLIENT_DB_NAME = 'topgun_offline_db';
+
+/**
+ * A stored record or op as this version stores it (TG-VAL-001): an earlier one kept a Date
+ * as a Date. What cannot be converted is given back as it is, because it is the only copy.
+ */
+function readable<T>(stored: T): T {
+  try {
+    return toStorable(stored);
+  } catch {
+    return stored;
+  }
+}
 
 /**
  * Non-blocking IndexedDB adapter that allows immediate use before initialization completes.
@@ -172,8 +185,8 @@ export class IDBAdapter implements IStorageAdapter {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- return type includes `any` to cover metadata keys that are not LWWRecord or ORMapRecord (e.g. raw meta values)
   async get<V>(key: string): Promise<LWWRecord<V> | ORMapRecord<V>[] | any | undefined> {
     const db = await this.ready();
-    const result = await db?.get('kv_store', key);
-    return result?.value;
+    const value = (await db?.get('kv_store', key))?.value;
+    return Array.isArray(value) ? value.map(readable) : readable(value);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- meta values have no fixed schema; callers store arbitrary primitives (strings, numbers, booleans) under meta keys
@@ -205,7 +218,7 @@ export class IDBAdapter implements IStorageAdapter {
       );
     });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- IDB getAll returns untyped IDBValue; op_log entries are cast to OpLogEntry by the caller after this filter
-    return all.filter((op: any) => op.synced === 0);
+    return all.filter((op: any) => op.synced === 0).map(readable);
   }
 
   // In steps, so a local write that waits for the op log runs between two of them.
