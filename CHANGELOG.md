@@ -76,14 +76,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A 2.0.x client keeps its own writes and live updates with a 3.0.0 server, but once a removed OR-Map
   value has been stored the server no longer takes back OR-Map records that only this client holds,
   and the client can go on showing a value that was removed while it was away; upgrade the client.
-- **Fixed (client): a device gives back every OR-Map record the server lost (`TG-MRK-002`).** After a
+- **Fixed (client): a device gives back OR-Map records the server lost (`TG-MRK-002`).** After a
   power loss, or when the server's store was restored from a backup, a sync gave back only records of
   keys the server still had, or almost had: a lost key, a lost part of a map or a whole lost map
-  stayed on the devices that held it. Now the next sync sends all of it, once, to the server and so
-  to every other device. The repair is likely, not guaranteed: a device that the server answers with
-  a full resync takes over the server's state instead, and while the server keeps records of removed
-  values that includes every device that was reloaded. If the store was restored from before a value was
-  added and removed, a device that never heard of the remove brings the value back.
+  stayed on the devices that held it. Now a device sends all the live records the server lacks, and
+  the server passes them on to every other device. A very large map may take several syncs. Records
+  whose TTL has passed are no longer sent; one the server had lost used to come back with its whole TTL.
+  The repair is likely, not guaranteed. A device that the server answers with a full resync takes over
+  the server's state instead, and while the server keeps records of removed values that includes every
+  device that was reloaded. One record the server's policy refuses holds back the other records of
+  the same message. If the store was restored from before a value was added and removed, a device that
+  never heard of the remove brings the value back.
 - **Fixed (client): a device that holds an OR-Map the server has nothing of gets back to normal after a
   full resync.** It waited for an answer the server never gives and never confirmed that it was up to
   date, so every later connection was a full resync of all its OR-Maps, and what its syncs pushed was

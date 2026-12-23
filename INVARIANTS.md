@@ -2873,7 +2873,9 @@ weaker than a test.
   assured.
 - **Not claimed:**
   - Tombstones that go without a prune: a whole-key remove or an LWW write on an OR key, and the
-    deletion of a tenant. Live values go with them, and `P` says nothing.
+    deletion of a tenant. Live values go with them, and `P` says nothing. A device that was away and
+    still holds such values pushes them back on its next ordinary walk, also when the server has
+    nothing left of the key or of the map; for a deleted tenant only once its deny policy is gone.
   - A store restored from before both the add and the remove of a value: a device that has the value
     and never heard of the remove pushes it back, whatever the server still holds of the key.
   - A full resync drops what its device holds beyond its pending ops and the server does not hold.
@@ -3059,12 +3061,14 @@ weaker than a test.
   in-sync branch; tracker TODO-739. The ACK that ends the resync admits the device again
   (`TG-OR-010`).
 - **Statement (what a walk hands back):** in an ordinary walk the TS client pushes every key with a
-  live record that the server lacks: all keys below a child the server does not list, at any depth;
+  live, unexpired record that the server lacks: all keys below a child the server does not list, at any depth;
   all keys of a leaf's path the leaf does not list; and all keys of the map when the server's root is
   0. The keys a leaf lists are pushed too. One response gives at most one push, in bounded messages,
   after what it brought is stored and only while its connection is the same. A key without a live
-  record is pushed only if the server serves live a tag this client holds as a tombstone. In a full
-  resync nothing the server left out is pushed.
+  record is pushed only if the server serves live a tag this client holds as a tombstone. A record
+  whose TTL has passed is never pushed: the server would stamp it anew and show it to everyone for
+  its whole TTL. A full resync pushes nothing: what the device holds beside the snapshot is a pending
+  op, which goes as an op, or came from the server.
 - **Statement (a root of 0):** it is followed by no request, in an ordinary walk and in a full resync
   alike, because the server answers a request for an empty tree with no message. The server then
   holds no tombstone the device could lack (legacy `OrTombstones` slots excepted, as above), so the
@@ -3074,7 +3078,11 @@ weaker than a test.
 - **Not claimed (the repair):** a store restored from before both the add and the remove of a value.
   A device that has the value and never heard of the remove hands it back, see `TG-OR-009`. Nor is
   the repair guaranteed: a device answered with a full resync drops what only it holds
-  (`TG-OR-010`), and every reloaded device is while tombstones are protected (TODO-739).
+  (`TG-OR-010`), and every reloaded device is while tombstones are protected (TODO-739). One record
+  the server refuses, by its policy (`TG-AUTHZ-004`) or for its tag, holds back every other record of
+  the same message, a healed remove included, on every sync, and the device is not told (TODO-1192). A
+  very large map may take several syncs: the server gives a message a bounded time, and what it did
+  not store in it waits for the next connection (TODO-981).
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
   map and kind inside `MerkleSession`, `map_data_store.rs`); the on-demand flat fold of the
   in-memory fallback (`MerkleSyncManager::aggregate_lww_root_hash` / `aggregate_ormap_root_hash` /
@@ -3155,7 +3163,7 @@ weaker than a test.
   `tests/integration-rust/or-prune-restart.test.ts`,
   `a device that was away brings no key back that the server has forgotten`. Shown red with: only
   the keys directly in a child's leaf pushed, only the keys a leaf lists, nothing on a root of 0,
-  a push per child, a push in a full resync, a push or a confirm after the connection was lost, a
+  a push per child, an expired record pushed, a push in a full resync, a push or a confirm after the connection was lost, a
   request on a root of 0, and the last sent epoch kept over a full resync.
 - **Violation consequence:** a mismatch between roots that should be equal ⇒ a full walk on every
   sync, O(keys × tombstones) rewrites. A false match ⇒ a covering epoch confirmed without its
