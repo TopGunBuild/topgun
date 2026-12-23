@@ -1967,7 +1967,8 @@ export class SyncEngine {
       const left = mark && mark.sentAt + SyncEngine.resendDelay(mark.attempt) - now;
       delay = Math.min(delay, left ?? unsent);
     }
-    this.resendBy(delay);
+    // What was sent since `now` may have taken long.
+    this.resendBy(Math.max(0, delay - (performance.now() - now)));
   }
 
   /**

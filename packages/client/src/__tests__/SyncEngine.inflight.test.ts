@@ -184,6 +184,7 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
     opLog: OpLogEntry[];
     inFlightBatches: Map<string, Set<string>>;
     resendTimer: unknown;
+    resendDueAt: number;
   };
   const privates = () => engine as unknown as Privates;
   const pendingIds = () =>
@@ -627,6 +628,23 @@ describe('SyncEngine: each pending op is on the wire once per connection', () =>
     clock.mockRestore();
     await jest.advanceTimersByTimeAsync(10);
     expect(mock.frames()).toEqual([['1'], ['1']]);
+  });
+
+  test('case 18c: a hand-over that takes long does not delay the next op that is due', async () => {
+    const mock = providerMock();
+    await boot(mock);
+    issueOpIdsFrom(1);
+    const t0 = performance.now();
+    await write('a');
+    await advanceTo(t0, 5_000);
+    await write('b');
+    await advanceTo(t0, 9_999);
+    // Encoding and sending the first one again takes 3 s.
+    const clock = jest.spyOn(performance, 'now');
+    mock.provider.send.mockImplementationOnce(() => clock.mockReturnValue(t0 + 13_000));
+    await jest.advanceTimersByTimeAsync(1);
+    clock.mockRestore();
+    expect(privates().resendDueAt - t0).toBe(15_000);
   });
 
   test('case 19: a reconnect moves an armed timer earlier', async () => {
