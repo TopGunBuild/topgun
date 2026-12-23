@@ -288,8 +288,9 @@ impl CrdtService {
     }
 
     /// Attaches the shared causal frontier, enabling server-authoritative epoch
-    /// stamping at `OR_REMOVE` apply and the dark wholesale prune over the OR
-    /// write path. Production wiring MUST pass the SAME `Arc<TombstoneFrontier>`
+    /// stamping at `OR_REMOVE` apply and the wake of the prune task after it; the
+    /// pass itself runs on that task ([`spawn_prune_task`]), not on the write
+    /// path. Production wiring MUST pass the SAME `Arc<TombstoneFrontier>`
     /// held in `AppState` and shared with `SyncService`.
     #[must_use]
     pub fn with_frontier(mut self, frontier: Arc<TombstoneFrontier>) -> Self {
@@ -2597,8 +2598,12 @@ impl Drop for PrunePassGuard<'_> {
 /// Drains every currently prune-eligible epoch's tombstone refs out of the
 /// frontier index (BOTH call-site conjuncts —
 /// `is_epoch_prune_eligible(E) && durable_epoch_watermark >= E`) and drops each
-/// tag from its OR-Map record in storage (RAM + redb) under the per-key writer,
-/// so a concurrent OR write on the same key cannot flicker a pruned tag back in.
+/// tag from its OR-Map record in the engine and the durable store under the
+/// per-key writer, so a concurrent OR write on the same key cannot flicker a pruned
+/// tag back in.
+///
+/// The drain stores the prune boundary, synced, before it hands a ref out
+/// (TG-OR-010), and hands out nothing if the store refuses it.
 ///
 /// The real gate is the conjunction of both call-site checks:
 /// `is_epoch_prune_eligible(E)` (derived from the reclamation ceiling, which is
@@ -2607,8 +2612,9 @@ impl Drop for PrunePassGuard<'_> {
 /// recomputed from the live claim set per query, so it rises as tracked clients
 /// confirm-apply and falls when a laggard rejoins, and the durable watermark
 /// advances as the durable backend catches up, so the drained set grows over
-/// time in production rather than staying permanently empty. Shared by the OR
-/// write path (`crdt.rs`) and the SYNC leaf (`sync.rs`).
+/// time in production rather than staying permanently empty. Its one production
+/// caller is the prune task; the OR write path (`crdt.rs`) and the SYNC paths
+/// (`sync.rs`) only wake it (`request_prune`).
 ///
 /// A ref whose storage drop FAILS (read or write error) is handed back to the
 /// frontier via `restore_tombstone_ref` so a later sweep retries it — dropping
@@ -2648,10 +2654,12 @@ impl Drop for PrunePassGuard<'_> {
 /// - `epochs_drained` is the size of the per-epoch map, which only the same loop fills.
 ///
 /// So `considered = 0`, `empty_drain = true`, `epochs_drained = 0` is what this pass
-/// reports for BOTH of these, and it CANNOT DISTINGUISH THEM:
+/// reports for ALL of these, and it CANNOT DISTINGUISH THEM:
 ///
-/// 1. no epoch was eligible, so nothing was removed at all; and
-/// 2. an eligible epoch WAS removed from the index and returned zero refs.
+/// 1. no epoch was eligible, so nothing was removed at all;
+/// 2. an eligible epoch WAS removed from the index and returned zero refs; and
+/// 3. epochs were taken out and handed back, because the store refused the prune
+///    boundary. One `WARN` of the frontier names that.
 ///
 /// Case 2 is not hypothetical — the frontier attributes that removal as a completed
 /// drain and reports entry-side bytes for it, while this record reports the pass as
@@ -6113,8 +6121,8 @@ mod tests {
     /// nothing on its own timeline. With an injected durability watermark and the
     /// low-water-mark STRICTLY past the epoch, the pass the trigger asks for then
     /// drops that epoch's tombstone from storage; a not-strictly-past epoch
-    /// survives. DARK by default — the injected watermark exercises the real drop
-    /// path.
+    /// survives. This frontier has no store, so its durability watermark stays 0 until
+    /// the test sets it.
     #[tokio::test]
     async fn ac4_prune_wired_into_or_write_path() {
         let (svc, factory, frontier) = make_service_with_frontier();
@@ -6133,7 +6141,7 @@ mod tests {
         let (_, tombs) = read_or_map(&factory, "m", "k1").await;
         assert!(
             tombs.contains(&"T1".to_string()),
-            "tombstone stored after OR_REMOVE (dark: watermark 0 -> no prune yet)"
+            "tombstone stored after OR_REMOVE (watermark 0 -> no prune yet)"
         );
         assert_eq!(frontier.current_epoch(), 2, "epochs 1..=2 stamped");
 
