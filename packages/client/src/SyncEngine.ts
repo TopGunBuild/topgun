@@ -3661,6 +3661,9 @@ export class SyncEngine {
    * A storage call that rejects aborts the resync with memory whole.
    */
   private async replaceOrMapFromSnapshot(mapName: string): Promise<void> {
+    // Whatever epoch was sent before did not keep the server from asking for this: that
+    // ACK was lost or refused, and the snapshot can end with the same epoch (TG-OR-010).
+    this.lastAckedEpoch = 0;
     await this.orMapStorage.reset(mapName);
     logger.info({ mapName }, 'ORMap REPLACE resync: dropped the local state from before the init');
   }

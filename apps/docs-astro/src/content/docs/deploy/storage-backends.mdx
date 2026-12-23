@@ -104,6 +104,7 @@ Even earlier versions kept the store as one file at `TOPGUN_REDB_PATH`. The firs
 
 - **Back up:** stop the server (`SIGTERM`). The stop must exit 0 and log `write-behind shutdown: rollback hints written` with `drained=true`; after `drained=false`, start the server again and stop it until the line reads `drained=true`. Then copy both directories together: the whole data directory (`TOPGUN_DATA_DIR`) recursively **and** the WAL directory (`TOPGUN_WAL_DIR`). In the container image these are `/data/topgun-data` and `/data/topgun-wal`.
 - **Restore:** with the server stopped, put both back from the same backup, then start the server. A data directory older than the WAL directory beside it is refused at start with nothing written (`WAL directory check: refusing to start: the data directory is older than the WAL directory …`, see [Troubleshooting](/docs/guides/troubleshooting#server-refuses-to-start-with-a-wal-directory-check-line)).
+- **After a restore, devices bring back OR-Map values the backup lacks.** A device that stayed open gives the server the OR-Map values it holds and the backup does not have, and the server passes them on to everyone. That includes **values that were removed since the backup**, if they were also added since and the device never heard of the remove: nothing in the restored store says that they were removed. Check such data after a restore and remove again what should not be there. Do not count on this instead of a recent backup: a device that was reloaded or away for long usually takes over the server's state and drops what only it held, and LWW-Map writes made since the backup do not come back.
 - **Not supported:** a copy of a running server's directory. The data directory alone is not the server's state while it runs, because acknowledged writes that are not yet in it live in the WAL directory, and a file copied while the server writes to it can mix pages from different moments.
 
 ## Postgres (removed)
@@ -140,10 +141,13 @@ it can never resurrect a deleted entry. It is inert and safe to leave in place. 
 startup the server logs a one-line `WARN` reporting how many legacy tombstone rows
 it found.
 
-The supported way to reclaim a legacy corpus is to **recreate the datastore**: stop
-the server, start it against a fresh store (a new, empty `TOPGUN_DATA_DIR` with a `TOPGUN_REDB_PATH` that names no file, and a new `TOPGUN_WAL_DIR`), and let clients reconnect. Because every client holds its own
-authoritative local state, CRDT delta-sync restores the live data on reconnect while
-the stale legacy tombstones are simply not recreated. There is intentionally no
+There is no supported way to reclaim a legacy corpus while keeping your data, and
+leaving it in place costs only the space it takes. The `WARN` line ends with
+`recreate the datastore to reclaim`: **do that only if you can do without the data in
+the store.** A fresh store holds nothing, and
+the clients do not restore it: LWW-Map data does not come back from them, and of the
+OR-Map data only what devices that stayed open still hold, including removed values
+whose remove those devices never heard of. There is intentionally no
 in-place "drop legacy tombstones" switch — dropping a tombstone while a client still
 holds the matching add is exactly the resurrection hazard the tombstone exists to
 prevent.

@@ -308,3 +308,70 @@ test('a server that pruned nothing sends no device into a full resync after rest
   await startServer('1');
   expect((await reconnect(bob)).fullResync).toBeFalsy();
 }, 120_000);
+
+/**
+ * The same when the removed value was all its key held. The server then has no trace of
+ * the key, and a walk hands back what the server lacks (TG-MRK-002), so here nothing but
+ * the full resync stands between the device and a removed value that is back.
+ */
+test.each([
+  { width: '1', lastStop: 'clean' },
+  { width: '1', lastStop: 'kill' },
+  { width: undefined, lastStop: 'clean' },
+  { width: undefined, lastStop: 'kill' },
+] as const)(
+  'a device that was away brings no key back that the server has forgotten (epoch width $width, last stop $lastStop)',
+  async ({ width, lastStop }) => {
+    await startServer(width);
+    const alice = await newDevice('alice');
+    const carol = await newDevice('carol');
+    alice.map.add(KEY, 'X');
+    alice.map.add('other', 'O');
+    alice.map.add(FILLER, 'f0');
+    await acknowledged(alice);
+    alice.map.remove(FILLER, 'f0');
+    await acknowledged(alice);
+    await until('Carol holds the value and has confirmed an epoch', async () => {
+      await reconnect(carol);
+      return values(carol, KEY).length === 1 && engineOf(carol).lastAckedEpoch > 0;
+    });
+    carol.link.cut();
+    alice.map.remove(KEY, 'X');
+    await acknowledged(alice);
+
+    alice.link.cut();
+    await stopServer('clean');
+    await startServer(width);
+    alice.link.connect();
+    let round = 0;
+    await until('the server has forgotten the key', async () => {
+      round += 1;
+      alice.map.add(FILLER, `f${round}`);
+      alice.map.remove(FILLER, `f${round}`);
+      await acknowledged(alice);
+      await reconnect(alice);
+      return (await slot(KEY)) === undefined;
+    });
+    alice.link.cut();
+    await stopServer(lastStop);
+    await startServer(width);
+    expect(await slot(KEY)).toBeUndefined();
+    expect(values(carol, KEY)).toEqual(['X']);
+
+    await reconnect(carol);
+    // A full resync forgets the epoch she confirmed, and ends with a new one.
+    await until('her sync has ended', () => engineOf(carol).lastAckedEpoch > 0);
+    carol.map.add('mine', 'Z');
+    await acknowledged(carol);
+    // By then the server has read whatever her walk pushed, and one more walk of hers.
+    await reconnect(carol);
+    carol.map.add('mine', 'Z2');
+    await acknowledged(carol);
+    expect(await stored(KEY)).toEqual([]);
+    expect(values(carol, KEY)).toEqual([]);
+    const fresh = await newDevice('fresh');
+    await until('a fresh device has synced', () => values(fresh, 'mine').length === 2);
+    expect(values(fresh, KEY)).toEqual([]);
+  },
+  180_000,
+);

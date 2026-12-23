@@ -62,9 +62,8 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         // pull the full server snapshot: the walk of the now almost empty local tree
         // transfers the server's entire state. Pending ops all stay: they are in the
         // server's hands or still owed to it, and the snapshot does not say which. The
-        // covering epoch is deliberately NOT confirmed here — it is confirmed only
-        // after the snapshot leaves are durably applied, which is what re-enables
-        // this client's ACKs server-side (delivered_conn set on resync completion).
+        // covering epoch is confirmed only after the snapshot leaves are durably
+        // applied, which is what admits this client again (TG-OR-010).
         await this.config.onFullResync(mapName);
         if (this.outlivedItsConnection(mapName, generationAtEntry)) {
           // The connection this root arrived on was replaced while the local
@@ -75,53 +74,38 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
           logger.info({ mapName }, 'ORMap full-resync root outlived its connection; not pulling');
           return;
         }
-        logger.info(
-          { mapName },
-          'ORMap full-resync REPLACE: dropped local state, pulling snapshot',
-        );
-        this.openWalk(mapName, coveringEpoch);
-        this.config.sendMessage({
-          type: 'ORMAP_MERKLE_REQ_BUCKET',
-          payload: { mapName, path: '' },
-        });
-        if (timestamp) {
-          await this.config.onTimestampUpdate(timestamp);
-        }
-        return;
+        logger.info({ mapName }, 'ORMap full-resync REPLACE: dropped local state');
+      } else {
+        this.config.onIncrementalRoot?.(mapName);
       }
-      this.config.onIncrementalRoot?.(mapName);
       const localTree = map.getMerkleTree();
-      if (rootHash === 0) {
+      if (rootHash === 0 && !fullResync) {
         // A zero root means the server holds no leaf for this map at all, so it
-        // attributes no tombstone to any key. Mirror that before comparing: a
-        // key kept in the local tree only by stale attribution would otherwise
-        // hold the roots apart, and the bucket request a mismatch sends gets no
-        // answer from an empty server tree, so nothing would ever clear it.
+        // attributes no tombstone to any key. Mirror that: nothing else would
+        // ever clear an attribution the server no longer has.
+        const keys = localKeysUnder(localTree, '');
         const changedKeys: string[] = [];
-        this.resetKeyTombstonesToPending(
-          map,
-          localKeysUnder(localTree, ''),
-          this.pendingRemoveLookup(mapName),
-          changedKeys,
-        );
+        this.resetKeyTombstonesToPending(map, keys, this.pendingRemoveLookup(mapName), changedKeys);
         await this.persistAttributionIfChanged(mapName, changedKeys);
         if (this.outlivedItsConnection(mapName, generationAtEntry)) {
-          // Neither branch below may run for a connection that is gone: the
-          // request of a mismatch would reach the next connection outside the
-          // walk its own root opens, and a confirm would be acknowledged there
-          // for a root that connection never served (TG-MRK-002).
+          // A push would reach a server that never said it lacks these keys, and
+          // a confirm would be acknowledged on the next connection for a root
+          // that connection never served (TG-MRK-002).
           logger.info({ mapName }, 'ORMap zero root outlived its connection; not comparing');
           return;
         }
+        // There is no walk to push from: the server answers a request for its
+        // empty tree with no message.
+        await this.pushORMapDiff(mapName, keys, map);
       }
       const localRootHash = localTree.getRootHash();
 
-      if (localRootHash !== rootHash) {
+      if (rootHash !== 0 && (fullResync || localRootHash !== rootHash)) {
         logger.info(
           { mapName, localRootHash, remoteRootHash: rootHash },
           'ORMap root hash mismatch, requesting buckets',
         );
-        this.openWalk(mapName, coveringEpoch);
+        this.openWalk(mapName, coveringEpoch, fullResync);
         this.config.sendMessage({
           type: 'ORMAP_MERKLE_REQ_BUCKET',
           payload: { mapName, path: '' },
@@ -129,8 +113,14 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         // Empty-diff liveness does NOT apply here: the roots differ, so the
         // client does not yet hold the covering-epoch tombstone set. It ACKs the
         // covering epoch only once the walk this request opens has drained.
-      } else {
-        logger.info({ mapName }, 'ORMap is in sync');
+      } else if (!this.outlivedItsConnection(mapName, generationAtEntry)) {
+        // Asked again, because the push above can end in the loss of the connection.
+        logger.info(
+          { mapName },
+          localRootHash === rootHash ? 'ORMap is in sync' : 'ORMap is empty on the server',
+        );
+        // A zero root ends the walk here: the server holds no tombstone this
+        // client could lack.
         // Empty diff: the roots match, and a root is a function of every key's
         // records and attributed tombstones, so this client holds the state the
         // server's walk snapshot holds. The epoch a response conveys never
@@ -240,9 +230,10 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * root conveyed. A root without a usable epoch voids the walk: there is then
    * no bound under which its leaves could be confirmed.
    */
-  private openWalk(mapName: string, rootEpoch?: number): void {
+  private openWalk(mapName: string, rootEpoch?: number, isFullResync = false): void {
     const walk = this.walkFor(mapName);
     walk.outstanding += 1;
+    walk.isFullResync = isFullResync;
     foldEpoch(walk, rootEpoch);
   }
 
@@ -339,38 +330,28 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
         }
       }
 
-      // Also check for buckets that exist locally but not on remote
-      const pendingFor = this.pendingRemoveLookup(mapName);
+      // Every key this client holds below a child the server holds nothing under. The
+      // walk never descends into such a child, so this response speaks for all of them,
+      // whatever the depth.
+      const localOnlyKeys = Object.entries(localBuckets)
+        .filter(([bucketKey, localHash]) => localHash !== 0 && !serverBuckets.has(bucketKey))
+        .flatMap(([bucketKey]) => localKeysUnder(tree, path + bucketKey));
+      // The server attributes no tombstone to any key there. Drop the mirrored
+      // attribution first: a key held in the tree only by tombstones the server no
+      // longer has would otherwise keep its bucket different on every later walk.
       const changedKeys: string[] = [];
-      const localOnlyPaths: string[] = [];
-      for (const [bucketKey, localHash] of Object.entries(localBuckets)) {
-        if (!serverBuckets.has(bucketKey) && localHash !== 0) {
-          const newPath = path + bucketKey;
-          // The server holds no leaf under this child, so it attributes no
-          // tombstone to any key there. Drop the mirrored attribution first: a
-          // key held in the tree only by tombstones the server no longer has
-          // would otherwise keep this bucket different on every later walk.
-          this.resetKeyTombstonesToPending(
-            map,
-            localKeysUnder(tree, newPath),
-            pendingFor,
-            changedKeys,
-          );
-          localOnlyPaths.push(newPath);
-        }
-      }
-
+      this.resetKeyTombstonesToPending(
+        map,
+        localOnlyKeys,
+        this.pendingRemoveLookup(mapName),
+        changedKeys,
+      );
       await this.persistAttributionIfChanged(mapName, changedKeys);
 
-      for (const newPath of localOnlyPaths) {
-        // Checked per push: each one awaits, and the next walk repeats any
-        // push a lost connection made this response skip.
-        if (this.outlivedItsConnection(mapName, entry.generation)) return;
-        // Local has data that remote doesn't - need to push
-        const keys = tree.getKeysInBucket(newPath);
-        if (keys.length > 0) {
-          await this.pushORMapDiff(mapName, keys, map);
-        }
+      // The next walk repeats a push a lost connection made this response skip.
+      if (this.outlivedItsConnection(mapName, entry.generation)) return;
+      if (!this.walkFor(mapName).isFullResync) {
+        await this.pushORMapDiff(mapName, localOnlyKeys, map);
       }
     }
   }
@@ -429,10 +410,14 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       // bound, and the walk confirms once, when its last response has ended.
       this.foldLeafEpoch(mapName, walkEntry, coveringEpoch);
 
-      // Now push any local records that server might not have. A healed key is
-      // one of the response's keys, so it goes out in this same single push,
-      // once, whether or not it holds a live record.
-      const keysToCheck = Array.from(new Set(entries.map((entry) => entry.key)));
+      if (this.walkFor(mapName).isFullResync) return;
+      // Now push any local records that server might not have, those of the keys
+      // the leaf leaves out included. A healed key is one of the response's keys,
+      // so it goes out in this same single push, once, whether or not it holds a
+      // live record.
+      const keysToCheck = Array.from(
+        new Set([...entries.map((entry) => entry.key), ...localKeysInScope]),
+      );
       await this.pushORMapDiff(mapName, keysToCheck, map, healedKeys);
     }
   }
@@ -684,7 +669,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
 
     for (const key of keys) {
       const largest = MAX_OP_BYTES - OP_FIELDS_BYTES - emptySize - sizeOf(key);
-      const live = [...(map.getRecordsMap(key)?.values() ?? [])];
+      // Without the expired ones: the server stamps what it stores anew, so one that it
+      // lost would come back for everyone with its whole TTL ahead of it.
+      const live = map.getRecords(key);
       const records = live
         .map((record) => ({ record, bytes: sizeOf(record) }))
         .filter(({ bytes }) => bytes <= largest || this.leaveOut(mapName, key, bytes));
@@ -818,6 +805,12 @@ interface WalkState {
   failed: boolean;
   /** A response conveyed no usable epoch, or arrived answering no outstanding request. */
   voided: boolean;
+  /**
+   * The walk pulls a snapshot that replaced what this client held, and pushes nothing:
+   * what the client holds beside it is a pending op, which goes as an op, or came from the
+   * server after the init.
+   */
+  isFullResync: boolean;
 }
 
 /** What a bucket or leaf invocation read about its map's walk before first yielding. */
@@ -835,6 +828,7 @@ function newWalkState(generation: number): WalkState {
     foldedLeaf: false,
     failed: false,
     voided: false,
+    isFullResync: false,
   };
 }
 
