@@ -13,6 +13,7 @@ import { SyncEngine } from './SyncEngine';
 import { ChangeTracker, ChangeEvent } from './ChangeTracker';
 import { logger } from './utils/logger';
 import type { PredicateNode } from '@topgunbuild/core';
+import { storableFilter } from './QueryHandle';
 import type { PaginationInfo } from './QueryHandle';
 
 /**
@@ -107,7 +108,7 @@ export class HybridQueryHandle<T> {
     this.id = crypto.randomUUID();
     this.syncEngine = syncEngine;
     this.mapName = mapName;
-    this.filter = filter;
+    this.filter = storableFilter(filter);
   }
 
   /**

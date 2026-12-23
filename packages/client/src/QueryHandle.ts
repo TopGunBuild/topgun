@@ -1,4 +1,4 @@
-import { SortedMap, evaluatePredicate } from '@topgunbuild/core';
+import { SortedMap, evaluatePredicate, toStorable } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import type { ChangeEvent } from './ChangeTracker';
 import { deepEqual } from './utils/deepEqual';
@@ -33,25 +33,19 @@ export interface QueryFilter {
 }
 
 /**
- * Deep copy of data: arrays, objects (a class instance keeps its class) and typed
- * arrays are copied, any other value, such as a Date or a Map, is kept as it is.
- * Not `structuredClone`, which jsdom and older runtimes lack.
+ * The filter a query keeps: a copy, with its values as they are stored (TG-VAL-001), so
+ * that a Date in it is compared with the text a Date was stored as.
+ *
+ * @throws TypeError for a value no record can hold.
+ * @internal
  */
-function copyData<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(copyData) as T;
-  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-    return Uint8Array.prototype.slice.call(value) as unknown as T;
+export function storableFilter<F extends Pick<QueryFilter, 'where'>>(filter: F): F {
+  const copy = toStorable(filter, 'query');
+  for (const [field, expected] of Object.entries(filter.where ?? {})) {
+    // A record leaves such a field out. Here it stays: without it every row would match.
+    if (expected === undefined) copy.where![field] = undefined;
   }
-  if (Object.prototype.toString.call(value) === '[object Object]') {
-    const copy = Object.fromEntries(
-      Object.entries(value as object).map(([key, item]) => [key, copyData(item)]),
-    );
-    const proto = Object.getPrototypeOf(value);
-    return (
-      proto === Object.prototype || proto === null ? copy : Object.setPrototypeOf(copy, proto)
-    ) as T;
-  }
-  return value;
+  return copy;
 }
 
 /**
@@ -327,6 +321,7 @@ export class QueryHandle<T> {
    *   `queryOnce`, `queryOncePaged` and `loadMore`.
    * @throws QueryError when a live handle carries a non-empty `groupBy` or
    *   `aggregations`: per-record live updates cannot keep grouped rows correct.
+   * @throws TypeError when the filter holds a value no record can hold, such as a `Map`.
    */
   constructor(
     syncEngine: SyncEngine,
@@ -337,7 +332,7 @@ export class QueryHandle<T> {
     this.snapshotOnly = options?.snapshotOnly === true;
     // The handle owns a copy: every (re)subscription re-sends it, so a caller that
     // mutates its own filter later could otherwise turn a live handle into a grouped one.
-    this.filter = copyData(filter);
+    this.filter = storableFilter(filter);
     if (!this.snapshotOnly && (this.filter.groupBy?.length || this.filter.aggregations?.length)) {
       throw new QueryError(
         `QUERY_LIVE_AGGREGATE_UNSUPPORTED: a live query on map '${mapName}' cannot carry groupBy or aggregations; run it as a one-shot query (queryOnce / queryOncePaged)`,
@@ -707,7 +702,7 @@ export class QueryHandle<T> {
     // place and writes it again still makes a change.
     const row =
       value !== null && value !== undefined && matchesFilter(this.filter, value)
-        ? copyData(projectFields(this.fields, value))
+        ? toStorable(projectFields(this.fields, value))
         : undefined;
     let overlay = this.overlays.get(write.key);
     if (!overlay) {
@@ -1162,7 +1157,7 @@ export class QueryHandle<T> {
 
   /** Returns a copy, so mutating the result cannot change what the handle sends. */
   public getFilter(): QueryFilter {
-    return copyData(this.filter);
+    return storableFilter(this.filter);
   }
 
   /** @internal Whether this is a one-shot handle the server must not register. */

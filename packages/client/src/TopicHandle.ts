@@ -1,3 +1,4 @@
+import { toStorable } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import { logger } from './utils/logger';
 
@@ -21,10 +22,13 @@ export class TopicHandle {
   }
 
   /**
-   * Publish a message to the topic
+   * Publish a message to the topic. What is sent is what a map would store: a `Date`
+   * becomes its ISO text.
+   *
+   * @throws TypeError when a part of the message cannot be sent without loss.
    */
   public publish(data: unknown): void {
-    this.engine.publishTopic(this.topic, data);
+    this.engine.publishTopic(this.topic, toStorable(data));
   }
 
   /**
