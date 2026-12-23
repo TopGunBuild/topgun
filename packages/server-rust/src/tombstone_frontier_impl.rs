@@ -10419,7 +10419,7 @@ pub(crate) mod prune_boundary_tests {
     }
 
     /// The lag limit goes by claims. A device beyond it that adds before a pass forgot it is
-    /// waited for from this add on; and a stale row does not take the place of the new pin.
+    /// waited for from this add on, and its stale row does not take the place of the new pin.
     #[tokio::test]
     async fn a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add() {
         let engine = mem();
@@ -10436,6 +10436,12 @@ pub(crate) mod prune_boundary_tests {
         p.frontier.quiesce_persists().await;
         assert_eq!((p.claim(&c), p.frontier.cursor(&c)), (Some(6), None));
         assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(6)));
+
+        // Back before the pin's row is on disk: the old one is not taken for a cursor. Nothing
+        // was pruned yet, so it is not the boundary that refuses it.
+        p.put_row(&c, DeviceRow::Cursor(2)).await;
+        assert!(p.executed() <= 2, "fixture");
+        assert_eq!(p.reconnect(&c).await, None);
         p.confirm(2, &a, 6).await;
         p.prune().await;
         p.frontier.quiesce_persists().await;
@@ -10446,10 +10452,6 @@ pub(crate) mod prune_boundary_tests {
             "and drops the old one"
         );
 
-        // Forgotten, pinned, and back before the delete of its old row is on disk.
-        p.put_row(&c, DeviceRow::Cursor(2)).await;
-        assert_eq!(p.reconnect(&c).await, None);
-        assert_eq!(p.claim(&c), Some(6));
         p.remove("x").await;
         p.confirm(2, &a, 7).await;
         p.prune().await;

@@ -3687,6 +3687,9 @@ mod tests {
                     .is_some(),
                 "seed {seed}, fixture: the laggard's row is still there"
             );
+            // Its lag would have it refused as well. Only the boundary may do that here.
+            node.frontier
+                .set_forget_lag_epochs(DEFAULT_FORGET_LAG_EPOCHS);
 
             let (conn, d) = node.connect("dev-lag").await;
             node.push(conn, KEY, &["X", "Y"]).await;
