@@ -22,7 +22,8 @@ const tagOf = (value: unknown): string => Object.prototype.toString.call(value);
  * It runs before the record is made. Later is too late: a sync compares keys and stamps
  * and never sees that two devices hold different values.
  *
- * @param use What the value is for, as the error says it.
+ * @param use What the value is for, as the error says it. In a query `undefined` stays where
+ *   it is given: a condition left out would match every row.
  * @internal
  */
 export function toStorable<T>(value: T, use: Walk['use'] = 'store'): T {
@@ -79,7 +80,8 @@ function copy(value: unknown, level: number, walk: Walk): unknown {
     const items: unknown[] = [];
     for (let i = 0; i < value.length; i++) {
       walk.path[level] = i;
-      items.push(copy(value[i], level + 1, walk) ?? null);
+      const item = copy(value[i], level + 1, walk);
+      items.push(item === undefined && walk.use === 'store' ? null : item);
     }
     return items;
   }
@@ -99,7 +101,7 @@ function copy(value: unknown, level: number, walk: Walk): unknown {
       );
     }
     const item = copy(given[name], level + 1, walk);
-    if (item !== undefined) fields[name] = item;
+    if (item !== undefined || walk.use === 'query') fields[name] = item;
   }
   return fields;
 }

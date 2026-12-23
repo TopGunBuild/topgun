@@ -8,7 +8,8 @@ import { IndexedLWWMap } from '../IndexedLWWMap';
 import { IndexedORMap } from '../IndexedORMap';
 import { LWWMap, valuesEqual } from '../LWWMap';
 import { ORMap } from '../ORMap';
-import { simpleAttribute } from '../query';
+import { CompoundIndex, simpleAttribute } from '../query';
+import type { Query } from '../query';
 import { deserialize, serialize } from '../serializer';
 import { VirtualClock } from '../testing';
 
@@ -388,6 +389,134 @@ it('a hash index of an IndexedLWWMap answers for the text of a date', () => {
   map.set('k', doc);
   expect(keys(ISO)).toEqual([]);
   expect(keys(new Date(0).toISOString())).toEqual(['k']);
+});
+
+describe.each(['IndexedLWWMap', 'IndexedORMap'])('a date in a query of an %s', (kind) => {
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n));
+  const group = simpleAttribute<Doc, string>('group', (doc) => doc.group as string);
+
+  /** One row for each of five days, with an index of the kind. */
+  function open(index: string) {
+    const lww = new IndexedLWWMap<string, Doc>(newHlc());
+    const or = new IndexedORMap<string, Doc>(newHlc());
+    const map = kind === 'IndexedLWWMap' ? lww : or;
+    if (index === 'hash') map.addHashIndex(at);
+    if (index === 'navigable') map.addNavigableIndex(at);
+    if (index === 'compound') map.addIndex(new CompoundIndex<string, Doc>([at, group]));
+    const write = (key: string, doc: Doc) => (map === lww ? lww.set(key, doc) : or.add(key, doc));
+    for (let n = 1; n <= 5; n++) write(`k${n}`, { at: day(n), group: n < 5 ? 'a' : 'b' });
+    const keys = (query: Query) =>
+      (map === lww ? [...lww.query(query)] : or.query(query).map(({ key }) => key)).sort();
+    return { lww, map, write, keys };
+  }
+
+  // Not the middle day, which an index of the wrong type would meet by chance.
+  const eq: Query = { type: 'eq', attribute: 'at', value: day(2) };
+  const gt: Query = { type: 'gt', attribute: 'at', value: day(2) };
+  const between: Query = { type: 'between', attribute: 'at', from: day(2), to: day(4) };
+  const isIn: Query = { type: 'in', attribute: 'at', values: [day(1), day(4)] };
+  const inGroup = (value: string): Query => ({ type: 'eq', attribute: 'group', value });
+
+  // `in` and `between` are answered by an index only: a scan does not know them.
+  it.each<[string, string, Query, string[]]>([
+    ['no', 'eq', eq, ['k2']],
+    ['no', 'gt', gt, ['k3', 'k4', 'k5']],
+    ['a hash', 'eq', eq, ['k2']],
+    ['a hash', 'gt', gt, ['k3', 'k4', 'k5']],
+    ['a hash', 'in', isIn, ['k1', 'k4']],
+    ['a navigable', 'eq', eq, ['k2']],
+    ['a navigable', 'gt', gt, ['k3', 'k4', 'k5']],
+    ['a navigable', 'between', between, ['k2', 'k3']],
+    ['a navigable', 'in', isIn, ['k1', 'k4']],
+    ['a compound', 'and', { type: 'and', children: [eq, inGroup('a')] }, ['k2']],
+    ['a compound', 'and', { type: 'and', children: [eq, inGroup('b')] }, []],
+    ['no', 'not', { type: 'not', child: gt }, ['k1', 'k2']],
+  ])('%s index: %s', (index, _name, query, expected) => {
+    const { lww, map, keys } = open(index.split(' ').pop()!);
+    expect(keys(query)).toEqual(expected);
+    expect(map.count(query)).toBe(expected.length);
+    expect(map.queryValues(query)).toHaveLength(expected.length);
+    if (map === lww) expect(lww.queryEntries(query)).toHaveLength(expected.length);
+  });
+
+  it('leaves the query of the app as it was, and explains the converted one', () => {
+    const { map, keys } = open('no');
+    const value = day(3);
+    const query: Query = { type: 'gt', attribute: 'at', value };
+    keys(query);
+    expect(map.explainQuery(query).root).toEqual({
+      type: 'full-scan',
+      predicate: { ...query, value: value.toISOString() },
+    });
+    expect(query.value).toBe(value);
+  });
+
+  it('refuses a value no record can hold', () => {
+    const { map } = open('no');
+    const query: Query = { type: 'eq', attribute: 'at', value: new Map() };
+    for (const ask of [() => map.query(query), () => map.count(query)]) {
+      expect(ask).toThrow('Cannot use a Map in a query at "value".');
+    }
+  });
+
+  it('undefined finds what has no such field, and not a null', () => {
+    const { write, keys } = open('no');
+    write('none', { group: 'a' });
+    write('null', { at: null });
+    expect(keys({ type: 'eq', attribute: 'at', value: undefined })).toEqual(['none']);
+  });
+});
+
+describe('a live query of an IndexedLWWMap', () => {
+  const open = () => {
+    const map = new IndexedLWWMap<string, Doc>(newHlc());
+    const watch = (query: Query) => {
+      const seen: unknown[] = [];
+      const stop = map.subscribeLiveQuery(query, (event) =>
+        seen.push(event.type === 'initial' ? event.results : [event.change, event.key]),
+      );
+      return { seen, stop };
+    };
+    return { map, watch };
+  };
+  const later = (ms: number) => new Date(DATE.getTime() + ms);
+
+  it.each<[string, Query]>([
+    ['gt', { type: 'gt', attribute: 'at', value: DATE }],
+    ['eq', { type: 'eq', attribute: 'at', value: later(1) }],
+    ['in', { type: 'in', attribute: 'at', values: [later(1)] }],
+    ['between', { type: 'between', attribute: 'at', from: later(1), to: later(2) }],
+  ])('%s of a date: the first rows and a later one', (_name, query) => {
+    const { map, watch } = open();
+    map.set('old', { at: DATE });
+    map.set('new', { at: later(1) });
+    const { seen, stop } = watch(query);
+    map.set('own', { at: later(1) });
+    map.set('new', { at: DATE });
+    expect(seen).toEqual([['new'], ['added', 'own'], ['removed', 'new']]);
+    expect(map.getLiveQueryResults(query)).toEqual(['own']);
+    stop();
+    expect(map.hasLiveQuerySubscribers(query)).toBe(false);
+  });
+
+  it('is found again by a query whose value is converted', () => {
+    const { map, watch } = open();
+    map.set('k', { at: 6 });
+    const query: Query = { type: 'gt', attribute: 'at', value: 5n };
+    const { stop } = watch(query);
+    expect(map.hasLiveQuerySubscribers(query)).toBe(true);
+    expect(map.getLiveQueryResults(query)).toEqual(['k']);
+    stop();
+    expect(map.hasLiveQuerySubscribers(query)).toBe(false);
+  });
+
+  it('undefined in a list finds what has no such field, and not a null', () => {
+    const { map, watch } = open();
+    map.set('none', { group: 'a' });
+    map.set('null', { at: null });
+    const { seen } = watch({ type: 'in', attribute: 'at', values: [undefined] });
+    expect(seen).toEqual([['none']]);
+  });
 });
 
 describe('the encoding of plain data', () => {

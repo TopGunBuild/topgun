@@ -338,4 +338,15 @@ describe('dates in a query', () => {
     expect(hybrid.getSnapshot()).toEqual([]);
     expect(live.getFilter()).toStrictEqual(filter);
   });
+
+  it('undefined in a list finds what has no such field, and not a null', async () => {
+    const { client } = await start();
+    client.getMap<string, Row>(MAP).set('none', {});
+    client.getMap<string, Row>(MAP).set('null', { owner: null });
+    await settle();
+    const live = client.query(MAP, { predicate: Predicates.isIn('owner', [undefined]) });
+    live.subscribe(() => undefined);
+    await settle();
+    expect(keysOf(live.getSnapshot())).toEqual(['none']);
+  });
 });

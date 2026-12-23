@@ -33,22 +33,6 @@ export interface QueryFilter {
 }
 
 /**
- * The filter a query keeps: a copy, with its values as they are stored (TG-VAL-001), so
- * that a Date in it is compared with the text a Date was stored as.
- *
- * @throws TypeError for a value no record can hold.
- * @internal
- */
-export function storableFilter<F extends Pick<QueryFilter, 'where'>>(filter: F): F {
-  const copy = toStorable(filter, 'query');
-  for (const [field, expected] of Object.entries(filter.where ?? {})) {
-    // A record leaves such a field out. Here it stays: without it every row would match.
-    if (expected === undefined) copy.where![field] = undefined;
-  }
-  return copy;
-}
-
-/**
  * Whether a value matches the filter's `where` and `predicate`: the one match of the
  * local query and of an own write shown before the server confirms it.
  *
@@ -332,7 +316,8 @@ export class QueryHandle<T> {
     this.snapshotOnly = options?.snapshotOnly === true;
     // The handle owns a copy: every (re)subscription re-sends it, so a caller that
     // mutates its own filter later could otherwise turn a live handle into a grouped one.
-    this.filter = storableFilter(filter);
+    // Its values are as a map stores them: a Date in it meets the text of a stored Date.
+    this.filter = toStorable(filter, 'query');
     if (!this.snapshotOnly && (this.filter.groupBy?.length || this.filter.aggregations?.length)) {
       throw new QueryError(
         `QUERY_LIVE_AGGREGATE_UNSUPPORTED: a live query on map '${mapName}' cannot carry groupBy or aggregations; run it as a one-shot query (queryOnce / queryOncePaged)`,
@@ -1157,7 +1142,7 @@ export class QueryHandle<T> {
 
   /** Returns a copy, so mutating the result cannot change what the handle sends. */
   public getFilter(): QueryFilter {
-    return storableFilter(this.filter);
+    return toStorable(this.filter, 'query');
   }
 
   /** @internal Whether this is a one-shot handle the server must not register. */

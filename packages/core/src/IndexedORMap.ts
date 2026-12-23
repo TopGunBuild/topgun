@@ -36,6 +36,7 @@ import { IntersectionResultSet } from './query/resultset/IntersectionResultSet';
 import { UnionResultSet } from './query/resultset/UnionResultSet';
 import { FilteringResultSet } from './query/resultset/FilteringResultSet';
 import { evaluatePredicate, PredicateNode } from './predicate';
+import { toStorable } from './storable';
 
 // Full-Text Search imports
 import { FullTextIndex } from './fts/FullTextIndex';
@@ -371,11 +372,15 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    *
    * Also tracks query patterns for adaptive indexing.
    *
+   * The values of a query, here and in every method that takes one, are converted as `add`
+   * converts what is stored: a Date finds the text of a Date.
+   *
    * @param query - Query to execute
    * @returns Array of query results
    */
   query(query: Query): ORMapQueryResult<K, V>[] {
     const start = performance.now();
+    query = toStorable(query, 'query');
     const plan = this.queryOptimizer.optimize(query);
     const resultSet = this.executePlan(plan.root);
 
@@ -413,7 +418,7 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * @returns Number of matching records
    */
   count(query: Query): number {
-    const plan = this.queryOptimizer.optimize(query);
+    const plan = this.explainQuery(query);
     const resultSet = this.executePlan(plan.root);
     return resultSet.size();
   }
@@ -782,7 +787,7 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * @returns Query execution plan
    */
   explainQuery(query: Query): QueryPlan {
-    return this.queryOptimizer.optimize(query);
+    return this.queryOptimizer.optimize(toStorable(query, 'query'));
   }
 
   // ==================== Adaptive Indexing ====================
