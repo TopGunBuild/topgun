@@ -44,14 +44,16 @@ use crate::traits::SchemaProvider;
 
 pub mod applied_ops;
 
-use applied_ops::{AppliedOps, ReplayCheck, ReplayKey, ReplayScope};
+use applied_ops::{AppliedOps, ReplayCheck, ReplayEvidence, ReplayKey, ReplayScope};
 
 /// Serializes a `ServerEventPayload` as `MsgPack` and sends it only to connections
 /// with active query subscriptions for the affected map, never to the writer.
 ///
 /// Every live data event goes through here, so a connection that holds no
 /// subscription on a map — and so was never authorized to read it — receives
-/// none of its events (TG-AUTHZ-001).
+/// none of its events (TG-AUTHZ-001). The one `SERVER_EVENT` that does not is
+/// part of an answer: it names to its sender the tag of its own add that is
+/// removed (TG-OR-009 (e)).
 ///
 /// An LWW event (`PUT`, `REMOVE`) is staged in each target's delta stage,
 /// folded per key (TG-LIVE-004), so all events of one LWW key take one path.
@@ -490,23 +492,11 @@ impl CrdtService {
         let outcome = self
             .apply_op_under_writer(op, partition_id, stamp, ctx.connection_id, replay)
             .await?;
-        let mut acks = AckStamps::default();
-        acks.push(op, outcome);
-        let (stamps, replay_stamps) = acks.into_fields();
+        let mut answer = Answer::default();
+        answer.push(op, outcome);
 
         let last_id = op.id.clone().unwrap_or_else(|| "unknown".to_string());
-        Ok(OperationResponse::Message(Box::new(Message::OpAck(
-            OpAckMessage {
-                payload: OpAckPayload {
-                    last_id,
-                    // CRDT merge succeeded in memory — report APPLIED durability
-                    achieved_level: Some(WriteConcern::APPLIED),
-                    results: None,
-                    stamps,
-                    replay_stamps,
-                },
-            },
-        ))))
+        Ok(answer.into_response(last_id))
     }
 
     /// Handles an `OpBatch` message: validates all ops atomically, then applies each sequentially.
@@ -541,7 +531,7 @@ impl CrdtService {
         }
 
         let mut last_id = "unknown".to_string();
-        let mut acks = AckStamps::default();
+        let mut answer = Answer::default();
 
         // Validate all ops before applying any (atomic batch rejection).
         // Snapshot metadata once at batch start to avoid per-op lock acquisition.
@@ -569,7 +559,7 @@ impl CrdtService {
                 let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
-                acks.push(op, outcome);
+                answer.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -605,7 +595,7 @@ impl CrdtService {
                 let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, scope)
                     .await?;
-                acks.push(op, outcome);
+                answer.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -625,7 +615,7 @@ impl CrdtService {
                 let outcome = self
                     .apply_batch_op(op, StampPolicy::Mint, ctx.connection_id, None)
                     .await?;
-                acks.push(op, outcome);
+                answer.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
@@ -650,26 +640,14 @@ impl CrdtService {
                 let outcome = self
                     .apply_batch_op(op, StampPolicy::Verbatim, ctx.connection_id, None)
                     .await?;
-                acks.push(op, outcome);
+                answer.push(op, outcome);
                 if let Some(id) = &op.id {
                     last_id = id.clone();
                 }
             }
         }
 
-        let (stamps, replay_stamps) = acks.into_fields();
-        Ok(OperationResponse::Message(Box::new(Message::OpAck(
-            OpAckMessage {
-                payload: OpAckPayload {
-                    last_id,
-                    // All ops in the batch merged successfully in memory — report APPLIED
-                    achieved_level: Some(WriteConcern::APPLIED),
-                    results: None,
-                    stamps,
-                    replay_stamps,
-                },
-            },
-        ))))
+        Ok(answer.into_response(last_id))
     }
 
     /// Snapshots connection metadata by ID, releasing the read lock immediately.
@@ -700,7 +678,7 @@ impl CrdtService {
     /// returning `OP_ACK` — turning that ack into permanent client-side data loss.
     /// The `ORMapPushDiff` sync path keeps the load-bearing gate instead.
     /// Applies a single `ClientOp` to the `RecordStore` and returns the `ServerEventPayload`
-    /// to broadcast, or `None` when the op changed no entry and owes no event.
+    /// to broadcast, or why the op changed no entry and owes no event.
     ///
     /// `sanitized_ts` — when `Some`, replaces client-provided timestamps in stored records.
     /// When `None` (a trusted origin), the client timestamp is used as-is.
@@ -725,7 +703,7 @@ impl CrdtService {
         op: &ClientOp,
         partition_id: u32,
         sanitized_ts: Option<&Timestamp>,
-    ) -> Result<Option<ServerEventPayload>, OperationError> {
+    ) -> Result<SlotEffect, OperationError> {
         let store = self
             .record_store_factory
             .get_or_create(&op.map_name, partition_id);
@@ -754,14 +732,14 @@ impl CrdtService {
                 crate::storage::record::sub_live_census_of(old);
             }
 
-            Ok(Some(ServerEventPayload {
+            Ok(SlotEffect::Changed(Arc::new(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::REMOVE,
                 key: op.key.clone(),
                 record: None,
                 or_record: None,
                 or_tag: None,
-            }))
+            })))
         } else if is_or_add {
             // Safe: matched Some(Some(_)) above
             let or_rec = op
@@ -819,9 +797,12 @@ impl CrdtService {
             // pays a predicate call rather than a clone.
             let witness_wanted = store.or_witness_wanted();
             // What the closure decided, carried out for the event: whether the
-            // entry went into the slot, and whether under the minted tag.
+            // entry went into the slot, whether under the minted tag, and
+            // whether the op's own tag was met as a tombstone. The last is not
+            // `!added`: a minted tag can be suppressed while the op's is live.
             let mut added = false;
             let mut under_minted_tag = false;
+            let mut own_tag_removed = false;
             let mut merge_add = |value: &mut RecordValue| {
                 // Upgrade a legacy non-OrMap resident slot (an OrTombstones blob
                 // from an older server) to the unified OrMap shape first, matching
@@ -848,7 +829,9 @@ impl CrdtService {
                     },
                 ) = (&minted_tag, &*value)
                 {
-                    if !tombstones.contains(&entry.tag) {
+                    if tombstones.contains(&entry.tag) {
+                        own_tag_removed = true;
+                    } else {
                         match records.iter().find(|held| held.tag == entry.tag) {
                             Some(held) if same_stored_value(&held.value, &entry.value) => {
                                 // Re-persisted all the same: when the first
@@ -943,21 +926,25 @@ impl CrdtService {
             // branch keeps its event, as it always had.
             if let Some(minted) = minted_tag {
                 if !added {
-                    return Ok(None);
+                    return Ok(if own_tag_removed {
+                        SlotEffect::Suppressed
+                    } else {
+                        SlotEffect::Unchanged
+                    });
                 }
                 if under_minted_tag {
                     stored_or_rec.tag = minted;
                 }
             }
 
-            Ok(Some(ServerEventPayload {
+            Ok(SlotEffect::Changed(Arc::new(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::OR_ADD,
                 key: op.key.clone(),
                 record: None,
                 or_record: Some(stored_or_rec.clone()),
                 or_tag: Some(stored_or_rec.tag.clone()),
-            }))
+            })))
         } else if is_or_remove {
             // Safe: matched Some(Some(_)) above
             let tag = op
@@ -1062,14 +1049,14 @@ impl CrdtService {
                 frontier.request_prune();
             }
 
-            Ok(Some(ServerEventPayload {
+            Ok(SlotEffect::Changed(Arc::new(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::OR_REMOVE,
                 key: op.key.clone(),
                 record: None,
                 or_record: None,
                 or_tag: Some(tag.clone()),
-            }))
+            })))
         } else {
             // LWW PUT: record may be None (no-op put with no value) or Some(Some(rec))
             let lww_rec = op.record.as_ref().and_then(|o| o.as_ref());
@@ -1111,7 +1098,7 @@ impl CrdtService {
                 None
             };
 
-            Ok(Some(ServerEventPayload {
+            Ok(SlotEffect::Changed(Arc::new(ServerEventPayload {
                 map_name: op.map_name.clone(),
                 event_type: ServerEventType::PUT,
                 key: op.key.clone(),
@@ -1119,7 +1106,7 @@ impl CrdtService {
                 record: broadcast_rec,
                 or_record: None,
                 or_tag: None,
-            }))
+            })))
         }
     }
 
@@ -1178,6 +1165,13 @@ impl CrdtService {
     /// cover stamp [`cover_replay`](Self::cover_replay) minted for it, or
     /// `None` when it has none.
     ///
+    /// An OR add that came over a connection and stored nothing because its
+    /// tag is removed returns `Removed` instead (TG-OR-009 (e)): the merge
+    /// itself met the tombstone, or a skipped replay looked at the slot
+    /// ([`or_tag_is_removed`](Self::or_tag_is_removed)). A look that fails
+    /// refuses the replay as transient; its mark stays, so the next copy is
+    /// skipped and looked at again.
+    ///
     /// The caller must hold no key writer: a task takes one at a time.
     async fn apply_op_under_writer(
         &self,
@@ -1191,12 +1185,25 @@ impl CrdtService {
         self.before_acquire_park.pass(&op.map_name, &op.key).await;
         let key_guard = self.key_writer.acquire(&op.map_name, &op.key).await;
         if let Some(key) = &replay {
-            if let ReplayCheck::Replay(_) = self.applied_ops.check(key) {
-                let covered = self
-                    .cover_replay(op, partition_id, exclude_connection_id)
-                    .await;
+            if let ReplayCheck::Replay(evidence) = self.applied_ops.check(key) {
+                let outcome = match nameable_or_add_tag(op, exclude_connection_id) {
+                    Some(tag) => self
+                        .or_tag_is_removed(op, tag, partition_id, evidence)
+                        .await
+                        .map(|removed| {
+                            if removed {
+                                WriterOutcome::Removed(tag.to_string())
+                            } else {
+                                WriterOutcome::Replayed(None)
+                            }
+                        }),
+                    None => self
+                        .cover_replay(op, partition_id, exclude_connection_id)
+                        .await
+                        .map(WriterOutcome::Replayed),
+                };
                 drop(key_guard);
-                return covered.map(WriterOutcome::Replayed);
+                return outcome;
             }
         }
         // Only an op answered *apply* carries its mark: the token is checked
@@ -1223,14 +1230,14 @@ impl CrdtService {
             StampPolicy::Mint => Some(self.write_validator.sanitize_hlc()),
             StampPolicy::Verbatim => None,
         };
-        let event_payload = self
+        let effect = self
             .apply_single_op(&key_guard, op, partition_id, sanitized_ts.as_ref())
             .await?;
         #[cfg(test)]
         self.after_apply_park.pass(&op.map_name, &op.key).await;
         // An op that changed no entry is neither fanned out nor journaled; its
         // lane ticket is given back when it is dropped.
-        if let Some(event_payload) = event_payload.map(Arc::new) {
+        if let SlotEffect::Changed(event_payload) = &effect {
             // The writer's live queries confirm exactly the ops its OP_ACK
             // stamps, under that stamp (TG-LIVE-008, TG-LWW-002): a write with
             // no connection (HTTP `/sync`, trusted) has nobody to confirm to,
@@ -1240,13 +1247,13 @@ impl CrdtService {
                 .filter(|_| acks_with_stamp(op));
             self.query_registry.enqueue_fanout(
                 ticket,
-                Arc::clone(&event_payload),
+                Arc::clone(event_payload),
                 exclude_connection_id,
                 confirm,
                 Arc::clone(&self.connection_registry),
                 Arc::clone(&self.record_store_factory),
             );
-            self.record_journal(&event_payload, sanitized_ts.as_ref(), None);
+            self.record_journal(event_payload, sanitized_ts.as_ref(), None);
         }
         // Marked whether or not the apply changed an entry: a re-send of an op
         // that changed nothing would change nothing either.
@@ -1257,7 +1264,47 @@ impl CrdtService {
         drop(key_guard);
         #[cfg(test)]
         self.after_release_park.pass(&op.map_name, &op.key).await;
+        if let (SlotEffect::Suppressed, Some(tag)) =
+            (effect, nameable_or_add_tag(op, exclude_connection_id))
+        {
+            return Ok(WriterOutcome::Removed(tag.to_string()));
+        }
         Ok(WriterOutcome::Applied(sanitized_ts))
+    }
+
+    /// Whether `tag`, of an OR add skipped as a replay on `evidence`, is
+    /// certainly removed (TG-OR-009 (e)). Runs under the key's writer; reads
+    /// the slot once.
+    ///
+    /// A slot that holds the tag decides by itself. One that does not proves a
+    /// removal only together with a mark: the mark says that this store applied
+    /// the add, while a floor says only that some acknowledgement accepted it,
+    /// and a store that lost it to a power failure must not make its sender
+    /// drop the last copy. The null store proves nothing by absence: it forgets
+    /// an evicted record.
+    async fn or_tag_is_removed(
+        &self,
+        op: &ClientOp,
+        tag: &str,
+        partition_id: u32,
+        evidence: ReplayEvidence,
+    ) -> Result<bool, OperationError> {
+        let slot = self
+            .record_store_factory
+            .get_or_create(&op.map_name, partition_id)
+            .get(&op.key, false)
+            .await
+            .map_err(OperationError::Internal)?
+            .map(|record| record.value);
+        if slot_holds_or_tag(slot.as_ref(), tag) {
+            let live = matches!(
+                &slot,
+                Some(RecordValue::OrMap { records, .. })
+                    if records.iter().any(|entry| entry.tag == tag)
+            );
+            return Ok(!live);
+        }
+        Ok(evidence == ReplayEvidence::Mark && !self.record_store_factory.data_store().is_null())
     }
 
     /// Gives a replayed op its cover stamp (TG-LIVE-008 (c), TG-SYNC-005 (d)):
@@ -1423,10 +1470,9 @@ impl CrdtService {
             // A remove always comes back with its event; one that did not would
             // be fanned out, journaled and counted nowhere, so it is not passed over
             // in silence.
-            let Some(event_payload) = self
+            let SlotEffect::Changed(event_payload) = self
                 .apply_single_op(&key_guard, op, partition_id, None)
                 .await?
-                .map(Arc::new)
             else {
                 debug_assert!(false, "an expiry removal came back without its event");
                 tracing::warn!(
@@ -1712,7 +1758,32 @@ fn ack_stamp(op: &ClientOp, minted: Option<Timestamp>) -> Option<OpStamp> {
     Some(OpStamp::new(op.id.clone()?, minted))
 }
 
-/// What a client op's critical section did, for its acknowledgement.
+/// The tag of `op` that its sender is told of once it is removed (TG-OR-009
+/// (e)): of an OR add that came over a connection. A tag the leaf cannot take
+/// is not told of: its value is stored under a minted tag, so the slot lacks
+/// the op's tag while the value lives.
+fn nameable_or_add_tag(op: &ClientOp, connection: Option<ConnectionId>) -> Option<&str> {
+    connection?;
+    match (classify_op(op), &op.or_record) {
+        (OpClass::OrAdd, Some(Some(record))) => {
+            Some(record.tag.as_str()).filter(|tag| or_tag_refusal(tag).is_none())
+        }
+        _ => None,
+    }
+}
+
+/// What `apply_single_op` did to the key's slot.
+#[derive(Debug)]
+enum SlotEffect {
+    /// Changed it: the event to fan out and journal.
+    Changed(Arc<ServerEventPayload>),
+    /// Changed no entry.
+    Unchanged,
+    /// Changed no entry: the slot holds the add's own tag as a tombstone.
+    Suppressed,
+}
+
+/// What a client op's critical section did, for its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriterOutcome {
     /// Applied, with the stamp minted for it (`None` for a verbatim op).
@@ -1720,29 +1791,61 @@ enum WriterOutcome {
     /// Answered as a replay (TG-SYNC-005), with its cover stamp if it got one
     /// (TG-LIVE-008 (c)).
     Replayed(Option<Timestamp>),
+    /// Accepted without storing the add: its tag, given here, is removed
+    /// (TG-OR-009 (e)). An OR op has no acknowledgement stamp.
+    Removed(String),
 }
 
-/// The two stamp lists of an `OP_ACK`: a record stamp goes to `stamps`, which
-/// the client adopts as the key's stamp (TG-LWW-002); a replay's cover stamp
-/// is no record stamp and goes to `replay_stamps`.
+/// What an accepted exchange is answered with: the two stamp lists of its
+/// `OP_ACK` and the events that go ahead of it. A record stamp goes to
+/// `stamps`, which the client adopts as the key's stamp (TG-LWW-002); a
+/// replay's cover stamp is no record stamp and goes to `replay_stamps`.
 #[derive(Debug, Default)]
-struct AckStamps {
+struct Answer {
+    /// One `OR_REMOVE` per add whose tag is removed.
+    removed_adds: Vec<Message>,
     stamps: Vec<OpStamp>,
     replay_stamps: Vec<OpStamp>,
 }
 
-impl AckStamps {
+impl Answer {
     fn push(&mut self, op: &ClientOp, outcome: WriterOutcome) {
         match outcome {
             WriterOutcome::Applied(minted) => self.stamps.extend(ack_stamp(op, minted)),
             WriterOutcome::Replayed(cover) => self.replay_stamps.extend(ack_stamp(op, cover)),
+            WriterOutcome::Removed(tag) => self.removed_adds.push(Message::ServerEvent {
+                payload: ServerEventPayload {
+                    map_name: op.map_name.clone(),
+                    event_type: ServerEventType::OR_REMOVE,
+                    key: op.key.clone(),
+                    or_tag: Some(tag),
+                    ..Default::default()
+                },
+            }),
         }
     }
 
-    /// `OpAckPayload.stamps` and `.replay_stamps`, each absent when empty.
-    fn into_fields(self) -> (Option<Vec<OpStamp>>, Option<Vec<OpStamp>>) {
+    /// The answer, whose ack names `last_id`. The events stand ahead of the
+    /// ack: a client that saw the ack first would take the add for stored, and
+    /// a connection lost in between would leave it so.
+    fn into_response(self, last_id: String) -> OperationResponse {
         let some = |list: Vec<OpStamp>| (!list.is_empty()).then_some(list);
-        (some(self.stamps), some(self.replay_stamps))
+        let ack = Message::OpAck(OpAckMessage {
+            payload: OpAckPayload {
+                last_id,
+                // The CRDT merge succeeded in memory: report APPLIED durability.
+                achieved_level: Some(WriteConcern::APPLIED),
+                results: None,
+                stamps: some(self.stamps),
+                replay_stamps: some(self.replay_stamps),
+            },
+        });
+        let mut frames = self.removed_adds;
+        if frames.is_empty() {
+            return OperationResponse::Message(Box::new(ack));
+        }
+        frames.push(ack);
+        OperationResponse::Messages(frames)
     }
 }
 
@@ -20540,6 +20643,385 @@ mod tests {
                     assert!(updates.is_empty(), "{what}: no frame: {updates:?}");
                     assert!(events.is_empty(), "{what}: no event: {events:?}");
                 }
+            }
+
+            // -- an accepted OR add whose tag is removed -----------------------
+
+            /// What the sender of `op` is answered: the frames ahead of the
+            /// acknowledgement as events, and the acknowledgement's bytes.
+            fn answer(resp: OperationResponse) -> (Vec<ServerEventPayload>, Vec<u8>) {
+                let mut frames = match resp {
+                    OperationResponse::Message(frame) => vec![*frame],
+                    OperationResponse::Messages(frames) => frames,
+                    other => panic!("an accepted op is acknowledged, got {other:?}"),
+                };
+                let ack = frames.pop().expect("an acknowledgement");
+                let events = frames
+                    .into_iter()
+                    .map(|frame| match frame {
+                        Message::ServerEvent { payload } => payload,
+                        other => panic!("only events precede the ack, got {other:?}"),
+                    })
+                    .collect();
+                (events, rmp_serde::to_vec_named(&ack).expect("encodes"))
+            }
+
+            /// The bytes of the acknowledgement an OR op `id` always got.
+            fn or_ack(id: &str) -> Vec<u8> {
+                rmp_serde::to_vec_named(&Message::OpAck(OpAckMessage {
+                    payload: OpAckPayload {
+                        last_id: id.to_string(),
+                        achieved_level: Some(WriteConcern::APPLIED),
+                        results: None,
+                        stamps: None,
+                        replay_stamps: None,
+                    },
+                }))
+                .expect("encodes")
+            }
+
+            fn removal(key: &str, tag: &str) -> ServerEventPayload {
+                ServerEventPayload {
+                    map_name: MAP_OR.to_string(),
+                    event_type: ServerEventType::OR_REMOVE,
+                    key: key.to_string(),
+                    record: None,
+                    or_record: None,
+                    or_tag: Some(tag.to_string()),
+                }
+            }
+
+            /// `op` with the tag of its OR add replaced.
+            fn tagged(mut op: ClientOp, tag: &str) -> ClientOp {
+                if let Some(Some(record)) = &mut op.or_record {
+                    record.tag = tag.to_string();
+                }
+                op
+            }
+
+            fn on_or_map(mut op: ClientOp) -> ClientOp {
+                op.map_name = MAP_OR.to_string();
+                op
+            }
+
+            /// [`rig`] over the null store, which forgets an evicted record.
+            fn null_rig() -> Rig {
+                let rig = rig();
+                let factory = make_factory();
+                let svc = Arc::new(
+                    CrdtService::new(
+                        Arc::clone(&factory),
+                        Arc::clone(&rig.registry),
+                        make_validator(),
+                        Arc::new(QueryRegistry::new()),
+                        Arc::clone(&rig.schema) as Arc<dyn SchemaProvider>,
+                    )
+                    .with_frontier(Arc::clone(&rig.frontier))
+                    .with_journal(Arc::clone(&rig.journal)),
+                );
+                Rig {
+                    svc,
+                    factory,
+                    ..rig
+                }
+            }
+
+            impl Rig {
+                /// Sends `op` as a single `CLIENT_OP` (`false`) or as a batch
+                /// over `conn`, and returns its answer.
+                async fn answered(
+                    &self,
+                    conn: ConnectionId,
+                    as_batch: bool,
+                    op: ClientOp,
+                ) -> (Vec<ServerEventPayload>, Vec<u8>) {
+                    let ctx = ws_ctx(conn, &op.key);
+                    let operation = if as_batch {
+                        batch(ctx, vec![op])
+                    } else {
+                        single(ctx, op)
+                    };
+                    answer(self.send(operation).await.expect("accepted"))
+                }
+
+                /// Applies `op` with no identity, so it leaves no evidence.
+                async fn other(&self, op: ClientOp) {
+                    let ctx = http_ctx(&user("bob"), &op.key);
+                    self.send(single(ctx, ClientOp { id: None, ..op }))
+                        .await
+                        .expect("applied");
+                }
+
+                async fn or_slot(&self, key: &str) -> Option<RecordValue> {
+                    self.stored_lww(MAP_OR, key).await
+                }
+            }
+
+            /// TG-OR-009 (e): a skipped OR add whose tag this store applied and
+            /// no longer holds, or holds as a tombstone, is answered with the
+            /// tag's `OR_REMOVE` ahead of its ack; one whose tag is live is
+            /// answered as always. Nothing changes and nobody else hears it.
+            #[tokio::test]
+            async fn a_skipped_or_add_whose_tag_is_gone_is_answered_with_its_remove() {
+                let mut failures = Vec::new();
+                let (key, tag) = ("k", tag_of("k"));
+                for (state, named) in [
+                    ("its tombstone is held", true),
+                    ("its tombstone is pruned", true),
+                    ("its key was removed as a whole", true),
+                    ("its key is an LWW record now", true),
+                    ("it is live alone", false),
+                    ("it is live beside others", false),
+                    ("its record was evicted over the null store", false),
+                ] {
+                    let null = state.ends_with("null store");
+                    let rig = if null { null_rig() } else { rig() };
+                    let (first, _first_rx) = rig.connect();
+                    let add = op(Kind::OrAdd, key, Some("5"), ORIGIN_A, "v");
+                    rig.answered(first, false, add.clone()).await;
+                    let remove = op(Kind::OrRemove, key, None, ORIGIN_B, "");
+                    match state {
+                        "its tombstone is held" => rig.other(remove).await,
+                        "its tombstone is pruned" => {
+                            rig.other(remove).await;
+                            rig.prune_epoch_one(&user("bob")).await;
+                        }
+                        "its key was removed as a whole" => {
+                            let whole = op(Kind::LwwRemove, key, None, ORIGIN_B, "");
+                            rig.other(on_or_map(whole)).await;
+                        }
+                        "its key is an LWW record now" => {
+                            let put = op(Kind::LwwPut, key, None, ORIGIN_B, "w");
+                            rig.other(on_or_map(put)).await;
+                        }
+                        "it is live beside others" => {
+                            let beside = op(Kind::OrAdd, key, None, ORIGIN_B, "w");
+                            rig.other(tagged(beside, "tag-beside")).await;
+                        }
+                        _ => {}
+                    }
+                    if null {
+                        rig.factory
+                            .get_or_create(MAP_OR, hash_to_partition(key))
+                            .evict(key, false);
+                        assert_eq!(rig.or_slot(key).await, None, "fixture: forgotten");
+                    }
+
+                    let (sender, mut sender_rx) = rig.connect();
+                    let (other, mut other_rx) = rig.connect();
+                    for conn in [sender, other] {
+                        rig.watch(conn, "q", MAP_OR, Query::default());
+                    }
+                    let (slot, rows) = (rig.or_slot(key).await, rig.journaled());
+                    for as_batch in [false, true] {
+                        let what = format!("{state}, as a batch: {as_batch}");
+                        let (events, ack) = rig.answered(sender, as_batch, add.clone()).await;
+                        let expected = if named {
+                            vec![removal(key, &tag)]
+                        } else {
+                            Vec::new()
+                        };
+                        if events != expected {
+                            failures.push(format!("{what}: ahead of the ack {events:?}"));
+                        }
+                        if ack != or_ack("5") {
+                            failures.push(format!("{what}: another ack than always"));
+                        }
+                        if rig.or_slot(key).await != slot {
+                            failures.push(format!("{what}: the slot changed"));
+                        }
+                        if rig.journaled() != rows {
+                            failures.push(format!("{what}: a journal entry"));
+                        }
+                        for (who, conn, rx) in [
+                            ("the sender's queries", sender, &mut sender_rx),
+                            ("a second connection", other, &mut other_rx),
+                        ] {
+                            let sent = rig.sent(conn, rx).await;
+                            if !sent.0.is_empty() || !sent.1.is_empty() {
+                                failures.push(format!("{what}: {who} got {sent:?}"));
+                            }
+                        }
+                    }
+                    let http = rig
+                        .send(single(http_ctx(&user("alice"), key), add))
+                        .await
+                        .expect("accepted");
+                    if answer(http) != (Vec::new(), or_ack("5")) {
+                        failures.push(format!("{state}: an HTTP client is told"));
+                    }
+                }
+                assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
+            }
+
+            /// TG-OR-009 (e): an add with no evidence that meets its tag's
+            /// tombstone is suppressed and answered with the remove. One with
+            /// an identity is marked all the same, so its next copy is skipped
+            /// and named after the tombstone is pruned, and not stored.
+            #[tokio::test]
+            async fn an_or_add_a_tombstone_suppresses_is_answered_with_its_remove() {
+                for as_batch in [false, true] {
+                    let rig = rig();
+                    let (conn, _rx) = rig.connect();
+                    let named = (vec![removal("k", &tag_of("k"))], or_ack("5"));
+                    rig.other(op(Kind::OrRemove, "k", None, ORIGIN_B, "")).await;
+                    let add = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "v");
+                    let anonymous = ClientOp {
+                        op_origin: None,
+                        ..add.clone()
+                    };
+                    let rows = rig.journaled();
+                    for copy in ["first", "second"] {
+                        assert_eq!(
+                            rig.answered(conn, as_batch, anonymous.clone()).await,
+                            named,
+                            "the {copy} copy without an origin"
+                        );
+                    }
+                    assert_eq!(
+                        rig.answered(conn, as_batch, add.clone()).await,
+                        named,
+                        "the first copy of an op with an identity"
+                    );
+                    assert_eq!(rig.journaled(), rows, "nothing is journaled");
+
+                    rig.prune_epoch_one(&user("bob")).await;
+                    let pruned = rig.or_slot("k").await;
+                    assert!(!slot_holds_or_tag(pruned.as_ref(), &tag_of("k")), "fixture");
+                    assert_eq!(
+                        rig.answered(conn, as_batch, add).await,
+                        named,
+                        "the copy after the prune is skipped by its mark and named"
+                    );
+                    assert_eq!(rig.or_slot("k").await, pruned, "and not stored");
+                }
+            }
+
+            /// TG-OR-009 (e): without proof that the tag was removed the answer
+            /// is the ack alone, and a slot that cannot be read is no proof
+            /// either way: the op is refused as transient and keeps its mark.
+            #[tokio::test]
+            async fn an_or_add_is_not_called_removed_without_proof() {
+                let mut failures = Vec::new();
+                let mut check = |what: &str, got: (Vec<ServerEventPayload>, Vec<u8>), want| {
+                    if got != want {
+                        failures.push(format!("{what}: ahead of the ack {:?}", got.0));
+                    }
+                };
+                let alice = user("alice");
+                let tag = tag_of("k");
+                let add = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "v");
+                let remove = op(Kind::OrRemove, "k", None, ORIGIN_B, "");
+                let plain = (Vec::new(), or_ack("5"));
+                let named = (vec![removal("k", &tag)], or_ack("5"));
+
+                // A floor says that some ack accepted the add, not that this
+                // store ever held it.
+                let floored = rig();
+                let (conn, _rx) = floored.connect();
+                raise(&floored, ws_ctx(conn, "k"), floors(&[(ORIGIN_A, 6)])).await;
+                check(
+                    "skipped by a floor, the tag absent",
+                    floored.answered(conn, false, add.clone()).await,
+                    plain.clone(),
+                );
+                assert_eq!(floored.or_slot("k").await, None, "fixture: skipped");
+                floored.other(remove.clone()).await;
+                check(
+                    "skipped by a floor, the tombstone held",
+                    floored.answered(conn, false, add.clone()).await,
+                    named.clone(),
+                );
+
+                // A tag the leaf cannot take is absent because its value is
+                // stored under a minted one.
+                let reminted = rig();
+                let (conn, _rx) = reminted.connect();
+                let inadmissible = tagged(add.clone(), "bad|tag");
+                for copy in ["first", "second, skipped by its mark"] {
+                    check(
+                        &format!("an inadmissible tag, the {copy}"),
+                        reminted.answered(conn, false, inadmissible.clone()).await,
+                        plain.clone(),
+                    );
+                }
+                let (live, _) = read_or_map(&reminted.factory, MAP_OR, "k").await;
+                assert_eq!(live.len(), 1, "fixture: one value, one entry: {live:?}");
+
+                // Never seen here: applied, however old it looks.
+                let unseen = rig();
+                let (conn, _rx) = unseen.connect();
+                check(
+                    "never seen",
+                    unseen.answered(conn, false, add.clone()).await,
+                    plain.clone(),
+                );
+                assert_eq!(
+                    read_or_map(&unseen.factory, MAP_OR, "k").await.0,
+                    [tag.clone()],
+                    "an add without evidence and without a tombstone is applied"
+                );
+
+                // A live tag holding another value sends the add to its minted
+                // tag; a tombstone of that one says nothing about the op's own.
+                let collided = still_rig();
+                let (conn, _rx) = collided.connect();
+                collided.other(add.clone()).await;
+                let next = collided.next_stamp();
+                let mut remove_minted = remove.clone();
+                remove_minted.or_tag = Some(Some(format!(
+                    "{}:{}:{}",
+                    next.millis,
+                    next.counter + 2,
+                    next.node_id
+                )));
+                collided.other(remove_minted).await;
+                let other_value = op(Kind::OrAdd, "k", Some("5"), ORIGIN_A, "w");
+                check(
+                    "the minted tag is a tombstone, the op's own is live",
+                    collided.answered(conn, false, other_value).await,
+                    plain.clone(),
+                );
+                assert_eq!(
+                    read_or_map(&collided.factory, MAP_OR, "k").await.0,
+                    [tag],
+                    "fixture: the minted tag was suppressed"
+                );
+
+                let unread = rig();
+                let (conn, _rx) = unread.connect();
+                unread.answered(conn, false, add.clone()).await;
+                unread.other(remove).await;
+                unread.prune_epoch_one(&alice).await;
+                unread
+                    .factory
+                    .get_or_create(MAP_OR, hash_to_partition("k"))
+                    .evict("k", false);
+                unread.store.reject_reads_to("k");
+                for as_batch in [false, true] {
+                    let ctx = ws_ctx(conn, "k");
+                    let copy = if as_batch {
+                        batch(ctx, vec![add.clone()])
+                    } else {
+                        single(ctx, add.clone())
+                    };
+                    match unread.send(copy).await {
+                        Err(OperationError::Internal(_)) => {}
+                        Err(other) => panic!("an unreadable slot: {other:?}"),
+                        Ok(resp) => check(
+                            &format!("an unreadable slot is acknowledged, as a batch {as_batch}"),
+                            answer(resp),
+                            (Vec::new(), Vec::new()),
+                        ),
+                    }
+                }
+                unread.store.reject_read_keys.lock().remove("k");
+                check(
+                    "the next copy is skipped by the same mark and named",
+                    unread.answered(conn, false, add).await,
+                    named,
+                );
+                assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
             }
         }
 

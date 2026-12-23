@@ -38,7 +38,7 @@ use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
 use topgun_core::messages::sync::OpStamp;
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
-    OpAckMessage, OpAckPayload, WriteConcern,
+    OpAckMessage, OpAckPayload, ServerEventPayload, WriteConcern,
 };
 use topgun_core::{hash_to_partition, PARTITION_COUNT};
 use tracing::{debug, warn};
@@ -1984,13 +1984,13 @@ pub(crate) async fn attribute_permanent_failure_per_op(
         });
     }
 
-    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, AckStampLists)> = Vec::new();
+    let mut accepted_groups: Vec<(u32, Vec<ClientOp>, SubBatchAnswer)> = Vec::new();
     let mut permanent_failures: Vec<(u32, Vec<ClientOp>, OperationError)> = Vec::new();
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((partition_id, ops, Ok(resp))) => {
-                accepted_groups.push((partition_id, ops, ack_stamps(resp)));
+                accepted_groups.push((partition_id, ops, sub_batch_answer(resp)));
             }
             Ok((partition_id, ops, Err(e))) => match e.disposition() {
                 ErrorDisposition::Transient => {
@@ -2016,9 +2016,8 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     // a task-completion race.
     permanent_failures.sort_by_key(|(partition_id, _, _)| *partition_id);
     accepted_groups.sort_by_key(|(partition_id, _, _)| *partition_id);
-    for (_, _, (stamps, replay_stamps)) in &mut accepted_groups {
-        outcome.stamps.append(stamps);
-        outcome.replay_stamps.append(replay_stamps);
+    for (_, _, answer) in &mut accepted_groups {
+        add_answer(&mut outcome, std::mem::take(answer));
     }
 
     let mut singleton_accepted: Vec<String> = Vec::new();
@@ -2047,9 +2046,7 @@ pub(crate) async fn attribute_permanent_failure_per_op(
             match cx.dispatcher.dispatch(singleton).await {
                 Ok(resp) => {
                     singleton_accepted.push(op_id);
-                    let (stamps, replay_stamps) = ack_stamps(resp);
-                    outcome.stamps.extend(stamps);
-                    outcome.replay_stamps.extend(replay_stamps);
+                    add_answer(&mut outcome, sub_batch_answer(resp));
                 }
                 Err(e) => match e.disposition() {
                     ErrorDisposition::Permanent => {
@@ -2091,26 +2088,47 @@ pub(crate) async fn attribute_permanent_failure_per_op(
     outcome
 }
 
-/// The `stamps` and the `replayStamps` of an accepted sub-batch's `OP_ACK`.
-type AckStampLists = (Vec<OpStamp>, Vec<OpStamp>);
+/// What the CRDT service answered an accepted sub-batch with, beside the
+/// acceptance: the `stamps` and `replayStamps` of its `OP_ACK`, and the
+/// removes that stood ahead of it.
+#[derive(Default)]
+struct SubBatchAnswer {
+    stamps: Vec<OpStamp>,
+    replay_stamps: Vec<OpStamp>,
+    removed_adds: Vec<ServerEventPayload>,
+}
 
-/// The stamps and the replay cover stamps the `OP_ACK` of an accepted
-/// sub-batch names; none for any other answer.
-fn ack_stamps(resp: OperationResponse) -> AckStampLists {
-    match resp {
-        OperationResponse::Message(msg) => match *msg {
-            TopGunMessage::OpAck(ack) => (
-                ack.payload.stamps.unwrap_or_default(),
-                ack.payload.replay_stamps.unwrap_or_default(),
-            ),
-            // A message other than `OP_ACK` acknowledges no write.
-            _ => AckStampLists::default(),
-        },
-        // `Empty`, `Messages`, `NotImplemented` and the other non-message
-        // shapes are not the CRDT service's acknowledgement of a batch, so
-        // they carry no stamps.
-        _ => AckStampLists::default(),
+/// Reads an accepted sub-batch's answer; empty for any other answer.
+fn sub_batch_answer(resp: OperationResponse) -> SubBatchAnswer {
+    let frames = match resp {
+        OperationResponse::Message(frame) => vec![*frame],
+        OperationResponse::Messages(frames) => frames,
+        // `Empty`, `NotImplemented` and the other non-message shapes are not
+        // the CRDT service's answer to a batch.
+        _ => Vec::new(),
+    };
+    let mut answer = SubBatchAnswer::default();
+    for frame in frames {
+        match frame {
+            TopGunMessage::OpAck(ack) => {
+                answer.stamps = ack.payload.stamps.unwrap_or_default();
+                answer.replay_stamps = ack.payload.replay_stamps.unwrap_or_default();
+            }
+            TopGunMessage::ServerEvent { payload } => answer.removed_adds.push(payload),
+            // The service answers a write with nothing else.
+            _ => {}
+        }
     }
+    answer
+}
+
+/// Adds one accepted sub-batch's or singleton's answer to the outcome. Both
+/// passes of the fold go through here, so neither can keep the
+/// acknowledgement and lose what stood ahead of it.
+fn add_answer(outcome: &mut OpOutcome, answer: SubBatchAnswer) {
+    outcome.stamps.extend(answer.stamps);
+    outcome.replay_stamps.extend(answer.replay_stamps);
+    outcome.removed_adds.extend(answer.removed_adds);
 }
 
 /// The `lastId` of a partial acknowledgement: the numeric maximum of the
@@ -2183,7 +2201,10 @@ async fn send_op_rejected_frames(refused: &[OpVerdict], tx: &mpsc::Sender<Outbou
 ///
 /// **Frames, in this order.** Every refusal becomes one `OP_REJECTED`, and all of
 /// them precede any acknowledgement (TG-SYNC-002); the outbound channel is FIFO,
-/// so queueing them first is the ordering mechanism. Then exactly one of:
+/// so queueing them first is the ordering mechanism. Then one `SERVER_EVENT`
+/// `OR_REMOVE` per accepted add whose tag is removed, for the same reason ahead
+/// of the acknowledgement (TG-OR-009 (e)) and sent whatever follows. Then
+/// exactly one of:
 ///
 /// - a transient (or non-attributed permanent) error → one `ERROR` frame and **no
 ///   acknowledgement**, even when some operations were accepted;
@@ -2262,6 +2283,9 @@ async fn dispatch_op_batch(
         attribute_permanent_failure_per_op(partition_groups.into_iter().collect(), &cx).await;
 
     send_op_rejected_frames(&outcome.refused, tx).await;
+    for payload in std::mem::take(&mut outcome.removed_adds) {
+        send_frame(&TopGunMessage::ServerEvent { payload }, tx).await;
+    }
 
     // (i) A transient error outranks a non-attributed permanent one: retrying is
     //     the only response that can still change the outcome.
@@ -3275,7 +3299,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use topgun_core::messages::base::Query;
     use topgun_core::messages::search::SearchOptions;
-    use topgun_core::messages::{BatchMessage, ClientOp, OpBatchMessage, OpBatchPayload};
+    use topgun_core::messages::{
+        BatchMessage, ClientOp, OpBatchMessage, OpBatchPayload, ServerEventType,
+    };
     use topgun_core::types::PrincipalKind;
 
     /// Frames `body` as one length-prefixed batch inner item (4-byte big-endian
@@ -5737,6 +5763,108 @@ mod tests {
         let acks = ack_payloads(&msgs);
         assert_eq!(acks.len(), 1, "one ack: {msgs:?}");
         assert_eq!(acks[0].stamps, None, "an OR op has no entry");
+    }
+
+    /// An OR op on `key` of [`FOLD_MAP`], of tag `tag-{key}`: its add, or its
+    /// remove.
+    fn or_op(op_id: &str, key: &str, add: bool) -> ClientOp {
+        let tag = format!("tag-{key}");
+        let mut op = or_add_op(op_id);
+        op.map_name = FOLD_MAP.to_string();
+        op.key = key.to_string();
+        if add {
+            if let Some(Some(record)) = &mut op.or_record {
+                record.tag = tag;
+            }
+        } else {
+            op.or_record = None;
+            op.or_tag = Some(Some(tag));
+        }
+        op
+    }
+
+    /// One word per frame: `rejected 1`, `removed tag-k`, `ack 3`, `error 429`.
+    fn frame_words(msgs: &[TopGunMessage]) -> Vec<String> {
+        msgs.iter()
+            .map(|msg| match msg {
+                TopGunMessage::OpRejected(r) => format!("rejected {}", r.payload.op_id),
+                TopGunMessage::ServerEvent { payload }
+                    if payload.event_type == ServerEventType::OR_REMOVE =>
+                {
+                    format!("removed {}", payload.or_tag.as_deref().unwrap_or("?"))
+                }
+                TopGunMessage::OpAck(ack) => format!("ack {}", ack.payload.last_id),
+                TopGunMessage::Error { payload } => format!("error {}", payload.code),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// The removes of adds the server accepted and did not store (TG-OR-009
+    /// (e)) reach the sender ahead of the ack that covers the adds, from every
+    /// place that reads a CRDT answer: the first pass of the fold, its repeat
+    /// one by one, and a single `CLIENT_OP`. A transient error beside them
+    /// takes the ack away and not the events.
+    #[tokio::test]
+    async fn removed_tags_precede_the_ack_of_their_batch() {
+        let pools = keys_in_partitions(3, 2);
+        let (a, b, c) = (&pools[0][0], &pools[1][0], &pools[2][0]);
+        let removed = |key: &str| format!("removed tag-{key}");
+        // Both tags are tombstones before their adds arrive.
+        let fixture = |shed: Option<String>| async {
+            let fx = build_fold_fixture_shedding(deny_blocked_records(), None, shed).await;
+            let removes = vec![or_op("1", a, false), or_op("2", b, false)];
+            let msgs = decode_frames(&dispatch_batch_frames(&fx, removes).await);
+            assert_eq!(frame_words(&msgs), ["ack 2"], "fixture");
+            fx
+        };
+        let sorted = |words: &[String]| {
+            let mut words = words.to_vec();
+            words.sort();
+            words
+        };
+        let both = sorted(&[removed(a), removed(b)]);
+
+        let fx = fixture(None).await;
+        let ops = vec![
+            or_op("11", a, true),
+            or_op("12", b, true),
+            put_op("13", FOLD_MAP, c, allowed_fields("kept")),
+        ];
+        let words = frame_words(&decode_frames(&dispatch_batch_frames(&fx, ops).await));
+        assert_eq!(words.len(), 3, "accepted as a whole: {words:?}");
+        assert_eq!(sorted(&words[..2]), both, "accepted as a whole");
+        assert_eq!(words[2], "ack 13", "accepted as a whole");
+
+        // The refused op shares the partition of `a`, so that sub-batch is
+        // repeated one by one while the one of `b` is answered at once.
+        let fx = fixture(None).await;
+        let ops = vec![
+            or_op("21", a, true),
+            put_op("22", FOLD_MAP, &pools[0][1], blocked_fields()),
+            or_op("23", b, true),
+        ];
+        let words = frame_words(&decode_frames(&dispatch_batch_frames(&fx, ops).await));
+        assert_eq!(words.len(), 4, "with a refused op: {words:?}");
+        assert_eq!(words[0], "rejected 22", "with a refused op");
+        assert_eq!(sorted(&words[1..3]), both, "with a refused op");
+        assert_eq!(words[3], "ack 23", "with a refused op");
+
+        let fx = fixture(Some(c.clone())).await;
+        let ops = vec![
+            or_op("31", a, true),
+            or_op("32", b, true),
+            put_op("33", FOLD_MAP, c, allowed_fields("shed")),
+        ];
+        let words = frame_words(&decode_frames(&dispatch_batch_frames(&fx, ops).await));
+        assert_eq!(words.len(), 3, "beside a transient error: {words:?}");
+        assert_eq!(sorted(&words[..2]), both, "beside a transient error");
+        assert_eq!(words[2], "error 429", "beside a transient error");
+
+        let fx = fixture(None).await;
+        let single = client_op_message(or_op("41", a, true));
+        let words = frame_words(&decode_frames(&top_level_frames(&fx, single).await));
+        assert_eq!(words, [removed(a), "ack 41".to_string()], "a CLIENT_OP");
     }
 
     /// A transient sub-batch failure is reported as the retryable `ERROR` frame,

@@ -850,6 +850,10 @@ pub(crate) struct OpOutcome {
     /// acknowledgements named, for `OpAckPayload.replay_stamps`; collected as
     /// `stamps` is.
     pub replay_stamps: Vec<messages::sync::OpStamp>,
+    /// The removes of adds the accepted sub-batches took without storing them
+    /// (`TG-OR-009` (e)), collected as `stamps` is. Sent ahead of whatever ends
+    /// the exchange, a transient error included. Empty for HTTP.
+    pub removed_adds: Vec<messages::ServerEventPayload>,
     /// Permanent refusals attributed to a named operation — one `OP_REJECTED`
     /// frame each, emitted before any acknowledgement (TG-SYNC-002).
     pub refused: Vec<OpVerdict>,
