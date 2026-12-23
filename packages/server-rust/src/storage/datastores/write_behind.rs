@@ -6209,6 +6209,24 @@ impl MapDataStore for WriteBehindDataStore {
         })
     }
 
+    fn prune_boundary(&self) -> anyhow::Result<Option<u64>> {
+        self.inner.prune_boundary()
+    }
+
+    /// Past the buffer and the WAL: the boundary has to be durable before the
+    /// first slot it covers changes (`TG-OR-010`), and a buffered write is
+    /// stored in no particular order with those slots. A failed store is not
+    /// called again (`TG-WB-010`).
+    fn raise_prune_boundary(&self, boundary: u64) -> anyhow::Result<()> {
+        if self.lifecycle.load(Ordering::Acquire) == Lifecycle::Failed {
+            anyhow::bail!(
+                "write-behind store has failed ({}); the prune boundary was not raised",
+                self.failed_reason()
+            );
+        }
+        self.inner.raise_prune_boundary(boundary)
+    }
+
     async fn hard_flush(&self) -> anyhow::Result<()> {
         // Mark the store as shutting down so any straggler writes are rejected
         // rather than queued behind the drain. From `Running` only: a store that

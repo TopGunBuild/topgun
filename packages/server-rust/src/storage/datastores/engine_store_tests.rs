@@ -2498,6 +2498,63 @@ pub(super) mod cases {
         }
     }
 
+    /// TG-OR-010: the prune boundary is one metadata row that is durable when a raise returns,
+    /// never goes down, survives a reopen and a seal pass, and is no record. A refused raise is
+    /// not remembered as done; a malformed row refuses the open.
+    pub(in super::super) fn s40<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = &fresh.engine;
+        let row = || {
+            engine
+                .get(&meta(b"prune_boundary"))
+                .expect("get")
+                .map(|bytes| u64::from_be_bytes(bytes.try_into().expect("8 bytes")))
+        };
+        let failing = Arc::new(FailingWrites::new(Arc::clone(engine)));
+        let store = open(&failing);
+        assert_eq!((store.prune_boundary().expect("read"), row()), (None, None));
+
+        failing.arm(1);
+        store.raise_prune_boundary(5).expect_err("refused write");
+        assert_eq!((store.prune_boundary().expect("read"), row()), (None, None));
+        store
+            .raise_prune_boundary(5)
+            .expect("the next raise writes");
+        store.raise_prune_boundary(4).expect("a lower value");
+        assert_eq!(
+            (store.prune_boundary().expect("read"), row()),
+            (Some(5), Some(5))
+        );
+        assert_eq!(
+            block_on(store.list_maps()).expect("maps"),
+            Vec::<String>::new()
+        );
+        drop((store, failing));
+
+        let provider = kek();
+        for encryption in [on(&provider), off(&provider)] {
+            let store =
+                EngineMapDataStore::open_sealed(Arc::clone(engine), &encryption).expect("open");
+            store.run_seal_pass().expect("pass");
+            assert_eq!(store.prune_boundary().expect("read"), Some(5));
+            // A lower value is refused by what the reopen read, not only by what this
+            // process wrote.
+            store.raise_prune_boundary(4).expect("a lower value");
+            assert_eq!(row(), Some(5));
+        }
+
+        for (what, value) in [
+            ("7 bytes", vec![0, 0, 0, 0, 0, 0, 5]),
+            ("zero", 0u64.to_be_bytes().to_vec()),
+        ] {
+            let fresh = K::fresh();
+            let mut rows = meta_rows(1, 0, 1);
+            rows.push((meta(b"prune_boundary"), value));
+            raw_put(&*fresh.engine, &rows);
+            assert_refused_unchanged(&fresh.engine, what);
+        }
+    }
+
     fn median(mut samples: Vec<Duration>) -> Duration {
         samples.sort();
         samples[samples.len() / 2]
@@ -2732,6 +2789,11 @@ macro_rules! engine_store_suite {
             #[test]
             fn s39_a_transplanted_sealed_value_fails_authentication() {
                 cases::s39::<K>();
+            }
+
+            #[test]
+            fn s40_the_prune_boundary_is_a_durable_row_that_never_goes_down() {
+                cases::s40::<K>();
             }
 
             #[tokio::test]
