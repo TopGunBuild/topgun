@@ -619,13 +619,17 @@ describe('signing in through BetterAuth', () => {
     await sendCode();
     const codes = opened.client.getMap<string, Record<string, unknown>>('auth_verification');
     const [[id, row]] = [...codes.entries()];
-    codes.set('old', {
-      ...row,
-      id: 'old',
-      value: 'nobody:0',
-      createdAt: old('2025-01-01T00:00:00.000Z'),
-      updatedAt: old('2025-01-01T00:00:00.000Z'),
-      expiresAt: old('2025-01-01T00:05:00.000Z'),
+    // Merged as the restore does it: a `set` would store the text of a Date.
+    codes.merge('old', {
+      value: {
+        ...row,
+        id: 'old',
+        value: 'nobody:0',
+        createdAt: old('2025-01-01T00:00:00.000Z'),
+        updatedAt: old('2025-01-01T00:00:00.000Z'),
+        expiresAt: old('2025-01-01T00:05:00.000Z'),
+      },
+      timestamp: { millis: 1, counter: 0, nodeId: 'earlier' },
     });
 
     expect(id).not.toBe('old');
@@ -636,7 +640,15 @@ describe('signing in through BetterAuth', () => {
   it('lists a session whose end is still a Date', async () => {
     const { id } = (await sessionOf(session))!.session;
     // Far enough ahead that BetterAuth does not renew the session, which would store a text.
-    await setEnd(id, new Date(Date.now() + 7 * 86_400_000));
+    const end = new Date(Date.now() + 7 * 86_400_000);
+    const sessions = opened.client.getMap<string, Record<string, unknown>>('auth_session');
+    const { value, timestamp } = sessions.getRecord(id)!;
+    // Merged as the restore does it: a `set` would store the text of a Date.
+    sessions.merge(id, {
+      value: { ...value, expiresAt: end },
+      timestamp: { ...timestamp, counter: timestamp.counter + 1 },
+    });
+    expect(sessions.get(id)!.expiresAt).toBe(end);
 
     expect(await opened.auth.api.listSessions({ headers: session })).toHaveLength(1);
   });

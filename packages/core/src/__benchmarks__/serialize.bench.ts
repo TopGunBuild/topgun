@@ -10,6 +10,7 @@
 
 import { bench, describe } from 'vitest';
 import { serialize, deserialize } from '../index';
+import { list100KB, row1KB } from './values';
 
 describe('Serialization', () => {
   // Small message (AUTH)
@@ -90,6 +91,14 @@ describe('Serialization', () => {
 
     bench('XL message (50 ops batch)', () => {
       serialize(xlMessage);
+    });
+
+    bench('1 KB value', () => {
+      serialize(row1KB);
+    });
+
+    bench('100 KB value', () => {
+      serialize(list100KB);
     });
   });
 

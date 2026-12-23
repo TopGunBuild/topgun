@@ -176,6 +176,17 @@ function TodoList() {
 
 ---
 
+## Dates in your types
+
+- Declare a date as `string`. TopGun stores a `Date` as ISO text, so `get` returns text even if your type says `Date`.
+- Write `new Date().toISOString()`, and use `new Date(todo.createdAt)` when you need to calculate.
+- Or declare it as `number` and write `Date.now()`, as the examples on this page do.
+- Code that reads a stored date gets text too, also the function you give to an index of `IndexedLWWMap`. `event.at.getTime()` throws; write `new Date(event.at).getTime()`.
+
+If you registered a schema on the server and the field has the type `Timestamp` (`t.timestamp()`), write `Date.now()`, not a `Date`. The server accepts only a number there. It refuses the write, and only [`onWriteRejected`](/docs/reference/client) tells you.
+
+---
+
 ## Compile-time-only honesty caveat
 
 > **Important:** Type enforcement is compile-time only. Types are erased at runtime. If external code or another client writes data that does not match your interface, TypeScript will not catch it. Consider adding runtime validation (e.g. via Zod's `TodoSchema.parse(value)`) for untrusted data.

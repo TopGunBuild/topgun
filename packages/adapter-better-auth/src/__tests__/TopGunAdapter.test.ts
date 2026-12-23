@@ -117,6 +117,16 @@ class MemoryStorageAdapter implements IStorageAdapter {
   }
 }
 
+/**
+ * Puts a row in memory as an earlier version left it on disk, where a Date was a Date. A
+ * `set` would store its text.
+ */
+const restore = (client: TopGunClient, map: string, row: { id: string }) =>
+  client.getMap<string, object>(map).merge(row.id, {
+    value: row,
+    timestamp: { millis: Date.now(), counter: 1, nodeId: 'earlier' },
+  });
+
 describe('TopGunAdapter', () => {
   let client: TopGunClient;
   let adapter: ReturnType<ReturnType<typeof topGunAdapter>>;
@@ -812,7 +822,7 @@ describe('dates stored as text', () => {
     store('verification', code('a', '2024-03-01T12:00:00+02:00'));
     store('verification', code('b', '2024-03-01T10:00:00Z'));
     store('verification', code('c', '2024-03-01 10:00:00.000Z'));
-    store('verification', code('d', date));
+    restore(client, 'auth_verification', code('d', date));
 
     const rows = await adapter.findMany<Record<string, unknown>>({ model: 'verification' });
 
@@ -864,6 +874,20 @@ describe('dates stored as text', () => {
 
     expect(await ids('lt')).toEqual(['past']);
     expect(await ids('gt')).toEqual(['soon', 'later']);
+  });
+
+  it('finds the ended rows among rows an app wrote with Dates', async () => {
+    store('verification', code('past', new Date(Date.now() - 1000)));
+    store('verification', code('soon', new Date(Date.now() + 60_000)));
+
+    expect(stored('verification', 'past')!.expiresAt).toMatch(ISO);
+    const ended = await adapter.findMany<Record<string, unknown>>({
+      model: 'verification',
+      where: [{ field: 'expiresAt', operator: 'lt', value: new Date() }],
+    });
+
+    expect(ended.map((row) => row.id)).toEqual(['past']);
+    expect(ended[0].expiresAt).toBeInstanceOf(Date);
   });
 
   it('knows the fields that plugins and the app add', async () => {
@@ -1263,7 +1287,9 @@ describe('the contract of a BetterAuth adapter', () => {
   it('writes a Date left by an earlier version back as text with any update', async () => {
     const adapter = adapterWith({});
     const createdAt = new Date('2024-01-01T00:00:00.000Z');
-    client.getMap<string, object>('auth_user').set('u1', { id: 'u1', name: 'Ada', createdAt });
+    const row = { id: 'u1', name: 'Ada', createdAt };
+    restore(client, 'auth_user', row);
+    expect(client.getMap('auth_user').get('u1')).toBe(row);
 
     await adapter.update({
       model: 'user',

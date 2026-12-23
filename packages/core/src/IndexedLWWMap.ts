@@ -36,6 +36,7 @@ import { IntersectionResultSet } from './query/resultset/IntersectionResultSet';
 import { UnionResultSet } from './query/resultset/UnionResultSet';
 import { FilteringResultSet } from './query/resultset/FilteringResultSet';
 import { evaluatePredicate, PredicateNode } from './predicate';
+import { toStorable } from './storable';
 
 // Adaptive indexing imports
 import {
@@ -272,11 +273,15 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
    *
    * Also tracks query patterns for adaptive indexing.
    *
+   * The values of a query, here and in every method that takes one, are converted as `set`
+   * converts what is stored: a Date finds the text of a Date.
+   *
    * @param query - Query to execute
    * @returns ResultSet of matching keys
    */
   query(query: Query): ResultSet<K> {
     const start = performance.now();
+    query = toStorable(query, 'query');
     const plan = this.queryOptimizer.optimize(query);
     const resultSet = this.executePlan(plan.root);
 
@@ -551,7 +556,7 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
    * @returns Unsubscribe function
    */
   subscribeLiveQuery(query: Query, callback: LiveQueryCallback<K, V>): () => void {
-    return this.liveQueryManager.subscribe(query, callback);
+    return this.liveQueryManager.subscribe(toStorable(query, 'query'), callback);
   }
 
   /**
@@ -561,7 +566,7 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
    * @returns Array of matching keys
    */
   getLiveQueryResults(query: Query): K[] {
-    return this.liveQueryManager.getResults(query);
+    return this.liveQueryManager.getResults(toStorable(query, 'query'));
   }
 
   /**
@@ -571,7 +576,7 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
    * @returns true if query has subscribers
    */
   hasLiveQuerySubscribers(query: Query): boolean {
-    return this.liveQueryManager.hasSubscribers(query);
+    return this.liveQueryManager.hasSubscribers(toStorable(query, 'query'));
   }
 
   // ==================== Override CRDT Operations ====================
@@ -582,18 +587,20 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
   public set(key: K, value: V, ttlMs?: number): LWWRecord<V> {
     const oldValue = this.get(key);
     const result = super.set(key, value, ttlMs);
+    // What the map stored, which need not be what was given.
+    const stored = result.value as V;
 
     // Apply default indexing on first record
     if (this.defaultIndexingStrategy && !this.defaultIndexingStrategy.isApplied()) {
-      this.defaultIndexingStrategy.applyToMap(this, value);
+      this.defaultIndexingStrategy.applyToMap(this, stored);
     }
 
     if (oldValue !== undefined) {
-      this.indexRegistry.onRecordUpdated(key, oldValue, value);
-      this.liveQueryManager.onRecordUpdated(key, oldValue, value);
+      this.indexRegistry.onRecordUpdated(key, oldValue, stored);
+      this.liveQueryManager.onRecordUpdated(key, oldValue, stored);
     } else {
-      this.indexRegistry.onRecordAdded(key, value);
-      this.liveQueryManager.onRecordAdded(key, value);
+      this.indexRegistry.onRecordAdded(key, stored);
+      this.liveQueryManager.onRecordAdded(key, stored);
     }
 
     return result;
@@ -763,7 +770,7 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
    * @returns Query execution plan
    */
   explainQuery(query: Query): QueryPlan {
-    return this.queryOptimizer.optimize(query);
+    return this.queryOptimizer.optimize(toStorable(query, 'query'));
   }
 
   // ==================== Adaptive Indexing ====================

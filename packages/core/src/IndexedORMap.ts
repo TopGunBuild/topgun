@@ -36,6 +36,7 @@ import { IntersectionResultSet } from './query/resultset/IntersectionResultSet';
 import { UnionResultSet } from './query/resultset/UnionResultSet';
 import { FilteringResultSet } from './query/resultset/FilteringResultSet';
 import { evaluatePredicate, PredicateNode } from './predicate';
+import { toStorable } from './storable';
 
 // Full-Text Search imports
 import { FullTextIndex } from './fts/FullTextIndex';
@@ -371,11 +372,15 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    *
    * Also tracks query patterns for adaptive indexing.
    *
+   * The values of a query, here and in every method that takes one, are converted as `add`
+   * converts what is stored: a Date finds the text of a Date.
+   *
    * @param query - Query to execute
    * @returns Array of query results
    */
   query(query: Query): ORMapQueryResult<K, V>[] {
     const start = performance.now();
+    query = toStorable(query, 'query');
     const plan = this.queryOptimizer.optimize(query);
     const resultSet = this.executePlan(plan.root);
 
@@ -413,7 +418,7 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * @returns Number of matching records
    */
   count(query: Query): number {
-    const plan = this.queryOptimizer.optimize(query);
+    const plan = this.explainQuery(query);
     const resultSet = this.executePlan(plan.root);
     return resultSet.size();
   }
@@ -495,11 +500,11 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
   public add(key: K, value: V, ttlMs?: number): ORMapRecord<V> {
     const record = super.add(key, value, ttlMs);
     const compositeKey = this.createCompositeKey(key, record.tag);
-    this.indexRegistry.onRecordAdded(compositeKey, value);
+    this.indexRegistry.onRecordAdded(compositeKey, record.value);
 
     // Update full-text index
     if (this.fullTextIndex) {
-      this.fullTextIndex.onSet(compositeKey, value as Record<string, unknown>);
+      this.fullTextIndex.onSet(compositeKey, record.value as Record<string, unknown>);
     }
 
     return record;
@@ -509,13 +514,14 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * Remove a value (with index updates).
    */
   public remove(key: K, value: V): string[] {
-    const records = this.getRecords(key);
-    const matchingRecords = records.filter((r) => r.value === value);
+    // Before the remove, which drops them, and not by `getRecords`, which hides an
+    // expired record that is still indexed.
+    const records = new Map(this.getSnapshot().items.get(key));
     const result = super.remove(key, value);
 
-    for (const record of matchingRecords) {
-      const compositeKey = this.createCompositeKey(key, record.tag);
-      this.indexRegistry.onRecordRemoved(compositeKey, record.value);
+    for (const tag of result) {
+      const compositeKey = this.createCompositeKey(key, tag);
+      this.indexRegistry.onRecordRemoved(compositeKey, records.get(tag)!.value);
 
       // Update full-text index
       if (this.fullTextIndex) {
@@ -781,7 +787,7 @@ export class IndexedORMap<K extends string, V> extends ORMap<K, V> {
    * @returns Query execution plan
    */
   explainQuery(query: Query): QueryPlan {
-    return this.queryOptimizer.optimize(query);
+    return this.queryOptimizer.optimize(toStorable(query, 'query'));
   }
 
   // ==================== Adaptive Indexing ====================

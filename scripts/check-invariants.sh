@@ -4,7 +4,8 @@
 # Checks:
 #   1. Every `### TG-<DOMAIN>-<NNN>:` entry has an `**Enforcing test:**` field.
 #   2. Every enforcing-test field either cites a test that still exists in the tree
-#      (function name greppable under packages/server-rust/src) or carries an explicit
+#      (function name greppable under packages/server-rust/src, or a cited `.rs` or
+#      `.test.ts` file that exists) or carries an explicit
 #      `NAKED` marker with a tracking reference (TODO-nnn / SPEC-nnn).
 #   3. The NAKED count does not grow silently: it is compared against the committed
 #      baseline in this script. Lowering it is celebrated (update the baseline);
@@ -70,6 +71,12 @@ for id in $ids; do
         found="$base"
         break
       fi
+    done
+  fi
+  # An invariant of the TypeScript client: a cited test file, by its path.
+  if [ -z "$found" ]; then
+    for f in $(printf '%s' "$enforcing" | grep -oE '(packages|tests)/[a-zA-Z0-9_/.-]+\.test\.ts' || true); do
+      [ -f "$f" ] && found="$f" && break
     done
   fi
   if [ -z "$found" ]; then

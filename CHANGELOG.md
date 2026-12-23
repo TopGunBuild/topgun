@@ -10,6 +10,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
+  cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
+  `topic.publish` and the values in a query's filter, also a query of `IndexedLWWMap` / `IndexedORMap`.
+  - **A `Date` comes back as its ISO text, also on the device that wrote it.** Before, the writer read a
+    `Date` and everybody else `{}`. Declare such fields as `string`; `new Date(x.createdAt)` works for
+    old and new values alike. Dates now sort and filter by time, offline and on the server, and a
+    `Date` in a filter is converted too. So if a field holds numbers (`Date.now()`), compare it with
+    `date.getTime()`: a `Date` there is a text and matches no number.
+  - An object with a `toJSON` method (dayjs, luxon, `Decimal`, `URL`) is stored as what it returns.
+    An instance of a class comes back as a plain object, on the writer too. A `bigint` within ±(2^53 − 1)
+    becomes a number, an `ArrayBuffer` a `Uint8Array`.
+  - **The stored value is a copy:** `get(key) !== value`, and a later change of your own object needs
+    another `set`.
+  - `ORMap.remove(key, value)` with an object that `get` returned removes that one. With your own
+    object, or an equal one, it removes every equal value.
+  - In a query of `IndexedLWWMap` / `IndexedORMap`, `eq` with an object that `get` returned finds
+    nothing, and `regex` takes the pattern as text; a `RegExp` throws.
+  - **These throw a `TypeError` that names the field** (`queryOnce` and `queryOncePaged` reject), and
+    nothing is written: `Map` (use a plain object or an array), `Set` and typed arrays other than
+    `Uint8Array` (use `Array.from(value)`), a larger `bigint` (use `String(value)`), an invalid `Date`
+    (use `null`), functions, symbols, `RegExp`, `Error`, `Promise`, `Blob` and other built-ins, a value
+    that contains itself or has more than 200 levels, and a field named `__proto__`.
+  - The 200 levels hold for a filter too, and each `and` / `or` inside another takes two. Write
+    `Predicates.or(...list)` or `Predicates.isIn(field, values)`, not a long chain of `or(or(…), …)`.
+  - **Code that calls a `Date` method on a value it reads now throws,** as in `v.at.getTime()`. In an
+    index extractor or comparator the error comes out of `set` / `add`, with the record in the map but
+    not in the index. Use `new Date(v.at).getTime()`, and query such an index with a number.
+  - **Dates written before this version.** The device that wrote one still holds it in IndexedDB,
+    unless its storage is encrypted, and now reads it as text. The server and other devices hold `{}`,
+    which nobody can tell from an empty object. To send the date again, run this on the device that wrote
+    it, once the map has loaded and the device is in sync, and only where the field is still a date:
+    `const v = map.get(key); if (typeof v?.createdAt === 'string') map.set(key, v);`. Never write a
+    record back whose field is `{}`: it would win over the good one. The other fields of the record are
+    written again too.
+  - **Old records that hold a value which is now refused** (a `Map`, a `Set`) are read as they were, so
+    their dates stay `Date`: a filter by date misses them, and writing such a record back throws. Replace
+    that field first: `map.set(key, { ...old, tags: Object.fromEntries(old.tags) })`.
+  - **Mixed versions:** a 2.x client goes on writing `{}` for a `Date`, over a good value too, and reads
+    text where its code expects a `Date`. Update all clients of an app together.
+- **Fixed (client): values that were lost without an error.** A `Date`, a `Map` and other objects without
+  plain fields reached the server and other devices as `{}`. A write of a reactive object (Vue
+  `reactive`, MobX `observable`) was neither stored in IndexedDB nor sent; it is now stored like a plain
+  object. A `bigint` beyond 64 bits or an object that contains itself kept every later write of the
+  client from being sent. New ones cannot arise, but one that is already stuck stays stuck until the
+  site's data is cleared or the app deletes it from the storage before the client starts
+  (`getPendingOps()`, `deleteOp(id)`).
+  A write that changed only a `Date` did not show in a live query.
+
 - **Changed (server, protocol): a replayed operation is confirmed on the replaying connection's
   live queries (`TG-LIVE-008`, `TG-SYNC-005`).** When a client resends over WebSocket a
   Last-Write-Wins write with an operation id that the server has already applied — a `PUT` that
@@ -211,8 +259,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that subscribes again offline to a query object it had left is given the rows the object kept,
   where it used to hear nothing. Not covered:
   queries with a `cursor`, hybrid queries and live searches, which show an own write at the server's
-  update; OR-Map entries, which are no query rows; and a write that changes only a `Date`, a `Map` or
-  a `Set` inside the value, which does not show at once. After several quick writes of one key the
+  update; OR-Map entries, which are no query rows. After several quick writes of one key the
   query may end on an earlier one of them, if that is the one the server applied last. Against a server
   that does not confirm writes (every published 2.x) and in cluster mode the own value stays after the
   acknowledgement until the key's next change or the next snapshot; over HTTP `/sync`, where no
@@ -786,9 +833,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Rows of a sorted query follow the server's sort-key order (booleans, numbers, strings, then
     `null` and missing values; `desc` reverses a field; ties by key), which the server's page and
     its live updates share for finite numbers, strings, `null` and missing values under ascending
-    sort, and for finite numbers and strings under descending sort. `Date`, object and array sort
-    values now rank as missing on the client, as on the server, so a query sorted on a `Date` field
-    becomes key-ordered (TODO-1012).
+    sort, and for finite numbers and strings under descending sort. Object and array sort values
+    now rank as missing on the client, as on the server. A `Date` is stored as text and sorts by time.
 
 - **Fixed: a query no longer stops at 4096 rows.** A query or live subscription with no limit, or with
   a limit of 4096 or more, that matched more than 4096 rows returned at most 4096 of them and no
