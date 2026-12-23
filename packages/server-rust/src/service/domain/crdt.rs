@@ -20752,6 +20752,18 @@ mod tests {
                         .expect("applied");
                 }
 
+                /// How often the backend is read while `op` of a key that is
+                /// not in memory is answered.
+                async fn cold_reads(&self, conn: ConnectionId, op: ClientOp) -> usize {
+                    self.factory
+                        .get_or_create(MAP_OR, hash_to_partition(&op.key))
+                        .evict(&op.key, false);
+                    let loads = || self.store.loads.load(std::sync::atomic::Ordering::SeqCst);
+                    let before = loads();
+                    self.answered(conn, false, op).await;
+                    loads() - before
+                }
+
                 async fn or_slot(&self, key: &str) -> Option<RecordValue> {
                     self.stored_lww(MAP_OR, key).await
                 }
@@ -20884,6 +20896,11 @@ mod tests {
                         "the first copy of an op with an identity"
                     );
                     assert_eq!(rig.journaled(), rows, "nothing is journaled");
+                    assert_eq!(
+                        rig.cold_reads(conn, anonymous).await,
+                        1,
+                        "the merge's own read answers a suppressed add"
+                    );
 
                     rig.prune_epoch_one(&user("bob")).await;
                     let pruned = rig.or_slot("k").await;
@@ -20901,6 +20918,7 @@ mod tests {
             /// is the ack alone, and a slot that cannot be read is no proof
             /// either way: the op is refused as transient and keeps its mark.
             #[tokio::test]
+            #[allow(clippy::too_many_lines)]
             async fn an_or_add_is_not_called_removed_without_proof() {
                 let mut failures = Vec::new();
                 let mut check = |what: &str, got: (Vec<ServerEventPayload>, Vec<u8>), want| {
@@ -20958,7 +20976,7 @@ mod tests {
                 );
                 assert_eq!(
                     read_or_map(&unseen.factory, MAP_OR, "k").await.0,
-                    [tag.clone()],
+                    std::slice::from_ref(&tag),
                     "an add without evidence and without a tombstone is applied"
                 );
 
@@ -21018,8 +21036,13 @@ mod tests {
                 unread.store.reject_read_keys.lock().remove("k");
                 check(
                     "the next copy is skipped by the same mark and named",
-                    unread.answered(conn, false, add).await,
+                    unread.answered(conn, false, add.clone()).await,
                     named,
+                );
+                assert_eq!(
+                    unread.cold_reads(conn, add).await,
+                    1,
+                    "one look answers a skipped replay"
                 );
                 assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
             }

@@ -5813,8 +5813,8 @@ mod tests {
         // Both tags are tombstones before their adds arrive.
         let fixture = |shed: Option<String>| async {
             let fx = build_fold_fixture_shedding(deny_blocked_records(), None, shed).await;
-            let removes = vec![or_op("1", a, false), or_op("2", b, false)];
-            let msgs = decode_frames(&dispatch_batch_frames(&fx, removes).await);
+            let ops = vec![or_op("1", a, false), or_op("2", b, false)];
+            let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
             assert_eq!(frame_words(&msgs), ["ack 2"], "fixture");
             fx
         };
