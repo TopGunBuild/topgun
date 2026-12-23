@@ -1554,14 +1554,17 @@ mod tests {
     /// Builds one round's fixture: an OR-Map key holding a live record `R2` beside
     /// tombstones `T1..T5` stamped one per epoch, the server epoch rolled clear of
     /// both cursors, the durability fence opened wide so the pass is non-dark, and
-    /// device A tracked at `DEVICE_A_CURSOR`. Device B is connected but holds no
-    /// claim yet — its ACK is what races the sweep.
+    /// device A tracked at `DEVICE_A_CURSOR`. Device B is in a full resync that has to
+    /// reach `device_b_cursor` and holds no claim yet — its ACK is what races the sweep.
     ///
     /// The frontier is built INSIDE `recorder`'s binding on purpose: the registry
     /// resolves its metric handles once, at construction, so a frontier built
     /// outside it would increment handles this render never sees and every counter
     /// assertion below would be asserting about nothing.
-    async fn reclamation_arm(recorder: &PrometheusRecorder) -> ReclamationArm {
+    async fn reclamation_arm(
+        recorder: &PrometheusRecorder,
+        device_b_cursor: Epoch,
+    ) -> ReclamationArm {
         let (_svc, factory, frontier, conns, key_writer) =
             metrics::with_local_recorder(recorder, gated_sync);
         let (conn_a, client_a) = register_device(&conns, "dev-sweeper").await;
@@ -1570,17 +1573,27 @@ mod tests {
         let tags: Vec<String> = (1..=RECLAIM_TOMBSTONES).map(|e| format!("T{e}")).collect();
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
         seed_or_map(&factory, RECLAIM_MAP, RECLAIM_KEY, &["R2"], &tag_refs).await;
+        // A device the server does not know confirms an epoch below the head only as the
+        // end of a full resync that began there.
+        let begin_resync_of_b = |stamped: Epoch| {
+            if stamped == device_b_cursor {
+                frontier.reset_delivered(conn_b);
+            }
+        };
         for tag in &tags {
-            frontier.stamp_tombstone(RECLAIM_MAP, RECLAIM_KEY, tag);
+            begin_resync_of_b(frontier.stamp_tombstone(RECLAIM_MAP, RECLAIM_KEY, tag));
         }
         // Roll the server epoch clear of every stamped tombstone, so an ACK above
         // device A's cursor is bounded by the registry rather than by the clamp.
         for epoch in RECLAIM_TOMBSTONES + 1..=FIXTURE_HEAD_EPOCH {
-            frontier.stamp_tombstone(RECLAIM_MAP, "filler", &format!("F{epoch}"));
+            begin_resync_of_b(frontier.stamp_tombstone(
+                RECLAIM_MAP,
+                "filler",
+                &format!("F{epoch}"),
+            ));
         }
         frontier.set_durable_epoch_watermark(FIXTURE_DURABLE_WATERMARK);
         track_client(&frontier, &client_a, conn_a, DEVICE_A_CURSOR).await;
-        frontier.set_delivered(conn_b, 100);
 
         ReclamationArm {
             factory,
@@ -1720,7 +1733,7 @@ mod tests {
         render: &PrometheusHandle,
         round: u64,
     ) -> bool {
-        let arm = reclamation_arm(recorder).await;
+        let arm = reclamation_arm(recorder, DEVICE_B_BELOW).await;
         let registry = Arc::clone(arm.frontier.reclamation());
         let margin = checked_margin(&registry);
         let executed_before = registry.executed_watermark(ClaimScope::Global);
@@ -1808,7 +1821,7 @@ mod tests {
         render: &PrometheusHandle,
         round: u64,
     ) {
-        let arm = reclamation_arm(recorder).await;
+        let arm = reclamation_arm(recorder, DEVICE_B_ABOVE).await;
         let registry = Arc::clone(arm.frontier.reclamation());
         let margin = checked_margin(&registry);
         let executed_before = registry.executed_watermark(ClaimScope::Global);
@@ -1852,7 +1865,7 @@ mod tests {
     /// arm's refusal branch without the barrier, so a round distribution that
     /// happened to favour one ordering cannot leave the refusal path unexercised.
     async fn deterministic_control_arm(recorder: &PrometheusRecorder, render: &PrometheusHandle) {
-        let arm = reclamation_arm(recorder).await;
+        let arm = reclamation_arm(recorder, DEVICE_B_BELOW).await;
         let registry = Arc::clone(arm.frontier.reclamation());
         let margin = checked_margin(&registry);
         prune_epoch_tombstones(&arm.frontier, &arm.factory, &arm.key_writer).await;
@@ -2002,7 +2015,7 @@ mod tests {
     /// back into epoch 1's index entry and into the stored value, so the store and
     /// the index agree about what is there to drop.
     async fn origin_line_arm(recorder: &PrometheusRecorder) -> ReclamationArm {
-        let arm = reclamation_arm(recorder).await;
+        let arm = reclamation_arm(recorder, DEVICE_B_BELOW).await;
         let tags: Vec<String> = (1..=RECLAIM_TOMBSTONES)
             .map(|epoch| format!("T{epoch}"))
             .chain(std::iter::once(RESTORED_TAG.to_string()))
@@ -2868,6 +2881,672 @@ mod tests {
                 ),
                 ((vec![TAG.to_string()], Vec::new()), 1),
                 "(slot, OR_ADD events): the untracked device's replay is applied under its tag"
+            );
+        }
+    }
+
+    // ==================================================================
+    // The prune boundary (TG-OR-010): what a prune took stays refused, and
+    // a refused device comes back through one full resync.
+    // ==================================================================
+
+    mod prune_boundary {
+        use super::*;
+
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::storage::datastores::kv_engine::MemKvEngine;
+        use crate::storage::datastores::EngineMapDataStore;
+        use crate::storage::durable_merkle::DurableMerkle;
+        use crate::storage::map_data_store::MapDataStore;
+        use crate::tombstone_frontier_impl::prune_boundary_tests::ProbeEngine;
+        use topgun_core::messages::{
+            ORMapMerkleReqBucket, ORMapMerkleReqBucketPayload, ORMapSyncRespRootPayload,
+        };
+
+        const MAP: &str = "omap";
+        const KEY: &str = "k1";
+
+        /// A key's live tags and tombstones.
+        type Slot = (BTreeSet<String>, BTreeSet<String>);
+
+        fn tags(of: &[&str]) -> BTreeSet<String> {
+            of.iter().map(|tag| (*tag).to_string()).collect()
+        }
+
+        /// One server process: records in `store`, sync answered from the
+        /// durable index over it, as the server runs.
+        struct Node {
+            sync: Arc<SyncService>,
+            factory: Arc<RecordStoreFactory>,
+            frontier: Arc<TombstoneFrontier>,
+            registry: Arc<ConnectionRegistry>,
+            key_writer: Arc<KeyWriterRegistry>,
+        }
+
+        impl Node {
+            /// `frontier_store` is `None` where a test sets the durability
+            /// watermark by hand, to choose when protection begins.
+            fn new(
+                store: &Arc<dyn MapDataStore>,
+                frontier_store: Option<Arc<dyn MapDataStore>>,
+            ) -> Self {
+                let factory = Arc::new(RecordStoreFactory::new(
+                    StorageConfig::default(),
+                    Arc::clone(store),
+                    Vec::new(),
+                ));
+                let frontier = Arc::new(TombstoneFrontier::new(frontier_store));
+                frontier.set_epoch_width(1); // one epoch per stamp
+                let key_writer = Arc::new(KeyWriterRegistry::new());
+                let registry = Arc::new(ConnectionRegistry::new());
+                let sync = Arc::new(
+                    SyncService::new(
+                        Arc::new(MerkleSyncManager::default()),
+                        Arc::clone(&factory),
+                        Arc::clone(&registry),
+                        Arc::new(crate::service::domain::query::QueryRegistry::new()),
+                    )
+                    .with_frontier(Arc::clone(&frontier), Arc::clone(&key_writer))
+                    .with_durable_index(Arc::new(DurableMerkle), Arc::clone(store)),
+                );
+                Self {
+                    sync,
+                    factory,
+                    frontier,
+                    registry,
+                    key_writer,
+                }
+            }
+
+            /// A node over a fresh in-memory engine whose durability watermark
+            /// the test sets.
+            fn fresh() -> Self {
+                let engine = EngineMapDataStore::open(Arc::new(MemKvEngine::new()));
+                Self::new(
+                    &(Arc::new(engine.expect("a fresh store")) as Arc<dyn MapDataStore>),
+                    None,
+                )
+            }
+
+            /// A started server over `engine`: the frontier keeps its cursors and
+            /// the boundary there, and has read them back.
+            async fn start(engine: &Arc<ProbeEngine<MemKvEngine>>) -> Self {
+                let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
+                let store: Arc<dyn MapDataStore> = Arc::new(store);
+                let node = Self::new(&store, Some(Arc::clone(&store)));
+                node.frontier
+                    .rebuild_from_durable_store()
+                    .await
+                    .expect("rebuild");
+                node
+            }
+
+            /// A new connection of `device`, its cursor read back as the
+            /// websocket handler does before any message.
+            async fn connect(&self, device: &str) -> (ConnectionId, ClientId) {
+                let (conn, client) = register_device(&self.registry, device).await;
+                self.frontier.rehydrate(&client).await;
+                (conn, client)
+            }
+
+            async fn init(
+                &self,
+                conn: ConnectionId,
+                map: &str,
+                claimed: Epoch,
+            ) -> ORMapSyncRespRootPayload {
+                let response = Arc::clone(&self.sync)
+                    .oneshot(Operation::ORMapSyncInit {
+                        ctx: make_ctx_conn(conn),
+                        payload: ORMapSyncInit {
+                            map_name: map.to_string(),
+                            root_hash: 0,
+                            bucket_hashes: std::collections::HashMap::new(),
+                            last_sync_timestamp: None,
+                            claimed_epoch: Some(claimed),
+                        },
+                    })
+                    .await
+                    .expect("ORMapSyncInit");
+                match response {
+                    OperationResponse::Message(message) => match *message {
+                        Message::ORMapSyncRespRoot(root) => root.payload,
+                        other => panic!("expected ORMapSyncRespRoot, got {other:?}"),
+                    },
+                    other => panic!("expected a message, got {other:?}"),
+                }
+            }
+
+            /// The whole walk below a root: every key the server lists.
+            async fn walk(&self, conn: ConnectionId, map: &str) -> BTreeMap<String, Slot> {
+                let mut slots = BTreeMap::new();
+                let mut paths = vec![String::new()];
+                while let Some(path) = paths.pop() {
+                    let response = Arc::clone(&self.sync)
+                        .oneshot(Operation::ORMapMerkleReqBucket {
+                            ctx: make_ctx_conn(conn),
+                            payload: ORMapMerkleReqBucket {
+                                payload: ORMapMerkleReqBucketPayload {
+                                    map_name: map.to_string(),
+                                    path: path.clone(),
+                                },
+                            },
+                        })
+                        .await
+                        .expect("ORMapMerkleReqBucket");
+                    let OperationResponse::Message(message) = response else {
+                        continue; // an empty tree answers its root path with nothing
+                    };
+                    match *message {
+                        Message::ORMapSyncRespBuckets(buckets) => {
+                            paths.extend(
+                                buckets
+                                    .payload
+                                    .buckets
+                                    .keys()
+                                    .map(|child| format!("{path}{child}")),
+                            );
+                        }
+                        Message::ORMapSyncRespLeaf(leaf) => {
+                            slots.extend(leaf.payload.entries.into_iter().map(|entry| {
+                                (
+                                    entry.key,
+                                    (
+                                        entry.records.into_iter().map(|r| r.tag).collect(),
+                                        entry.tombstones.into_iter().collect(),
+                                    ),
+                                )
+                            }));
+                        }
+                        other => panic!("expected buckets or a leaf, got {other:?}"),
+                    }
+                }
+                slots
+            }
+
+            async fn ack(&self, client: &ClientId, epoch: Epoch, conn: ConnectionId) {
+                self.frontier.confirm_apply_ack(client, epoch, conn).await;
+            }
+
+            /// A whole connection of `device` as a client runs it: init, walk,
+            /// ACK of the conveyed epoch. Returns the connection, whether it was a
+            /// full resync, and the slots it walked.
+            async fn sync(
+                &self,
+                device: &str,
+                claimed: Epoch,
+            ) -> (ConnectionId, bool, Epoch, BTreeMap<String, Slot>) {
+                let (conn, client) = self.connect(device).await;
+                let root = self.init(conn, MAP, claimed).await;
+                let slots = self.walk(conn, MAP).await;
+                let epoch = root.covering_epoch.expect("an epoch is conveyed");
+                self.ack(&client, epoch, conn).await;
+                (conn, root.full_resync, epoch, slots)
+            }
+
+            fn ceiling(&self) -> Epoch {
+                self.frontier
+                    .reclamation()
+                    .prune_ceiling(ClaimScope::Global)
+            }
+
+            async fn push(&self, conn: ConnectionId, key: &str, live: &[&str]) {
+                Arc::clone(&self.sync)
+                    .oneshot(push_entry(make_ctx_conn(conn), MAP, key, live, &[]))
+                    .await
+                    .expect("a push is answered");
+            }
+
+            /// Writes the slot a remove of `gone` leaves, then stamps the
+            /// tombstone, in the op path's order.
+            async fn remove(&self, key: &str, left: &[&str], gone: &str) -> Epoch {
+                seed_or_map(&self.factory, MAP, key, left, &[gone]).await;
+                self.frontier.stamp_tombstone(MAP, key, gone)
+            }
+
+            async fn prune(&self) {
+                prune_epoch_tombstones(&self.frontier, &self.factory, &self.key_writer).await;
+            }
+
+            async fn slot(&self, key: &str) -> Slot {
+                let (live, tombstones) = stored_or_map(&self.factory, MAP, key).await;
+                (live.into_iter().collect(), tombstones.into_iter().collect())
+            }
+
+            /// X of `KEY` was removed at epoch 1 and Y kept, another key's
+            /// remove opened epoch 2, and "dev-a" has confirmed 2, so the next
+            /// prune may take X's tombstone.
+            async fn with_x_removed() -> Self {
+                let node = Self::fresh();
+                assert_eq!(node.remove(KEY, &["Y"], "X").await, 1);
+                assert_eq!(node.remove("other", &["O"], "T").await, 2);
+                let (conn, a) = node.connect("dev-a").await;
+                node.frontier.set_delivered(conn, 2);
+                node.ack(&a, 2, conn).await;
+                node
+            }
+        }
+
+        /// A device whose cursor is refused gets a full resync, and the ACK
+        /// that ends it admits the device again: it is tracked, its push is
+        /// taken and its next connection walks normally.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_refused_device_is_readmitted_by_its_full_resync() {
+            let node = Node::with_x_removed().await;
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            assert_eq!(node.slot(KEY).await, (tags(&["Y"]), tags(&[])), "fixture");
+
+            let (conn, d) = node.connect("dev-d").await;
+            let root = node.init(conn, MAP, 0).await;
+            assert!(root.full_resync, "fixture: an unknown device is gated");
+            assert_eq!(root.covering_epoch, Some(2));
+            assert_eq!(node.walk(conn, MAP).await[KEY], (tags(&["Y"]), tags(&[])));
+            node.ack(&d, 2, conn).await;
+            assert_eq!(
+                node.frontier.cursor(&d),
+                Some(2),
+                "the ACK that ends the full resync tracks the device at the conveyed epoch"
+            );
+
+            node.push(conn, "mine", &["Z"]).await;
+            assert_eq!(
+                node.slot("mine").await.0,
+                tags(&["Z"]),
+                "a readmitted connection's push is taken"
+            );
+            let (next, _) = node.connect("dev-d").await;
+            assert!(
+                !node.init(next, MAP, 2).await.full_resync,
+                "the next connection of a readmitted device is not gated"
+            );
+        }
+
+        /// The store's first prune runs during the walk of a device the server
+        /// does not know: its init was answered without the gate, its leaf is
+        /// read after X's tombstone went, so it keeps X. Its ACK must not admit
+        /// it, or X comes back with its next push.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_first_prune_during_an_unknown_devices_walk_does_not_admit_it() {
+            let node = Node::with_x_removed().await;
+            let (conn, d) = node.connect("dev-d").await;
+            let root = node.init(conn, MAP, 0).await;
+            assert!(
+                !root.full_resync,
+                "fixture: nothing is durable yet, so no gate"
+            );
+            assert_eq!(root.covering_epoch, Some(2));
+
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            assert_eq!(
+                node.walk(conn, MAP).await[KEY],
+                (tags(&["Y"]), tags(&[])),
+                "fixture: the leaf carries no word of X's removal"
+            );
+            node.ack(&d, 2, conn).await;
+            assert!(
+                !node.frontier.is_tracked(&d),
+                "an ACK after an init answered without the gate tracks nobody once a prune ran"
+            );
+
+            let (next, _) = node.connect("dev-d").await;
+            assert!(node.init(next, MAP, 2).await.full_resync);
+            node.push(next, KEY, &["X", "Y"]).await;
+            assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "X stays gone");
+        }
+
+        /// The same with a gated init of a second map in between. That resync
+        /// repairs its own map only, so it does not make up for the first one.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_later_gated_init_does_not_make_up_for_an_ungated_one() {
+            let node = Node::with_x_removed().await;
+            let (conn, d) = node.connect("dev-d").await;
+            assert!(!node.init(conn, MAP, 0).await.full_resync, "fixture");
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            node.walk(conn, MAP).await;
+            assert!(
+                node.init(conn, "second", 0).await.full_resync,
+                "fixture: the first prune switched the gate on"
+            );
+            node.ack(&d, 2, conn).await;
+            assert!(!node.frontier.is_tracked(&d));
+
+            let (next, full, ..) = node.sync("dev-d", 2).await;
+            assert!(full, "the next connection is a full resync");
+            node.push(next, KEY, &["Y"]).await;
+            assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "X stays gone");
+        }
+
+        /// Only an ACK that reaches the epoch noted at the gated init admits: one
+        /// before any init and one below it change nothing, so a refused device
+        /// cannot hold the prune back at an old epoch.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_ack_below_the_resync_epoch_changes_nothing() {
+            let node = Node::with_x_removed().await;
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            let ceiling = node.ceiling();
+
+            let (conn, d) = node.connect("dev-d").await;
+            node.ack(&d, 2, conn).await;
+            assert!(!node.frontier.is_tracked(&d), "an ACK before any init");
+            assert_eq!(node.init(conn, MAP, 0).await.covering_epoch, Some(2));
+            node.ack(&d, 1, conn).await;
+            assert!(!node.frontier.is_tracked(&d), "an ACK one below");
+            assert_eq!(node.frontier.delivered(conn), 0, "no push is admitted");
+            assert_eq!(node.ceiling(), ceiling);
+            node.ack(&d, 2, conn).await;
+            assert_eq!(node.frontier.cursor(&d), Some(2));
+        }
+
+        /// With inits at epochs 5 and 6 the client confirms the minimum over its
+        /// maps, so 5 is what admits it, and at 5.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn two_gated_inits_are_admitted_at_the_lower_epoch() {
+            for claimed in [5, 6] {
+                let node = Node::with_x_removed().await;
+                node.frontier.set_durable_epoch_watermark(2);
+                node.prune().await;
+                for epoch in 3..=5 {
+                    let key = format!("filler{epoch}");
+                    assert_eq!(node.remove(&key, &["L"], "T").await, epoch);
+                }
+                let (conn, d) = node.connect("dev-d").await;
+                assert_eq!(node.init(conn, MAP, 0).await.covering_epoch, Some(5));
+                assert_eq!(node.remove("late", &["L"], "T").await, 6);
+                assert_eq!(node.init(conn, "second", 0).await.covering_epoch, Some(6));
+                node.ack(&d, claimed, conn).await;
+                assert_eq!(node.frontier.cursor(&d), Some(5), "an ACK of {claimed}");
+            }
+        }
+
+        /// A device that lost its own state but not its cursor keeps the cursor
+        /// and is admitted by its resync like any other.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_regressed_device_keeps_its_cursor_and_is_admitted() {
+            let node = Node::with_x_removed().await;
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            node.sync("dev-d", 0).await;
+
+            let (conn, d) = node.connect("dev-d").await;
+            assert!(node.init(conn, MAP, 0).await.full_resync, "fixture");
+            node.push(conn, "early", &["E"]).await;
+            assert_eq!(node.slot("early").await, Slot::default());
+            // Another connection of the device moves its cursor past the epoch
+            // this one has to reach.
+            assert_eq!(node.remove("late", &["L"], "T").await, 3);
+            node.sync("dev-d", 2).await;
+            assert_eq!(node.frontier.cursor(&d), Some(3), "fixture");
+
+            node.ack(&d, 2, conn).await;
+            assert_eq!(node.frontier.cursor(&d), Some(3), "the cursor never falls");
+            node.push(conn, "mine", &["Z"]).await;
+            assert_eq!(node.slot("mine").await.0, tags(&["Z"]));
+        }
+
+        /// A prune that takes the epoch a running resync was noted at refuses the
+        /// ACK that ends it; the next connection starts over and succeeds.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_resync_overtaken_by_a_prune_is_refused_and_the_next_one_succeeds() {
+            let node = Node::with_x_removed().await;
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            let (conn, d) = node.connect("dev-d").await;
+            assert_eq!(node.init(conn, MAP, 0).await.covering_epoch, Some(2));
+
+            assert_eq!(node.remove("late", &["L"], "T").await, 3);
+            node.sync("dev-a", 2).await;
+            node.frontier.set_durable_epoch_watermark(3);
+            node.prune().await;
+            assert_eq!(
+                node.slot("other").await.1,
+                tags(&[]),
+                "fixture: epoch 2 went"
+            );
+
+            node.walk(conn, MAP).await;
+            node.ack(&d, 2, conn).await;
+            assert!(!node.frontier.is_tracked(&d));
+            assert_eq!(node.frontier.delivered(conn), 0);
+
+            let (_, full, epoch, _) = node.sync("dev-d", 2).await;
+            assert_eq!((full, epoch), (true, 3));
+            assert_eq!(node.frontier.cursor(&d), Some(3));
+        }
+
+        fn engine() -> Arc<ProbeEngine<MemKvEngine>> {
+            ProbeEngine::new(Arc::new(MemKvEngine::new()))
+        }
+
+        /// A store holding a boundary and live records, but neither a tombstone
+        /// nor a cursor.
+        async fn store_with_boundary(boundary: Epoch) -> Arc<ProbeEngine<MemKvEngine>> {
+            let engine = engine();
+            let node = Node::start(&engine).await;
+            seed_or_map(&node.factory, MAP, KEY, &["Y"], &[]).await;
+            let store = EngineMapDataStore::open(Arc::clone(&engine)).expect("open");
+            store.raise_prune_boundary(boundary).expect("raise");
+            node.frontier.shutdown().await;
+            engine
+        }
+
+        /// A store that pruned is protected although it holds no tombstone any
+        /// more; one that never did resyncs nobody.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_store_that_pruned_gates_without_a_tombstone_in_it() {
+            for (boundary, gated) in [(3, true), (1, false)] {
+                let engine = store_with_boundary(boundary).await;
+                let before = Node::start(&engine).await;
+                let behind = frontier_client_id(None, "dev-behind");
+                seed_cursor(&before, &behind, 2).await;
+                before.frontier.shutdown().await;
+
+                let node = Node::start(&engine).await;
+                for (device, claimed) in [("dev-new", 0), ("dev-behind", 2)] {
+                    let (conn, _) = node.connect(device).await;
+                    let root = node.init(conn, MAP, claimed).await;
+                    assert_eq!(root.full_resync, gated, "{device}, boundary {boundary}");
+                    if gated {
+                        node.push(conn, KEY, &["X"]).await;
+                        assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "{device}");
+                    }
+                }
+                node.frontier.shutdown().await;
+            }
+        }
+
+        /// Stores `device`'s cursor row as an earlier process left it.
+        async fn seed_cursor(node: &Node, client: &ClientId, epoch: Epoch) {
+            let conn = ConnectionId(u64::MAX);
+            node.frontier.set_delivered(conn, epoch);
+            node.frontier.confirm_apply_ack(client, epoch, conn).await;
+            node.frontier.quiesce_persists().await;
+        }
+
+        /// Where every cursor row is lost, the recovery epoch still lies above the
+        /// boundary, so one full resync ends with an admission.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_lone_boundary_locks_nobody_out() {
+            let engine = store_with_boundary(50).await;
+            let node = Node::start(&engine).await;
+            let (_, full, epoch, _) = node.sync("dev-d", 7).await;
+            assert!(full && epoch > 50, "full {full}, epoch {epoch}");
+            assert_eq!(
+                node.frontier.cursor(&frontier_client_id(None, "dev-d")),
+                Some(epoch)
+            );
+            let (_, full, ..) = node.sync("dev-d", epoch).await;
+            assert!(!full, "the next connection is an ordinary walk");
+            node.frontier.shutdown().await;
+        }
+
+        /// The row of a device a pass forgot stays when the store refuses its
+        /// delete. The boundary refuses that row, and the device comes back
+        /// through one resync.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_forgotten_device_whose_row_stayed_is_resynced() {
+            let engine = engine();
+            let node = Node::start(&engine).await;
+            node.frontier.set_forget_lag_epochs(1);
+            node.remove("k-one", &["L"], "T").await;
+            let first = node.frontier.current_epoch();
+            node.sync("dev-d", 0).await;
+            for key in ["k-two", "k-three"] {
+                node.remove(key, &["L"], "T").await;
+            }
+            node.sync("dev-a", 0).await;
+            node.frontier.quiesce_persists().await;
+            engine.refuse_deletes(true);
+            node.prune().await;
+            node.frontier.quiesce_persists().await;
+            engine.refuse_deletes(false);
+            let d = frontier_client_id(None, "dev-d");
+            assert!(!node.frontier.is_tracked(&d), "the pass forgot it");
+            node.frontier.shutdown().await;
+
+            let node = Node::start(&engine).await;
+            assert!(
+                load_cursor(&engine, &d).await.is_some(),
+                "fixture: the row stayed"
+            );
+            let (_, full, epoch, _) = node.sync("dev-d", first).await;
+            assert!(full, "the stale row is refused");
+            assert_eq!(
+                node.frontier.cursor(&d),
+                Some(epoch),
+                "the resync admits it"
+            );
+            node.frontier.shutdown().await;
+        }
+
+        async fn load_cursor(
+            engine: &Arc<ProbeEngine<MemKvEngine>>,
+            client: &ClientId,
+        ) -> Option<RecordValue> {
+            let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
+            store
+                .load(crate::tombstone_frontier_impl::CURSOR_MAP, client)
+                .await
+                .expect("load")
+        }
+
+        /// A reproducible stream of choices.
+        struct Choices(u64);
+
+        impl Choices {
+            /// A number below `bound`.
+            fn below(&mut self, bound: u64) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (z ^ (z >> 31)) % bound
+            }
+        }
+
+        /// Kills the node, keeps `keep` of the commits it had not synced, and
+        /// starts another one over what is left.
+        async fn kill_and_start(
+            node: Node,
+            mem: &Arc<MemKvEngine>,
+            keep: usize,
+        ) -> (Node, Arc<MemKvEngine>, Arc<ProbeEngine<MemKvEngine>>) {
+            let image = Arc::new(mem.crash_image(keep));
+            node.frontier.shutdown().await;
+            let engine = ProbeEngine::new(Arc::clone(&image));
+            (Node::start(&engine).await, image, engine)
+        }
+
+        /// One schedule: a laggard holds X and Y and goes silent, another device
+        /// removes X, and the node is killed inside prune passes until X's
+        /// tombstone is gone. Then the laggard returns with X and a new add.
+        /// Returns how many passes the kill cut and how many kills it took.
+        async fn laggard_returns_after_kills(seed: u64) -> (u32, u32) {
+            let mut choices = Choices(seed);
+            let mut mem = Arc::new(MemKvEngine::new());
+            let engine = ProbeEngine::new(Arc::clone(&mem));
+            let mut node = Node::start(&engine).await;
+            node.remove("first", &["L"], "T").await;
+            seed_or_map(&node.factory, MAP, KEY, &["X", "Y"], &[]).await;
+            let (_, _, laggards_epoch, slots) = node.sync("dev-lag", 0).await;
+            assert_eq!(slots[KEY].0, tags(&["X", "Y"]), "fixture");
+            node.sync("dev-a", 0).await;
+            node.remove(KEY, &["Y"], "X").await;
+
+            let (mut cut, mut kills, mut filler) = (0, 0, 0);
+            while !node.slot(KEY).await.1.is_empty() {
+                assert!(kills < 40, "seed {seed}: X's tombstone is never pruned");
+                for _ in 0..=choices.below(3) {
+                    filler += 1;
+                    node.remove(&format!("filler{filler}"), &["L"], "T").await;
+                }
+                node.sync("dev-a", node.frontier.current_epoch()).await;
+                node.frontier.quiesce_persists().await;
+                // What a prune may lose is the prune, not the removes before it.
+                crate::storage::datastores::kv_engine::KvEngine::sync(&*mem).expect("sync");
+                let dies_after = choices.below(8);
+                if dies_after < 6 {
+                    mem.arm_death(mem.calls_so_far() + dies_after);
+                }
+                let before = mem.calls_so_far();
+                node.prune().await;
+                cut += u32::from(mem.calls_so_far() > before + dies_after && dies_after < 6);
+                let keep = usize::try_from(choices.below(8)).expect("small");
+                (node, mem, _) = kill_and_start(node, &mem, keep).await;
+                kills += 1;
+            }
+
+            let (conn, d) = node.connect("dev-lag").await;
+            node.push(conn, KEY, &["X", "Y"]).await;
+            assert_eq!(
+                node.slot(KEY).await.0,
+                tags(&["Y"]),
+                "seed {seed}: X came back before the resync"
+            );
+            let root = node.init(conn, MAP, laggards_epoch).await;
+            if !root.full_resync {
+                // A device in good order pushes what it holds.
+                node.push(conn, KEY, &["X", "Y"]).await;
+            }
+            assert_eq!(
+                node.slot(KEY).await.0,
+                tags(&["Y"]),
+                "seed {seed}: X came back"
+            );
+            assert!(root.full_resync, "seed {seed}");
+            let held = node.walk(conn, MAP).await;
+            assert_eq!(
+                held[KEY].0,
+                tags(&["Y"]),
+                "seed {seed}: X is gone on the device"
+            );
+            node.ack(&d, root.covering_epoch.expect("epoch"), conn)
+                .await;
+            assert!(node.frontier.is_tracked(&d), "seed {seed}");
+            node.push(conn, "mine", &["Z"]).await;
+            assert_eq!(node.slot("mine").await.0, tags(&["Z"]), "seed {seed}");
+            node.frontier.shutdown().await;
+            (cut, kills)
+        }
+
+        /// A node killed at random points of its prune passes, over the same
+        /// store each time: the removed value never comes back with the device
+        /// that was away, and that device is back in good order afterwards.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_removed_value_stays_removed_across_node_kills() {
+            let (mut cut, mut kills) = (0, 0);
+            for seed in 0..200 {
+                let (c, k) = laggard_returns_after_kills(seed).await;
+                cut += c;
+                kills += k;
+            }
+            assert!(
+                cut > 100,
+                "fixture: {cut} of {kills} passes were cut by a kill"
             );
         }
     }

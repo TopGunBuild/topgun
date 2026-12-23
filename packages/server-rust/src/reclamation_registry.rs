@@ -16,7 +16,8 @@
 //!    because a reconnecting laggard rejoining the fold lowers the MIN, and that fall is how the
 //!    laggard regains protection. It is not a ratchet and there is no first-claimant latch.
 //! 2. The **executed watermark** ([`ReclamationBoundary::executed_watermark`]) — monotone,
-//!    advanced by exactly one act (the completion of a sweep) and only with `max`, never assigned.
+//!    advanced by exactly one act (the completion of a sweep), restored once at the start from what
+//!    an earlier process stored, and only ever with `max`, never assigned.
 //!    It records what the registry believes has already been reclaimed, and it is the **only**
 //!    boundary a claim is measured against for refusal.
 //!
@@ -222,40 +223,39 @@ pub struct ClaimSetObservation {
 ///
 /// # Never a head, never a caller-supplied boundary (HARD)
 ///
-/// An implementation takes a `boot_floor` at construction and **no method accepts a current epoch,
-/// a head or a watermark as a BOUNDARY, in any form.** The registry derives the executed watermark
-/// itself, from two inputs it can defend: its **own** sweep-start ceiling snapshot, taken from live
-/// claims under the lock, and the durable watermark the consumer reports at sweep end as an
-/// **observed fact**. That watermark is a **clamp input only** — it appears inside a `min(…)` and
-/// can therefore only LOWER the derived value, never raise it — so a head cannot be smuggled in
-/// through it. A recovery high-water such as a rebuild's recovered epoch **MUST NOT** be used as
+/// An implementation takes a `boot_floor` at construction and **no method of this trait accepts a
+/// current epoch, a head or a watermark as a BOUNDARY, in any form.** The registry derives the
+/// executed watermark itself, from two inputs it can defend: its **own** sweep-start ceiling
+/// snapshot, taken from live claims under the lock, and the highest epoch the consumer reports at
+/// sweep end as an **observed fact**. That epoch is a **clamp input only** — it appears inside a
+/// `min(…)` and can therefore only LOWER the derived value, never raise it — so a head cannot be
+/// smuggled in through it. The one value from outside is the watermark an earlier process stored,
+/// restored by [`ReclamationRegistry::restore_executed_watermark`], which refuses claims and
+/// licenses nothing. A recovery high-water such as a rebuild's recovered epoch **MUST NOT** be used as
 /// the floor: that would license reclamation up to nearly head after recovery, which is exactly the
 /// hazard this clause forbids.
 ///
 /// With an empty claim set the ceiling proposal equals the boot floor, and on a registry that has
-/// never swept the executed watermark equals the boot floor.
+/// neither swept nor restored a watermark the executed watermark equals the boot floor.
 ///
 /// # Restart and durability semantics (HARD)
 ///
-/// 1. **The registry is IN-MEMORY ONLY.** Claims and the executed watermark are constructed fresh
-///    at every registry construction and survive no restart. With a boot floor of `0` this is
-///    benign and reproduces the pre-registry behaviour exactly: a restarted registry starts with no
-///    fence and licenses nothing until a claim is registered and a sweep completes.
-/// 2. **`boot_floor` MUST be non-decreasing across restarts.** A floor derived from state that can
-///    regress lets a post-restart sweep reclaim below a pre-restart watermark, and the in-memory
-///    `max`-advance cannot defend against it because the watermark reset too. `0` is trivially
-///    non-decreasing; the first consumer that passes anything else inherits this obligation.
+/// 1. **Claims are IN-MEMORY ONLY.** They are constructed fresh at every registry construction and
+///    survive no restart, so a restarted registry licenses nothing until a claim is registered. The
+///    executed watermark is in memory too, but the consumer keeps it in its store and restores it
+///    ([`ReclamationRegistry::restore_executed_watermark`]) before it registers the first claim.
+/// 2. **The restored watermark MUST NOT go down across restarts**, or a claim below reclaimed
+///    content is admitted. `boot_floor` is another matter: it is the ceiling with no live claim,
+///    and stays `0`.
 /// 3. **A restart drops the whole fold, and the resync fence is the fallback, not the
 ///    prevention.** A claimant protected before a restart is unprotected after it and MUST
 ///    re-register before it needs the content. This is a conscious decision, not an oversight.
-/// 4. **A consumer that PERSISTS the executed watermark MUST persist it strictly AFTER the
-///    reclamation it records is durable, never before.** The reverse ordering leaves the watermark
-///    BEHIND reality after a crash, which admits a claimant into a range whose content is
-///    physically gone — the dangerous direction. The watermark ahead of reality is the safe
-///    direction.
+/// 4. **A consumer that PERSISTS the executed watermark MUST make it durable strictly BEFORE the
+///    first reclamation it covers.** Written after, a crash in between leaves it BEHIND reality,
+///    which admits a claimant into a range whose content is physically gone. Ahead of reality is
+///    the safe side: it costs a resync.
 ///
-/// Items 2–4 constrain consumers that do not exist yet; delivering them is owned by TODO-634, and
-/// they are stated here because the surface they constrain is frozen here.
+/// The tombstone consumer discharges items 1, 2 and 4 (`TG-OR-010`).
 ///
 /// # How a claim leaves the fold
 ///
@@ -334,25 +334,19 @@ pub trait ReclamationBoundary: Send + Sync {
     ///   not call [`Self::end_sweep`], and under the token's type it cannot.
     fn begin_sweep(&self) -> Option<SweepToken>;
 
-    /// End the sweep `token` licensed, reporting the durable watermark the pass observed.
+    /// End the sweep `token` licensed, reporting the highest epoch the pass took.
     ///
     /// # Contract (HARD)
     ///
     /// - This **CONSUMES** the token, by value.
-    /// - `durable_watermark` is the **observed** durable watermark and **NEVER** a chosen
-    ///   boundary. The caller reports a fact; it proposes no number.
-    /// - It **MUST** be the same value the caller's own eligibility filter applied — the hoisted
-    ///   local, never a re-read of the field the filter read. A re-read is equal to the filter's
-    ///   value only while the whole pass runs inside the caller's own lock; the moment the bracket
-    ///   moves outside it, the two diverge and the watermark is driven above what the pass could
-    ///   have reclaimed.
-    /// - The registry derives `max(executed, min(token_snapshot, durable_watermark + 1))`
-    ///   **itself**. The clamp is required, not decorative: a drain's filter is
-    ///   `durable_watermark >= e && ceiling > e`, so the reclaimed set is exactly
-    ///   `{ e : e <= min(ceiling - 1, durable_watermark) }` and a claim at `v` is safe iff
-    ///   `v >= min(ceiling, durable_watermark + 1)`. Using the bare snapshot when the durability
-    ///   fence held the pass BELOW the ceiling would fence claimants against content that still
-    ///   physically exists — a false fence: safe, but it forces resyncs nobody needs.
+    /// - `highest_taken` is the highest epoch the pass took, `0` when it took none, and **NEVER** a
+    ///   chosen boundary. The caller reports a fact; it proposes no number.
+    /// - It is **not** the durability watermark the pass filtered on. That watermark says what the
+    ///   pass could have taken; fencing on it would shut claimants out of a range from which
+    ///   nothing was reclaimed — a false fence: safe, but it forces resyncs nobody needs.
+    /// - The registry derives `max(executed, min(token_snapshot, highest_taken + 1))` **itself**: a
+    ///   claim at `v` is safe iff `v > highest_taken`. The clamp to the snapshot keeps a consumer
+    ///   that reports wrongly from fencing past a live claim.
     /// - The advance is `max`, **never an assignment**. An assignment would drive the watermark
     ///   BACKWARDS whenever a later sweep runs against an empty claim set (where the snapshot falls
     ///   to the boot floor) and re-admit claims into an already-reclaimed range. That is a
@@ -369,7 +363,7 @@ pub trait ReclamationBoundary: Send + Sync {
     ///   error/partial-drop path, so the sweep cannot be left flagged in progress. A pass that
     ///   never began a sweep, and a pass whose `begin_sweep` returned `None`, hold no token and
     ///   have nothing to unwind.
-    fn end_sweep(&self, token: SweepToken, durable_watermark: Epoch);
+    fn end_sweep(&self, token: SweepToken, highest_taken: Epoch);
 
     /// The minimum over live claims under `scope`, or `None` when no claim is recorded.
     ///
@@ -409,7 +403,7 @@ pub trait ReclamationBoundary: Send + Sync {
     fn prune_ceiling(&self, scope: ClaimScope) -> Epoch;
 
     /// The executed watermark under `scope` — the monotone boundary, advanced only by a completed
-    /// sweep and only with `max`.
+    /// sweep (or the restore at the start) and only with `max`.
     ///
     /// This is the value a claim is measured against for refusal, and it is an **upper bound** on
     /// what has been reclaimed rather than a certificate of it.
@@ -781,11 +775,9 @@ impl ReclamationRegistry {
     /// then published as a gauge, so it is confirmable on a `/metrics` scrape rather than only on
     /// a boot line.
     ///
-    /// The registry is **in-memory only**: claims and the executed watermark are fresh at every
-    /// construction and survive no restart. With `boot_floor = 0` that is benign — a restarted
-    /// registry starts with no fence and licenses nothing until a claim is registered and a sweep
-    /// completes. A caller that passes a non-zero floor inherits the obligation that the floor is
-    /// non-decreasing across restarts.
+    /// Claims and the executed watermark are fresh at every construction. A consumer that kept the
+    /// watermark restores it with [`Self::restore_executed_watermark`]; `boot_floor` is not the
+    /// place for it, because the floor is also the ceiling with no live claim.
     #[must_use]
     pub fn new(boot_floor: Epoch) -> Self {
         Self::with_margin(boot_floor, resolve_margin_epochs())
@@ -811,6 +803,21 @@ impl ReclamationRegistry {
             }),
             metrics: RegistryMetrics::new(margin_epochs),
         }
+    }
+
+    /// Restore the executed watermark an earlier process stored. `max`, like every advance, so a
+    /// call never lowers it.
+    ///
+    /// It only refuses claims: the ceiling, and with it what a sweep may take, does not move. To be
+    /// called before the first claim is registered — a live claim below the restored value would
+    /// stay in the fold unprotected.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn restore_executed_watermark(&self, watermark: Epoch) {
+        let mut state = self.lock();
+        let restored = state.executed_watermark(ClaimScope::Global).max(watermark);
+        state.executed.insert(ClaimScope::Global, restored);
+        drop(state);
+        self.metrics.executed_watermark.set(restored as f64);
     }
 
     /// Acquire the state lock, recovering from poisoning rather than propagating a panic.
@@ -941,16 +948,12 @@ impl ReclamationBoundary for ReclamationRegistry {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn end_sweep(&self, token: SweepToken, durable_watermark: Epoch) {
+    fn end_sweep(&self, token: SweepToken, highest_taken: Epoch) {
         let mut state = self.lock();
 
-        // The pass could only reclaim epochs its filter admitted, i.e. below the ceiling AND at
-        // or below the durable watermark, so the safe claim boundary is min(ceiling, w + 1).
-        // Deriving the bare ceiling when the durability fence held the pass back would fence
+        // Deriving the bare ceiling when the pass took less than it was licensed to would fence
         // claimants against content that still physically exists.
-        let candidate = token
-            .ceiling_snapshot
-            .min(durable_watermark.saturating_add(1));
+        let candidate = token.ceiling_snapshot.min(highest_taken.saturating_add(1));
 
         let boot_floor = state.boot_floor;
         let executed = state
