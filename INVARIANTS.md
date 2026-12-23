@@ -2879,7 +2879,16 @@ weaker than a test.
     something was pruned; safe, and never back to normal until they are upgraded.
   - For cursors without a row: a prune of the earlier version whose allowing cursor never reached the
     store.
-  - The op path has no gate (`TG-OR-009`, TODO-1160). The boundary is each node's own.
+  - The op path has no gate (`TG-OR-009`, TODO-1160). A device the server does not know adds a value
+    and loses the ack; the value is removed and its tombstone pruned. When the device returns, its
+    resend is skipped and acked, it keeps the value over the full resync, and the ACK of that resync
+    lets its push in: the value is back, without any restart. Before the readmission by an ACK such a
+    device stayed refused, and lost its own offline values with it.
+  - Each new device counts from its first ACK, so devices that come once and never return keep up to
+    the lag limit of tombstones in memory (about a million at the default epoch width).
+  - A client that does not send a refused ACK's epoch again stays in full resyncs until the epoch
+    moves on or it is started again.
+  - The boundary is each node's own.
 - **Maintaining code:** `store_boundary_or_hand_back`, `forget_lagging`, `highest_epoch`, the
   `ConnectionProgress` of a connection with `set_delivered` and `reset_delivered`, and the
   `PersistMsg::Advance` arm of `cursor_persist_worker` (`tombstone_frontier_impl.rs`);

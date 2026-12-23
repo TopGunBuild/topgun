@@ -68,7 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropped; after a restart the first device to sync could force every other one into a full resync
   although nothing had been dropped; and a device the server did not know could be admitted while the
   first tombstones went during its sync. A device more than 1000 epochs (a million removes at the
-  default `TOPGUN_EPOCH_WIDTH`) behind no longer keeps tombstones from being dropped.
+  default `TOPGUN_EPOCH_WIDTH`) behind no longer keeps tombstones from being dropped; up to that
+  distance every device does, a new one from its first sync, so a server with many one-time visitors
+  holds up to about a million tombstones in memory. One way back for a removed value is left: a device
+  that lost the answer to its own add and was away until the tombstone was dropped (TODO-1160).
 
   A 2.0.x client keeps its own writes and live updates with a 3.0.0 server, but once a removed OR-Map
   value has been stored the server no longer takes back OR-Map records that only this client holds,
