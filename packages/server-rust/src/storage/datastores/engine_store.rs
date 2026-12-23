@@ -741,8 +741,11 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
     let prune_boundary = match prune_boundary {
         None => None,
         Some(value) => match <[u8; 8]>::try_from(value.as_slice()).map(u64::from_be_bytes) {
-            Ok(boundary) if boundary >= 1 => Some(boundary),
-            _ => bail!("{REFUSAL} prune boundary {value:?} is not a u64 of at least 1"),
+            // The recovery epoch has to fit above it.
+            Ok(boundary) if (1..u64::MAX).contains(&boundary) => Some(boundary),
+            _ => bail!(
+                "{REFUSAL} prune boundary {value:?} is not a u64 of at least 1 and below the highest"
+            ),
         },
     };
     let imported = check_flag_mark("import", marker.as_deref())?;

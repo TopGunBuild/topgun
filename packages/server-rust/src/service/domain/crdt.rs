@@ -25,6 +25,7 @@ use tracing::Instrument;
 
 use crate::network::connection::{ConnectionId, ConnectionMetadata, ConnectionRegistry, OwedLoss};
 use crate::network::delta_stage::MapEventKind;
+use crate::network::device_identity::frontier_client_id;
 use crate::service::domain::journal::JournalStore;
 use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry, OpMarkRef};
 use crate::service::domain::predicate::value_to_rmpv;
@@ -418,6 +419,7 @@ impl CrdtService {
             self.validate_schema_for_op(op)?;
             // Last, so an unauthorised op is refused before its slot is read.
             self.admit_or_op(op, Some(partition_id), true).await?;
+            self.hold_tombstones_for_adder(&metadata_snapshot, std::slice::from_ref(op));
             (
                 StampPolicy::Mint,
                 ctx.principal.as_ref().map(ReplayScope::of),
@@ -551,6 +553,7 @@ impl CrdtService {
                 // Last, so an unauthorised op is refused before its slot is read.
                 self.admit_or_op(op, None, true).await?;
             }
+            self.hold_tombstones_for_adder(&metadata_snapshot, ops);
             // All ops validated — apply them sequentially with sanitized timestamps.
             // Each op's partition is derived from its own key. A batch a transport
             // dispatches is already split and carries its partition; a batch built
@@ -648,6 +651,22 @@ impl CrdtService {
         }
 
         Ok(answer.into_response(last_id))
+    }
+
+    /// Makes the tombstone prune wait for the device behind `connection` before
+    /// admitted `ops` that hold an OR add are applied (`TG-OR-010`). The device may
+    /// lose the ack and send the add again after somebody removed the value, and then
+    /// only the tombstone tells the resend from a new add.
+    ///
+    /// The identity is read off the connection, never off the wire.
+    fn hold_tombstones_for_adder(&self, connection: &ConnectionMetadata, ops: &[ClientOp]) {
+        let (Some(frontier), Some(device_id)) = (&self.frontier, &connection.device_id) else {
+            return;
+        };
+        if ops.iter().any(|op| classify_op(op) == OpClass::OrAdd) {
+            let principal = connection.principal.as_ref().map(|p| p.id.as_str());
+            frontier.hold_tombstones_for(&frontier_client_id(principal, device_id));
+        }
     }
 
     /// Snapshots connection metadata by ID, releasing the read lock immediately.
@@ -3144,7 +3163,6 @@ mod tests {
 
     use super::*;
     use crate::network::connection::{ConnectionKind, ConnectionRegistry};
-    use crate::network::device_identity::frontier_client_id;
     use crate::service::domain::query::QueryRegistry;
     use crate::service::domain::schema::SchemaService;
     use crate::service::operation::{service_names, OperationContext, OperationResponse};
@@ -10267,6 +10285,115 @@ mod tests {
             "the writer is untracked (forgotten) from the frontier's view"
         );
         (svc, factory, conn)
+    }
+
+    /// The device behind an admitted OR add is waited for by the prune before the add changes
+    /// its slot (`TG-OR-010`); nobody else gets a claim here.
+    #[tokio::test]
+    async fn a_device_that_adds_is_waited_for() {
+        use crate::reclamation_registry::{ClaimScope, ReclamationBoundary as _};
+        use topgun_core::messages::base::ClientOp;
+        let or_add = |key: &str| ClientOp {
+            id: Some(format!("add-{key}")),
+            map_name: "m".to_string(),
+            key: key.to_string(),
+            or_record: Some(Some(topgun_core::ORMapRecord {
+                value: rmpv::Value::from(1),
+                timestamp: make_timestamp(),
+                tag: "R".to_string(),
+                ttl_ms: None,
+            })),
+            ..Default::default()
+        };
+        let or_remove = |key: &str, tag: &str| ClientOp {
+            or_record: None,
+            or_tag: Some(Some(tag.to_string())),
+            ..or_add(key)
+        };
+        let frame = |ctx: OperationContext, ops: &[ClientOp], batch: bool| {
+            if batch {
+                Operation::OpBatch {
+                    ctx,
+                    payload: OpBatchMessage {
+                        payload: topgun_core::messages::OpBatchPayload {
+                            ops: ops.to_vec(),
+                            ..Default::default()
+                        },
+                    },
+                }
+            } else {
+                Operation::ClientOp {
+                    ctx,
+                    payload: ClientOpMessage {
+                        payload: ops[0].clone(),
+                    },
+                }
+            }
+        };
+        let device = frontier_client_id(None, "dev-untracked");
+        let over = |conn: Option<ConnectionId>| {
+            let mut ctx = make_ctx_for_key("k1");
+            ctx.connection_id = conn;
+            ctx
+        };
+
+        for batch in [false, true] {
+            let (svc, factory, conn) = armed_service_with_untracked_device().await;
+            let frontier = Arc::clone(svc.frontier.as_ref().expect("wired"));
+            let ceiling = || frontier.reclamation().prune_ceiling(ClaimScope::Global);
+            assert_eq!(ceiling(), 0, "fixture: nobody is waited for");
+            let mut parked = svc.test_park_before_acquire("m", "k1");
+            let op = frame(over(Some(conn)), &[or_add("k1")], batch);
+            let adding = tokio::spawn(Arc::clone(&svc).oneshot(op));
+            parked.wait_parked().await;
+            assert_eq!(ceiling(), 1, "batch {batch}: before the slot changes");
+            assert!(read_or_map(&factory, "m", "k1").await.0.is_empty());
+            // Whoever removes the value now does so at the epoch of the claim or a later one.
+            frontier.stamp_tombstone("m", "k1", "R");
+            assert_eq!(ceiling(), 1);
+            parked.release();
+            adding.await.expect("join").expect("accepted");
+            assert!(!frontier.is_tracked(&device), "waited for, not admitted");
+        }
+
+        for (case, ops) in [
+            ("no OR add", vec![or_remove("k1", "R")]),
+            (
+                "a refused frame",
+                vec![or_add("k1"), or_remove("k1", "a|b")],
+            ),
+        ] {
+            let (svc, _, conn) = armed_service_with_untracked_device().await;
+            let answer = Arc::clone(&svc)
+                .oneshot(frame(over(Some(conn)), &ops, true))
+                .await;
+            assert_eq!(answer.is_err(), ops.len() > 1, "fixture: {case}");
+            let frontier = svc.frontier.as_ref().expect("wired");
+            assert_eq!(frontier.reclamation().claim(&device), None, "{case}");
+        }
+
+        // A connection without a device identity, and HTTP.
+        let (svc, _, conn) = armed_service_with_untracked_device().await;
+        let handle = svc.connection_registry.get(conn).expect("connected");
+        handle.metadata.write().await.device_id = None;
+        let mut http = over(None);
+        http.caller_origin = CallerOrigin::HttpClient;
+        http.principal = Some(topgun_core::Principal {
+            id: "user".to_string(),
+            roles: Vec::new(),
+            tenant: None,
+            kind: topgun_core::types::PrincipalKind::User,
+        });
+        for ctx in [over(Some(conn)), http] {
+            for batch in [false, true] {
+                Arc::clone(&svc)
+                    .oneshot(frame(ctx.clone(), &[or_add("k1")], batch))
+                    .await
+                    .expect("accepted");
+            }
+        }
+        let frontier = svc.frontier.as_ref().expect("wired");
+        assert_eq!(frontier.reclamation().live_claims(ClaimScope::Global), 0);
     }
 
     #[tokio::test]

@@ -1718,7 +1718,15 @@ impl SyncService {
                     // guard: a client that crosses the forget-lag threshold mid-batch
                     // (a concurrent stamp advancing `current_epoch`, or an active
                     // forget) is caught here and this key skipped, not merged.
-                    if !frontier.gate_decision_holds_at_commit(GateToken { client }) {
+                    //
+                    // So is a connection that lost its device to a newer one: the
+                    // device may have been admitted again there, over a snapshot this
+                    // connection never held.
+                    let owns_device = ctx.connection_id.is_some_and(|conn| {
+                        self.connection_registry.is_current_owner(&client, conn)
+                    });
+                    if !owns_device || !frontier.gate_decision_holds_at_commit(GateToken { client })
+                    {
                         continue;
                     }
                 }
@@ -5227,6 +5235,8 @@ mod tests {
         let (handle, _rx) = reg.register(ConnectionKind::Client, &ConnectionConfig::default());
         handle.metadata.write().await.device_id = Some(device_id.to_string());
         let client = frontier_client_id(None, device_id);
+        // As the server binds a device: the newest connection owns it.
+        reg.claim_device_ownership(client.clone(), handle.id);
         (handle.id, client)
     }
 
@@ -5333,6 +5343,63 @@ mod tests {
             1,
             "a tracked client's push merges under the per-key gate→commit span"
         );
+    }
+
+    /// A connection that loses its device while its push is being merged: what was merged
+    /// before stays, the next entry is not taken, and the new owner's push is.
+    #[tokio::test]
+    async fn a_push_stops_where_its_connection_loses_the_device() {
+        let (svc, factory, frontier, registry) = make_gated_service();
+        let (old, client) = register_device(&registry, "dev-moving").await;
+        frontier.stamp_tombstone("omap", "seed", "seed-tag"); // current_epoch = 1
+        frontier.set_delivered(old, 100);
+        assert!(frontier.confirm_apply_ack(&client, 1, old).await, "track");
+        frontier.set_durable_epoch_watermark(1000); // protection active
+        let push = |conn: ConnectionId, keys: &[&str]| {
+            let mut ctx = make_ctx(service_names::SYNC);
+            ctx.connection_id = Some(conn);
+            let entries = keys
+                .iter()
+                .map(|key| match push_op(ctx.clone(), "omap", key, "R") {
+                    Operation::ORMapPushDiff { payload, .. } => payload.payload.entries[0].clone(),
+                    other => panic!("expected a push, got {other:?}"),
+                });
+            Operation::ORMapPushDiff {
+                payload: ORMapPushDiff {
+                    payload: ORMapPushDiffPayload {
+                        map_name: "omap".to_string(),
+                        entries: entries.collect(),
+                    },
+                },
+                ctx,
+            }
+        };
+
+        // The push waits for the writer of its second key, with the first one merged.
+        let second = svc.key_writer.acquire("omap", "k2").await;
+        let pushing = tokio::spawn(Arc::clone(&svc).oneshot(push(old, &["k1", "k2"])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stored_record_count(&factory, "omap", "k1").await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture: the first entry is merged");
+        let (new, _) = register_device(&registry, "dev-moving").await;
+        frontier.set_delivered(new, 100);
+        drop(second);
+        pushing.await.expect("join").expect("a push is answered");
+        assert_eq!(
+            stored_record_count(&factory, "omap", "k2").await,
+            0,
+            "the connection no longer owns its device"
+        );
+
+        Arc::clone(&svc)
+            .oneshot(push(new, &["k2"]))
+            .await
+            .expect("a push is answered");
+        assert_eq!(stored_record_count(&factory, "omap", "k2").await, 1);
     }
 
     /// AC17 (fail-closed, identity dimension): an unknown identity (a connection
