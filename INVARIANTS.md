@@ -2831,6 +2831,100 @@ weaker than a test.
   nothing), TODO-1069 (a replayed client op applied twice).
 - **Status:** decided, **enforced**; the residues above are stated, not prevented.
 
+### TG-OR-010: How far the tombstone prune got is on disk before the first tombstone goes, and a device below it comes back only through a full resync
+
+- **Scope:** `TombstoneFrontier` (`tombstone_frontier_impl.rs`): `drain_prunable_tombstones`,
+  `rebuild_from_durable_store`, `advance_on_ack`, `is_protection_active` and the cursor worker;
+  `ReclamationRegistry::{end_sweep, restore_executed_watermark}`; `MapDataStore::{prune_boundary,
+  raise_prune_boundary}` in the engine store and through the write-behind store.
+- **Statement:** the prune boundary `P` is one past the highest epoch whose tombstones a prune
+  pass took, 1 while none did. A device whose confirmed epoch lies below `P` may hold a value
+  whose removal nothing records any more, so its claim is refused.
+  1. *Written before.* A pass that takes an epoch hands its tombstones out only after the store
+     holds one past the highest epoch taken, synced, in an engine commit of its own, past the
+     write-behind buffer and the WAL. Only the store compares, with the value it has durably
+     stored, and never lowers it; a pass calls it whatever the memory says. If the call fails, no
+     slot changes, every reference goes back to the index, and a later pass calls again.
+  2. *What was taken.* The executed watermark in memory rises to the same value in the lock
+     section that takes the epochs out, before the call: a claim that arrives during the write is
+     measured against it. A pass that takes nothing refuses nobody. Before the sweep, in the same
+     lock section, a pass forgets every tracked device the re-admission gate refuses for its lag.
+  3. *The start.* The row with 1 is stored, synced, before the first cursor row of a store.
+     Before the server listens, the watermark is restored from the row, and the recovery epoch
+     lies above `P` and above every stored cursor. Cursors without a row come from an earlier
+     version: the highest of them becomes `P` and is stored. A failed read or write refuses the
+     start.
+  4. *The gate* is active while the durability watermark is above 0 or `P` is above 1.
+  5. *Re-admission.* A gated init notes the current epoch for its connection, the lowest of them if
+     there are several. An ACK at or above it tracks the device at that epoch, or leaves a higher
+     cursor, and admits the connection's pushes; an ACK below it changes nothing, nor does one
+     whose noted epoch was pruned meanwhile. Once something was pruned, the ACK of an untracked
+     device on a connection that had an OR response without the gate changes nothing either: no claim
+     of its own kept the tombstones while it walked.
+- **What a refused ACK means:** the server answers nothing. On the open connection the device's own
+  writes and the live events go on; its walk pushes are dropped. The next connection is a full
+  resync again. A resync is overtaken only if its epoch is closed and every tracked device has
+  confirmed a later one, or was forgotten, before its ACK arrives, so progress is expected, not
+  assured.
+- **Not claimed:**
+  - Tombstones that go without a prune: a whole-key remove or an LWW write on an OR key, and the
+    deletion of a tenant. Live values go with them, and `P` says nothing.
+  - A store restored from before both the add and the remove of a value: a device that has the value
+    and never heard of the remove pushes it back.
+  - A full resync drops what its device holds beyond its pending ops and the server does not hold.
+    Every reloaded device gets one while the gate is active (TODO-739).
+  - A device that never returns holds the prune back until it is more than the lag limit behind
+    (1000 epochs); expiry by silence is TODO-669, its cursor row TODO-581.
+  - Clients that know no `CLIENT_APPLY_ACK` or no `claimedEpoch` are gated at every init once
+    something was pruned; safe, and never back to normal until they are upgraded.
+  - For cursors without a row: a prune of the earlier version whose allowing cursor never reached the
+    store.
+  - The op path has no gate (`TG-OR-009`, TODO-1160). The boundary is each node's own.
+- **Maintaining code:** `store_boundary_or_hand_back`, `forget_lagging`, `highest_epoch`, the
+  `ConnectionProgress` of a connection with `set_delivered` and `reset_delivered`, and the
+  `PersistMsg::Advance` arm of `cursor_persist_worker` (`tombstone_frontier_impl.rs`);
+  `raise_prune_boundary` (`engine_store.rs`, `write_behind.rs`).
+- **Enforcing test:** `tombstone_frontier_impl.rs::prune_boundary_tests` —
+  `a_restart_keeps_the_boundary_and_licenses_nothing_with_it`,
+  `the_boundary_is_one_past_the_highest_epoch_taken`,
+  `the_boundary_is_stored_before_the_first_slot_and_again_after_a_refusal`,
+  `a_claim_that_arrives_during_the_boundary_write_is_measured_against_it`,
+  `no_crash_leaves_a_pruned_slot_above_the_stored_boundary_mem`,
+  `no_crash_leaves_a_pruned_slot_above_the_stored_boundary_redb`,
+  `the_boundary_passes_the_buffer_and_the_wal`, `a_failed_store_is_not_called_for_the_boundary`,
+  `a_pruned_store_without_a_tombstone_is_protected`,
+  `the_recovery_epoch_is_above_a_stored_boundary`,
+  `restarts_of_a_store_that_never_pruned_refuse_nobody`,
+  `cursors_of_an_older_version_give_the_highest_as_boundary`,
+  `a_pass_forgets_the_devices_the_gate_refuses_for_their_lag`; and
+  `a_pass_that_takes_nothing_refuses_no_claim`. `sim/tombstone_gc_proof.rs::prune_boundary` —
+  `a_refused_device_is_readmitted_by_its_full_resync`,
+  `a_first_prune_during_an_unknown_devices_walk_does_not_admit_it`,
+  `a_later_gated_init_does_not_make_up_for_an_ungated_one`,
+  `an_ack_below_the_resync_epoch_changes_nothing`,
+  `two_gated_inits_are_admitted_at_the_lower_epoch`,
+  `a_regressed_device_keeps_its_cursor_and_is_admitted`,
+  `a_resync_overtaken_by_a_prune_is_refused_and_the_next_one_succeeds`,
+  `a_store_that_pruned_gates_without_a_tombstone_in_it`, `a_lone_boundary_locks_nobody_out`,
+  `a_forgotten_device_whose_row_stayed_is_resynced`,
+  `a_removed_value_stays_removed_across_node_kills` (a node killed at random points of its prune
+  passes). `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down`
+  (`engine_store_tests.rs`). Integration, real server:
+  `tests/integration-rust/or-prune-restart.test.ts`.
+  Shown red with: the write-behind store not forwarding the calls; the watermark not restored, or
+  the boundary passed as the boot floor; the boundary without the "one past", or the durability
+  watermark reported to `end_sweep`; the boundary written after the slots, its error ignored, its
+  commit not synced, the call skipped when memory already stands there, or memory raised after the
+  call; the gate asking only for the durability watermark; the boundary left out of the recovery
+  epoch; every ACK after a gated init admitting, the last init's epoch counting instead of the
+  lowest, the ACK after an ungated init tracking; a pass that forgets nobody, or a device at the
+  limit; no row before the first cursor, or the cursors winning over the row; a lower value
+  overwriting the row.
+- **Violation consequence:** a device that was away while a value was removed and its tombstone
+  pruned brings the value back for everyone after a restart; or a refused device never comes back.
+- **Discovered by:** TODO-1182.
+- **Status:** decided, **enforced**; the residues above are stated, not prevented.
+
 ### TG-MRK-001: The OR-Map Merkle leaf hash is set-canonical (order-independent)
 
 - **Scope:** `merkle_leaf_hash` (`map_data_store.rs`), mirrored bit-identically by the TS client's
@@ -2947,7 +3041,8 @@ weaker than a test.
   acknowledged or pushed to the client after the init may be missing from it, and no later walk of
   the connection brings it. It takes no op out of the op log and deletes no op row. **Reload limit:** a reloaded device claims epoch 0 (its confirmed
   epoch is not persisted), so under active protection it is answered with a full resync, not the
-  in-sync branch; tracker TODO-739.
+  in-sync branch; tracker TODO-739. The ACK that ends the resync admits the device again
+  (`TG-OR-010`).
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
   map and kind inside `MerkleSession`, `map_data_store.rs`); the on-demand flat fold of the
   in-memory fallback (`MerkleSyncManager::aggregate_lww_root_hash` / `aggregate_ormap_root_hash` /
@@ -6636,7 +6731,10 @@ weaker than a test.
   import-pending mark `wal_import_pending` (`[0x01]`) is written only in the batch that clears
   the migration mark and deleted only in the import batch; the two marks are never present
   together (both present is refused at open), and a mark holding anything but `[0x01]` is
-  refused.
+  refused. The prune boundary `prune_boundary` (u64 BE, `TG-OR-010`) is written only by
+  `raise_prune_boundary`, in a synced batch of its own, and never lowered; a value that is not
+  8 bytes, or 0, is refused at open. A binary built before that row refuses a store that holds
+  it as unknown metadata, which is wanted: it would prune without raising the boundary.
 - **Maintaining code:** `engine_store.rs` — `read_store_metadata`, `format_rows`, `open`,
   `open_for_migration`, `read_migration_mark`, `write_records` (the `SetMigrationMark(None)` and
   `MarkWatermarksImported` arms), `import_applied_watermarks`.
@@ -6647,7 +6745,8 @@ weaker than a test.
   `s20_a_non_empty_engine_without_format_metadata_is_refused`,
   `s21_a_key_in_a_reserved_keyspace_is_refused_at_open`,
   `s29_a_store_with_a_migration_mark_is_refused_by_open_and_admitted_by_open_for_migration`,
-  `s30_a_migration_mark_is_written_in_the_batch_of_its_records` — in
+  `s30_a_migration_mark_is_written_in_the_batch_of_its_records`,
+  `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down` — in
   `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
   engines (`mem`, `redb`, `rocksdb` arms);
   `a15_the_engine_refuses_malformed_partition_metadata` and
