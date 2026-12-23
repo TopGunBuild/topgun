@@ -212,6 +212,8 @@ These throw, here and in `ORMap.add`, `topic.publish` and the filter of a query 
 | A value that contains itself, or has more than 200 levels | a flatter value |
 | A field named `__proto__` | another name |
 
+The 200 levels hold for a filter too, and each `and` / `or` inside another takes two. For a long list write `Predicates.or(...list)` or `Predicates.isIn(field, values)`, not a chain of `or(or(…), …)`.
+
 ### `getORMap(name)`
 
 ```typescript

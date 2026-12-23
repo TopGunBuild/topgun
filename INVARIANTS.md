@@ -7476,7 +7476,8 @@ weaker than a test.
 ### TG-VAL-001: The value that `set` and `add` return is the value every reader gets, or the write throws
 
 - **Scope:** the TypeScript client: `LWWMap.set`, `ORMap.add`, `TopicHandle.publish`, the filter of
-  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, and `ORMap.remove` by value.
+  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, every method of `IndexedLWWMap` and
+  `IndexedORMap` that takes a query, and `ORMap.remove` by value.
 - **Statement:** a value an app writes is replaced, before its record is made, by what JSON would store
   of it, as a copy that shares no object, array or buffer with it (a `Date` becomes its ISO text, an
   instance a plain object; bytes, `NaN` and the infinities stay, unlike in JSON). Where that would lose
@@ -7484,7 +7485,8 @@ weaker than a test.
   any record, op or notification: a built-in without a plain form (told by its tag, so also one of
   another realm), a `bigint` beyond the safe integers, an invalid date, a field named `__proto__`, more
   than 200 levels, which ends a cycle too. The record, memory, listeners, live queries, the local
-  storage, the op and the wire hold that copy. A query's filter is converted by the same function.
+  storage, the op and the wire hold that copy. A query's filter is converted by the same function,
+  where `undefined` stays as given, so a stored date is never compared with a `Date`.
 - **Why before the record:** Merkle leaves hash keys, stamps and tags, never values, so two devices
   that hold different values have equal roots and no sync ever repairs them. An op that cannot be
   encoded would keep every later one from being sent.
@@ -7493,11 +7495,14 @@ weaker than a test.
   it is; it writes nothing back.
 - **Not claimed:** `#private` fields of an instance are dropped without a word, for the writer too;
   TypeScript does not warn an app whose type says `Date`; the arguments of `executeOnKey` and the
-  predicate of `hybridSearch` have only the serializer under them; an object got from `get` and changed
+  predicate of `hybridSearch` have only the serializer under them; a query given to the parts of an
+  indexed map (`getQueryOptimizer()`, `getLiveQueryManager()`, `getStandingQueryRegistry()`, an index)
+  is used as it is; an object got from `get` and changed
   in place without a `set`; a `{}` that an earlier client made of a `Date`; a client of 2.x, which goes on
   writing `{}`; `undefined` as the whole value; `-0` arrives as `0`.
 - **Maintaining code:** `packages/core/src/storable.ts` — `toStorable`; its callers in `LWWMap.ts`,
-  `ORMap.ts`, `packages/client/src/QueryHandle.ts` (`storableFilter`), `TopicHandle.ts` and
+  `ORMap.ts`, `IndexedLWWMap.ts`, `IndexedORMap.ts`, `packages/client/src/QueryHandle.ts`,
+  `HybridQueryHandle.ts`, `TopicHandle.ts` and
   `packages/adapters/src/IDBAdapter.ts` (`readable`).
 - **Enforcing test:** `packages/core/src/__tests__/storable.test.ts`,
   `packages/client/src/__tests__/storableValues.test.ts`,
