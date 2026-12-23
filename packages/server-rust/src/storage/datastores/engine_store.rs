@@ -6,7 +6,7 @@
 //!
 //! | First byte | Keyspace | Key after the byte | Value |
 //! |---|---|---|---|
-//! | `0x00` | store metadata | `format`, `next_map_id`, `ack_mode`, `migration`, `wal_watermark`, `wal_import_pending`, `keyring`, `seal_pass` | u32 BE `1`; u32 BE; u8 `0` (local); opaque bytes; `[0x01]`; `[0x01]`; [`KeyringRow`]; [`SealPass`] |
+//! | `0x00` | store metadata | `format`, `next_map_id`, `ack_mode`, `migration`, `wal_watermark`, `wal_import_pending`, `keyring`, `seal_pass`, `prune_boundary` | u32 BE `1`; u32 BE; u8 `0` (local); opaque bytes; `[0x01]`; `[0x01]`; [`KeyringRow`]; [`SealPass`]; u64 BE |
 //! | `0x01` | map by name | the map name, UTF-8 | map id u32 BE ‖ flags u8 |
 //! | `0x02` | map by id | map id u32 BE | the map name, UTF-8 |
 //! | `0x10` | primary records | partition u32 BE ‖ map id u32 BE ‖ user key | the record's msgpack, plain or sealed |
@@ -59,6 +59,11 @@
 //! mark `wal_import_pending` is put in the batch that ends a migration and
 //! deleted only in the import batch; the two are never present together.
 //! Both hold exactly `[0x01]`; a malformed `0x20` key or value is refused.
+//!
+//! The `prune_boundary` row (`TG-OR-010`) is written only by
+//! [`MapDataStore::raise_prune_boundary`], synced, and never lowered. A store
+//! no device confirmed an epoch in holds none; a value that is not 8 bytes,
+//! or 0, is refused at open.
 //!
 //! # Sealed values (`TG-ENC-002`, `TG-ENC-004`)
 //!
@@ -142,6 +147,8 @@ pub const META_WAL_IMPORT_PENDING: &[u8] = b"wal_import_pending";
 pub const META_KEYRING: &[u8] = b"keyring";
 /// Metadata name of an unfinished seal or unseal pass ([`SealPass`]).
 pub const META_SEAL_PASS: &[u8] = b"seal_pass";
+/// Metadata name of the prune boundary (u64 BE, at least 1).
+pub const META_PRUNE_BOUNDARY: &[u8] = b"prune_boundary";
 /// The one format this binary reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -594,6 +601,8 @@ struct StoreMetadata {
     max_version: u64,
     /// The next map id the store issues.
     next_map_id: u32,
+    /// The prune boundary row, if the store has one.
+    prune_boundary: Option<u64>,
 }
 
 /// Refuses a one-byte mark whose value is not `[0x01]`.
@@ -690,6 +699,7 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
     let mut pending = None;
     let mut keyring = None;
     let mut seal_pass = None;
+    let mut prune_boundary = None;
     let meta = KeyRange {
         start: Some(vec![KS_META]),
         end: Some(vec![KS_MAP_BY_NAME]),
@@ -705,6 +715,7 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
             META_WAL_IMPORT_PENDING => pending = Some(value),
             META_KEYRING => keyring = Some(value),
             META_SEAL_PASS => seal_pass = Some(value),
+            META_PRUNE_BOUNDARY => prune_boundary = Some(value),
             other => bail!(
                 "{REFUSAL} unknown metadata {:?}",
                 String::from_utf8_lossy(other)
@@ -726,6 +737,13 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
         None => bail!("{REFUSAL} no next map id metadata"),
         Some(v) if v.len() == 4 && be_u32(v) >= 1 => be_u32(v),
         Some(v) => bail!("{REFUSAL} next map id {v:?} is not a u32 of at least 1"),
+    };
+    let prune_boundary = match prune_boundary {
+        None => None,
+        Some(value) => match <[u8; 8]>::try_from(value.as_slice()).map(u64::from_be_bytes) {
+            Ok(boundary) if boundary >= 1 => Some(boundary),
+            _ => bail!("{REFUSAL} prune boundary {value:?} is not a u64 of at least 1"),
+        },
     };
     let imported = check_flag_mark("import", marker.as_deref())?;
     let import_pending = check_flag_mark("import-pending", pending.as_deref())?;
@@ -764,6 +782,7 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
         keyring,
         max_version,
         next_map_id,
+        prune_boundary,
     }))
 }
 
@@ -914,6 +933,10 @@ pub struct EngineMapDataStore<E: KvEngine> {
     pass_sync: Option<bool>,
     /// A WAL has been opened over this store; never cleared.
     wal_attached: AtomicBool,
+    /// The prune boundary row as last durably stored (`TG-OR-010`). Held
+    /// across the write that raises it, so two raises cannot leave the lower
+    /// value on disk.
+    prune_boundary: Mutex<Option<u64>>,
     /// The effective unwrapped keyring: `None` for a store that never had
     /// encryption on. Values are sealed while it has an active key.
     keyring: Option<Arc<Keyring>>,
@@ -939,7 +962,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
     /// only [`Self::open_sealed`] opens (`TG-ENC-006`); an engine error.
     pub fn open(engine: Arc<E>) -> anyhow::Result<Self> {
         let metadata = read_store_metadata(&*engine.snapshot()?)?;
-        let (committed, next_map_id) = match metadata {
+        let (committed, next_map_id, prune_boundary) = match metadata {
             Some(StoreMetadata {
                 keyring: Some(_), ..
             }) => {
@@ -951,7 +974,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                     batch.put(key, value);
                 }
                 engine.write(batch, WriteOptions { sync: true })?;
-                (Committed::EMPTY, FIRST_MAP_ID)
+                (Committed::EMPTY, FIRST_MAP_ID, None)
             }
             Some(StoreMetadata {
                 migration: Some(_), ..
@@ -962,6 +985,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 applied,
                 max_version,
                 next_map_id,
+                prune_boundary,
                 ..
             }) => (
                 Committed {
@@ -969,9 +993,16 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                     max_version,
                 },
                 next_map_id,
+                prune_boundary,
             ),
         };
-        Ok(Self::over(engine, &committed, next_map_id, None))
+        Ok(Self::over(
+            engine,
+            &committed,
+            next_map_id,
+            prune_boundary,
+            None,
+        ))
     }
 
     /// Opens the store over `engine` with the keys of `encryption`,
@@ -991,12 +1022,12 @@ impl<E: KvEngine> EngineMapDataStore<E> {
     pub fn open_sealed(engine: Arc<E>, encryption: &Encryption) -> anyhow::Result<Self> {
         let metadata = read_store_metadata(&*engine.snapshot()?)?;
         let mut batch = WriteBatch::new();
-        let (committed, next_map_id, row) = match metadata {
+        let (committed, next_map_id, prune_boundary, row) = match metadata {
             None => {
                 for (key, value) in format_rows() {
                     batch.put(key, value);
                 }
-                (Committed::EMPTY, FIRST_MAP_ID, None)
+                (Committed::EMPTY, FIRST_MAP_ID, None, None)
             }
             Some(StoreMetadata {
                 migration: Some(_), ..
@@ -1008,6 +1039,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 keyring,
                 max_version,
                 next_map_id,
+                prune_boundary,
                 ..
             }) => (
                 Committed {
@@ -1015,6 +1047,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                     max_version,
                 },
                 next_map_id,
+                prune_boundary,
                 keyring,
             ),
         };
@@ -1078,6 +1111,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
             engine,
             &committed,
             next_map_id,
+            prune_boundary,
             keyring.map(Arc::new),
         ))
     }
@@ -1212,6 +1246,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
         engine: Arc<E>,
         committed: &Committed,
         next_map_id: u32,
+        prune_boundary: Option<u64>,
         keyring: Option<Arc<Keyring>>,
     ) -> Self {
         Self {
@@ -1225,6 +1260,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
             durable: AtomicU64::new(0),
             pass_sync: None,
             wal_attached: AtomicBool::new(false),
+            prune_boundary: Mutex::new(prune_boundary),
             keyring,
             #[cfg(test)]
             registry_park: Mutex::new(None),
@@ -1272,7 +1308,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
         initial_mark: &[u8],
     ) -> anyhow::Result<(Self, Vec<u8>)> {
         let metadata = read_store_metadata(&*engine.snapshot()?)?;
-        let (mark, applied, next_map_id) = match metadata {
+        let (mark, applied, next_map_id, prune_boundary) = match metadata {
             None => {
                 // One batch, so no crash point leaves a formatted store
                 // without its mark.
@@ -1282,13 +1318,14 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 }
                 batch.put(meta_key(META_MIGRATION), initial_mark.to_vec());
                 engine.write(batch, WriteOptions { sync: true })?;
-                (initial_mark.to_vec(), Committed::EMPTY, FIRST_MAP_ID)
+                (initial_mark.to_vec(), Committed::EMPTY, FIRST_MAP_ID, None)
             }
             Some(StoreMetadata {
                 migration: Some(mark),
                 applied,
                 max_version,
                 next_map_id,
+                prune_boundary,
                 ..
             }) => (
                 mark,
@@ -1297,6 +1334,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                     max_version,
                 },
                 next_map_id,
+                prune_boundary,
             ),
             Some(StoreMetadata {
                 migration: None, ..
@@ -1304,7 +1342,10 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 "store format: refusing to resume a migration: the store has no migration mark"
             ),
         };
-        Ok((Self::over(engine, &applied, next_map_id, None), mark))
+        Ok((
+            Self::over(engine, &applied, next_map_id, prune_boundary, None),
+            mark,
+        ))
     }
 
     /// The migration mark of `engine`, read from one snapshot; writes nothing.
@@ -2599,6 +2640,27 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
         ops.push(RecordOp::MarkWatermarksImported);
         self.write_records(&ops, WriteOptions { sync: true })?;
         held.applied = next;
+        Ok(())
+    }
+
+    fn prune_boundary(&self) -> anyhow::Result<Option<u64>> {
+        Ok(*self.prune_boundary.lock())
+    }
+
+    fn raise_prune_boundary(&self, boundary: u64) -> anyhow::Result<()> {
+        let mut held = self.prune_boundary.lock();
+        if held.unwrap_or(0) >= boundary {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(
+            meta_key(META_PRUNE_BOUNDARY),
+            boundary.to_be_bytes().to_vec(),
+        );
+        self.engine.write(batch, WriteOptions { sync: true })?;
+        // Only now: after a failed write the value may not be on disk, and
+        // the next raise has to write it again.
+        *held = Some(boundary);
         Ok(())
     }
 }

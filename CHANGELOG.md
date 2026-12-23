@@ -57,6 +57,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   site's data is cleared or the app deletes it from the storage before the client starts
   (`getPendingOps()`, `deleteOp(id)`).
   A write that changed only a `Date` did not show in a live query.
+- **Fixed (server): a removed OR-Map value no longer comes back after a restart (`TG-OR-010`).** Once
+  every known device has confirmed a remove, the server drops its record of it (the tombstone). How
+  far it had done so was kept in memory only, so after a restart a device that had been away since
+  before the remove was taken for one in good order and pushed the removed value back for everyone.
+  The server now stores that boundary durably before it drops the first tombstone, and answers a
+  device behind it with a full resync, however often and however abruptly it was restarted. Three
+  further faults of the same mechanism are fixed: a device that needed a full resync was answered
+  with one again on every later connection of that server process, and what its syncs pushed was
+  dropped; after a restart the first device to sync could force every other one into a full resync
+  although nothing had been dropped; and a device the server did not know could be admitted while the
+  first tombstones went during its sync. A device more than 1000 epochs (a million removes at the
+  default `TOPGUN_EPOCH_WIDTH`) behind no longer keeps tombstones from being dropped; up to that
+  distance every device does, a new one from its first sync, so a server with many one-time visitors
+  holds up to about a million tombstones in memory. One way back for a removed value is left: a device
+  that lost the answer to its own add and was away until the tombstone was dropped (TODO-1160).
+
+  A 2.0.x client keeps its own writes and live updates with a 3.0.0 server, but once a removed OR-Map
+  value has been stored the server no longer takes back OR-Map records that only this client holds,
+  and the client can go on showing a value that was removed while it was away; upgrade the client.
+- **Changed (on-disk format): the store holds the prune boundary (`TG-OR-010`, `TG-ENG-006`).** One new
+  metadata row, `prune_boundary`, is written once a device has confirmed an OR-Map epoch. Nothing has
+  to be done on an upgrade. A RocksDB server binary built before this change refuses a data directory
+  that holds the row (`store format: refusing to open: unknown metadata "prune_boundary"`, exit 1,
+  changing no record), because it would drop tombstones without recording it.
 
 - **Changed (server, protocol): a replayed operation is confirmed on the replaying connection's
   live queries (`TG-LIVE-008`, `TG-SYNC-005`).** When a client resends over WebSocket a

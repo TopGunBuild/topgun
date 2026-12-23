@@ -1310,6 +1310,35 @@ pub trait MapDataStore: Send + Sync {
     /// Called once by a WAL opened over this store, after its open checks
     /// succeeded. The default ignores it.
     fn wal_attached(&self) {}
+
+    /// The prune boundary this store holds durably: one past the highest
+    /// epoch whose tombstones a prune took, 1 while none did (`TG-OR-010`).
+    /// `None` when the store holds none, which is what a store that keeps no
+    /// boundary answers.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    fn prune_boundary(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Raises the prune boundary to `boundary`; the value is durable once the
+    /// call has returned `Ok`. At or below the value the store holds durably
+    /// the call writes nothing, so the boundary never goes down.
+    ///
+    /// Synchronous and possibly slow (an engine sync). The default keeps
+    /// nothing: a store that lives in memory loses its records with the
+    /// boundary.
+    ///
+    /// # Errors
+    ///
+    /// A store error: whether the value is durable is then unknown, and the
+    /// caller must not prune under it.
+    fn raise_prune_boundary(&self, boundary: u64) -> anyhow::Result<()> {
+        let _ = boundary;
+        Ok(())
+    }
 }
 
 /// A test store that keeps applied WAL watermarks over a store `S` that keeps
