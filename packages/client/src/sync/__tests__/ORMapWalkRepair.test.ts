@@ -201,18 +201,59 @@ describe('a walk pushes everything the server lacks', () => {
     expect(pushedKeys(pushes[''])).toEqual(lost);
   });
 
-  test('a full resync pushes nothing the server left out', async () => {
+  test.each([
+    ['a zero root', 0, false],
+    ['a branch', 0, true],
+    ['a leaf that leaves the keys out', 3, true],
+  ])('%s: a record whose TTL has passed is not pushed', async (_what, shared, hasAnchor) => {
+    const { server, map, share, sync } = pair();
+    if (hasAnchor) share(ANCHOR);
+    const [mixed, expiredOnly] = keysSharing(shared, ANCHOR, 2);
+    const past = new HLC('client', { clockSource: { now: () => Date.now() - 10_000 } });
+    const expire = (key: string) => {
+      const timestamp = past.now();
+      map.apply(key, { value: 'old', timestamp, tag: HLC.toString(timestamp), ttlMs: 1_000 });
+    };
+    expire(mixed);
+    expire(expiredOnly);
+    // The TTL of this one still runs.
+    map.add(mixed, 'live', 60_000);
+
+    const pushes = Object.values(await sync()).flat();
+
+    expect(pushes).toHaveLength(1);
+    expect(pushedKeys(pushes).filter((key) => key !== ANCHOR)).toEqual([mixed]);
+    expect(server.map(MAP).getRecords(mixed)).toHaveLength(1);
+    expect(server.map(MAP).get(mixed)).toEqual(['live']);
+  });
+
+  test('a listed key goes without its expired records, and a lost remove is still handed back', async () => {
+    const { server, map, share, sync } = pair();
+    share(ANCHOR);
+    const served = map.getRecords(ANCHOR)[0];
+    map.applyTombstone(served.tag, ANCHOR);
+    const timestamp = { ...served.timestamp, millis: served.timestamp.millis - 10_000 };
+    map.apply(ANCHOR, { value: 'old', timestamp, tag: HLC.toString(timestamp), ttlMs: 1_000 });
+
+    const pushes = Object.values(await sync()).flat();
+
+    expect(pushes.map((push) => push.payload.entries)).toEqual([
+      [{ key: ANCHOR, records: [], tombstones: [served.tag] }],
+    ]);
+    expect(server.map(MAP).get(ANCHOR)).toEqual([]);
+  });
+
+  test('a full resync pushes nothing', async () => {
     const { map, share, onFullResync, sync } = pair();
     share(ANCHOR);
     // What outlives the reset: a write the server has not answered, or an event it sent.
     onFullResync.mockImplementation(async () => {
       map.add(keysSharing(0, ANCHOR, 1)[0], 'kept');
       map.add(keysSharing(3, ANCHOR, 1)[0], 'kept');
+      map.add(ANCHOR, 'a second value of a listed key');
     });
 
-    const pushes = await sync(true);
-
-    expect(pushedKeys(Object.values(pushes).flat())).toEqual([ANCHOR]);
+    expect(await sync(true)).toEqual({});
   });
 
   test.each([

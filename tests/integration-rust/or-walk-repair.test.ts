@@ -237,36 +237,54 @@ const losses: Array<{
   },
 ];
 
+/**
+ * A device that is offline and holds what `kept` and `lost` wrote, and a server that runs
+ * and holds only what `kept` wrote.
+ */
+async function deviceOfAServerThatLost(
+  kept: (map: Device['map']) => void,
+  lost: (map: Device['map']) => void,
+): Promise<Device> {
+  const original = newDir();
+  await startServer(original);
+  const device = await newDevice('alice');
+  kept(device.map);
+  await acknowledged(device);
+  await stopServer();
+  const copy = newDir();
+  fs.cpSync(original, copy, { recursive: true });
+
+  await startServer(original);
+  await until('Alice is back', () => connected(device));
+  lost(device.map);
+  await acknowledged(device);
+  device.relay.cut();
+  await stopServer();
+
+  await startServer(copy);
+  return device;
+}
+
+async function onlineSubscriber(): Promise<Device> {
+  const device = await newDevice('bob');
+  device.client.query(MAP, {}).subscribe(() => undefined);
+  // Its answer follows that of the subscription, which the server then holds.
+  await device.client.queryOnce('unrelated', {});
+  return device;
+}
+
 test.each(losses)(
   'a server that lost $what gets it back from the device that holds it',
   async ({ before, lost }) => {
-    const original = newDir();
-    await startServer(original);
-    const alice = await newDevice('alice');
-    const add = async (records: Record<string, string>) => {
-      for (const [key, value] of Object.entries(records)) alice.map.add(key, value);
-      await acknowledged(alice);
+    const add = (records: Record<string, string>) => (map: Device['map']) => {
+      for (const [key, value] of Object.entries(records)) map.add(key, value);
     };
-    await add(before);
-    await stopServer();
-    const copy = newDir();
-    fs.cpSync(original, copy, { recursive: true });
-
-    await startServer(original);
-    await until('Alice is back', () => connected(alice));
-    await add(lost);
-    alice.relay.cut();
-    await stopServer();
-
-    await startServer(copy);
+    const alice = await deviceOfAServerThatLost(add(before), add(lost));
     const whole = Object.fromEntries(
       Object.entries({ ...before, ...lost }).map(([key, value]) => [key, [value]]),
     );
     expect(Object.keys(await stored())).toEqual(Object.keys(before));
-    const bob = await newDevice('bob');
-    bob.client.query(MAP, {}).subscribe(() => undefined);
-    // Its answer follows that of the subscription, which the server then holds.
-    await bob.client.queryOnce('unrelated', {});
+    const bob = await onlineSubscriber();
     const rootsOfBob = () =>
       roots.filter((root) => root.handler === bob.engine.orMapSyncHandler).length;
     const syncsOfBob = rootsOfBob();
@@ -305,6 +323,26 @@ test.each(losses)(
   },
   120_000,
 );
+
+test('a record whose TTL passed while the device was away does not come back', async () => {
+  const alice = await deviceOfAServerThatLost(
+    (map) => map.add(ANCHOR, 'A'),
+    (map) => {
+      map.add(LOST, 'V');
+      map.add('session', 'S', 3_000);
+    },
+  );
+  const bob = await onlineSubscriber();
+  await until('the record has expired', () => alice.map.get('session').length === 0);
+
+  alice.sent.length = 0;
+  await reconnect(alice);
+  await until('the online device shows what came back', () => bob.map.get(LOST).length === 1);
+  const pushed = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP).flatMap((frame) => frame.payload.entries);
+  expect(pushed.map((entry) => entry.key)).toEqual([LOST]);
+  expect(await stored()).toEqual({ [ANCHOR]: ['A'], [LOST]: ['V'] });
+  expect(bob.map.get('session')).toEqual([]);
+}, 60_000);
 
 test('a device is back to normal after one full resync although the server holds nothing of one map', async () => {
   const dir = newDir();

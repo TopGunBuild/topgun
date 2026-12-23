@@ -410,12 +410,14 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       // bound, and the walk confirms once, when its last response has ended.
       this.foldLeafEpoch(mapName, walkEntry, coveringEpoch);
 
+      if (this.walkFor(mapName).isFullResync) return;
       // Now push any local records that server might not have, those of the keys
       // the leaf leaves out included. A healed key is one of the response's keys,
       // so it goes out in this same single push, once, whether or not it holds a
       // live record.
-      const omitted = this.walkFor(mapName).isFullResync ? [] : localKeysInScope;
-      const keysToCheck = Array.from(new Set([...entries.map((entry) => entry.key), ...omitted]));
+      const keysToCheck = Array.from(
+        new Set([...entries.map((entry) => entry.key), ...localKeysInScope]),
+      );
       await this.pushORMapDiff(mapName, keysToCheck, map, healedKeys);
     }
   }
@@ -667,7 +669,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
 
     for (const key of keys) {
       const largest = MAX_OP_BYTES - OP_FIELDS_BYTES - emptySize - sizeOf(key);
-      const live = [...(map.getRecordsMap(key)?.values() ?? [])];
+      // Without the expired ones: the server stamps what it stores anew, so one that it
+      // lost would come back for everyone with its whole TTL ahead of it.
+      const live = map.getRecords(key);
       const records = live
         .map((record) => ({ record, bytes: sizeOf(record) }))
         .filter(({ bytes }) => bytes <= largest || this.leaveOut(mapName, key, bytes));
@@ -802,9 +806,9 @@ interface WalkState {
   /** A response conveyed no usable epoch, or arrived answering no outstanding request. */
   voided: boolean;
   /**
-   * The walk pulls a snapshot that replaced what this client held. What it holds beside
-   * that is a pending op, which goes as an op, or came from the server, and a server takes
-   * no push from a client it has not admitted again.
+   * The walk pulls a snapshot that replaced what this client held, and pushes nothing:
+   * what the client holds beside it is a pending op, which goes as an op, or came from the
+   * server after the init.
    */
   isFullResync: boolean;
 }
