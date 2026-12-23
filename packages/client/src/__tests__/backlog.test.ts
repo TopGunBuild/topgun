@@ -645,12 +645,13 @@ describe('what a client sends of its writes', () => {
     }
     expect(disk.rows.size).toBe(1_200);
     expect(calls).toBeLessThan(40);
+    // The node is back, but the first write of the key still waits to be tried again.
+    isAway = false;
     map.set('away5', 2);
     await settle();
     expect(server.frames.flatMap((f) => f.ops).filter(({ key }) => key.startsWith('away'))).toEqual(
       [],
     );
-    isAway = false;
     await within(11_000, 'the other has them too', () => disk.rows.size === 0);
     expect(server.state.get(`${MAP}/away5`)).toBe(2);
     expect(server.state.size).toBe(2_410);

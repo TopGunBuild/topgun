@@ -71,7 +71,9 @@ function differences(engine: SyncEngine): string[] {
   const now = performance.now();
   const wrong: string[] = [];
   const same = (what: string, kept: unknown, derived: unknown) => {
-    if (kept !== derived) wrong.push(`${what}: kept ${String(kept)}, derived ${String(derived)}`);
+    if (kept === derived) return;
+    const name = what.replace(/\0/g, '/');
+    wrong.push(`${name}: kept ${String(kept)}, derived ${String(derived)}`);
   };
 
   const named = new Set([...it.inFlightBatches.values()].flatMap((batch) => [...batch]));
