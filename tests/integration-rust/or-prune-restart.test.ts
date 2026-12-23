@@ -175,6 +175,13 @@ const acknowledged = async (device: Device) => {
   );
 };
 
+/**
+ * The keys of a map arrive in several answers, in any order, so one key that is there says nothing
+ * about another. The device confirms an epoch once it has merged them all.
+ */
+const firstSyncEnded = (device: Device) =>
+  until('the first sync of the device has ended', () => engineOf(device).lastAckedEpoch > 0);
+
 beforeAll(() => {
   const original = ORMapSyncHandler.prototype.handleORMapSyncRespRoot;
   jest.spyOn(ORMapSyncHandler.prototype, 'handleORMapSyncRespRoot').mockImplementation(function (
@@ -271,7 +278,8 @@ test.each([
     expect(await stored(KEY)).toEqual(['Y']);
 
     const fresh = await newDevice('fresh');
-    await until('a fresh device has synced', () => values(fresh, 'mine').length === 1);
+    await firstSyncEnded(fresh);
+    expect(values(fresh, 'mine')).toHaveLength(1);
     expect(values(fresh, KEY)).toEqual(['Y']);
   },
   180_000,
@@ -370,7 +378,8 @@ test.each([
     expect(await stored(KEY)).toEqual([]);
     expect(values(carol, KEY)).toEqual([]);
     const fresh = await newDevice('fresh');
-    await until('a fresh device has synced', () => values(fresh, 'mine').length === 2);
+    await firstSyncEnded(fresh);
+    expect(values(fresh, 'mine')).toHaveLength(2);
     expect(values(fresh, KEY)).toEqual([]);
   },
   180_000,
