@@ -2772,9 +2772,27 @@ weaker than a test.
   the slot does not hold that the leaf cannot take (empty, or holding `|` or `#`), are replaced by
   the tag of the minted stamp; (d) otherwise the entry is added under the op's tag. Every entry
   goes through `apply_or_delta`, so a minted tag the slot holds is suppressed (tombstone) or
-  replaced (live), and a slot never holds one tag twice. (a) and (b) send no event and record no
-  journal row, and re-persist the slot as a full snapshot; every outcome is acknowledged as a
-  success, and no client add is refused for its tag. The op path carries no forgotten-client gate.
+  replaced (live), and a slot never holds one tag twice. (a) and (b) send no event to anybody but
+  the sender ((e)) and record no journal row, and re-persist the slot as a full snapshot; every
+  outcome is acknowledged as a success, and no client add is refused for its tag. The op path
+  carries no forgotten-client gate.
+  (e) *A removed tag is named to its sender.* An add that came over a WebSocket connection and is
+  accepted without storing an entry, although its tag is certainly removed, is answered with a
+  `SERVER_EVENT` `OR_REMOVE` of the map, the key and the tag, one per add, queued on that connection
+  ahead of the `OP_ACK` that covers the add and after the exchange's `OP_REJECTED` frames. It is sent
+  whatever else the exchange ends in, a transient `ERROR` without an ack included; a sub-batch that
+  fails as a whole is not acknowledged, and its events may be missing. The event goes to no other
+  connection, writes no journal row, changes no record and makes no tombstone; in every other case
+  the answer is byte for byte the ack alone. *Certainly removed,* decided under the key's writer:
+  for an add that was applied, the merge met the add's own tag as a tombstone (a suppressed minted
+  tag says nothing about the add's own), and nothing is read again; for a replay skipped by
+  `TG-SYNC-005`, one read of the slot shows the tag as a tombstone (a legacy `OrTombstones` slot
+  counts), or does not show it at all while a **mark** proves that this store applied the add and
+  the store is not the null store, which forgets evicted records. A floor proves only that some ack
+  accepted the add, so an absent tag below a floor is not named. A tag the leaf cannot take is never
+  named, because its value is stored under a minted tag, and neither is a live tag. When the slot of
+  a skipped replay cannot be read, the add is refused with the transient `Internal` error and keeps
+  its mark, so the next copy is skipped and looked at again.
 - **Not claimed:**
   - An add replayed after its tombstone was pruned is applied again. From a device whose claim is
     live (it confirmed the covering epoch on equal roots while the add was pending) it is fanned
@@ -2782,11 +2800,14 @@ weaker than a test.
     key's tombstone. From a device with no live claim it stays, unless a healing client syncs the
     map again — one that carries the `mirrorKeyTombstones` heal of the TS client and keeps its
     tombstones in persistent storage.
-  - A replay the server skips by its mark (`TG-SYNC-005`) is acknowledged like a first copy. A device
-    that was away until it was forgotten and the tombstone pruned therefore keeps such an add over a
-    full resync, and its next walk pushes the removed value back for everyone; that walk can also
-    push the add before the server has answered its resend (TODO-1160). A device that confirmed the
-    tombstone keeps it in its stored set, whatever the server prunes, and is not affected.
+  - A device that was away until it was forgotten and the tombstone pruned keeps a pending add over a
+    full resync, and its walk can push the add before the server has answered the resend with (e):
+    the removed value is then back for everyone (TODO-1160). A device that confirmed the tombstone
+    keeps it in its stored set, whatever the server prunes, and is not affected.
+  - (e) for a tag whose tombstone is pruned and whose mark is lost (a restart, an eviction, another
+    node, a caller without a scope: `TG-SYNC-005`): the resend is applied as a new add. A tag that is
+    removed and pruned after the look and before the sender's next walk. An HTTP `/sync` client, which
+    is told nothing.
   - An add delivered for the first time after its tombstone was pruned is applied like any other. On a
     forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
     the key; if a full resync comes first (a reload under active protection is answered with one,
@@ -2812,8 +2833,10 @@ weaker than a test.
     pushed; LWW ops, which are re-applied under a fresh stamp (TODO-1069).
 - **Maintaining code:** the tag decision at the head of the `OR_ADD` merge closure in
   `crdt.rs::apply_single_op`, `same_stored_value`, `or_tag_refusal`, `apply_or_delta`, and the
-  `Option` event of `apply_single_op` that `apply_op_under_writer` neither fans out nor journals
-  when it is `None`.
+  `SlotEffect` of `apply_single_op`, of which `apply_op_under_writer` fans out and journals only
+  `Changed`. For (e): `nameable_or_add_tag`, `or_tag_is_removed` and `Answer::into_response`
+  (`crdt.rs`); `sub_batch_answer`, `add_answer` and `dispatch_op_batch`
+  (`network/handlers/websocket.rs`).
 - **Enforcing test:** `a_client_or_add_is_stored_under_its_own_tag`,
   `a_replayed_or_add_changes_nothing`, `a_replayed_or_add_after_its_remove_stays_removed`,
   `a_replay_rewrites_the_slot_it_left_unchanged`, `a_float_nan_value_replays_as_equal`,
@@ -2821,6 +2844,12 @@ weaker than a test.
   `a_minted_tag_the_slot_holds_is_never_held_twice`,
   `a_client_or_add_of_a_held_inadmissible_tag_is_decided_by_its_tag`,
   `a_client_or_add_with_an_inadmissible_tag_is_stored_under_a_minted_tag` (`crdt.rs`);
+  for (e) `a_skipped_or_add_whose_tag_is_gone_is_answered_with_its_remove`,
+  `an_or_add_a_tombstone_suppresses_is_answered_with_its_remove`,
+  `an_or_add_is_not_called_removed_without_proof` (`crdt.rs`),
+  `removed_tags_precede_the_ack_of_their_batch` (`websocket.rs`) and
+  `a_lost_ack_does_not_bring_a_removed_value_back` (`sim/tombstone_gc_proof.rs`), each shown red on
+  the tree that answers with the ack alone;
   `op_path_replay_from_a_tracked_lagging_device_is_suppressed`,
   `op_path_replay_after_prune_from_a_confirmed_device_is_applied_then_healed_by_its_push`,
   `op_path_replay_after_prune_from_an_untracked_device_is_applied` (`sim/tombstone_gc_proof.rs`);
@@ -2887,10 +2916,11 @@ weaker than a test.
   - For cursors without a row: a prune of the earlier version whose allowing cursor never reached the
     store.
   - The op path has no gate (`TG-OR-009`, TODO-1160). A device the server does not know adds a value
-    and loses the ack; the value is removed and its tombstone pruned. When the device returns, its
-    resend is skipped and acked, it keeps the value over the full resync, and the ACK of that resync
-    lets its push in: the value is back, without any restart. Before the readmission by an ACK such a
-    device stayed refused, and lost its own offline values with it.
+    and loses the ack; the value is removed and its tombstone pruned. When the device returns, the
+    answer to its resend names the value as removed (`TG-OR-009` (e)). It keeps the value over the
+    full resync until then, and the ACK of that resync lets its push in: a walk that pushes before
+    that answer, or a resend whose mark the server lost, brings the value back. Before the
+    readmission by an ACK such a device stayed refused, and lost its own offline values with it.
   - Each new device counts from its first ACK, so devices that come once and never return keep up to
     the lag limit of tombstones in memory (about a million at the default epoch width).
   - A client that does not send a refused ACK's epoch again stays in full resyncs until the epoch
@@ -3624,14 +3654,16 @@ weaker than a test.
   before the fan-out admission, the stamp and the apply, an op with an identity and a scope is a
   replay iff `id < F(s, o)` or its partition holds a mark for that id with the op's fingerprint. A
   mark with another fingerprint is not a replay. A replay changes no record: no store or WAL write,
-  no `SERVER_EVENT`, no journal entry, no TTL re-anchor, no `stamps` entry. A replay that came over
+  no `SERVER_EVENT` but the one of `TG-OR-009` (e), which names to the sender of a skipped OR add that
+  its tag is removed, no journal entry, no TTL re-anchor, no `stamps` entry. A replay that came over
   a WebSocket connection, has an id and is an LWW PUT with a record or a REMOVE is then given a
   cover stamp under the same writer (`TG-LIVE-008` (c)): the key's stored record is read, a lane
   ticket admitted, a stamp `r` minted and an own-only lane entry enqueued, and the op is answered
   as an accepted op (`TG-SYNC-001` (b)) with `r` in `replayStamps`; when the read fails (transient
   `Internal`) or the lane refuses (transient `Overloaded`) it is refused with that error, nothing is
-  minted or enqueued, and the client resends it. Every other replay is answered as an accepted op
-  in every respect, with no stamp and no event. Every copy that reaches the check counts once in
+  minted or enqueued, and the client resends it. A replayed OR add over a WebSocket connection whose
+  slot cannot be read for `TG-OR-009` (e) is refused with the transient `Internal` in the same way.
+  Every other replay is answered as an accepted op, with no stamp. Every copy that reaches the check counts once in
   `topgun_op_replay_skipped_total`, a refused one included (the check counts it before the
   refusal). An op that no longer passes admission is refused as any op, and the first
   application's effect stays.
@@ -3941,7 +3973,10 @@ weaker than a test.
   (6) A live data event (`ServerEvent`) of a map reaches only the connections holding a query
   subscription on that map — which was authorized as a read of it when made — and never the
   connection that wrote it: the CRDT write path and the OR-Map push-diff path both send through
-  `broadcast_server_event`. The one message sent to every client connection is the partition
+  `broadcast_server_event`. Not a live event, though the same frame: the `OR_REMOVE` that answers a
+  connection's own accepted add (`TG-OR-009` (e)). It goes to the sender of an admitted write only and
+  carries nothing but the map, key and tag of that write, so it tells a principal that may write
+  and not read the map that its own add was removed. The one message sent to every client connection is the partition
   map, which carries no data of any map.
 - **Exemptions, each with its reason** (the bypass group, `(None, "")`):
   - `Ping`, `PartitionMapRequest` — carry no data of any map; cluster routing under NO_AUTH depends

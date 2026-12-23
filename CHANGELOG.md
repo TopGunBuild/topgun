@@ -76,6 +76,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A 2.0.x client keeps its own writes and live updates with a 3.0.0 server, but once a removed OR-Map
   value has been stored the server no longer takes back OR-Map records that only this client holds,
   and the client can go on showing a value that was removed while it was away; upgrade the client.
+- **Fixed (server): a client that sends an `ORMap.add` again learns that the value was removed in the
+  meantime (`TG-OR-009`).** When the answer to an add was lost, the client sends it again. The server
+  recognises it and does not add the value twice, but it answered as if the value were still there. It
+  now sends an ordinary `SERVER_EVENT` `OR_REMOVE` for that value to this client, ahead of the
+  `OP_ACK`; earlier clients understand it too. This narrows the way back named above and does not end
+  it: a client can still offer the value again before that answer arrives, and the server cannot tell
+  once it has dropped the tombstone and no longer knows that it applied the add, for example after a
+  restart. A client that uses HTTP `/sync` is not told.
 - **Fixed (client): a device gives back OR-Map records the server lost (`TG-MRK-002`).** After a
   power loss, or when the server's store was restored from a backup, a sync gave back only records of
   keys the server still had, or almost had: a lost key, a lost part of a map or a whole lost map
