@@ -519,6 +519,28 @@ describe('a live query of an IndexedLWWMap', () => {
   });
 });
 
+describe('what toJSON is given', () => {
+  const told = () => ({ toJSON: (key: unknown) => `${typeof key} ${String(key)}` });
+
+  it.each<[string, () => unknown]>([
+    ['the whole value', told],
+    ['a field', () => ({ name: told() })],
+    ['an item', () => [0, told()]],
+    ['a field of an item of a field', () => ({ a: [{ b: told() }] })],
+    ['a field of what a toJSON gives', () => ({ a: { toJSON: () => ({ b: told() }) } })],
+  ])('%s: the key, as JSON.stringify gives it', (_name, make) => {
+    const expected = JSON.parse(JSON.stringify(make()));
+    expect(stored(make())).toEqual(expected);
+    expect(deserialize(serialize(make()))).toEqual(expected);
+  });
+
+  it('the same key again for an object that a toJSON gives', () => {
+    const value = { a: { toJSON: told } };
+    expect(stored(value)).toEqual({ a: 'string a' });
+    expect(deserialize(serialize(value))).toEqual({ a: 'string a' });
+  });
+});
+
 describe('the encoding of plain data', () => {
   const hex = (value: unknown) => Buffer.from(serialize(value)).toString('hex');
 

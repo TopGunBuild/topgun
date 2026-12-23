@@ -10,7 +10,7 @@ export function serialize(data: unknown): Uint8Array {
   // msgpackr encodes `undefined` as MsgPack ext type 0 (fixext1 0xD4 0x00 0x00),
   // which rmp_serde (Rust) cannot deserialize. Strip undefined values before packing
   // so they become absent keys, which serde handles correctly via `#[serde(default)]`.
-  return pack(stripUndefined(data));
+  return pack(stripUndefined(data, ''));
 }
 
 /**
@@ -38,13 +38,15 @@ export function deserialize<T = unknown>(data: Uint8Array | ArrayBuffer): T {
  * own fields say nothing. What a map stores is plain already (`toStorable`); this is for
  * a value that comes another way. It refuses nothing: an op that cannot be encoded would
  * keep every later one from being sent.
+ *
+ * @param key The name or index `value` stands under, which JSON gives to `toJSON`.
  */
-function stripUndefined(value: unknown): unknown {
+function stripUndefined(value: unknown, key: string | number): unknown {
   if (value === undefined) {
     return null;
   }
   if (Array.isArray(value)) {
-    return value.map(stripUndefined);
+    return value.map((item, index) => stripUndefined(item, index));
   }
   // Bytes go out as MsgPack `bin` (a Node Buffer is a Uint8Array). Other
   // ArrayBuffer views keep the numeric-key object path: msgpackr packs them as
@@ -58,13 +60,13 @@ function stripUndefined(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     const { toJSON } = value as { toJSON?: unknown };
     if (typeof toJSON === 'function') {
-      const plain: unknown = toJSON.call(value);
-      if (plain !== value) return stripUndefined(plain);
+      const plain: unknown = toJSON.call(value, String(key));
+      if (plain !== value) return stripUndefined(plain, key);
     }
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v !== undefined) {
-        result[k] = stripUndefined(v);
+        result[k] = stripUndefined(v, k);
       }
     }
     return result;

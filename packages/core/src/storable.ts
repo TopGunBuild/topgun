@@ -27,10 +27,11 @@ const tagOf = (value: unknown): string => Object.prototype.toString.call(value);
  * @internal
  */
 export function toStorable<T>(value: T, use: Walk['use'] = 'store'): T {
-  return copy(value, 0, { path: [], use }) as T;
+  return copy(value, 0, { path: [], use }, '') as T;
 }
 
-function copy(value: unknown, level: number, walk: Walk): unknown {
+/** @param key The name or index `value` stands under, which JSON gives to `toJSON`. */
+function copy(value: unknown, level: number, walk: Walk, key: string | number): unknown {
   switch (typeof value) {
     case 'string':
     case 'number':
@@ -63,7 +64,7 @@ function copy(value: unknown, level: number, walk: Walk): unknown {
 
   const { toJSON } = value as { toJSON?: unknown };
   if (typeof toJSON === 'function') {
-    const plain: unknown = toJSON.call(value);
+    const plain: unknown = toJSON.call(value, String(key));
     if (plain === null || plain === undefined) {
       return refuse(
         tag === '[object Date]' ? 'an invalid Date' : 'an object whose toJSON() gives no value',
@@ -73,14 +74,14 @@ function copy(value: unknown, level: number, walk: Walk): unknown {
       );
     }
     walk.path[level] = undefined;
-    return copy(plain, level + 1, walk);
+    return copy(plain, level + 1, walk, key);
   }
 
   if (Array.isArray(value)) {
     const items: unknown[] = [];
     for (let i = 0; i < value.length; i++) {
       walk.path[level] = i;
-      const item = copy(value[i], level + 1, walk);
+      const item = copy(value[i], level + 1, walk, i);
       items.push(item === undefined && walk.use === 'store' ? null : item);
     }
     return items;
@@ -100,7 +101,7 @@ function copy(value: unknown, level: number, walk: Walk): unknown {
         walk,
       );
     }
-    const item = copy(given[name], level + 1, walk);
+    const item = copy(given[name], level + 1, walk, name);
     if (item !== undefined || walk.use === 'query') fields[name] = item;
   }
   return fields;
