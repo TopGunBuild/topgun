@@ -74,7 +74,8 @@ import {
   registerClientMessageHandlers,
 } from './sync';
 import { OpOrigins } from './sync/OpOrigins';
-import { cutFrame, MAX_FRAME_OPS, MAX_OP_BYTES, orderSlot, wholeFrame } from './sync/opFrames';
+import { MAX_OP_BYTES, orderSlot } from './sync/opFrames';
+import { OutgoingOps } from './sync/OutgoingOps';
 import type {
   SearchResult,
   SqlQueryResult,
@@ -248,10 +249,6 @@ export const MAX_TIMER_MS = 2 ** 31 - 1;
 const AUTH_FAIL_TOKEN_EXPIRED = 4401;
 /** `AUTH_FAIL.code` of an in-band token that names another principal than the socket's. */
 const AUTH_FAIL_PRINCIPAL_CHANGED = 4409;
-/** How many frames of a cut backlog may be under way, so that its ops fit the server's budget. */
-const MAX_OPEN_FRAMES = 2;
-/** How long a frame without an answer takes one of these places: a 429 is over by then. */
-const OPEN_FRAME_MS = 30_000;
 export class SyncEngine {
   private readonly nodeId: string;
   /** @internal The storage as everything that works for the engine sees it. */
@@ -341,24 +338,25 @@ export class SyncEngine {
   private static readonly RESEND_DELAYS_MS = [10_000, 20_000, 40_000, 60_000];
 
   /**
-   * When each op was first and last handed to the transport, on which connection last,
-   * and how many times on that connection before. Kept beside the op, not on it: the op
-   * object is the wire payload and the stored row, so a field there would travel
-   * and could be persisted. An entry dies with its op object.
+   * When each op was last handed to the transport, on which connection, and how many
+   * times on that connection before. Kept beside the op, not on it: the op object is the
+   * wire payload and the stored row, so a field there would travel and could be
+   * persisted. An entry dies with its op object.
    */
   private onWireMarks = new WeakMap<
     OpLogEntry,
-    { generation: number; firstAt: number; sentAt: number; attempt: number }
+    { generation: number; sentAt: number; attempt: number }
   >();
-  /** The last flush left an op unsent, so the next answer starts one. */
-  private unsentLeft = false;
   /** The one resend timer, and the monotonic time it is due at. */
   private resendTimer: ReturnType<typeof setTimeout> | null = null;
   private resendDueAt = Infinity;
   /** Registry size after the last prune; a flush prunes once it has more than doubled. */
   private inFlightBatchesAfterPrune = 0;
 
-  private opLog: OpLogEntry[] = [];
+  /** The op log, and which of its ops may be sent next. It alone changes either. */
+  private readonly outgoing = new OutgoingOps();
+  /** The op log for those who read it. */
+  private readonly opLog = this.outgoing.log;
   /**
    * The origin new rows carry, and the floor of each origin this engine minted
    * (TG-SYNC-004 (e)). A floor goes to the server in a floors frame: an
@@ -655,6 +653,7 @@ export class SyncEngine {
       // Durable drop: when drop-oldest evicts an unsynced op from the in-memory opLog, also
       // delete it from storage so it cannot resurrect on the next reload (memory/disk agree).
       onOpDropped: (op: OpLogEntry) => {
+        this.outgoing.dropped(op);
         this.opOrigins.notAccepted(op.id);
         this.retireRows([op.id]);
         this.queryManager.ownWriteRefused(op.id);
@@ -1306,12 +1305,9 @@ export class SyncEngine {
       this.recordSyncStateTracker.onAppend(restored);
     }
 
-    // In place: the BackpressureController holds the same array.
-    this.opLog.length = 0;
-    for (const next of [...own, undefined]) {
-      for (const op of before.get(next) ?? []) this.opLog.push(op);
-      if (next) this.opLog.push(next);
-    }
+    this.outgoing.loaded(
+      [...own, undefined].flatMap((next) => [...(before.get(next) ?? []), ...(next ? [next] : [])]),
+    );
 
     if (droppedInvalidName > 0) {
       logger.warn(
@@ -1726,7 +1722,7 @@ export class SyncEngine {
         this.markedOrMaps.add(mapName);
       }
 
-      this.opLog.push(opLogEntry as OpLogEntry);
+      this.outgoing.added(opLogEntry as OpLogEntry);
       // Bound before the op can be sent, so no answer names an id not known yet. From
       // here on its answers end the write, also when a step below throws.
       this.queryManager.ownWriteLogged(ownWrite, opLogEntry.id);
@@ -1739,9 +1735,7 @@ export class SyncEngine {
       // Check high water mark after adding operation (delegates to BackpressureController)
       this.backpressureController.checkHighWaterMark();
 
-      if (this.isAuthenticated()) {
-        this.syncPendingOperations();
-      }
+      if (this.isAuthenticated()) this.sendReady();
 
       return opLogEntry.id;
     } catch (err) {
@@ -1791,8 +1785,9 @@ export class SyncEngine {
   }
 
   /**
-   * Sends the pending ops that are not on the wire of this connection, each once
-   * (TG-SYNC-004 (c), (f)).
+   * Sends every pending op that is not on the wire of this connection, each once
+   * (TG-SYNC-004 (c), (f)). It goes through the whole op log, so it is for a new
+   * connection, the resend timer and the load; a write and an answer use `sendReady`.
    *
    * An op that was in a frame goes again in the frame of its own entry if it is a
    * key; else in the frame of the newest entry that holds it, one whose key is sent
@@ -1801,23 +1796,76 @@ export class SyncEngine {
    * frame is recorded whole, and its ack retires every op it carried. One cumulative
    * frame would be recorded as its intersection with an existing entry and retire one
    * op per round.
-   *
-   * The others go in fresh frames after them. The server may apply two frames in
+   */
+  private syncPendingOperations(): void {
+    if (!this.opLogRead) return;
+    try {
+      this.outgoing.retry(true);
+      this.sendAgain();
+    } finally {
+      this.armResendTimer();
+    }
+    // After them: an op that was in no frame never joins one that is sent again.
+    this.sendReady();
+  }
+
+  private sendAgain(): void {
+    const now = performance.now();
+    const ops = this.opLog.filter(
+      (op) => this.outgoing.wasSent(op) && !this.isOver(op) && !this.isOnWire(op, now),
+    );
+    if (ops.length === 0) return;
+    const due = new Set(ops.map((op) => op.id));
+
+    // Member id -> the newest entry holding it, one whose key is sent in this flush first.
+    const holder = new Map<string, string>();
+    for (const [key, batch] of this.inFlightBatches) {
+      for (const id of batch) {
+        if (due.has(key) || !due.has(holder.get(id) ?? '')) holder.set(id, key);
+      }
+    }
+    const again = new Map<string, OpLogEntry[]>();
+    for (const op of ops) {
+      const frameKey = this.inFlightBatches.has(op.id) ? op.id : holder.get(op.id);
+      if (frameKey === undefined && !op.rejected) {
+        this.outgoing.unframed(op);
+        continue;
+      }
+      const key = frameKey ?? op.id;
+      const frame = again.get(key) ?? [];
+      frame.push(op);
+      // Deleting and re-inserting keeps the Map in op-log order of each frame's last op.
+      again.delete(key);
+      again.set(key, frame);
+    }
+    for (const frame of again.values()) this.handOver(frame);
+  }
+
+  /**
+   * Sends the ops that were in no frame and may go. The server may apply two frames in
    * either order, and applies an op it refused for the moment when it comes again, so
    * an op waits while an earlier frame that carries its slot has no answer.
    */
-  private syncPendingOperations(): void {
+  private sendReady(): void {
+    if (!this.opLogRead) return;
     const tooLarge: Array<[OpLogEntry, number]> = [];
+    this.outgoing.retry(false);
     try {
-      this.sendPendingFrames(tooLarge);
+      for (let isCut = false; ; ) {
+        const frame = this.outgoing.next(performance.now(), isCut);
+        if (!frame) break;
+        isCut ||= !frame.whole;
+        if (frame.data.length > MAX_OP_BYTES) {
+          tooLarge.push([frame.ops[0], frame.data.length]);
+          this.outgoing.ended(frame.ops[0]);
+        } else if (!this.handOver(frame.ops, frame.data)) break;
+      }
     } finally {
       // After the last frame's reports are recorded, never between two frames
       // of one flush: a prune there could narrow an entry a later frame of the
       // same flush is recorded under, below what that frame carried.
-      if (this.inFlightBatches.size > 2 * this.inFlightBatchesAfterPrune + 64) {
-        this.pruneInFlightBatches();
-      }
-      this.armResendTimer();
+      this.pruneGrownRegistry();
+      if (this.outgoing.hasUnsent()) this.resendBy(SyncEngine.RESEND_DELAYS_MS[0]);
     }
     // Told only now: a listener may close the client or reset its connection.
     for (const [op, size] of tooLarge) {
@@ -1832,9 +1880,9 @@ export class SyncEngine {
     }
   }
 
-  /** An op has its answer, which may be what an op left unsent by the last flush waits for. */
+  /** An op has its answer, which may be what an unsent op waits for. */
   private sendUnsent(): void {
-    if (this.unsentLeft && this.isAuthenticated()) this.syncPendingOperations();
+    if (this.outgoing.hasUnsent() && this.isAuthenticated()) this.sendReady();
   }
 
   /** The op is not sent any more: its row waits for its delete, or cannot be deleted. */
@@ -1847,113 +1895,18 @@ export class SyncEngine {
     );
   }
 
-  /** @param tooLarge takes the ops that can never be sent, each with its size */
-  private sendPendingFrames(tooLarge: Array<[OpLogEntry, number]>): void {
-    if (!this.opLogRead) return;
-    const now = performance.now();
-    // An op with a verdict stays here only until storage has deleted its row; sent in
-    // that window, a refused op could be applied after its refusal was reported.
-    const pending = this.opLog.filter((op) => !this.isOver(op));
-    const due = new Set(pending.filter((op) => !this.isOnWire(op, now)).map((op) => op.id));
-    this.unsentLeft = false;
-    if (due.size === 0) return;
-
-    logger.info({ count: due.size }, 'Syncing pending operations');
-
-    // Member id -> the newest entry holding it, one whose key is sent in this flush first.
-    const holder = new Map<string, string>();
-    for (const [key, batch] of this.inFlightBatches) {
-      for (const id of batch) {
-        if (due.has(key) || !due.has(holder.get(id) ?? '')) holder.set(id, key);
-      }
-    }
-    // The ops of each frame that is sent again, those in no frame, the slots of the ops in
-    // one, and the frames that take a place.
-    const again = new Map<string, OpLogEntry[]>();
-    const fresh: OpLogEntry[] = [];
-    const held = new Set<string>();
-    const open = new Set<string>();
-    for (const op of pending) {
-      const isDue = due.has(op.id);
-      const frameKey = this.inFlightBatches.has(op.id) ? op.id : holder.get(op.id);
-      if (isDue && frameKey === undefined) {
-        fresh.push(op);
-        continue;
-      }
-      if (!op.rejected) {
-        held.add(orderSlot(op));
-        if (this.takesPlace(op, now)) open.add(frameKey ?? op.id);
-      }
-      if (!isDue || frameKey === undefined) continue;
-      const frame = again.get(frameKey) ?? [];
-      frame.push(op);
-      // Deleting and re-inserting keeps the Map in op-log order of each frame's last op.
-      again.delete(frameKey);
-      again.set(frameKey, frame);
-    }
-    const sendable = new Map(this.opLog.map((op) => [op.id, op]));
-
-    for (const ops of again.values()) this.handOver(ops, sendable);
-
-    // The fresh ops go in one frame when they fit it; else they are cut, and a frame goes
-    // while there is a place for it.
-    let places = Infinity;
-    let left = fresh.length;
-    for (;;) {
-      const ops: OpLogEntry[] = [];
-      for (const op of fresh) {
-        if (ops.length > MAX_FRAME_OPS) break;
-        if (!held.has(orderSlot(op))) ops.push(op);
-      }
-      if (ops.length === 0) break;
-      let frame = places === Infinity ? wholeFrame(ops) : undefined;
-      if (!frame) {
-        if (places === Infinity) places = MAX_OPEN_FRAMES - open.size;
-        if (places <= 0) break;
-        frame = cutFrame(ops);
-      }
-      left -= frame.ops.length;
-      if (frame.data.length > MAX_OP_BYTES) {
-        tooLarge.push([frame.ops[0], frame.data.length]);
-        fresh.splice(fresh.indexOf(frame.ops[0]), 1);
-        continue;
-      }
-      const sent = this.handOver(frame.ops, sendable, frame.data, (opIds) => {
-        if (opIds.some((id) => this.takesPlace(sendable.get(id), now))) places -= 1;
-      });
-      if (!sent) {
-        left = Infinity;
-        break;
-      }
-      for (const op of frame.ops) held.add(orderSlot(op));
-    }
-    this.unsentLeft = left > 0;
-  }
-
-  /** Whether an op without an answer keeps its frame counted as under way. */
-  private takesPlace(op: OpLogEntry | undefined, now: number): boolean {
-    const mark = op && this.onWireMarks.get(op);
-    return mark !== undefined && now - mark.firstAt < OPEN_FRAME_MS;
-  }
-
   /**
    * Hands one frame to the transport and records what left.
    *
    * @param data the encoded frame, when it was encoded already
-   * @param onSent called with the op ids of every frame that left
-   * @returns whether all of it left
+   * @returns whether another frame may be handed over
    */
-  private handOver(
-    ops: OpLogEntry[],
-    sendable: Map<string, OpLogEntry>,
-    data?: Uint8Array,
-    onSent?: (opIds: string[]) => void,
-  ): boolean {
+  private handOver(ops: OpLogEntry[], data?: Uint8Array): boolean {
+    logger.info({ count: ops.length }, 'Syncing pending operations');
     let batchesReported = false;
     const record = (opIds: string[]) => {
       batchesReported = true;
-      this.recordSentBatch(opIds, sendable);
-      onSent?.(opIds);
+      this.recordSentBatch(opIds);
     };
     // Delegate to connection provider's sendBatch when available (cluster mode).
     // This allows ClusterClient to group operations by target partition owner
@@ -1993,59 +1946,46 @@ export class SyncEngine {
         'sendBatch did not report the batches it sent — their ops can only be retired by an OP_ACK that carries results; the connection provider must call onBatchSent for every OP_BATCH frame',
       );
     }
-    return failedKeys.length === 0;
+    this.outgoing.setAside(ops);
+    return true;
   }
 
   /**
-   * Arms the resend timer for the earliest time a pending op is due again, or
-   * clears it when none is. An op not on the wire while authenticated (its
-   * hand-off failed) counts as due 10 s from now, so a transport that keeps
-   * refusing is retried at that pace rather than in a loop. An armed timer due
-   * no later is kept: its fire evaluates again, and keeping it stops an op that
-   * is not on the wire from pushing its own retry back on every evaluation.
+   * Arms the resend timer for the earliest time a pending op is due again. An op
+   * not on the wire while authenticated (its hand-off failed) counts as due 10 s
+   * from now, so a transport that keeps refusing is retried at that pace rather
+   * than in a loop.
    */
   private armResendTimer(): void {
     const now = performance.now();
-    const authenticated = this.isAuthenticated();
-    // Every due time set from now on is at least 10 s away, and every earlier
-    // one was evaluated when it was set, so a timer due within 10 s cannot be
-    // moved earlier. Skipping the scan then keeps a burst of writes, each
-    // evaluating while no ack can arrive, from costing O(n²).
-    if (
-      authenticated &&
-      !this.closed &&
-      this.resendTimer &&
-      this.opLog.length > 0 &&
-      this.resendDueAt <= now + SyncEngine.RESEND_DELAYS_MS[0]
-    ) {
-      return;
+    const unsent = this.isAuthenticated() ? SyncEngine.RESEND_DELAYS_MS[0] : Infinity;
+    let delay = Infinity;
+    for (const op of this.opLog) {
+      if (this.isOver(op)) continue;
+      const mark = this.isOnWire(op, now) ? this.onWireMarks.get(op) : undefined;
+      const left = mark && mark.sentAt + SyncEngine.resendDelay(mark.attempt) - now;
+      delay = Math.min(delay, left ?? unsent);
     }
-    let due = Infinity;
-    if (!this.closed) {
-      for (const op of this.opLog) {
-        if (this.isOver(op)) continue;
-        const mark = this.onWireMarks.get(op);
-        if (this.isOnWire(op, now) && mark) {
-          due = Math.min(due, mark.sentAt + SyncEngine.resendDelay(mark.attempt));
-        } else if (authenticated) {
-          due = Math.min(due, now + SyncEngine.RESEND_DELAYS_MS[0]);
-        }
-      }
-    }
-    if (due === Infinity) {
-      this.clearResendTimer();
-      return;
-    }
-    if (this.resendTimer && this.resendDueAt <= due) return;
+    this.resendBy(delay);
+  }
+
+  /**
+   * Lets the resend timer fire within `delay` ms. One due earlier is kept, also when the
+   * op it was armed for has its answer: its fire evaluates again, while looking for the
+   * next op here would cost each write and each ack a pass over the op log.
+   */
+  private resendBy(delay: number): void {
+    const now = performance.now();
+    if (this.closed || this.resendDueAt <= now + delay) return;
     this.clearResendTimer();
-    this.resendDueAt = due;
+    this.resendDueAt = now + delay;
     this.resendTimer = unrefTimer(
       setTimeout(() => {
         this.resendTimer = null;
         this.resendDueAt = Infinity;
         // Unauthenticated, the next authentication flushes, and arms again.
         if (this.isAuthenticated()) this.syncPendingOperations();
-      }, due - now),
+      }, delay),
     );
   }
 
@@ -2060,24 +2000,22 @@ export class SyncEngine {
    * without `results` can be attributed to it (TG-SYNC-004), and mark its ops as
    * on the wire of this connection.
    */
-  private recordSentBatch(
-    opIds: string[],
-    ops: Map<string, OpLogEntry> = new Map(this.opLog.map((op) => [op.id, op])),
-  ): void {
+  private recordSentBatch(opIds: string[]): void {
     if (!Array.isArray(opIds) || opIds.length === 0) return;
     const now = performance.now();
+    this.outgoing.sent(opIds, now);
     for (const id of opIds) {
-      const op = ops.get(id);
+      const op = this.outgoing.get(id);
       if (!op) continue;
       const mark = this.onWireMarks.get(op);
       const attempt =
         mark !== undefined && mark.generation === this.connectionGeneration ? mark.attempt + 1 : 0;
       this.onWireMarks.set(op, {
         generation: this.connectionGeneration,
-        firstAt: mark?.firstAt ?? now,
         sentAt: now,
         attempt,
       });
+      this.resendBy(SyncEngine.resendDelay(attempt));
       this.unansweredSends.set(id, (this.unansweredSends.get(id) ?? 0) + 1);
     }
 
@@ -2105,6 +2043,13 @@ export class SyncEngine {
     this.inFlightBatches.set(lastId, ids);
   }
 
+  /** Keeps the registry bounded by the op log at a constant cost per frame. */
+  private pruneGrownRegistry(): void {
+    if (this.inFlightBatches.size > 2 * this.inFlightBatchesAfterPrune + 64) {
+      this.pruneInFlightBatches();
+    }
+  }
+
   /**
    * Narrow the sent-batch registry to what can still be retired, then delete
    * every entry with nothing left.
@@ -2118,7 +2063,7 @@ export class SyncEngine {
    * be retired by an ack without `results`.
    *
    * Then every entry none of whose ops can still be sent is deleted. The test is
-   * "still in the op log and not synced", which is exactly the set a flush may
+   * "still in the op log", which is exactly the set a flush may
    * send, and deliberately NOT "not refused". A permanently refused op whose id
    * addresses no row stays in the op log and can again be the last op of a frame.
    * Were its entry deleted here, that later and wider frame would be recorded
@@ -2126,22 +2071,18 @@ export class SyncEngine {
    * of the earlier frame would retire ops that frame never carried (TG-SYNC-004).
    */
   private pruneInFlightBatches(): void {
-    const sendableIds = new Set<string>();
-    for (const op of this.opLog) {
-      if (op.synced !== true) sendableIds.add(op.id);
-    }
     const heldByNewer = new Set<string>();
     for (const [key, batch] of [...this.inFlightBatches].reverse()) {
       for (const id of batch) {
-        if (id !== key && (!sendableIds.has(id) || heldByNewer.has(id))) batch.delete(id);
+        if (id !== key && (!this.outgoing.get(id) || heldByNewer.has(id))) batch.delete(id);
       }
       for (const id of batch) heldByNewer.add(id);
     }
     for (const [key, batch] of this.inFlightBatches) {
-      if (sendableIds.has(key)) continue;
+      if (this.outgoing.get(key)) continue;
       let holdsSendable = false;
       for (const id of batch) {
-        if (sendableIds.has(id)) {
+        if (this.outgoing.get(id)) {
           holdsSendable = true;
           break;
         }
@@ -2938,12 +2879,7 @@ export class SyncEngine {
 
   private handleOpAck(message: OpAckMessage): void {
     const before = this.opLog.length;
-    try {
-      this.applyOpAck(message);
-    } finally {
-      // Applied or not, an ack can leave the earliest due op changed or gone.
-      this.armResendTimer();
-    }
+    this.applyOpAck(message);
     if (this.opLog.length < before) this.sendUnsent();
   }
 
@@ -2964,8 +2900,13 @@ export class SyncEngine {
       }
     }
 
-    // The ids of the ops this ack flips to synced: exactly the rows it deletes.
-    const acceptedIds: string[] = [];
+    // The ops this ack flips to synced: exactly those whose rows it deletes.
+    const accepted: OpLogEntry[] = [];
+    const accept = (op: OpLogEntry) => {
+      op.synced = true;
+      this.outgoing.ended(op);
+      accepted.push(op);
+    };
     // Storage writes of the records this ack adopts, issued as one batch.
     const adopted = new Map<string, unknown>();
 
@@ -2976,7 +2917,7 @@ export class SyncEngine {
     const candidates: Array<{ op: OpLogEntry; record: LWWRecord<unknown> }> = [];
     for (const stamp of stamps ?? []) {
       const timestamp = { millis: stamp.millis, counter: stamp.counter, nodeId: stamp.nodeId };
-      const op = this.opLog.find((o) => o.id === stamp.opId);
+      const op = this.outgoing.get(stamp.opId);
       if (op) {
         const record = lwwRecordUnderStamp(op.opType, op.record, timestamp);
         if (record && op.rejected !== true) candidates.push({ op, record });
@@ -3005,7 +2946,7 @@ export class SyncEngine {
         this.answeredSend(result.opId);
         // By the id the ack names, whether or not the op log still holds the op.
         if (result.success === true) this.queryManager.ownWriteAccepted(result.opId);
-        const op = this.opLog.find((o) => o.id === result.opId);
+        const op = this.outgoing.get(result.opId);
         // Only an entry that positively reports success is an acceptance.
         // Anything else — an explicit failure, or a malformed entry from a
         // foreign server that omits `success` or sends a non-boolean — gets no
@@ -3029,14 +2970,11 @@ export class SyncEngine {
             'OP_ACK names an op the server already refused — not marking it synced',
           );
         } else if (op && !op.synced) {
-          op.synced = true;
-          acceptedIds.push(op.id);
+          accept(op);
           logger.debug(
             { opId: result.opId, achievedLevel: result.achievedLevel, success: result.success },
             'Op ACK with Write Concern',
           );
-          // Notify per-record sync-state tracker that this op flipped synced=true.
-          this.recordSyncStateTracker.onAcknowledge(op);
         }
         // Resolve pending Write Concern promise if exists (delegates to WriteConcernManager)
         this.writeConcernManager.resolveWriteConcernPromise(result.opId, result);
@@ -3073,24 +3011,17 @@ export class SyncEngine {
           { lastId, inFlight: this.inFlightBatches.size, transport, hasAchievedLevel },
           'OP_ACK without results does not answer a sent batch — ignored',
         );
-        this.settleAckedLww(candidates, [], adopted);
+        this.settleAckedLww(candidates, accepted, adopted);
         return;
       }
 
       for (const id of batch) {
         this.answeredSend(id);
         this.queryManager.ownWriteAccepted(id);
-      }
-      for (const op of this.opLog) {
+        const op = this.outgoing.get(id);
         // Sticky terminal state (TG-SYNC-002): a refused op is never
         // re-described as accepted.
-        if (!batch.has(op.id) || op.rejected === true || this.rejectedOps.has(op.id)) continue;
-        if (!op.synced) {
-          op.synced = true;
-          acceptedIds.push(op.id);
-          // Per-record sync-state tracker — emit only on the actual flip.
-          this.recordSyncStateTracker.onAcknowledge(op);
-        }
+        if (op && op.rejected !== true && !this.rejectedOps.has(id)) accept(op);
       }
       // Used up by the ack it matched, unless the op its key names can still
       // be sent. One invariant holds at every point that removes a key (here
@@ -3104,8 +3035,7 @@ export class SyncEngine {
       // (TG-SYNC-004). The entry is kept exactly as it is, not emptied: nothing it
       // holds can be retired by mistake, and the prune drops it once the op has
       // left the op log.
-      const keyCanBeSentAgain = this.opLog.some((op) => op.id === lastId && op.synced !== true);
-      if (!keyCanBeSentAgain) {
+      if (this.outgoing.get(lastId)?.synced !== false) {
         this.inFlightBatches.delete(lastId);
       }
     }
@@ -3116,31 +3046,29 @@ export class SyncEngine {
     // restart), op-log compaction and the backpressure release, and none of that
     // is visible to a pending-count assertion, because a synced-but-unspliced op
     // already counts as zero pending.
-    this.settleAckedLww(candidates, acceptedIds, adopted);
+    //
+    // The ops leave the op log first, so that whoever is told of the ack finds it done.
+    // The durable KV record is the source of truth; a synced op has no further use.
+    this.outgoing.removed(accepted);
+    for (const op of accepted) this.recordSyncStateTracker.onAcknowledge(op);
+    this.settleAckedLww(candidates, accepted, adopted);
+    const acceptedIds = accepted.map((op) => op.id);
     this.opOrigins.accepted(acceptedIds);
     this.retireRows(acceptedIds);
+    if (accepted.length > 0) this.madeRoom();
 
-    // Compaction (in-memory): splice acked ops out of opLog so it holds only pending ops.
-    // Without this the array grows for the whole session and getPendingOpsCount() scans O(n)
-    // on every write. The tracker was already notified above; the durable KV record is the
-    // source of truth, so a synced op has no further in-memory use.
-    if (acceptedIds.length > 0) {
-      this.removeFromOpLog((op) => op.synced);
-    }
-
-    // This ack may have retired the ops of other sent batches too (a newer batch
-    // carries every op of an older one); their entries have nothing left to say.
-    this.pruneInFlightBatches();
+    // An ack that lists its ops leaves the entry of its batch, whose accepted ops have
+    // nothing left to say; any other ack has used its entry up.
+    if (acceptanceSet) this.pruneInFlightBatches();
+    else this.pruneGrownRegistry();
   }
 
   /**
-   * The one way an op leaves the op log: whatever makes room lets the paused
-   * writes go. (`drop-oldest` removes in the controller; under it nobody waits.)
+   * Ops left the op log: the paused writes may go, whatever made the room.
+   * (`drop-oldest` removes in the controller; under it nobody waits.)
    */
-  private removeFromOpLog(gone: (op: OpLogEntry) => boolean): void {
-    for (let i = this.opLog.length - 1; i >= 0; i--) {
-      if (gone(this.opLog[i])) this.opLog.splice(i, 1);
-    }
+  private madeRoom(): void {
+    if (this.opLog.length === 0) this.clearResendTimer();
     this.backpressureController.checkLowWaterMark();
   }
 
@@ -3164,38 +3092,33 @@ export class SyncEngine {
    */
   private settleAckedLww(
     candidates: Array<{ op: OpLogEntry; record: LWWRecord<unknown> }>,
-    acceptedIds: string[],
+    accepted: OpLogEntry[],
     adopted: Map<string, unknown>,
   ): void {
     for (const { op, record } of candidates) {
       this.holdOwnLwwRecord(inFlightPutSlot(op.mapName, op.key), record, op.id);
     }
     const settling = new Map<string, OpLogEntry>();
-    if (acceptedIds.length > 0) {
-      const accepted = new Set(acceptedIds);
-      for (const op of this.opLog) {
-        if (!accepted.has(op.id)) continue;
-        if (op.opType !== 'PUT' && op.opType !== 'REMOVE') {
-          this.unansweredSends.delete(op.id);
-          continue;
-        }
-        if ((this.unansweredSends.get(op.id) ?? 0) > 0) {
-          this.lwwKeptAcked.set(op.id, {
-            mapName: op.mapName,
-            key: op.key,
-            opType: op.opType,
-            record: op.record,
-          });
-        } else {
-          this.unansweredSends.delete(op.id);
-        }
-        settling.set(inFlightPutSlot(op.mapName, op.key), op);
+    for (const op of accepted) {
+      if (op.opType !== 'PUT' && op.opType !== 'REMOVE') {
+        this.unansweredSends.delete(op.id);
+        continue;
       }
+      if ((this.unansweredSends.get(op.id) ?? 0) > 0) {
+        this.lwwKeptAcked.set(op.id, {
+          mapName: op.mapName,
+          key: op.key,
+          opType: op.opType,
+          record: op.record,
+        });
+      } else {
+        this.unansweredSends.delete(op.id);
+      }
+      settling.set(inFlightPutSlot(op.mapName, op.key), op);
     }
-    if (settling.size > 0) {
-      const pending = this.pendingLwwSlots();
-      for (const [slot, op] of settling) {
-        if (!pending.has(slot)) this.settleLwwKey(op.mapName, op.key, adopted, true);
+    for (const op of settling.values()) {
+      if (!this.isLwwPending(op.mapName, op.key)) {
+        this.settleLwwKey(op.mapName, op.key, adopted, true);
       }
     }
     this.persistAdopted(adopted);
@@ -3288,8 +3211,9 @@ export class SyncEngine {
     this.opOrigins.deleted(deleted);
     // A refused op leaves memory only now, after its row: until the row is gone the
     // op is not settled, and the next start would load it again.
-    this.removeFromOpLog((op) => op.rejected === true && deleted.has(op.id));
-    this.armResendTimer();
+    const refused = [...deleted].flatMap((id) => this.outgoing.get(id) ?? []);
+    this.outgoing.removed(refused.filter((op) => op.rejected === true));
+    this.madeRoom();
   }
 
   private onDrainSettled(failure?: { err: unknown }): void {
@@ -3602,17 +3526,8 @@ export class SyncEngine {
   private isLwwPending(mapName: string, key: string): boolean {
     return (
       this.inFlightLww.has(inFlightPutSlot(mapName, key)) ||
-      this.opLog.some((op) => op.key === key && isPendingLww(op, mapName))
+      this.outgoing.isPending(orderSlot({ mapName, key }))
     );
-  }
-
-  /** `isLwwPending` for every key at once, as `inFlightPutSlot` slots. */
-  private pendingLwwSlots(): Set<string> {
-    const slots = new Set(this.inFlightLww.keys());
-    for (const op of this.opLog) {
-      if (isPendingLww(op, op.mapName)) slots.add(inFlightPutSlot(op.mapName, op.key));
-    }
-    return slots;
   }
 
   /**
@@ -3845,6 +3760,7 @@ export class SyncEngine {
     // connection nor a new authentication does it: an ack for a batch sent
     // before either can still arrive and has to find its entry.
     this.inFlightBatches.clear();
+    this.outgoing.reset();
 
     this.stateMachine.transition(SyncState.DISCONNECTED);
     logger.info('SyncEngine closed');
@@ -4101,7 +4017,7 @@ export class SyncEngine {
     // only way an op leaves opLog between append and this immediate check, since
     // drop/reset require backpressure buildup or a reconnect that cannot occur in
     // that window). That is a genuine ack ⇒ 'synced'.
-    const op = this.opLog.find((o) => o.id === opId);
+    const op = this.outgoing.get(opId);
     if (!op) return 'synced';
 
     while (op.synced !== true) {
@@ -4487,7 +4403,7 @@ export class SyncEngine {
     this.retireRejectedOp(opId, reason, code);
     // The server never had the op: the key ends on what the server sent
     // meanwhile, if anything (TG-LWW-002).
-    const op = this.opLog.find((o) => o.id === opId);
+    const op = this.outgoing.get(opId);
     if (op && (op.opType === 'PUT' || op.opType === 'REMOVE')) {
       if (!this.isLwwPending(op.mapName, op.key)) {
         const writes = new Map<string, unknown>();
@@ -4514,8 +4430,7 @@ export class SyncEngine {
     // delete. A refused op whose id addresses no row stays in the op log, is sent
     // again, and is reported here each time it is refused.
     const alreadyRecorded = this.rejectedOps.has(opId);
-    const index = this.opLog.findIndex((o) => o.id === opId);
-    const op = index === -1 ? undefined : this.opLog[index];
+    const op = this.outgoing.get(opId);
     if (alreadyRecorded && (this.retiring.has(opId) || !op)) {
       logger.debug({ opId }, 'Duplicate refusal for an already-retired op — ignored');
       return;
@@ -4528,6 +4443,7 @@ export class SyncEngine {
       // in-flight waitForOpSynced captured this reference and observes the
       // refusal through it even after the splice below.
       op.rejected = true;
+      this.outgoing.ended(op);
     } else {
       // A legitimate race, not an anomaly: the op may have been evicted by
       // drop-oldest backpressure.

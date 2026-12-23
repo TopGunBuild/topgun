@@ -163,6 +163,18 @@ describe('OpOrigins', () => {
       expect(origins.floors()[o]).toBe(2);
     });
 
+    test('commits that return in another order than their ids: the floor is the smallest', () => {
+      const origins = new OpOrigins();
+      const [first, second] = [
+        origins.commitStarted(origins.current),
+        origins.commitStarted(origins.current),
+      ];
+      origins.commitReturned(second, '2');
+      origins.commitReturned(first, '1');
+      commit(origins, 3);
+      expect(Object.values(origins.floors())).toEqual([1]);
+    });
+
     test('a floor never decreases', () => {
       const origins = new OpOrigins();
       const o = origins.current!;

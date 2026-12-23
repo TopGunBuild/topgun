@@ -11,6 +11,8 @@ import { TopGunClient } from '../TopGunClient';
 import type { TopGunClientConfig } from '../TopGunClient';
 import { logger } from '../utils/logger';
 import { Disk, Storage } from './helpers/orMapHarness';
+import { MESSAGE_LIMIT, Socket, startServer } from './helpers/scriptedServer';
+import type { Message, Server } from './helpers/scriptedServer';
 
 jest.mock('@topgunbuild/core', () => {
   const core = jest.requireActual('@topgunbuild/core');
@@ -18,187 +20,11 @@ jest.mock('@topgunbuild/core', () => {
 });
 
 const KIB = 1024;
-const MESSAGE_LIMIT = 2 * KIB * KIB;
 const FRAME_LIMIT = 128 * KIB;
 const FRAME_OPS = 500;
 const MAP = 'm';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded frames are read field by field
-type Message = any;
-/** What the server does with a frame of ops. */
-type Verdict = 'apply' | 'error' | { retryable: string };
-
-interface Frame {
-  at: number;
-  bytes: number;
-  data: Uint8Array;
-  ids: string[];
-  ops: OpLogEntry[];
-  socket: Socket;
-  answered: boolean;
-}
-
-class Server {
-  readonly sockets: Socket[] = [];
-  readonly frames: Frame[] = [];
-  readonly messages: Message[] = [];
-  /** The value of each LWW key, by map and key; a removed key has none. */
-  readonly state = new Map<string, unknown>();
-  /** ORMAP_PUSH_DIFF records the server holds, by key and tag. */
-  readonly records = new Map<string, Set<string>>();
-  /** At each new frame, how many had no answer and were first sent less than 30 s ago. */
-  private readonly open: number[] = [];
-  latency = 1;
-  /** While set, no connection opens. */
-  down = false;
-  /** While set, frames wait for `release()`. */
-  held = false;
-  reversed = false;
-  verdict: (frame: Frame) => Verdict = () => 'apply';
-  private waiting: Frame[] = [];
-  private readonly applied = new Set<string>();
-  private readonly firstSent = new Map<string, number>();
-
-  receive(socket: Socket, data: Uint8Array): void {
-    if (data.length > MESSAGE_LIMIT) {
-      setTimeout(() => socket.end(), 0);
-      return;
-    }
-    const message = deserialize<Message>(data);
-    this.messages.push(message);
-    if (message.type === 'AUTH') setTimeout(() => socket.say({ type: 'AUTH_ACK' }), 0);
-    if (message.type === 'PING') {
-      socket.say({ type: 'PONG', timestamp: message.timestamp, serverTime: Date.now() });
-    }
-    if (message.type === 'QUERY_SUB') {
-      const { queryId } = message.payload;
-      setTimeout(() => socket.say({ type: 'QUERY_RESP', payload: { queryId, results: [] } }), 0);
-    }
-    if (message.type !== 'OP_BATCH' || message.payload.ops.length === 0) return;
-
-    const ops: OpLogEntry[] = message.payload.ops;
-    const ids = ops.map((op) => op.id);
-    const at = performance.now();
-    const frame = { at, bytes: data.length, data, ids, ops, socket, answered: false };
-    this.frames.push(frame);
-    this.waiting.push(frame);
-    const id = ids[ids.length - 1];
-    if (!this.firstSent.has(id)) {
-      this.firstSent.set(id, at);
-      const open = new Set(
-        this.frames
-          .filter((f) => !f.answered)
-          .map((f) => f.ids[f.ids.length - 1])
-          .filter((last) => at - this.firstSent.get(last)! < 30_000),
-      );
-      this.open.push(open.size);
-    }
-    if (!this.held) setTimeout(() => this.release(), this.latency);
-  }
-
-  /** The most frames open at once while ops were left to cut: what is left at the end goes whole. */
-  mostOpen(framesAtOnce = 1): number {
-    return Math.max(...this.open.slice(0, -framesAtOnce));
-  }
-
-  /** Answers what waits; reversed, the frame that came last is applied first. */
-  release(which: (frame: Frame) => boolean = () => true): void {
-    // Slow answers go one by one, each its latency after its frame.
-    const due = this.waiting.filter(
-      (f) => which(f) && (this.held || performance.now() - f.at >= this.latency),
-    );
-    this.waiting = this.waiting.filter((frame) => !due.includes(frame));
-    for (const frame of this.reversed ? due.reverse() : due) this.answer(frame);
-  }
-
-  private answer(frame: Frame): void {
-    const verdict = this.verdict(frame);
-    if (verdict === 'error') {
-      frame.socket.say({ type: 'ERROR', payload: { code: 429, message: 'rate limit exceeded' } });
-      return;
-    }
-    const refused = typeof verdict === 'object' ? verdict.retryable : undefined;
-    const taken = frame.ops.filter((op) => op.id !== refused);
-    for (const op of taken) {
-      const mark = `${op.opOrigin}/${op.id}`;
-      if (this.applied.has(mark)) continue;
-      this.applied.add(mark);
-      const slot = `${op.mapName}/${op.key}`;
-      if (op.opType === 'PUT') this.state.set(slot, op.record?.value);
-      if (op.opType === 'REMOVE') this.state.delete(slot);
-    }
-    if (refused !== undefined) {
-      frame.socket.say({
-        type: 'OP_REJECTED',
-        payload: { opId: refused, reason: 'later', code: 500, permanent: false },
-      });
-    }
-    if (taken.length === 0) return;
-    frame.answered = true;
-    const lastId = taken[taken.length - 1].id;
-    frame.socket.say({
-      type: 'OP_ACK',
-      payload: {
-        lastId,
-        achievedLevel: 'APPLIED',
-        ...(refused !== undefined && {
-          results: taken.map(({ id }) => ({ opId: id, success: true, achievedLevel: 'APPLIED' })),
-        }),
-      },
-    });
-  }
-
-  /** The keys of each frame of ops, in the order they came. */
-  keys(from = 0): string[][] {
-    return this.frames.slice(from).map((frame) => frame.ops.map((op) => op.key));
-  }
-}
-
 let server: Server;
-
-/** The server's end of one connection. */
-class Socket {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSED = 3;
-
-  readyState = Socket.CONNECTING;
-  binaryType = 'blob';
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
-  onclose: ((event: { code: number }) => void) | null = null;
-  onerror: ((error: unknown) => void) | null = null;
-
-  constructor(readonly url: string) {
-    server.sockets.push(this);
-    setTimeout(() => {
-      if (this.readyState !== Socket.CONNECTING) return;
-      if (server.down) return this.end();
-      this.readyState = Socket.OPEN;
-      this.onopen?.();
-    }, 0);
-  }
-
-  send(data: Uint8Array): void {
-    if (this.readyState === Socket.OPEN) server.receive(this, data);
-  }
-
-  say(message: unknown): void {
-    if (this.readyState !== Socket.OPEN) return;
-    this.onmessage?.({ data: new Uint8Array(serialize(message)).buffer });
-  }
-
-  close(): void {
-    this.readyState = Socket.CLOSED;
-  }
-
-  /** The connection is lost. */
-  end(): void {
-    if (this.readyState === Socket.CLOSED) return;
-    this.readyState = Socket.CLOSED;
-    this.onclose?.({ code: 1006 });
-  }
-}
 
 const stamp = (millis: number) => ({ millis, counter: 0, nodeId: 'earlier' });
 const ORIGIN = 'a'.repeat(32);
@@ -213,7 +39,7 @@ describe('what a client sends of its writes', () => {
 
   beforeEach(() => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
-    server = new Server();
+    server = startServer();
     globalThis.WebSocket = Socket as unknown as typeof WebSocket;
     disk = new Disk();
     clients = [];
@@ -611,9 +437,9 @@ describe('what a client sends of its writes', () => {
       await jest.advanceTimersByTimeAsync(30_000);
       expect(told()).toEqual([['big', 'value_too_large']]);
       expect(server.frames.map((f) => f.ids)).toEqual([['1'], ['2'], ['3'], ['4']]);
-      // The trial with its neighbour, its measure, and its own frame, all in the first flush.
-      expect(encodings().ops.filter((id) => id === 'row-x')).toHaveLength(1);
-      expect(encodings().frames.filter((f) => f.ids.includes('row-x'))).toHaveLength(2);
+      // Its own frame, in the first flush.
+      expect(encodings().ops).toEqual([]);
+      expect(encodings().frames.filter((f) => f.ids.includes('row-x'))).toHaveLength(1);
     });
 
     test('one of 1.5 MiB is sent alone', async () => {
@@ -758,6 +584,233 @@ describe('what a client sends of its writes', () => {
       expect(sentOrTried()).toBeLessThanOrEqual(Math.ceil(server.frames.length / 2) + 2);
       expect(Math.max(...encodings().ops.map(Number))).toBeLessThan(6_000);
     });
+  });
+
+  describe('what does not fit one frame is not encoded to find that out', () => {
+    const encodedBytes = () =>
+      encodings().frames.reduce((sum, { data }) => sum + data.length, 0) +
+      encoded.mock.calls.reduce(
+        (sum, [value], i) => sum + ((value as Message)?.opType ? encodedLength(i) : 0),
+        0,
+      );
+    const encodedLength = (call: number) => encoded.mock.results[call].value.length;
+
+    test.each([
+      ['100 ops of 1.9 MB', 100, 'x'.repeat(1_900_000), 100],
+      ['600 ops of 2 KB', 600, 'x'.repeat(2_000), 11],
+      ['600 ops of 2 KB of Cyrillic text', 600, 'ж'.repeat(1_000), 11],
+      ['600 ops of 220 numbers', 600, Array.from({ length: 220 }, (_, i) => i / 7), 9],
+    ])('%s: what is encoded is what is sent', async (_what, count, value, frames) => {
+      for (let i = 0; i < count; i++) seed(`k${i}`, value);
+      encoded.mockClear();
+      await online();
+      await within(5_000, 'every write is acknowledged', () => disk.rows.size === 0);
+      const sent = server.frames.reduce((sum, { bytes }) => sum + bytes, 0);
+      expect(encodedBytes()).toBe(sent);
+      expect(server.frames).toHaveLength(frames);
+      if (count === 600) expectBounded();
+    });
+  });
+
+  test('a node that refuses the hand-over does not stop the writes for another', async () => {
+    const client = open();
+    const provider = engineOf(client).getConnectionProvider();
+    let isAway = true;
+    let calls = 0;
+    provider.sendBatch = (operations, onBatchSent) => {
+      calls += 1;
+      const results = new Map<string, boolean>();
+      for (const node of ['away', 'there']) {
+        const ops = operations.map((o) => o.message).filter((op) => op.key.startsWith(node));
+        const isTaken = ops.length > 0 && !(isAway && node === 'away');
+        if (isTaken) {
+          provider.send(serialize({ type: 'OP_BATCH', payload: { ops } }));
+          onBatchSent?.(ops.map((op) => op.id));
+        }
+        for (const { key } of ops) results.set(key, isTaken);
+      }
+      return results;
+    };
+    // More than one frame for the node that is away, before the first op of the other.
+    for (let i = 0; i < 1_200; i++) seed(`away${i}`, 1);
+    for (let i = 0; i < 1_200; i++) seed(`there${i}`, 1);
+    await settle();
+    await within(1_000, 'the node that is there has its writes', () => disk.rows.size === 1_200);
+
+    // They are tried again with the next writes, but not all of them with each write.
+    const map = client.getMap<string, number>(MAP);
+    for (let i = 0; i < 10; i++) {
+      map.set(`there-later${i}`, i);
+      await settle();
+    }
+    expect(disk.rows.size).toBe(1_200);
+    expect(calls).toBeLessThan(40);
+    map.set('away5', 2);
+    await settle();
+    expect(server.frames.flatMap((f) => f.ops).filter(({ key }) => key.startsWith('away'))).toEqual(
+      [],
+    );
+    isAway = false;
+    await within(11_000, 'the other has them too', () => disk.rows.size === 0);
+    expect(server.state.get(`${MAP}/away5`)).toBe(2);
+    expect(server.state.size).toBe(2_410);
+  });
+
+  describe('a write and an answer cost the same however long the op log is', () => {
+    /**
+     * The steps of `run`: fields read of an op of the op log, look-ups in maps and sets,
+     * and items passed by an iterator or by a method of an array.
+     */
+    async function stepsOf(ops: OpLogEntry[], run: () => void): Promise<number> {
+      let steps = 0;
+      const undo: Array<() => void> = [];
+      const replace = (target: object, name: PropertyKey, by: (original: never) => unknown) => {
+        const before = Object.getOwnPropertyDescriptor(target, name)!;
+        Object.defineProperty(target, name, { ...before, value: by(before.value as never) });
+        undo.push(() => Object.defineProperty(target, name, before));
+      };
+      const counting =
+        (length: (self: { length: number }) => number) =>
+        (original: (...args: unknown[]) => unknown) =>
+          function (this: { length: number }, ...args: unknown[]) {
+            steps += length(this);
+            return original.apply(this, args);
+          };
+      for (const op of ops) {
+        for (const [field, value] of Object.entries(op)) {
+          Object.defineProperty(op, field, {
+            get: () => {
+              steps += 1;
+              return value;
+            },
+            set: () => undefined,
+            enumerable: true,
+            configurable: true,
+          });
+          undo.push(() =>
+            Object.defineProperty(op, field, { value, writable: true, enumerable: true }),
+          );
+        }
+      }
+      const iterators = [[], new Map(), new Set()].map((each) =>
+        Object.getPrototypeOf(each[Symbol.iterator]()),
+      );
+      for (const iterator of iterators) {
+        replace(
+          iterator,
+          'next',
+          counting(() => 1),
+        );
+      }
+      for (const type of [Map, WeakMap, Set]) {
+        replace(
+          type.prototype,
+          type === Set ? 'has' : 'get',
+          counting(() => 1),
+        );
+      }
+      for (const method of ['map', 'filter', 'some', 'every', 'find', 'findIndex', 'forEach']) {
+        replace(
+          Array.prototype,
+          method,
+          counting((self) => self.length),
+        );
+      }
+      try {
+        run();
+        // What a storage call and its answer take.
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+        return steps;
+      } finally {
+        for (const back of undo.reverse()) back();
+      }
+    }
+
+    async function outstanding(count: number, strategy: 'pause' | 'drop-oldest') {
+      const maxPendingOps = strategy === 'pause' ? 100_000 : count;
+      const client = await online({ backpressure: { maxPendingOps, strategy } });
+      const map = client.getMap<string, number>(MAP);
+      const provider = engineOf(client).getConnectionProvider();
+      const sent: string[] = [];
+      provider.send = (data) => {
+        const { type, payload } = deserialize<Message>(data as Uint8Array);
+        if (type === 'OP_BATCH') sent.push(...(payload.ops ?? []).map((op: OpLogEntry) => op.id));
+      };
+      for (let i = 0; i < count; i++) map.set(`k${i}`, i);
+      await jest.advanceTimersByTimeAsync(500);
+      expect(sent).toHaveLength(count);
+      const { opLog } = engineOf(client) as unknown as { opLog: OpLogEntry[] };
+      return { client, map, sent, opLog };
+    }
+
+    test('with 1 000 and with 10 000 writes on the wire', async () => {
+      const cost: Record<string, number[]> = {};
+      for (const count of [1_000, 10_000]) {
+        for (const strategy of ['pause', 'drop-oldest'] as const) {
+          const { client, map, sent, opLog } = await outstanding(count, strategy);
+          const priv = engineOf(client) as unknown as Record<string, (message: unknown) => void>;
+          const others = opLog.slice(5, -5);
+          const measured = async (what: string, run: () => void) =>
+            (cost[`${what}, ${strategy}`] ??= []).push(await stepsOf(others, run));
+
+          await measured('a write', () => map.set('one-more', 1));
+          expect(sent).toHaveLength(count + 1);
+          const left = opLog.length;
+          const [first, last] = [opLog[0].id, opLog[opLog.length - 1].id];
+          const ack = (lastId: string) => ({ payload: { lastId, achievedLevel: 'APPLIED' } });
+          const refusal = { opId: opLog[1].id, reason: 'no', code: 403, permanent: true };
+          await measured('the ack of the oldest', () => priv.handleOpAck(ack(first)));
+          await measured('the ack of the newest', () => priv.handleOpAck(ack(last)));
+          await measured('a refusal', () => priv.handleOpRejected({ payload: refusal }));
+          expect(opLog).toHaveLength(left - 3);
+          client.close();
+        }
+      }
+      expectNoGrowth(cost);
+    });
+
+    test('and so does the ack of a frame of a backlog of 2 000 and of 20 000', async () => {
+      const cost: Record<string, number[]> = {
+        'the ack of a frame': [],
+        'the first write behind it': [],
+        'the next write': [],
+      };
+      for (const count of [2_000, 20_000]) {
+        server = startServer();
+        disk = new Disk();
+        seedSmall(count);
+        server.held = true;
+        const client = await online();
+        const map = client.getMap<string, number>(MAP);
+        await settle();
+        const { opLog } = engineOf(client) as unknown as { opLog: OpLogEntry[] };
+        const others = opLog.slice(1_500);
+        const [first] = server.frames;
+        cost['the ack of a frame'].push(
+          await stepsOf(others, () => server.release((frame) => frame === first)),
+        );
+        expect(opLog).toHaveLength(count - 500);
+        expect(server.frames).toHaveLength(3);
+        // The first one finds that the ops left do not fit a frame, by looking at 500.
+        for (const what of ['the first write behind it', 'the next write']) {
+          cost[what].push(await stepsOf(others, () => map.set(what, 1)));
+        }
+        expect(opLog).toHaveLength(count - 498);
+        expect(server.frames).toHaveLength(3);
+        client.close();
+      }
+      expectNoGrowth(cost);
+      expect(Math.max(...cost['the next write'])).toBeLessThan(400);
+    });
+
+    /** Not to the step: the hash trees of the map differ a little. */
+    function expectNoGrowth(cost: Record<string, number[]>): void {
+      for (const [what, [few, many]] of Object.entries(cost)) {
+        expect(few).toBeGreaterThan(0);
+        const isWithin = many <= 1.2 * few + 20;
+        expect({ what, few, many, isWithin }).toEqual({ what, few, many, isWithin: true });
+      }
+    }
   });
 
   describe('no other message ends the connection by its size', () => {

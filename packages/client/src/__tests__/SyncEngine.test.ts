@@ -2846,7 +2846,7 @@ describe('SyncEngine', () => {
 
         // Op 2 is refused for good, but storage will not delete its row, so it
         // stays in the op log, flagged. An answer hands over op 1, left unsent; it
-        // finds no node this time, and the same node at the next answer.
+        // finds no node this time either, and waits for the timer or an authentication.
         mockStorage.deleteOp.mockRejectedValue(new Error('storage refused the delete'));
         cluster.script([], [['1', '2']]);
         cluster.deliver(refusal('2'));
@@ -2862,6 +2862,9 @@ describe('SyncEngine', () => {
         cluster.deliver(applied('3'));
         await jest.advanceTimersByTimeAsync(1_000);
         expect(opLogOf().map((o) => o.id)).toEqual(['1', '2']);
+        expect(cluster.frames).toEqual([['2'], ['3']]);
+        cluster.deliver({ type: 'AUTH_ACK' });
+        await jest.advanceTimersByTimeAsync(1_000);
         expect(cluster.frames).toEqual([['2'], ['3'], ['1', '2']]);
         const recordedUnderRefusedOp = new Set(inFlight()?.get('2'));
         const pendingBefore = syncEngine!.getPendingOpsCount();

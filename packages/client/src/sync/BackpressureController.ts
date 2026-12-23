@@ -57,7 +57,8 @@ export class BackpressureController implements IBackpressureController {
    * Get the current number of pending (unsynced) operations.
    */
   public getPendingOpsCount(): number {
-    return this.opLog.filter((op) => !op.synced).length;
+    // An acknowledged op leaves the op log in the step that applies the ack.
+    return this.opLog.length;
   }
 
   /**
@@ -273,30 +274,25 @@ export class BackpressureController implements IBackpressureController {
    * Modifies opLog via shared reference.
    */
   private dropOldestOp(): void {
-    // Find oldest unsynced operation by array order (oldest first)
-    const oldestIndex = this.opLog.findIndex((op) => !op.synced);
+    const dropped = this.opLog.shift();
+    if (!dropped) return;
 
-    if (oldestIndex !== -1) {
-      const dropped = this.opLog[oldestIndex];
-      this.opLog.splice(oldestIndex, 1);
+    // Also delete from durable storage so the dropped op cannot resurrect on reload
+    // (otherwise memory and disk diverge — the op is gone from this session's sync queue
+    // but still present in IndexedDB).
+    this.onOpDropped?.(dropped);
 
-      // Also delete from durable storage so the dropped op cannot resurrect on reload
-      // (otherwise memory and disk diverge — the op is gone from this session's sync queue
-      // but still present in IndexedDB).
-      this.onOpDropped?.(dropped);
+    logger.warn(
+      { opId: dropped.id, mapName: dropped.mapName, key: dropped.key },
+      'Dropped oldest pending operation due to backpressure',
+    );
 
-      logger.warn(
-        { opId: dropped.id, mapName: dropped.mapName, key: dropped.key },
-        'Dropped oldest pending operation due to backpressure',
-      );
-
-      this.emitBackpressureEvent('operation:dropped', {
-        opId: dropped.id,
-        mapName: dropped.mapName,
-        opType: dropped.opType,
-        key: dropped.key,
-      });
-    }
+    this.emitBackpressureEvent('operation:dropped', {
+      opId: dropped.id,
+      mapName: dropped.mapName,
+      opType: dropped.opType,
+      key: dropped.key,
+    });
   }
 }
 
