@@ -1,7 +1,7 @@
 import type { Timestamp } from './HLC';
 
 /**
- * Why the server refused a write.
+ * Why a write was refused.
  *
  * A closed union, deliberately not a free string: it mirrors the server's own
  * error vocabulary, so the two cannot drift into two spellings of the same
@@ -12,6 +12,8 @@ import type { Timestamp } from './HLC';
  *   — the server's permanent refusals, decided on admission, before anything is
  *   applied. `'invalid_map_name'` is a write to a map the server cannot hold
  *   under that name (empty, reserved suffix, a NUL character, or too long).
+ *   `'value_too_large'` may also come from the client, before the write is sent:
+ *   the server ends a connection on a message above 2 MiB.
  * - `'write_lost'` — the write was acknowledged and then lost. See
  *   {@link WriteRejection.previouslyAcked}: **no emitter produces this cause
  *   today**; it is emitted by the TODO-653 fix.

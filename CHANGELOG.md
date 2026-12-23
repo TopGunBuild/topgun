@@ -190,6 +190,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EncryptedStorageAdapter`, for a small write or a `remove` made after a larger write, whose
   encryption took longer; and back-pressure `pause`, for a write made while earlier ones were paused.
   A custom storage adapter must give writes effect in the order of the calls.
+- **Fixed (client): the later of two quick writes of one key wins (`TG-SYNC-004` (f)).** Of two quick
+  writes of one key the later one wins, also when the server refused the first for a moment. Before,
+  the first was sent again after the second and won on every device. For this, fast writes of one key
+  reach other clients at most once per round trip; the writer sees each at once. For a faster stream,
+  such as the position of a dragged object, use a topic.
+- **Fixed (client): a client with more than 2 MB of unsent writes syncs (`TG-SYNC-004` (f)).** It sent
+  them in one message, on which the server ended the connection, and the next connection did the same;
+  over HTTP the request was refused again and again. Now they go in messages of at most 128 KiB, and
+  an OR-Map's records too. A single write above about 2 MB can never be sent: it no longer holds up the
+  others, and `onWriteRejected` reports it with `cause: 'value_too_large'`, at once when connected.
+  Over HTTP the same follows a `413` for one write, also from a proxy with a smaller limit.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),
   `TG-MRK-002`).** A value added or removed right after `getORMap()`, before the map had been read
   from local storage, replaced the stored values of its key and the stored removes of the map with
