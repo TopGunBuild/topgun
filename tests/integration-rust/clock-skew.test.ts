@@ -379,17 +379,17 @@ describe('Integration: clients with skewed clocks converge on the server values'
   test('S4: a +1 h TTL write is stored alike everywhere and expires by the server clock', async () => {
     const MAP = 'skew_s4';
     await subscribeAll(MAP);
-    // What each client stored last, kept here: every second a client removes what has
-    // expired by its own clock, and for the one an hour ahead the record has at once.
-    const last = new Map<Participant, StoredRecord>();
-    for (const p of all) {
-      const { kv } = p.storage as unknown as { kv: Map<string, StoredRecord> };
-      const set = kv.set.bind(kv);
-      jest.spyOn(kv, 'set').mockImplementation((key, record) => {
-        if (key === `${MAP}:k`) last.set(p, record);
-        return set(key, record);
-      });
-    }
+    // Every second a client removes what has expired by its own clock, and for the one an
+    // hour ahead the record has at once: for that one, what it stored last is kept here.
+    let lastOfAhead: StoredRecord | undefined;
+    const { kv } = ahead.storage as unknown as { kv: Map<string, StoredRecord> };
+    const set = kv.set.bind(kv);
+    jest.spyOn(kv, 'set').mockImplementation((key, record) => {
+      if (key === `${MAP}:k`) lastOfAhead = record;
+      return set(key, record);
+    });
+    const storedBy = async (p: Participant): Promise<StoredRecord | undefined> =>
+      p === ahead ? lastOfAhead : p.storage.get(`${MAP}:k`);
     await put(ahead, MAP, 'k', 'short-lived', TTL_MS);
 
     const fresh = newClient(new MemoryStorageAdapter(), 0);
@@ -406,13 +406,12 @@ describe('Integration: clients with skewed clocks converge on the server values'
 
     // Local visibility on a skewed client is not asserted: the client decides
     // expiry by its own clock, the server by the server clock.
-    await settleOn(() =>
-      all.every(
-        (p) => JSON.stringify(stored(last.get(p))) === JSON.stringify(stored(serverRecord)),
-      ),
-    );
+    await settleOn(async () => {
+      const views = await Promise.all(all.map(storedBy));
+      return views.every((r) => JSON.stringify(stored(r)) === JSON.stringify(stored(serverRecord)));
+    });
     for (const p of all) {
-      expect({ client: p.name, stored: stored(last.get(p)) }).toEqual({
+      expect({ client: p.name, stored: stored(await storedBy(p)) }).toEqual({
         client: p.name,
         stored: stored(serverRecord),
       });
