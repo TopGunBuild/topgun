@@ -782,6 +782,7 @@ export class SyncEngine {
       persistKey: (name, key) => this.persistOrMap(name, [listEntry(key)]),
       persistTombstones: (name) => this.persistOrMap(name, [TOMBSTONES]),
       getPendingRemoveTagsByKey: (name) => this.getPendingRemoveTagsByKey(name),
+      isPending: (slot) => this.outgoing.isPending(slot),
       persistKeyTombstones: (name, keys) => this.persistOrMap(name, Array.from(keys, bucketEntry)),
       // Fold this map's covering epoch into the device-wide MIN across every
       // held OR-Map (see applyMapCoverage) AFTER its data is durably applied

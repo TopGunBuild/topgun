@@ -2798,6 +2798,14 @@ weaker than a test.
   same rule. When the slot of
   a skipped replay cannot be read, the add is refused with the transient `Internal` error and keeps
   its mark, so the next copy is skipped and looked at again.
+  (f) *An unanswered add leaves the TS client as its op and in no other way.* No `ORMAP_PUSH_DIFF`
+  carries a record whose tag has an op in the op log without a final answer; the other records and
+  the tombstones of the key go as before, and a key with no record left to push is skipped unless it
+  hands back a lost remove. Once the op was accepted, refused for good or dropped, the next walk
+  pushes the record like any other. So a WebSocket device whose add was applied, removed and pruned
+  while its ack was lost does not bring the value back as long as the server holds the mark, whether
+  the answer to its resend comes before, during or after its walk: while the op has no answer it does
+  not push the record, and with the answer it has the remove.
 - **Not claimed:**
   - An add replayed after its tombstone was pruned is applied again. From a device whose claim is
     live (it confirmed the covering epoch on equal roots while the add was pending) it is fanned
@@ -2805,28 +2813,41 @@ weaker than a test.
     key's tombstone. From a device with no live claim it stays, unless a healing client syncs the
     map again — one that carries the `mirrorKeyTombstones` heal of the TS client and keeps its
     tombstones in persistent storage.
-  - A device that was away until it was forgotten and the tombstone pruned keeps a pending add over a
-    full resync, and its walk can push the add before the server has answered the resend with (e):
-    the removed value is then back for everyone (TODO-1160). A device that confirmed the tombstone
-    keeps it in its stored set, whatever the server prunes, and is not affected.
   - (e) for a tag whose tombstone is pruned and whose mark is lost (a restart, an eviction, another
-    node, a caller without a scope: `TG-SYNC-005`): the resend is applied as a new add. A tag that is
-    removed and pruned after the look and before the sender's next walk. An HTTP `/sync` client, which
-    is told nothing.
+    node, a caller without a scope: `TG-SYNC-005`): the resend is applied as a new add, and the
+    removed value is back for everyone (TODO-1160). A device that confirmed the tombstone keeps it in
+    its stored set, whatever the server prunes, and is not affected. A tag that is removed and pruned
+    after the look and before the sender's next walk. An HTTP `/sync` client, which is told nothing:
+    it shows the value until its next WebSocket start.
+  - (e) and (f) for a second tab that still holds the row of an op the first tab got the ack for
+    (TODO-1096), once the tombstone is pruned.
+  - (f) for an add whose commit has not returned, or that waits for room in the op log: it has no op
+    yet, and a walk can push it, so the op that follows finds no mark. Held back too, the only copy of
+    an add would stay on the device for as long as its storage does not answer. The same for the adds
+    of a stored op log that could not be read, until a start reads it; for an add whose commit was
+    rejected although its row was written; and for a second tab that shows the value but read the op
+    log before the add was in it.
+  - (f) after a crash between the delete of an answered add's row and the write of the remove that came
+    with the answer: the value is stored without an op. The next start is answered with a full resync,
+    which drops it (`TG-OR-010`), not (f).
+  - An op that ends without the answer of (e): refused for good because the policy changed after the
+    first copy, or given up by `drop-oldest`. Its record stays, and the next walk pushes it.
   - That a tag named by (e) is still removed when the event is sent: another op of the same tag, or a
     push of a device below the prune, can bring it back after the look. What came back is the removed
     value; the sender takes the event as the tag's tombstone, and its next walk hands that back.
   - An event for an op that breaks the contract above (a tag nobody added, sent under an id already
     applied to the key, is named as removed); what a sender can learn that way is in `TG-AUTHZ-001` (6).
-  - An add delivered for the first time after its tombstone was pruned is applied like any other. On a
-    forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
-    the key; if a full resync comes first (a reload under active protection is answered with one,
-    TODO-739), it drops the tombstone and the value is back for everyone.
-  - The walk of the TS client pushes every live record the server lacks (`TG-MRK-002`), not only
-    those of a key the server lists. So a device that never heard of a remove brings the value back
-    in every case where the server lost both the add and the remove, or was restored from before
-    both, also when nothing of the key is left there. Nothing in that store contradicts the device.
-    It ends when a device that holds the tombstone syncs again.
+  - An add delivered for the first time after its tombstone was pruned is applied like any other.
+    With (f) and the order of the ops of one tag (`TG-SYNC-004` (f)) a TS client gets there only by
+    a push that (f) does not cover. On a forgotten device it stays. A device that holds the
+    tombstone hands it back on its next walk of the key; if a full resync comes first (a reload
+    under active protection is answered with one, TODO-739), it drops the tombstone and the value is
+    back for everyone.
+  - The walk of the TS client pushes every live record the server lacks (`TG-MRK-002`), but for those
+    of (f), and not only those of a key the server lists. So a device that never heard of a remove
+    brings the value back in every case where the server lost both the add and the remove, or was
+    restored from before both, also when nothing of the key is left there. Nothing in that store
+    contradicts the device. It ends when a device that holds the tombstone syncs again.
   - Two live clients configured with one `nodeId` can mint one tag for two adds: equal values
     collapse into one entry, and an add of a tag the other removed is suppressed.
   - A released client whose configured `nodeId` holds `|` or `#` makes inadmissible tags; its adds
@@ -2846,7 +2867,8 @@ weaker than a test.
   `SlotEffect` of `apply_single_op`, of which `apply_op_under_writer` fans out and journals only
   `Changed`. For (e): `nameable_or_add_tag`, `or_tag_is_removed` and `Answer::into_response`
   (`crdt.rs`); `add_answer` and `dispatch_op_batch`
-  (`network/handlers/websocket.rs`).
+  (`network/handlers/websocket.rs`). For (f): the filter in `ORMapSyncHandler.pushORMapDiff`, the one
+  function every push goes through, over `OutgoingOps.isPending` (TS client).
 - **Enforcing test:** `a_client_or_add_is_stored_under_its_own_tag`,
   `a_replayed_or_add_changes_nothing`, `a_replayed_or_add_after_its_remove_stays_removed`,
   `a_replay_rewrites_the_slot_it_left_unchanged`, `a_float_nan_value_replays_as_equal`,
@@ -2866,7 +2888,11 @@ weaker than a test.
   `a_client_or_add_replayed_across_a_partition_is_one_entry_under_its_tag` (`sim/cluster.rs`, a
   replay across a network partition and after its heal);
   integration `tests/integration-rust/or-add-client-tag.test.ts`, and the client half of the prune
-  heal, `tests/integration-rust/lost-remove-heal.test.ts`.
+  heal, `tests/integration-rust/lost-remove-heal.test.ts`; for (f), and for (e) on the client,
+  `packages/client/src/__tests__/orAddReplay.test.ts` (shown red without the filter), the seeded
+  schedules of `packages/client/src/__tests__/orMapStoredState.model.test.ts`, and end to end
+  `tests/integration-rust/or-lost-ack.test.ts`, shown red on the server that answers with the ack
+  alone.
 - **Violation consequence:** a client add the server stores under a tag the client does not hold
   is pushed back as a second entry by the client's next walk, a remove the client issues before
   that walk removes nothing on the server, and every resend of the add stores one more entry,
@@ -2925,12 +2951,11 @@ weaker than a test.
     something was pruned; safe, and never back to normal until they are upgraded.
   - For cursors without a row: a prune of the earlier version whose allowing cursor never reached the
     store.
-  - The op path has no gate (`TG-OR-009`, TODO-1160). A device the server does not know adds a value
-    and loses the ack; the value is removed and its tombstone pruned. When the device returns, the
-    answer to its resend names the value as removed (`TG-OR-009` (e)). It keeps the value over the
-    full resync until then, and the ACK of that resync lets its push in: a walk that pushes before
-    that answer, or a resend whose mark the server lost, brings the value back. Before the
-    readmission by an ACK such a device stayed refused, and lost its own offline values with it.
+  - The op path has no gate (TODO-1160). A device the server does not know adds a value and loses the
+    ack; the value is removed and its tombstone pruned. When the device returns, the answer to its
+    resend names the value as removed, and until then no walk pushes it (`TG-OR-009` (e), (f)). The
+    value comes back where the server cannot name it: its mark is lost (a restart, an eviction,
+    another node of a cluster). A 2.0.x client sends no origin, so it never has a mark.
   - Each new device counts from its first ACK, so devices that come once and never return keep up to
     the lag limit of tombstones in memory (about a million at the default epoch width).
   - A client that does not send a refused ACK's epoch again stays in full resyncs until the epoch
@@ -3101,11 +3126,12 @@ weaker than a test.
   in-sync branch; tracker TODO-739. The ACK that ends the resync admits the device again
   (`TG-OR-010`).
 - **Statement (what a walk hands back):** in an ordinary walk the TS client pushes every key with a
-  live, unexpired record that the server lacks: all keys below a child the server does not list, at any depth;
-  all keys of a leaf's path the leaf does not list; and all keys of the map when the server's root is
-  0. The keys a leaf lists are pushed too. One response gives at most one push, in bounded messages,
-  after what it brought is stored and only while its connection is the same. A key without a live
-  record is pushed only if the server serves live a tag this client holds as a tombstone. A record
+  live, unexpired record that the server lacks, unless the op of the record has no answer yet
+  (`TG-OR-009` (f)): all keys below a child the server does not list, at any depth; all keys of a
+  leaf's path the leaf does not list; and all keys of the map when the server's root is 0. The keys
+  a leaf lists are pushed too. One response gives at most one push, in bounded messages, after what
+  it brought is stored and only while its connection is the same. A key without a record to push goes
+  only if the server serves live a tag this client holds as a tombstone. A record
   whose TTL has passed is never pushed: the server would stamp it anew and show it to everyone for
   its whole TTL. A full resync pushes nothing: what the device holds beside the snapshot is a pending
   op, which goes as an op, or came from the server.

@@ -15,11 +15,10 @@
  *  - at every CLIENT_APPLY_ACK, storage holds every tombstone the server has up to it;
  *  - whenever everything has settled on a sound connection, the device shows what the
  *    server holds, storage holds the same, and a restart shows it again;
- *  - at the end, what nobody removed is there and nothing removed is, except a value
- *    whose tombstone the server had pruned when its add arrived (TG-OR-009): on a device
- *    that was forgotten before it confirmed the tombstone; or an add that arrived for
- *    the first time only then, if a full resync took the tombstone from the device
- *    before a walk could hand it back. Those are counted.
+ *  - no walk pushes an add whose op has no answer (TG-OR-009 (f));
+ *  - at the end, what nobody removed is there and nothing removed is. These schedules
+ *    do not reach the ways back that are left: a walk pushes an add that has no op yet,
+ *    and the op arrives after the remove and its prune (TG-OR-009, Not claimed).
  *
  * A failure names its seed and prints its steps.
  */
@@ -57,7 +56,7 @@ interface HeldCall {
 
 class Schedule {
   readonly trace: string[] = [];
-  readonly counts = { resyncs: 0, acks: 0, crashes: 0, skippedReplays: 0 };
+  readonly counts = { resyncs: 0, acks: 0, crashes: 0, namedPruned: 0 };
   private readonly random: () => number;
   private readonly disk = new Disk();
   private readonly server: ServerModel;
@@ -103,8 +102,6 @@ class Schedule {
   /** The device's delivered cursor on the server; tombstones up to it may be pruned. */
   private cursor = 0;
   private isForgotten = false;
-  /** Adds the server applied after it had pruned their tombstone, and before a full resync. */
-  private readonly droppedLate = new Set<string>();
   /** The maps this connection synced; one opened after the sync start waits for the next. */
   private readonly synced = new Set<string>();
   /** The maps a full resync may run on; read by the check that follows a step. */
@@ -144,7 +141,7 @@ class Schedule {
     }
     await this.finish();
     await this.client.close();
-    this.counts.skippedReplays = this.server.skippedPruned.size;
+    this.counts.namedPruned = this.server.namedPruned.size;
   }
 
   private async step(): Promise<void> {
@@ -190,6 +187,7 @@ class Schedule {
       try {
         if (frame.type === 'CLIENT_APPLY_ACK') this.checkAck(frame.cursor);
         if (frame.type === 'ORMAP_SYNC_INIT') this.checkInit(frame.mapName);
+        if (frame.type === 'ORMAP_PUSH_DIFF') this.checkPush(frame);
       } catch (err) {
         // The client takes a throw here for a refused send; the step reports it.
         this.sendFailure ??= err as Error;
@@ -294,7 +292,7 @@ class Schedule {
 
   private prune(upTo: number): void {
     for (const [tag, { mapName, epoch }] of [...this.server.tombstoneEpochs]) {
-      if (epoch <= upTo) this.server.prune(mapName, tag, epoch > this.cursor);
+      if (epoch <= upTo) this.server.prune(mapName, tag);
     }
   }
 
@@ -350,26 +348,12 @@ class Schedule {
         return;
       }
       case 'ORMAP_PUSH_DIFF':
-        if (!this.isForgotten) {
-          this.countPushedBack(frame);
-          this.server.push(frame);
-        }
+        if (!this.isForgotten) this.server.push(frame);
         return;
       case 'CLIENT_APPLY_ACK':
         this.cursor = Math.max(this.cursor, frame.cursor);
         this.isForgotten = false;
         if (this.chance(0.5)) this.prune(this.cursor);
-    }
-  }
-
-  /**
-   * A walk can push the value of a pending add before the resend that the server would
-   * skip: the same residue as the skipped replay, and only for an op still stored here.
-   */
-  private countPushedBack({ payload: { entries } }: Frame): void {
-    const pending = new Set(this.stored().ops.map((op) => op.orRecord?.tag));
-    for (const { tag } of entries.flatMap((entry: Frame) => entry.records)) {
-      if (this.server.forgotten.has(tag) && pending.has(tag)) this.server.skippedPruned.add(tag);
     }
   }
 
@@ -385,7 +369,10 @@ class Schedule {
       return;
     }
     this.stand(ops);
-    for (const op of ops) this.server.apply(op);
+    for (const op of ops) {
+      const removed = this.server.apply(op);
+      if (removed) this.toClient.push(removed);
+    }
     this.toClient.push({
       type: 'OP_ACK',
       payload: {
@@ -405,7 +392,6 @@ class Schedule {
     if (frame.payload?.fullResync) {
       this.counts.resyncs++;
       this.resetting.add(frame.payload.mapName);
-      for (const tag of this.server.appliedLate) this.droppedLate.add(tag);
       for (const [id, op] of this.effects) {
         // A pending one stays; an acknowledged one is in the snapshot or was noted, and
         // its row can still wait for its delete.
@@ -515,6 +501,18 @@ class Schedule {
     const isOfMap = ({ call: { op, key } }: HeldCall) =>
       op.startsWith('get') && (key.startsWith(`${name}:`) || key.startsWith(`__sys__:${name}:`));
     if (this.held.some(isOfMap)) this.fail(`the init of ${name} is sent while the map loads`);
+  }
+
+  /** An add without an answer leaves the device as its op and in no other way. */
+  private checkPush({ payload: { entries } }: Frame): void {
+    const pending = new Set(
+      this.stored()
+        .ops.filter(({ id }) => id >= this.firstKnownRow && !this.accepted.has(String(id)))
+        .map((op) => op.orRecord?.tag),
+    );
+    for (const { tag, value } of entries.flatMap((entry: Frame) => entry.records)) {
+      if (pending.has(tag)) this.fail(`a walk pushes ${value} ${tag}, whose op has no answer`);
+    }
   }
 
   private hold(ops: Frame[]): void {
@@ -646,7 +644,7 @@ class Schedule {
     for (const [tag, value] of shown) {
       // A value whose commit failed is on this device alone, as it was made.
       if (!this.added.has(tag) || waiting.has(tag)) continue;
-      if (!live.has(tag) && !this.server.skippedPruned.has(tag)) {
+      if (!live.has(tag)) {
         this.fail(`${name}: the device shows ${value} ${tag}, which the server does not hold`);
       }
     }
@@ -673,11 +671,7 @@ class Schedule {
       if (!isRemoved && !shown.has(tag)) this.fail(`nobody removed ${what} ${tag}, and it is gone`);
     }
     for (const [tag, value] of shown) {
-      const isPruned =
-        this.server.skippedPruned.has(tag) ||
-        this.droppedLate.has(tag) ||
-        (this.server.appliedLate.has(tag) && this.server.forgotten.has(tag));
-      if (this.removed.has(tag) && !isPruned) {
+      if (this.removed.has(tag)) {
         this.fail(`${value} ${tag} was removed and is back`);
       }
     }
@@ -717,18 +711,23 @@ describe('the stored state of OR-Maps against a model of the server', () => {
     jest.useRealTimers();
   });
 
+  async function runSchedule(seed: number): Promise<Schedule> {
+    const schedule = new Schedule(seed);
+    try {
+      await schedule.run();
+    } catch (err) {
+      const message = (err as Error).message;
+      throw message.startsWith('seed ')
+        ? err
+        : new Error(`seed ${seed}: ${message}\n  ${schedule.trace.join('\n  ')}`);
+    }
+    return schedule;
+  }
+
   test(`${SEEDS} schedules`, async () => {
-    const total = { resyncs: 0, acks: 0, crashes: 0, skippedReplays: 0 };
+    const total = { resyncs: 0, acks: 0, crashes: 0, namedPruned: 0 };
     for (let seed = Number(process.env.OR_MODEL_FROM ?? 0), n = 0; n < SEEDS; seed++, n++) {
-      const schedule = new Schedule(seed);
-      try {
-        await schedule.run();
-      } catch (err) {
-        const message = (err as Error).message;
-        throw message.startsWith('seed ')
-          ? err
-          : new Error(`seed ${seed}: ${message}\n  ${schedule.trace.join('\n  ')}`);
-      }
+      const schedule = await runSchedule(seed);
       for (const what of Object.keys(total) as Array<keyof typeof total>) {
         total[what] += schedule.counts[what];
       }
@@ -737,6 +736,11 @@ describe('the stored state of OR-Maps against a model of the server', () => {
     expect(total.resyncs).toBeGreaterThan(SEEDS);
     expect(total.acks).toBeGreaterThan(SEEDS);
     expect(total.crashes).toBeGreaterThan(SEEDS);
-    expect(total.skippedReplays).toBeGreaterThan(0);
+    expect(total.namedPruned).toBeGreaterThan(0);
   }, 300_000);
+
+  // An add that arrived for the first time after its own remove was confirmed and pruned.
+  test.each([4226, 60650])('schedule %i', async (seed) => {
+    await runSchedule(seed);
+  });
 });

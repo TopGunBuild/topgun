@@ -1221,6 +1221,12 @@ export interface ORMapSyncHandlerConfig {
   getPendingRemoveTagsByKey: (mapName: string) => Map<string, string[]>;
 
   /**
+   * Whether an op of this order slot (see `orderSlot`) is in the op log without a final
+   * answer. Absent in a host without an op log.
+   */
+  isPending?: (slot: string) => boolean;
+
+  /**
    * Persist an ORMap's per-key tombstone attribution for `keys`, the keys whose
    * attributed set a sync response changed. Called once per response, and only
    * when it changed at least one key, including responses that add or update

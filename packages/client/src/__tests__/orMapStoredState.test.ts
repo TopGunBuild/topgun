@@ -1134,18 +1134,27 @@ describe('a value removed elsewhere, on a device that was never forgotten', () =
 
   test.each<['ack lost' | 'refused', string]>([
     ['ack lost', 'its add was applied and the ack lost'],
-    ['refused', 'its add arrives for the first time after the tombstone was pruned'],
+    ['refused', 'a walk pushed it while its commit ran, and the op arrives after the prune'],
   ])('%s: it stays removed, here and on the server (%s)', async (firstTime) => {
     const model = new ServerModel();
     const disk = new Disk();
     const first = start(disk);
     const map = first.client.getORMap<string, string>(MAP);
     await settle(8);
-    model.map(MAP).apply('K', model.record('other'));
-    const { tag } = map.add('K', 'x');
+    let tag = '';
+    const add = () => void ({ tag } = map.add('K', 'x'));
+    const commit = first.storage.hold(({ op }) => firstTime === 'refused' && op === 'commit');
+    if (firstTime === 'ack lost') add();
+    else {
+      first.wire.onSend = ({ type }) => {
+        if (type === 'ORMAP_SYNC_INIT' && !tag) add();
+      };
+    }
     await settle();
     const server = serving(model, first.wire);
     await server.connect(firstTime);
+    commit.open();
+    model.map(MAP).apply('K', model.record('other'));
     // Another device has the value, from the op or from the walk, and removes it.
     expect(model.map(MAP).get('K')).toContain('x');
     const epoch = model.tombstone(MAP, 'K', tag);
