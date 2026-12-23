@@ -121,6 +121,8 @@ export class HttpSyncProvider implements IConnectionProvider {
    * ack to the frame it sent; see the ack translation in doSyncRequest.
    */
   private pendingFrames: OpsFrame[] = [];
+  /** The op that goes next got a 413 with other things beside it: now it goes without them. */
+  private firstGoesAlone = false;
   /**
    * Op origin floors to report, the largest value seen per origin. Kept until a
    * request that carried a value at least as high succeeded: a floor is a promise
@@ -336,6 +338,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.stopPolling();
     this.pendingFrames = [];
     this.pendingQueries = [];
+    this.firstGoesAlone = false;
     this.heldOpIds.clear();
     this.connected = false;
     this.wasConnected = false;
@@ -368,25 +371,31 @@ export class HttpSyncProvider implements IConnectionProvider {
    * go first in the next request. One large op leaves no room for the queries.
    */
   private async doSyncRequest(session: Session, follows: boolean): Promise<void> {
+    const isAlone = this.firstGoesAlone;
     let size = 0;
     const past = this.pendingFrames.findIndex(
-      (frame, i) => (size += frame.size) > MAX_FRAME_BYTES && i > 0,
+      (frame, i) => ((size += frame.size) > MAX_FRAME_BYTES || isAlone) && i > 0,
     );
     const frames = this.pendingFrames.splice(0, past < 0 ? Infinity : past);
     const operations = frames.flatMap((frame) => frame.ops);
-    const queries = frames[0]?.size > MAX_FRAME_BYTES ? [] : this.pendingQueries.splice(0);
+    const queries =
+      isAlone || frames[0]?.size > MAX_FRAME_BYTES ? [] : this.pendingQueries.splice(0);
     // What the bound left out goes at once after the answer.
     let goesOn = this.pendingFrames.length + this.pendingQueries.length > 0;
-    const floors = Object.fromEntries(this.pendingFloors);
+    const floors = isAlone ? {} : Object.fromEntries(this.pendingFloors);
+    const syncMaps = isAlone ? [] : this.syncMaps;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
     let syncResponse: any;
     try {
-      syncResponse = await this.exchange(session, operations, queries, floors);
+      syncResponse = await this.exchange(session, operations, queries, floors, syncMaps);
     } catch (err) {
       if (this.session === session) {
         const [opId] = operations.length + queries.length === 1 ? idsOf(operations) : [];
-        const isTooLarge = opId !== undefined && (err as { status?: number }).status === 413;
+        const is413 = opId !== undefined && (err as { status?: number }).status === 413;
+        // The rest of the body may be what was too much. Without it the op is judged.
+        const isTooLarge = is413 && syncMaps.length + Object.keys(floors).length === 0;
+        this.firstGoesAlone = isAlone ? !isTooLarge : is413 && !isTooLarge;
         // The same ops go first in the next request. The server refuses a request
         // over its budget without taking tokens, so repeating it whole is what
         // gets it through; an empty probe in its place would spend them.
@@ -406,6 +415,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     }
 
     if (this.session === session) {
+      this.firstGoesAlone = false;
       // A floor that rose while the request was in flight stays for the next one.
       for (const [origin, floor] of Object.entries(floors)) {
         if ((this.pendingFloors.get(origin) ?? Infinity) <= floor)
@@ -458,10 +468,11 @@ export class HttpSyncProvider implements IConnectionProvider {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
     queries: any[],
     floors: Record<string, number>,
+    mapNames: string[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
   ): Promise<any> {
     // Build syncMaps with lastSyncTimestamp per map
-    const syncMaps = this.syncMaps.map((mapName) => ({
+    const syncMaps = mapNames.map((mapName) => ({
       mapName,
       lastSyncTimestamp: this.lastSyncTimestamps.get(mapName) || {
         millis: 0,

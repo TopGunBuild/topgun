@@ -1073,7 +1073,7 @@ describe('recovery of the HTTP transport', () => {
       expect(opTimes()).toHaveLength(10);
     });
 
-    it('(ix) a 413 for one op refuses it, once; what is behind it arrives, and the floors are kept', async () => {
+    it('(ix) a 413 for one op refuses it, once and after it went alone; what is behind it arrives, and the floors are kept', async () => {
       const { engine } = await boot();
       const rejections: Array<[string, string]> = [];
       engine.onWriteRejected(({ key, cause }) => rejections.push([key, cause]));
@@ -1091,16 +1091,42 @@ describe('recovery of the HTTP transport', () => {
       server.requests.length = 0;
       await advance(POLL_MS);
       expect(server.opRequests()).toEqual([['2']]);
+      expect(rejections).toEqual([]);
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['2'], ['2']]);
       expect(rejections).toEqual([['large', 'value_too_large']]);
 
       await advance(POLL_MS);
-      expect(server.opRequests()).toEqual([['2'], ['3']]);
-      const [refused, next] = server.requests;
-      expect(refused.floors).toBeDefined();
-      expect(next.floors).toMatchObject(refused.floors as object);
+      expect(server.opRequests()).toEqual([['2'], ['2'], ['3']]);
+      const [first, alone, next] = server.requests;
+      expect(first.floors).toBeDefined();
+      expect(alone.floors).toBeUndefined();
+      expect(next.floors).toMatchObject(first.floors as object);
       await advance(RESEND_MS * 2);
-      expect(server.opRequests()).toHaveLength(2);
+      expect(server.opRequests()).toHaveLength(3);
       expect(rejections).toHaveLength(1);
+      expect(engine.getPendingOpsCount()).toBe(0);
+    });
+
+    it('(x) an op that fits without the sync maps beside it is not refused for them', async () => {
+      const syncMaps = Array.from({ length: 1_500 }, (_, n) => `tenant-map-with-a-name-${n}`);
+      const { engine } = await boot({ syncMaps });
+      const rejections: string[] = [];
+      engine.onWriteRejected(({ key }) => rejections.push(key));
+      server.requests.length = 0;
+      const timestamp = hlc.now();
+      await engine.recordOperation('users', 'PUT', 'large', {
+        record: { value: 'x'.repeat(1.93 * 1024 * 1024), timestamp },
+        timestamp,
+      });
+      // Not even by a failure of another kind in between.
+      await advance(POLL_MS);
+      server.next(networkError);
+      await advance(3 * POLL_MS);
+      expect(server.opRequests()).toEqual([['1'], ['1'], ['1']]);
+      expect(server.requests.map((r) => r.syncMaps.length > 0)).toEqual([true, false, false, true]);
+      expect(server.requests[0].bytes).toBeGreaterThan(server.bodyLimit);
+      expect(rejections).toEqual([]);
       expect(engine.getPendingOpsCount()).toBe(0);
     });
   });
