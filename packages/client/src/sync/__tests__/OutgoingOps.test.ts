@@ -46,4 +46,27 @@ describe('OutgoingOps', () => {
       '9',
     ]);
   });
+
+  test('without a connection a dropped op is not kept', () => {
+    const outgoing = new OutgoingOps();
+    const { ready } = outgoing as unknown as { ready: unknown[] };
+    for (let id = 1; id <= 1_000; id++) {
+      // Back-pressure takes the oldest op out of the log itself.
+      if (outgoing.log.length === 2) outgoing.dropped(outgoing.log.shift()!);
+      outgoing.added(op(id));
+      expect(ready).toHaveLength(outgoing.log.length);
+    }
+    expect(outgoing.next(0, false)?.ops.map(({ id }) => id)).toEqual(['999', '1000']);
+  });
+
+  test('dropping a sent op leaves the one behind it to go', () => {
+    const outgoing = new OutgoingOps();
+    outgoing.added(op(1));
+    expect(outgoing.next(0, false)?.ops).toHaveLength(1);
+    outgoing.sent(['1'], 0);
+    outgoing.added(op(2));
+    expect(outgoing.next(1, false)?.ops.map(({ id }) => id)).toEqual(['2']);
+    outgoing.dropped(outgoing.log.shift()!);
+    expect(outgoing.next(2, false)?.ops.map(({ id }) => id)).toEqual(['2']);
+  });
 });

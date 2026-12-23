@@ -659,10 +659,18 @@ describe('what a client sends of its writes', () => {
 
   describe('a write and an answer cost the same however long the op log is', () => {
     /**
-     * The steps of `run`: fields read of an op of the op log, look-ups in maps and sets,
-     * and items passed by an iterator or by a method of an array.
+     * The steps of `run`: fields read of an op of the op log or of what is kept of it,
+     * look-ups in maps and sets, and items passed by an iterator or by a method of an
+     * array. An index loop that reads no field is not seen, and `splice` is not counted.
      */
-    async function stepsOf(ops: OpLogEntry[], run: () => void): Promise<number> {
+    async function stepsOf(
+      client: TopGunClient,
+      ops: OpLogEntry[],
+      run: () => void,
+    ): Promise<number> {
+      const { entries } = (
+        engineOf(client) as unknown as { outgoing: { entries: Map<string, object> } }
+      ).outgoing;
       let steps = 0;
       const undo: Array<() => void> = [];
       const replace = (target: object, name: PropertyKey, by: (original: never) => unknown) => {
@@ -677,19 +685,23 @@ describe('what a client sends of its writes', () => {
             steps += length(this);
             return original.apply(this, args);
           };
-      for (const op of ops) {
-        for (const [field, value] of Object.entries(op)) {
-          Object.defineProperty(op, field, {
+      const kept = ops.map((op) => entries.get(op.id)!);
+      for (const each of [...ops, ...kept]) {
+        for (const [field, initial] of Object.entries(each)) {
+          let value = initial;
+          Object.defineProperty(each, field, {
             get: () => {
               steps += 1;
               return value;
             },
-            set: () => undefined,
+            set: (next) => {
+              value = next;
+            },
             enumerable: true,
             configurable: true,
           });
           undo.push(() =>
-            Object.defineProperty(op, field, { value, writable: true, enumerable: true }),
+            Object.defineProperty(each, field, { value, writable: true, enumerable: true }),
           );
         }
       }
@@ -710,7 +722,8 @@ describe('what a client sends of its writes', () => {
           counting(() => 1),
         );
       }
-      for (const method of ['map', 'filter', 'some', 'every', 'find', 'findIndex', 'forEach']) {
+      const methods = ['map', 'filter', 'some', 'every', 'find', 'findIndex', 'forEach'] as const;
+      for (const method of [...methods, 'indexOf', 'includes', 'reduce', 'sort', 'slice']) {
         replace(
           Array.prototype,
           method,
@@ -752,7 +765,7 @@ describe('what a client sends of its writes', () => {
           const priv = engineOf(client) as unknown as Record<string, (message: unknown) => void>;
           const others = opLog.slice(5, -5);
           const measured = async (what: string, run: () => void) =>
-            (cost[`${what}, ${strategy}`] ??= []).push(await stepsOf(others, run));
+            (cost[`${what}, ${strategy}`] ??= []).push(await stepsOf(client, others, run));
 
           await measured('a write', () => map.set('one-more', 1));
           expect(sent).toHaveLength(count + 1);
@@ -788,13 +801,13 @@ describe('what a client sends of its writes', () => {
         const others = opLog.slice(1_500);
         const [first] = server.frames;
         cost['the ack of a frame'].push(
-          await stepsOf(others, () => server.release((frame) => frame === first)),
+          await stepsOf(client, others, () => server.release((frame) => frame === first)),
         );
         expect(opLog).toHaveLength(count - 500);
         expect(server.frames).toHaveLength(3);
         // The first one finds that the ops left do not fit a frame, by looking at 500.
         for (const what of ['the first write behind it', 'the next write']) {
-          cost[what].push(await stepsOf(others, () => map.set(what, 1)));
+          cost[what].push(await stepsOf(client, others, () => map.set(what, 1)));
         }
         expect(opLog).toHaveLength(count - 498);
         expect(server.frames).toHaveLength(3);

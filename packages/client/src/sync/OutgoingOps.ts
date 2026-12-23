@@ -73,8 +73,8 @@ function indexFrom<T>(items: T[], order: number, orderOf: (item: T) => number): 
  * - `ready`: in `ready`, which has the order of the op log. Its slot may have been taken
  *   since: `next()` finds that out and makes it wait.
  *
- * An entry whose standing changes is not taken out of `ready` or of its slot's list; both
- * are read by the standing. `Slot.live` and `Slot.framed` count the entries of these
+ * An entry whose standing changes is not taken out of `ready` or of its slot's list at
+ * once; both are read by the standing. `Slot.live` and `Slot.framed` count the entries of these
  * standings, `OpenFrame.left` the framed entries that name it, and `openFrames` holds each
  * frame with some left, except those found older than their time.
  */
@@ -264,9 +264,14 @@ export class OutgoingOps {
     for (const op of ops) this.forget(op);
   }
 
-  /** Back-pressure took the op out of `log`. */
+  /** Back-pressure took the op, the oldest, out of `log`. */
   dropped(op: OpLogEntry): void {
     this.forget(op);
+    // Without a connection nothing else takes it out of `ready`, and it holds its value.
+    // It was the oldest op, so only the front can hold such entries.
+    let gone = 0;
+    while (gone < this.ready.length && this.ready[gone].standing !== 'ready') gone++;
+    this.ready.splice(0, gone);
   }
 
   /** The record of the sent frames was emptied: every op is in no frame. */
