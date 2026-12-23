@@ -82,11 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now sends an ordinary `SERVER_EVENT` `OR_REMOVE` for that value to this client, ahead of the
   `OP_ACK`; earlier clients understand it too. The client in turn no longer offers a value in a sync
   while the add of it has no answer: until then the value is only sent as that add. Before, a device
-  that had been away kept the value and gave it back to everyone. Three limits remain. The server
+  that had been away kept the value and gave it back to everyone. The limits that remain: the server
   cannot tell once it has dropped the tombstone and no longer knows that it applied the add, for
-  example after a restart: it then stores the value as a new one (TODO-1160). A client that uses HTTP
-  `/sync` is not told, and shows the value until it next starts over WebSocket. A second tab that still
-  holds an add the first tab got the answer for can bring the value back.
+  example after a restart: it then stores the value as a new one (TODO-1160). An add that is not in
+  the client's op log is not held back: one still being stored, or waiting for room there, and one
+  that was given up by `drop-oldest` or refused after its first copy was applied. A client that uses
+  HTTP `/sync` is not told, and shows the value until it next starts over WebSocket. A second tab that
+  still holds an add the first tab got the answer for can bring the value back.
 - **Fixed (client): a device gives back OR-Map records the server lost (`TG-MRK-002`).** After a
   power loss, or when the server's store was restored from a backup, a sync gave back only records of
   keys the server still had, or almost had: a lost key, a lost part of a map or a whole lost map

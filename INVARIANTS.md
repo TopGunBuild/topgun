@@ -2824,7 +2824,12 @@ weaker than a test.
   - (f) for an add whose commit has not returned, or that waits for room in the op log: it has no op
     yet, and a walk can push it, so the op that follows finds no mark. Held back too, the only copy of
     an add would stay on the device for as long as its storage does not answer. The same for the adds
-    of a stored op log that could not be read, until a start reads it.
+    of a stored op log that could not be read, until a start reads it; for an add whose commit was
+    rejected although its row was written; and for a second tab that shows the value but read the op
+    log before the add was in it.
+  - (f) after a crash between the delete of an answered add's row and the write of the remove that came
+    with the answer: the value is stored without an op. The next start is answered with a full resync,
+    which drops it (`TG-OR-010`), not (f).
   - An op that ends without the answer of (e): refused for good because the policy changed after the
     first copy, or given up by `drop-oldest`. Its record stays, and the next walk pushes it.
   - That a tag named by (e) is still removed when the event is sent: another op of the same tag, or a
@@ -2832,11 +2837,12 @@ weaker than a test.
     value; the sender takes the event as the tag's tombstone, and its next walk hands that back.
   - An event for an op that breaks the contract above (a tag nobody added, sent under an id already
     applied to the key, is named as removed); what a sender can learn that way is in `TG-AUTHZ-001` (6).
-  - An add delivered for the first time after its tombstone was pruned is applied like any other. With
-    (f) and the order of the ops of one tag (`TG-SYNC-004` (f)) a TS client gets there only by a walk
-    that pushed the add while its commit ran. On a forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
-    the key; if a full resync comes first (a reload under active protection is answered with one,
-    TODO-739), it drops the tombstone and the value is back for everyone.
+  - An add delivered for the first time after its tombstone was pruned is applied like any other.
+    With (f) and the order of the ops of one tag (`TG-SYNC-004` (f)) a TS client gets there only by
+    a push that (f) does not cover. On a forgotten device it stays. A device that holds the
+    tombstone hands it back on its next walk of the key; if a full resync comes first (a reload
+    under active protection is answered with one, TODO-739), it drops the tombstone and the value is
+    back for everyone.
   - The walk of the TS client pushes every live record the server lacks (`TG-MRK-002`), but for those
     of (f), and not only those of a key the server lists. So a device that never heard of a remove
     brings the value back in every case where the server lost both the add and the remove, or was

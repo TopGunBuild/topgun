@@ -16,8 +16,8 @@
  *  - whenever everything has settled on a sound connection, the device shows what the
  *    server holds, storage holds the same, and a restart shows it again;
  *  - no walk pushes an add whose op has no answer (TG-OR-009 (f));
- *  - at the end, what nobody removed is there and nothing removed is. One way back is
- *    left that these schedules do not reach: a walk pushes an add while its commit runs,
+ *  - at the end, what nobody removed is there and nothing removed is. These schedules
+ *    do not reach the ways back that are left: a walk pushes an add that has no op yet,
  *    and the op arrives after the remove and its prune (TG-OR-009, Not claimed).
  *
  * A failure names its seed and prints its steps.
