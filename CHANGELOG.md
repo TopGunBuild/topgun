@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **A `Date` comes back as its ISO text, also on the device that wrote it.** Before, the writer read a
     `Date` and everybody else `{}`. Declare such fields as `string`; `new Date(x.createdAt)` works for
     old and new values alike. Dates now sort and filter by time, offline and on the server, and a
-    `Date` in a filter is converted too.
+    `Date` in a filter is converted too. So if a field holds numbers (`Date.now()`), compare it with
+    `date.getTime()`: a `Date` there is a text and matches no number.
   - An object with a `toJSON` method (dayjs, luxon, `Decimal`, `URL`) is stored as what it returns.
     An instance of a class comes back as a plain object, on the writer too. A `bigint` within ±(2^53 − 1)
     becomes a number, an `ArrayBuffer` a `Uint8Array`.
@@ -24,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     another `set`.
   - `ORMap.remove(key, value)` with an object that `get` returned removes that one. With your own
     object, or an equal one, it removes every equal value.
+  - In a query of `IndexedLWWMap` / `IndexedORMap`, `eq` with an object that `get` returned finds
+    nothing, and `regex` takes the pattern as text; a `RegExp` throws.
   - **These throw a `TypeError` that names the field** (`queryOnce` and `queryOncePaged` reject), and
     nothing is written: `Map` (use a plain object or an array), `Set` and typed arrays other than
     `Uint8Array` (use `Array.from(value)`), a larger `bigint` (use `String(value)`), an invalid `Date`
@@ -51,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reactive`, MobX `observable`) was neither stored in IndexedDB nor sent; it is now stored like a plain
   object. A `bigint` beyond 64 bits or an object that contains itself kept every later write of the
   client from being sent. New ones cannot arise, but one that is already stuck stays stuck until the
-  site's data is cleared or the app deletes it from the storage (`getPendingOps()`, `deleteOp(id)`).
+  site's data is cleared or the app deletes it from the storage before the client starts
+  (`getPendingOps()`, `deleteOp(id)`).
   A write that changed only a `Date` did not show in a live query.
 
 - **Changed (server, protocol): a replayed operation is confirmed on the replaying connection's

@@ -194,7 +194,7 @@ console.log(at.slice(0, 10)); // '2026-12-22'
 ```
 
 - **Declare dates as `string`** in your types, or as `number` if you store `Date.now()`. With `at: string` TypeScript refuses a `Date`, so write `new Date().toISOString()`. To calculate with it, use `new Date(event.at)`. If your type says `Date`, TypeScript cannot warn you that `get` returns text.
-- **Dates sort and filter by time**, offline and on the server. You can pass a `Date` in a query: `where`, `greaterThan` and the others convert it the same way.
+- **Dates sort and filter by time**, offline and on the server. You can pass a `Date` in a query: `where`, `greaterThan` and the others convert it the same way. If the field holds numbers from `Date.now()`, compare it with `date.getTime()` instead.
 - **Objects with a `toJSON` method**, such as those of dayjs, luxon or Decimal, are stored as what it returns.
 - **An instance of your own class** comes back as a plain object with its fields, without its methods and `#private` fields. A Vue or MobX object can be passed as it is.
 - **What you store is a copy.** If you change your object later, call `set` again.
