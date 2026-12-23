@@ -2787,10 +2787,15 @@ weaker than a test.
   for an add that was applied, the merge met the add's own tag as a tombstone (a suppressed minted
   tag says nothing about the add's own), and nothing is read again; for a replay skipped by
   `TG-SYNC-005`, one read of the slot shows the tag as a tombstone (a legacy `OrTombstones` slot
-  counts), or does not show it at all while a **mark** proves that this store applied the add and
-  the store is not the null store, which forgets evicted records. A floor proves only that some ack
-  accepted the add, so an absent tag below a floor is not named. A tag the leaf cannot take is never
-  named, because its value is stored under a minted tag, and neither is a live tag. When the slot of
+  counts), or does not show it at all while the op was skipped by a **mark** and the store is not
+  the null store, which forgets evicted records. A mark is evidence that this store applied an op of
+  that id, map and key; that it was an add of this tag follows only from the client's contract (one
+  id, one op; one tag, one add) and is not checked. A floor proves only that some ack accepted the
+  op, so an absent tag below a floor is not named. The event names the tag the op carries, whoever
+  added it; the server does not know whose tag it is. A live tag is never named, and neither is one
+  the leaf cannot take: for a skipped replay its absence proves nothing, since the value was stored
+  under a minted tag, and an add suppressed by such a tag in an old slot gets the ack alone by the
+  same rule. When the slot of
   a skipped replay cannot be read, the add is refused with the transient `Internal` error and keeps
   its mark, so the next copy is skipped and looked at again.
 - **Not claimed:**
@@ -2808,6 +2813,11 @@ weaker than a test.
     node, a caller without a scope: `TG-SYNC-005`): the resend is applied as a new add. A tag that is
     removed and pruned after the look and before the sender's next walk. An HTTP `/sync` client, which
     is told nothing.
+  - That a tag named by (e) is still removed when the event is sent: another op of the same tag, or a
+    push of a device below the prune, can bring it back after the look. What came back is the removed
+    value; the sender takes the event as the tag's tombstone, and its next walk hands that back.
+  - An event for an op that breaks the contract above (a tag nobody added, sent under an id already
+    applied to the key, is named as removed); what a sender can learn that way is in `TG-AUTHZ-001` (6).
   - An add delivered for the first time after its tombstone was pruned is applied like any other. On a
     forgotten device it stays. A device that holds the tombstone hands it back on its next walk of
     the key; if a full resync comes first (a reload under active protection is answered with one,
@@ -2835,7 +2845,7 @@ weaker than a test.
   `crdt.rs::apply_single_op`, `same_stored_value`, `or_tag_refusal`, `apply_or_delta`, and the
   `SlotEffect` of `apply_single_op`, of which `apply_op_under_writer` fans out and journals only
   `Changed`. For (e): `nameable_or_add_tag`, `or_tag_is_removed` and `Answer::into_response`
-  (`crdt.rs`); `sub_batch_answer`, `add_answer` and `dispatch_op_batch`
+  (`crdt.rs`); `add_answer` and `dispatch_op_batch`
   (`network/handlers/websocket.rs`).
 - **Enforcing test:** `a_client_or_add_is_stored_under_its_own_tag`,
   `a_replayed_or_add_changes_nothing`, `a_replayed_or_add_after_its_remove_stays_removed`,
@@ -3974,10 +3984,16 @@ weaker than a test.
   subscription on that map — which was authorized as a read of it when made — and never the
   connection that wrote it: the CRDT write path and the OR-Map push-diff path both send through
   `broadcast_server_event`. Not a live event, though the same frame: the `OR_REMOVE` that answers a
-  connection's own accepted add (`TG-OR-009` (e)). It goes to the sender of an admitted write only and
-  carries nothing but the map, key and tag of that write, so it tells a principal that may write
-  and not read the map that its own add was removed. The one message sent to every client connection is the partition
-  map, which carries no data of any map.
+  connection's accepted add (`TG-OR-009` (e)). It goes to the sender of an admitted write only and
+  carries nothing but the map, key and tag of that write; whether the principal may read the key is
+  not asked, and the tag need not be the principal's own. So a principal that may write a key and
+  not read it can learn, by sending adds, whether a tag it names is live, removed or absent there.
+  It learns no value, no key, no map name and no tag it did not name itself; a key it may not write
+  and a map of another tenant are refused before the slot is looked at. A tag holds the adding
+  device's node id, by default a random UUID, so tags cannot be enumerated without it; to a
+  principal that knows a node id, or where the application sets guessable ones, the search over
+  `millis:counter` is limited only by the op budget (`TG-RATE-002`). The one message sent to every
+  client connection is the partition map, which carries no data of any map.
 - **Exemptions, each with its reason** (the bypass group, `(None, "")`):
   - `Ping`, `PartitionMapRequest` — carry no data of any map; cluster routing under NO_AUTH depends
     on them.
