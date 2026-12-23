@@ -9,7 +9,7 @@ an explicit `NAKED` marker; the gate is "the NAKED count never grows silently", 
 Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW, MRK merkle,
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
-indexes, VEC vector indexes, TTL record expiry, LIVE live queries, QRY queries,
+indexes, VEC vector indexes, TTL record expiry, VAL values, LIVE live queries, QRY queries,
 EPH ephemeral class). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
@@ -5871,8 +5871,6 @@ weaker than a test.
     the key's next change or the next snapshot; the same for a query the server does not serve, beside
     its error. Over HTTP `/sync` neither reaches a live query today (TODO-986), so there the own value
     stays for the session.
-  - (d)(1) for a write that changes only a `Date`, a `Map` or a `Set` inside the value: the change
-    check sees two equal values, so the row keeps the old one (TODO-1082).
   - (d), that the last of several own writes of one key made in quick succession is the row the query
     ends on: they travel in separate frames, which the server may apply in another order (TODO-478).
     The query ends on what the server applied last, which may be an older own value.
@@ -6108,7 +6106,7 @@ weaker than a test.
   - The exact order of integers above 2^53.
   - A value whose stored form differs from the written one (a u64 above `i64::MAX`, duplicate or
     non-string map keys) ranks on the live path as written (TODO-1085); it panics nothing.
-  - `Date` values, which reach the server without their time (TODO-1082).
+  - `Date` values an earlier client wrote, which reached the server as `{}` (`TG-VAL-001`).
   - A projected query that omits a sort field: its cursor is built from the projected row
     (TODO-1083).
   - A record map with its own `_value` field (TODO-1084).
@@ -7473,6 +7471,41 @@ weaker than a test.
   one silently (no LEAVE, no journal event, a stale index or Merkle leaf); or a client's Merkle
   root never matches the server's again after an expiry.
 - **Discovered by:** TODO-906 (SPEC-403 family).
+- **Status:** decided, **enforced**.
+
+### TG-VAL-001: The value that `set` and `add` return is the value every reader gets, or the write throws
+
+- **Scope:** the TypeScript client: `LWWMap.set`, `ORMap.add`, `TopicHandle.publish`, the filter of
+  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, and `ORMap.remove` by value.
+- **Statement:** a value an app writes is replaced, before its record is made, by what JSON would store
+  of it, as a copy that shares no object, array or buffer with it (a `Date` becomes its ISO text, an
+  instance a plain object; bytes, `NaN` and the infinities stay, unlike in JSON). Where that would lose
+  data the call throws a `TypeError` naming the field and the type, before the clock ticks and before
+  any record, op or notification: a built-in without a plain form (told by its tag, so also one of
+  another realm), a `bigint` beyond the safe integers, an invalid date, a field named `__proto__`, more
+  than 200 levels, which ends a cycle too. The record, memory, listeners, live queries, the local
+  storage, the op and the wire hold that copy. A query's filter is converted by the same function.
+- **Why before the record:** Merkle leaves hash keys, stamps and tags, never values, so two devices
+  that hold different values have equal roots and no sync ever repairs them. An op that cannot be
+  encoded would keep every later one from being sent.
+- **Under it:** the serializer honours `toJSON` for values that come another way, and refuses nothing.
+  `IDBAdapter` gives what an earlier version stored in the same form, and a record it cannot convert as
+  it is; it writes nothing back.
+- **Not claimed:** `#private` fields of an instance are dropped without a word, for the writer too;
+  TypeScript does not warn an app whose type says `Date`; the arguments of `executeOnKey` and the
+  predicate of `hybridSearch` have only the serializer under them; an object got from `get` and changed
+  in place without a `set`; a `{}` that an earlier client made of a `Date`; a client of 2.x, which goes on
+  writing `{}`; `undefined` as the whole value; `-0` arrives as `0`.
+- **Maintaining code:** `packages/core/src/storable.ts` — `toStorable`; its callers in `LWWMap.ts`,
+  `ORMap.ts`, `packages/client/src/QueryHandle.ts` (`storableFilter`), `TopicHandle.ts` and
+  `packages/adapters/src/IDBAdapter.ts` (`readable`).
+- **Enforcing test:** `packages/core/src/__tests__/storable.test.ts`,
+  `packages/client/src/__tests__/storableValues.test.ts`,
+  `packages/adapters/src/__tests__/storableOnDisk.test.ts`; over a real server
+  `tests/integration-rust/storable-values.test.ts`.
+- **Violation consequence:** the writer sees a value that the server and every other device never had,
+  with equal roots; the loss is found later, on another device, where it cannot be repaired.
+- **Discovered by:** TODO-1082.
 - **Status:** decided, **enforced**.
 
 ### TG-LWW-001: An online client of a single server that receives an LWW REMOVE server event holds no record and no Merkle leaf for that key, unless it has a pending local PUT of it
