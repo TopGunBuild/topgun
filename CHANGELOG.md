@@ -156,8 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the failure was an unhandled rejection. Where there is no IndexedDB (a server-side render,
   Node) it is a warning. A storage that opens slowly holds back the login for at most 2 s.
   `confirmWrite` answers `'timeout'` after its timeout also when the storage does not answer.
-- **Changed (core, client): the client adds 45% less to a browser bundle.** `TopGunClient` with
-  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 78.2 KB: a bundler now leaves out
+- **Changed (core, client): the client adds 43% less to a browser bundle.** `TopGunClient` with
+  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 80.4 KB: a bundler now leaves out
   zod and the message schemas, which a client never runs, and one of two copies of the logger. Nothing to
   change in your app; a bundle made from the CommonJS build (`require`) still carries the schemas. The
   client also loads again on Node 18 before 18.19.
