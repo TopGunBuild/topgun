@@ -351,13 +351,11 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
     const w = wsEngine(server.port, new MemoryStorageAdapter(), token);
     engines.push(w.engine);
     await waitUntil(() => w.engine.getConnectionState() === 'CONNECTED', WAIT_MS);
-    // The acks of the PUT and the OR_ADD of the keys removed next (ops 2 and 5)
-    // are lost, while their removes (ops 3 and 6) are acknowledged; the
-    // reconnect then resends the two adds after their removes. Each op is
-    // written once the one before it was applied: the server runs the frames
-    // of one socket concurrently, so a remove sent at once could be applied
-    // before its add.
-    w.control.dropAckIds = new Set(['2', '5']);
+    // The acks of the first PUT and the first OR_ADD (ops 1 and 4) are lost, while
+    // those of the ops after them arrive, which are of other keys: a later write of
+    // the same key or tag would wait for the lost ack (TG-SYNC-004 (f)). That an
+    // add resent after its remove brings nothing back is op-replay.test.ts.
+    w.control.dropAckIds = new Set(['1', '4']);
     const tag = await writeAll(w.engine, 'writer', 'oo_lww_lost', 'oo_or_lost', 'k', (id) =>
       waitUntil(() => w.control.ackedIds.has(id), WAIT_MS),
     );
@@ -376,24 +374,12 @@ describe('op-origin: ops carry their row origin and the client reports floors', 
       if (firstSend.has(op.id)) resent.push(op);
       else firstSend.set(op.id, op);
     }
-    expect(resent.map((op) => op.id).sort()).toEqual(['2', '5']);
+    expect(resent.map((op) => op.id).sort()).toEqual(['1', '4']);
     for (const op of resent) {
       expect(op.opOrigin).toMatch(HEX32);
       expect(op.opOrigin).toBe(firstSend.get(op.id)!.opOrigin);
     }
-    // The resent adds landed after their removes. The server re-stamps a client
-    // write, so applied again they would bring the removed keys back; applied
-    // once, the keys stay removed. Read half a second after the reader first
-    // holds the kept keys, so a removed key brought back has arrived too.
-    let gone: { lww: unknown; or: unknown[] } | undefined;
-    let since = 0;
-    await readServer(server.port, token, 'oo_lww_lost', 'oo_or_lost', (l, o) => {
-      if (!(l.get('k') !== undefined && o.get('k').length > 0 && o.isTombstoned(tag))) return false;
-      since ||= Date.now();
-      gone = { lww: l.get('k-gone'), or: o.get('k-gone') };
-      return Date.now() - since >= 500;
-    });
-    expect(gone).toEqual({ lww: undefined, or: [] });
+    await expectApplied(server.port, token, 'oo_lww_lost', 'oo_or_lost', 'k', tag);
   });
 
   test('a reloaded store sends its old rows under their old origin', async () => {

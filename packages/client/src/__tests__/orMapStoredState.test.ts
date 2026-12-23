@@ -551,7 +551,8 @@ describe('an entry that could not be read', () => {
 
       expect(map.get('K')).toContain('fresh');
       expect(disk.rows.size).toBe(4);
-      expect(first.wire.ops()).toHaveLength(4);
+      // The remove waits for the answer to the add of its tag.
+      expect(first.wire.ops().map((op) => op.key)).toEqual(['K', 'J', 'New']);
       for (const [key, value] of before) expect(at(key)).toEqual(value);
       if (isShown('K')) expect(listOf(disk, 'K')).toEqual(['fresh', 'old']);
       if (isShown('New')) expect(listOf(disk, 'New')).toEqual(['fresh']);

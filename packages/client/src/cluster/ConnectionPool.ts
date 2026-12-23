@@ -18,6 +18,7 @@ import { serialize, deserialize } from '@topgunbuild/core';
 import type { IConnection } from '../types';
 import { WebSocketConnection } from '../connection/WebSocketConnection';
 import { logger } from '../utils/logger';
+import { isTooLarge } from '../sync/opFrames';
 import { unrefTimer } from '../utils/unrefTimer';
 
 export type ConnectionPoolEventType =
@@ -281,6 +282,7 @@ export class ConnectionPool {
     }
 
     const data = serialize(message);
+    if (isTooLarge(data, message.type)) return false;
 
     // Send immediately when the socket is open. Connections that have completed
     // auth (AUTHENTICATED) or are on an auth-optional server (CONNECTED) are

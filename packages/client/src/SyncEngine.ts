@@ -74,6 +74,7 @@ import {
   registerClientMessageHandlers,
 } from './sync';
 import { OpOrigins } from './sync/OpOrigins';
+import { cutFrame, MAX_FRAME_OPS, MAX_OP_BYTES, orderSlot, wholeFrame } from './sync/opFrames';
 import type {
   SearchResult,
   SqlQueryResult,
@@ -247,6 +248,10 @@ export const MAX_TIMER_MS = 2 ** 31 - 1;
 const AUTH_FAIL_TOKEN_EXPIRED = 4401;
 /** `AUTH_FAIL.code` of an in-band token that names another principal than the socket's. */
 const AUTH_FAIL_PRINCIPAL_CHANGED = 4409;
+/** How many frames of a cut backlog may be under way, so that its ops fit the server's budget. */
+const MAX_OPEN_FRAMES = 2;
+/** How long a frame without an answer takes one of these places: a 429 is over by then. */
+const OPEN_FRAME_MS = 30_000;
 export class SyncEngine {
   private readonly nodeId: string;
   /** @internal The storage as everything that works for the engine sees it. */
@@ -336,15 +341,17 @@ export class SyncEngine {
   private static readonly RESEND_DELAYS_MS = [10_000, 20_000, 40_000, 60_000];
 
   /**
-   * When each op was last handed to the transport, on which connection, and how
-   * many times on that connection before. Kept beside the op, not on it: the op
+   * When each op was first and last handed to the transport, on which connection last,
+   * and how many times on that connection before. Kept beside the op, not on it: the op
    * object is the wire payload and the stored row, so a field there would travel
    * and could be persisted. An entry dies with its op object.
    */
   private onWireMarks = new WeakMap<
     OpLogEntry,
-    { generation: number; sentAt: number; attempt: number }
+    { generation: number; firstAt: number; sentAt: number; attempt: number }
   >();
+  /** The last flush left an op unsent, so the next answer starts one. */
+  private unsentLeft = false;
   /** The one resend timer, and the monotonic time it is due at. */
   private resendTimer: ReturnType<typeof setTimeout> | null = null;
   private resendDueAt = Infinity;
@@ -1784,20 +1791,25 @@ export class SyncEngine {
   }
 
   /**
-   * Sends every pending op that is not on the wire of this connection, once.
+   * Sends the pending ops that are not on the wire of this connection, each once
+   * (TG-SYNC-004 (c), (f)).
    *
-   * The ops go out in one frame per sent-batch entry plus one fresh frame. An op
-   * goes in the frame of its own entry if it is a key; else in the frame of the
-   * newest entry that holds it and whose key is sent too; else in the fresh
-   * frame. Ops keep op-log order, so an entry's frame ends in its key and is a
-   * subset of the entry, and the fresh frame ends in an op that has no entry:
-   * either way the frame is recorded whole, and its ack retires every op it
-   * carried. One cumulative frame would be recorded as its intersection with an
-   * existing entry and retire one op per round.
+   * An op that was in a frame goes again in the frame of its own entry if it is a
+   * key; else in the frame of the newest entry that holds it, one whose key is sent
+   * too before any other. Ops keep op-log order, so an entry's frame ends in its key
+   * and is a subset of the entry, or it ends in an op that is no key: either way the
+   * frame is recorded whole, and its ack retires every op it carried. One cumulative
+   * frame would be recorded as its intersection with an existing entry and retire one
+   * op per round.
+   *
+   * The others go in fresh frames after them. The server may apply two frames in
+   * either order, and applies an op it refused for the moment when it comes again, so
+   * an op waits while an earlier frame that carries its slot has no answer.
    */
   private syncPendingOperations(): void {
+    const tooLarge: Array<[OpLogEntry, number]> = [];
     try {
-      this.sendPendingFrames();
+      this.sendPendingFrames(tooLarge);
     } finally {
       // After the last frame's reports are recorded, never between two frames
       // of one flush: a prune there could narrow an entry a later frame of the
@@ -1807,105 +1819,181 @@ export class SyncEngine {
       }
       this.armResendTimer();
     }
+    // Told only now: a listener may close the client or reset its connection.
+    for (const [op, size] of tooLarge) {
+      // Marked as never sent, so that one storage cannot delete is not looked at again.
+      this.onWireMarks.delete(op);
+      this.refuseOp({
+        opId: op.id,
+        reason: `The write was not sent: it takes ${size} bytes, and the server takes at most ${MAX_OP_BYTES}`,
+        code: 413,
+        permanent: true,
+      });
+    }
   }
 
-  private sendPendingFrames(): void {
+  /** An op has its answer, which may be what an op left unsent by the last flush waits for. */
+  private sendUnsent(): void {
+    if (this.unsentLeft && this.isAuthenticated()) this.syncPendingOperations();
+  }
+
+  /** The op is not sent any more: its row waits for its delete, or cannot be deleted. */
+  private isOver(op: OpLogEntry): boolean {
+    return (
+      op.synced ||
+      this.retiring.has(op.id) ||
+      // Refused by the server, one that cannot be deleted is sent again (TG-SYNC-004 (c)).
+      (op.rejected === true && !this.onWireMarks.has(op))
+    );
+  }
+
+  /** @param tooLarge takes the ops that can never be sent, each with its size */
+  private sendPendingFrames(tooLarge: Array<[OpLogEntry, number]>): void {
     if (!this.opLogRead) return;
     const now = performance.now();
     // An op with a verdict stays here only until storage has deleted its row; sent in
     // that window, a refused op could be applied after its refusal was reported.
-    const pending = this.opLog.filter(
-      (op) => !op.synced && !this.isOnWire(op, now) && !this.retiring.has(op.id),
-    );
-    if (pending.length === 0) return;
+    const pending = this.opLog.filter((op) => !this.isOver(op));
+    const due = new Set(pending.filter((op) => !this.isOnWire(op, now)).map((op) => op.id));
+    this.unsentLeft = false;
+    if (due.size === 0) return;
 
-    logger.info({ count: pending.length }, 'Syncing pending operations');
+    logger.info({ count: due.size }, 'Syncing pending operations');
 
-    const selected = new Set(pending.map((op) => op.id));
-    // Member id -> the newest entry holding it whose key is sent in this flush.
+    // Member id -> the newest entry holding it, one whose key is sent in this flush first.
     const holder = new Map<string, string>();
     for (const [key, batch] of this.inFlightBatches) {
-      if (!selected.has(key)) continue;
-      for (const id of batch) holder.set(id, key);
+      for (const id of batch) {
+        if (due.has(key) || !due.has(holder.get(id) ?? '')) holder.set(id, key);
+      }
     }
-    const FRESH = '';
-    const frames = new Map<string, OpLogEntry[]>();
+    // The ops of each frame that is sent again, those in no frame, the slots of the ops in
+    // one, and the frames that take a place.
+    const again = new Map<string, OpLogEntry[]>();
+    const fresh: OpLogEntry[] = [];
+    const held = new Set<string>();
+    const open = new Set<string>();
     for (const op of pending) {
-      const frameKey = this.inFlightBatches.has(op.id) ? op.id : (holder.get(op.id) ?? FRESH);
-      const frame = frames.get(frameKey) ?? [];
+      const isDue = due.has(op.id);
+      const frameKey = this.inFlightBatches.has(op.id) ? op.id : holder.get(op.id);
+      if (isDue && frameKey === undefined) {
+        fresh.push(op);
+        continue;
+      }
+      if (!op.rejected) {
+        held.add(orderSlot(op));
+        if (this.takesPlace(op, now)) open.add(frameKey ?? op.id);
+      }
+      if (!isDue || frameKey === undefined) continue;
+      const frame = again.get(frameKey) ?? [];
       frame.push(op);
       // Deleting and re-inserting keeps the Map in op-log order of each frame's last op.
-      frames.delete(frameKey);
-      frames.set(frameKey, frame);
+      again.delete(frameKey);
+      again.set(frameKey, frame);
     }
     const sendable = new Map(this.opLog.map((op) => [op.id, op]));
 
+    for (const ops of again.values()) this.handOver(ops, sendable);
+
+    // The fresh ops go in one frame when they fit it; else they are cut, and a frame goes
+    // while there is a place for it.
+    let places = Infinity;
+    let left = fresh.length;
+    for (;;) {
+      const ops: OpLogEntry[] = [];
+      for (const op of fresh) {
+        if (ops.length > MAX_FRAME_OPS) break;
+        if (!held.has(orderSlot(op))) ops.push(op);
+      }
+      if (ops.length === 0) break;
+      let frame = places === Infinity ? wholeFrame(ops) : undefined;
+      if (!frame) {
+        if (places === Infinity) places = MAX_OPEN_FRAMES - open.size;
+        if (places <= 0) break;
+        frame = cutFrame(ops);
+      }
+      left -= frame.ops.length;
+      if (frame.data.length > MAX_OP_BYTES) {
+        tooLarge.push([frame.ops[0], frame.data.length]);
+        fresh.splice(fresh.indexOf(frame.ops[0]), 1);
+        continue;
+      }
+      const sent = this.handOver(frame.ops, sendable, frame.data, (opIds) => {
+        if (opIds.some((id) => this.takesPlace(sendable.get(id), now))) places -= 1;
+      });
+      if (!sent) {
+        left = Infinity;
+        break;
+      }
+      for (const op of frame.ops) held.add(orderSlot(op));
+    }
+    this.unsentLeft = left > 0;
+  }
+
+  /** Whether an op without an answer keeps its frame counted as under way. */
+  private takesPlace(op: OpLogEntry | undefined, now: number): boolean {
+    const mark = op && this.onWireMarks.get(op);
+    return mark !== undefined && now - mark.firstAt < OPEN_FRAME_MS;
+  }
+
+  /**
+   * Hands one frame to the transport and records what left.
+   *
+   * @param data the encoded frame, when it was encoded already
+   * @param onSent called with the op ids of every frame that left
+   * @returns whether all of it left
+   */
+  private handOver(
+    ops: OpLogEntry[],
+    sendable: Map<string, OpLogEntry>,
+    data?: Uint8Array,
+    onSent?: (opIds: string[]) => void,
+  ): boolean {
+    let batchesReported = false;
+    const record = (opIds: string[]) => {
+      batchesReported = true;
+      this.recordSentBatch(opIds, sendable);
+      onSent?.(opIds);
+    };
     // Delegate to connection provider's sendBatch when available (cluster mode).
     // This allows ClusterClient to group operations by target partition owner
     // and send separate OP_BATCH messages per node.
     const connectionProvider = this.webSocketManager.getConnectionProvider();
-    if (connectionProvider.sendBatch) {
-      // The provider splits a frame into one frame per target node, so only it
-      // knows which ids travelled together; it reports each frame as it sends
-      // it. It is called once per planned frame, so it never merges two.
-      let batchesReported = false;
-      let anySent = false;
-      const failedKeys: string[] = [];
-      for (const frame of frames.values()) {
-        const results = connectionProvider.sendBatch(
-          frame.map((op) => ({ key: op.key, message: op })),
-          (opIds) => {
-            batchesReported = true;
-            this.recordSentBatch(opIds, sendable);
-          },
-        );
-        for (const op of frame) {
-          if (results.get(op.key) === true) anySent = true;
-        }
-        for (const [key, success] of results) {
-          if (!success) failedKeys.push(key);
-        }
-      }
-      if (failedKeys.length > 0) {
-        logger.warn(
-          { failedKeys, count: failedKeys.length },
-          'Some batch operations failed to send',
-        );
-      }
-      // A provider that sends without reporting never loses a write, but no ack
-      // without `results` can retire its ops, and nothing marks them as on the
-      // wire: every flush re-sends the whole pending set and backpressure
-      // eventually pins. The only other trace would be a debug line per ignored
-      // ack, so it is said once, at a level that is read.
-      if (anySent && !batchesReported && !this.unreportedBatchesWarned) {
-        this.unreportedBatchesWarned = true;
-        logger.warn(
-          { count: pending.length },
-          'sendBatch did not report the batches it sent — their ops can only be retired by an OP_ACK that carries results; the connection provider must call onBatchSent for every OP_BATCH frame',
-        );
-      }
-      return;
-    }
-
-    // Single-server mode: one OP_BATCH per planned frame.
-    for (const frame of frames.values()) {
-      const sent = this.sendMessage({
-        type: 'OP_BATCH',
-        payload: {
-          ops: frame,
-        },
-      });
+    if (!connectionProvider.sendBatch) {
+      const message = { type: 'OP_BATCH', payload: { ops } };
+      const sent = this.webSocketManager.sendMessage(message, undefined, data);
       // Recorded only for a frame the transport accepted: a batch that never left
       // can have no answer, and an entry for it would let an unrelated frame with
       // the same id retire its ops. Its ops stay unmarked and go out again with
       // the next flush.
-      if (sent) {
-        this.recordSentBatch(
-          frame.map((op) => op.id),
-          sendable,
-        );
-      }
+      if (sent) record(ops.map((op) => op.id));
+      return sent;
     }
+
+    // The provider splits a frame into one frame per target node, so only it
+    // knows which ids travelled together; it reports each frame as it sends
+    // it. It is called once per planned frame, so it never merges two.
+    const results = connectionProvider.sendBatch(
+      ops.map((op) => ({ key: op.key, message: op })),
+      record,
+    );
+    const failedKeys = [...results].filter(([, success]) => !success).map(([key]) => key);
+    if (failedKeys.length > 0) {
+      logger.warn({ failedKeys, count: failedKeys.length }, 'Some batch operations failed to send');
+    }
+    // A provider that sends without reporting never loses a write, but no ack
+    // without `results` can retire its ops, and nothing marks them as on the
+    // wire: every flush re-sends the whole pending set and backpressure
+    // eventually pins. The only other trace would be a debug line per ignored
+    // ack, so it is said once, at a level that is read.
+    if (failedKeys.length < results.size && !batchesReported && !this.unreportedBatchesWarned) {
+      this.unreportedBatchesWarned = true;
+      logger.warn(
+        { count: ops.length },
+        'sendBatch did not report the batches it sent — their ops can only be retired by an OP_ACK that carries results; the connection provider must call onBatchSent for every OP_BATCH frame',
+      );
+    }
+    return failedKeys.length === 0;
   }
 
   /**
@@ -1935,7 +2023,7 @@ export class SyncEngine {
     let due = Infinity;
     if (!this.closed) {
       for (const op of this.opLog) {
-        if (op.synced || this.retiring.has(op.id)) continue;
+        if (this.isOver(op)) continue;
         const mark = this.onWireMarks.get(op);
         if (this.isOnWire(op, now) && mark) {
           due = Math.min(due, mark.sentAt + SyncEngine.resendDelay(mark.attempt));
@@ -1984,7 +2072,12 @@ export class SyncEngine {
       const mark = this.onWireMarks.get(op);
       const attempt =
         mark !== undefined && mark.generation === this.connectionGeneration ? mark.attempt + 1 : 0;
-      this.onWireMarks.set(op, { generation: this.connectionGeneration, sentAt: now, attempt });
+      this.onWireMarks.set(op, {
+        generation: this.connectionGeneration,
+        firstAt: mark?.firstAt ?? now,
+        sentAt: now,
+        attempt,
+      });
       this.unansweredSends.set(id, (this.unansweredSends.get(id) ?? 0) + 1);
     }
 
@@ -2740,7 +2833,10 @@ export class SyncEngine {
     // Reset backoff on successful auth
     this.webSocketManager.resetBackoff();
 
+    const connection = this.connectionGeneration;
     this.syncPendingOperations();
+    // The application was told of a write that cannot be sent, and ended this connection.
+    if (this.closed || connection !== this.connectionGeneration) return;
 
     if (this.floorsOwed) {
       this.floorsOwed = false;
@@ -2841,12 +2937,14 @@ export class SyncEngine {
   }
 
   private handleOpAck(message: OpAckMessage): void {
+    const before = this.opLog.length;
     try {
       this.applyOpAck(message);
     } finally {
       // Applied or not, an ack can leave the earliest due op changed or gone.
       this.armResendTimer();
     }
+    if (this.opLog.length < before) this.sendUnsent();
   }
 
   private applyOpAck(message: OpAckMessage): void {
@@ -4358,8 +4456,12 @@ export class SyncEngine {
    * timer sends it again, which is the correct handling of a transient failure.
    */
   private handleOpRejected(message: OpRejectedMessage): void {
-    const { opId, reason, code, permanent } = message.payload;
+    this.refuseOp(message.payload);
+    if (message.payload.permanent === true) this.sendUnsent();
+  }
 
+  /** Applies a refusal, the server's or this client's own of an op it cannot send. */
+  private refuseOp({ opId, reason, code, permanent }: OpRejectedMessage['payload']): void {
     // Release the Write Concern waiter on both dispositions: a caller blocked on
     // this op must learn the server said no, terminally or not. FIRE_AND_FORGET
     // is the honest achieved level — a refused op achieved nothing.
@@ -4439,7 +4541,7 @@ export class SyncEngine {
       // the splice below: the refused value can still be read off it here, and
       // nowhere later.
       this.recordRejection(opId, { mapName: op?.mapName, key: op?.key, reason, code }, op);
-      logger.warn({ opId, reason, code }, 'Operation permanently refused by server');
+      logger.warn({ opId, reason, code }, 'Operation permanently refused');
     }
 
     if (!op) return;

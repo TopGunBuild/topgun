@@ -453,6 +453,9 @@ describe('own writes in live queries, through the client (TG-LIVE-008)', () => {
       tags.remove('k', 'red');
       expect(view.held()).toBe(0);
       await turns();
+      expect(scene.socket.ops().map((op) => op.opType)).toEqual(['OR_ADD']);
+      // A tag's remove follows the answer to its add.
+      scene.ack(scene.socket.ops()[0].id);
       expect(scene.socket.ops().map((op) => op.opType)).toEqual(['OR_ADD', 'OR_REMOVE']);
       expect(shown()).toEqual([V0]);
     });

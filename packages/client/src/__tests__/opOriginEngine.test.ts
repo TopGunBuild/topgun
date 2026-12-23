@@ -345,7 +345,7 @@ describe('op origins over the engine', () => {
           record: { value: 1, timestamp: ts },
           timestamp: ts,
         });
-        await engine.recordOperation('users', 'REMOVE', 'a', {
+        await engine.recordOperation('users', 'REMOVE', 'b', {
           record: { value: null, timestamp: ts },
           timestamp: ts,
         });
@@ -353,7 +353,7 @@ describe('op origins over the engine', () => {
           orRecord: { value: 1, timestamp: ts, tag: 't1' },
           timestamp: ts,
         });
-        await engine.recordOperation('tags', 'OR_REMOVE', 'b', { orTag: 't1', timestamp: ts });
+        await engine.recordOperation('tags', 'OR_REMOVE', 'b', { orTag: 't2', timestamp: ts });
         const rows = [1, 2, 3, 4].map((id) => store.row(id));
         note(rows);
         const origin = rows[0].opOrigin;

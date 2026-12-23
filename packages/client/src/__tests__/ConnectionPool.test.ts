@@ -100,4 +100,18 @@ describe('ConnectionPool', () => {
 
     await pool.close();
   });
+
+  test('a message above 2 MiB is not handed to a node, whose connection it would end', async () => {
+    const pool = new ConnectionPool({});
+    await pool.addNode('node-a', 'ws://node-a:8080');
+    const [socket] = MockWebSocket.instances;
+    socket.open();
+    socket.sent = [];
+    const text = 'x'.repeat(2 * 1024 * 1024);
+    expect(pool.send('node-a', { type: 'OP_BATCH', payload: { text } })).toBe(false);
+    expect(socket.sent).toHaveLength(0);
+    expect(pool.send('node-a', { type: 'OP_BATCH', payload: { text: 'x' } })).toBe(true);
+    expect(socket.sent).toHaveLength(1);
+    await pool.close();
+  });
 });
