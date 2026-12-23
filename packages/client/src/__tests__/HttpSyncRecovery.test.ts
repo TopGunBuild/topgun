@@ -20,6 +20,8 @@ interface SentRequest {
   at: number;
   ops: string[];
   queries: number;
+  floors: unknown;
+  bytes: number;
   syncMaps: Array<{ mapName: string; lastSyncTimestamp: { millis: number } }>;
   /** True once a good answer to it was produced. */
   answered: boolean;
@@ -63,6 +65,8 @@ function deferred<T>() {
 class FakeServer {
   readonly requests: SentRequest[] = [];
   maxInFlight = 0;
+  /** The largest body it takes; the server's own bound. */
+  bodyLimit = 2 * 1024 * 1024;
   private inFlight = 0;
   private script: Reply[] = [];
 
@@ -83,6 +87,8 @@ class FakeServer {
       at: Date.now(),
       ops: (body.operations ?? []).map((op: { id: string }) => op.id),
       queries: (body.queries ?? []).length,
+      floors: body.opOriginFloors,
+      bytes: init.body.byteLength,
       syncMaps: body.syncMaps ?? [],
       answered: false,
       aborted: () => init.signal.aborted,
@@ -92,7 +98,7 @@ class FakeServer {
     this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
     try {
       const reply = this.script.shift() ?? ((r: SentRequest) => accepted(r));
-      const answer = await reply(request);
+      const answer = request.bytes > this.bodyLimit ? response({}, 413) : await reply(request);
       request.answered = answer.ok && !('lost' in answer);
       return answer;
     } finally {
@@ -943,6 +949,159 @@ describe('recovery of the HTTP transport', () => {
       await provider.connect();
       await advance(0);
       expect(events).toEqual(['disconnected', 'connected', 'reconnected']);
+    });
+  });
+
+  describe('15. what goes into one request', () => {
+    /** An engine's frame of one op whose value has `size` bytes. */
+    const frameOf = (id: string, size: number) =>
+      serialize({
+        type: 'OP_BATCH',
+        payload: { ops: [{ id, mapName: 'users', key: id, value: 'x'.repeat(size) }] },
+      });
+    const opTimes = () => server.requests.filter((r) => r.ops.length > 0).map((r) => r.at);
+
+    async function connected() {
+      const provider = newProvider();
+      const acks: string[] = [];
+      provider.on('message', (_nodeId: string, data: Uint8Array) => {
+        const { type, payload } = deserialize<{ type: string; payload: { lastId: string } }>(data);
+        if (type === 'OP_ACK') acks.push(payload.lastId);
+      });
+      await provider.connect();
+      server.requests.length = 0;
+      return { provider, acks };
+    }
+
+    it('(i) a queue of 2.4 MB goes in requests of one frame each, back to back, each with its own ack', async () => {
+      const { provider, acks } = await connected();
+      const all = Array.from({ length: 24 }, (_, n) => String(n + 1));
+      for (const id of all) provider.send(frameOf(id, 100_000));
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual(all.map((id) => [id]));
+      expect(new Set(opTimes()).size).toBe(1);
+      expect(acks).toEqual(all);
+      expect(Math.max(...server.requests.map((r) => r.bytes))).toBeLessThan(server.bodyLimit);
+      expect(server.maxInFlight).toBe(1);
+    });
+
+    it('(ii) small frames share a request', async () => {
+      const { provider, acks } = await connected();
+      for (const id of ['1', '2', '3']) provider.send(frameOf(id, 40_000));
+      provider.send(frameOf('4', 40_000));
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['1', '2', '3'], ['4']]);
+      expect(acks).toEqual(['1', '2', '3', '4']);
+    });
+
+    it('(iii) a failed request holds the poll interval and is repeated with the same frames', async () => {
+      const { provider, acks } = await connected();
+      for (const id of ['1', '2', '3']) provider.send(frameOf(id, 100_000));
+      server.next((r) => accepted(r), networkError);
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['1'], ['2']]);
+      await advance(POLL_MS - 1);
+      expect(server.opRequests()).toHaveLength(2);
+      await advance(1);
+      expect(server.opRequests()).toEqual([['1'], ['2'], ['2'], ['3']]);
+      expect(acks).toEqual(['1', '2', '3']);
+    });
+
+    it('(iv) an op of 1.9 MiB goes alone, and the queries queued beside it in the next request', async () => {
+      const { provider, acks } = await connected();
+      provider.send(
+        serialize({ type: 'QUERY_SUB', payload: { requestId: 'q', mapName: 'users', query: {} } }),
+      );
+      provider.send(frameOf('1', 1.9 * 1024 * 1024));
+      await advance(POLL_MS);
+      expect(server.requests.map(({ ops, queries }) => [ops, queries])).toEqual([
+        [['1'], 0],
+        [[], 1],
+      ]);
+      expect(acks).toEqual(['1']);
+    });
+
+    it('(v) an op that gets no verdict makes no request before it is due', async () => {
+      const { engine } = await boot();
+      const noVerdict = () => response({ serverHlc: serverHlc() });
+      server.next(...Array.from({ length: 12 }, () => noVerdict));
+      await write(engine, 'k');
+      await advance(9 * POLL_MS);
+      expect(server.opRequests()).toEqual([['1']]);
+      expect(server.requests).toHaveLength(9);
+    });
+
+    it('(vi) a write of another key made during a request waits for the poll', async () => {
+      const { engine } = await boot();
+      const answer = deferred<Response>();
+      server.next(() => answer.promise);
+      await write(engine, 'a');
+      while (server.requests.length === 0) await advance(10);
+      await write(engine, 'b');
+      answer.resolve(accepted(server.requests[0]));
+      await advance(POLL_MS / 2);
+      expect(server.opRequests()).toEqual([['1']]);
+      await advance(POLL_MS / 2);
+      expect(server.opRequests()).toEqual([['1'], ['2']]);
+      expect(engine.getPendingOpsCount()).toBe(0);
+    });
+
+    it('(vii) of two writes of one key the second goes at once after the ack of the first', async () => {
+      const { engine } = await boot();
+      await write(engine, 'k');
+      await write(engine, 'k');
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['1'], ['2']]);
+      expect(new Set(opTimes()).size).toBe(1);
+      expect(engine.getPendingOpsCount()).toBe(0);
+    });
+
+    it('(viii) an application that writes one key all the time makes two requests per interval', async () => {
+      const { engine } = await boot();
+      // Each request takes a while, so there is always a newer write behind it.
+      server.next(
+        ...Array.from({ length: 20 }, () => async (r: SentRequest) => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return accepted(r);
+        }),
+      );
+      const writes = setInterval(() => void write(engine, 'k'), 20);
+      while (server.requests.length === 0) await advance(10);
+      await advance(5 * POLL_MS - 100);
+      clearInterval(writes);
+      expect(server.requests).toHaveLength(10);
+      expect(opTimes()).toHaveLength(10);
+    });
+
+    it('(ix) a 413 for one op refuses it, once; what is behind it arrives, and the floors are kept', async () => {
+      const { engine } = await boot();
+      const rejections: Array<[string, string]> = [];
+      engine.onWriteRejected(({ key, cause }) => rejections.push([key, cause]));
+      await write(engine, 'first');
+      await advance(POLL_MS);
+
+      // A proxy before the server takes less than the server does.
+      server.bodyLimit = 500_000;
+      const timestamp = hlc.now();
+      await engine.recordOperation('users', 'PUT', 'large', {
+        record: { value: 'x'.repeat(1_000_000), timestamp },
+        timestamp,
+      });
+      await write(engine, 'behind');
+      server.requests.length = 0;
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['2']]);
+      expect(rejections).toEqual([['large', 'value_too_large']]);
+
+      await advance(POLL_MS);
+      expect(server.opRequests()).toEqual([['2'], ['3']]);
+      const [refused, next] = server.requests;
+      expect(refused.floors).toBeDefined();
+      expect(next.floors).toMatchObject(refused.floors as object);
+      await advance(RESEND_MS * 2);
+      expect(server.opRequests()).toHaveLength(2);
+      expect(rejections).toHaveLength(1);
+      expect(engine.getPendingOpsCount()).toBe(0);
     });
   });
 });
