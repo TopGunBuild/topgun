@@ -2895,17 +2895,36 @@ mod tests {
 
         use std::collections::{BTreeMap, BTreeSet};
 
+        use crate::service::domain::crdt::CrdtService;
+        use crate::service::domain::schema::SchemaService;
+        use crate::service::security::{SecurityConfig, WriteAdmission};
         use crate::storage::datastores::kv_engine::MemKvEngine;
         use crate::storage::datastores::EngineMapDataStore;
         use crate::storage::durable_merkle::DurableMerkle;
         use crate::storage::map_data_store::MapDataStore;
         use crate::tombstone_frontier_impl::prune_boundary_tests::ProbeEngine;
+        use topgun_core::messages::base::{ClientOp, OpOrigin};
         use topgun_core::messages::{
-            ORMapMerkleReqBucket, ORMapMerkleReqBucketPayload, ORMapSyncRespRootPayload,
+            ClientOpMessage, ORMapMerkleReqBucket, ORMapMerkleReqBucketPayload,
+            ORMapSyncRespRootPayload, ServerEventType,
         };
+        use topgun_core::types::PrincipalKind;
+        use topgun_core::{Principal, SystemClock, HLC};
 
         const MAP: &str = "omap";
         const KEY: &str = "k1";
+
+        /// A client's add of `tag` to `key`, under one origin.
+        fn or_add(id: &str, key: &str, tag: &str) -> ClientOp {
+            ClientOp {
+                id: Some(id.to_string()),
+                map_name: MAP.to_string(),
+                key: key.to_string(),
+                or_record: Some(Some(wire_record(tag))),
+                op_origin: Some(OpOrigin::from_hex(&"0a".repeat(16)).expect("an origin")),
+                ..Default::default()
+            }
+        }
 
         /// A key's live tags and tombstones.
         type Slot = (BTreeSet<String>, BTreeSet<String>);
@@ -3107,6 +3126,66 @@ mod tests {
 
             async fn prune(&self) {
                 prune_epoch_tombstones(&self.frontier, &self.factory, &self.key_writer).await;
+            }
+
+            /// The op path over this node's records, frontier and writers.
+            fn crdt(&self) -> Arc<CrdtService> {
+                let hlc = HLC::new("server".to_string(), Box::new(SystemClock));
+                Arc::new(
+                    CrdtService::new(
+                        Arc::clone(&self.factory),
+                        Arc::clone(&self.registry),
+                        Arc::new(WriteAdmission::new(
+                            Arc::new(SecurityConfig::default()),
+                            Arc::new(parking_lot::Mutex::new(hlc)),
+                        )),
+                        Arc::new(crate::service::domain::query::QueryRegistry::new()),
+                        Arc::new(SchemaService::new()),
+                    )
+                    .with_frontier(Arc::clone(&self.frontier))
+                    .with_key_writer(Arc::clone(&self.key_writer)),
+                )
+            }
+
+            /// Sends `op` over `conn` as one user and returns the frames of its
+            /// answer, one word each: `removed X`, `ack 1`.
+            async fn send(
+                &self,
+                crdt: &Arc<CrdtService>,
+                conn: ConnectionId,
+                op: ClientOp,
+            ) -> Vec<String> {
+                let mut ctx = make_ctx_conn(conn);
+                ctx.service_name = service_names::CRDT;
+                ctx.partition_id = Some(hash_to_partition(&op.key));
+                ctx.principal = Some(Principal {
+                    id: "user".to_string(),
+                    roles: Vec::new(),
+                    tenant: None,
+                    kind: PrincipalKind::User,
+                });
+                let answer = Arc::clone(crdt)
+                    .oneshot(Operation::ClientOp {
+                        ctx,
+                        payload: ClientOpMessage { payload: op },
+                    })
+                    .await
+                    .expect("the op is accepted");
+                let frames = match answer {
+                    OperationResponse::Message(frame) => vec![*frame],
+                    OperationResponse::Messages(frames) => frames,
+                    other => panic!("expected frames, got {other:?}"),
+                };
+                let word = |frame: Message| match frame {
+                    Message::OpAck(ack) => format!("ack {}", ack.payload.last_id),
+                    Message::ServerEvent { payload }
+                        if payload.event_type == ServerEventType::OR_REMOVE =>
+                    {
+                        format!("removed {}", payload.or_tag.unwrap_or_default())
+                    }
+                    other => format!("{other:?}"),
+                };
+                frames.into_iter().map(word).collect()
             }
 
             async fn slot(&self, key: &str) -> Slot {
@@ -3316,6 +3395,84 @@ mod tests {
             let (_, full, epoch, _) = node.sync("dev-d", 2).await;
             assert_eq!((full, epoch), (true, 3));
             assert_eq!(node.frontier.cursor(&d), Some(3));
+        }
+
+        /// **Fault: the connection is lost after the apply, before the ack.**
+        /// Carol's add of X is applied and its ack never reaches her. X is
+        /// removed, she falls behind the lag limit, and the prune forgets her
+        /// and takes X's tombstone. When she comes back the server says that X
+        /// is removed ahead of the ack of her resend, whether the resend or
+        /// the init is handled first, so her full resync ends without X, and an
+        /// add she made offline is stored. What a client does with these frames
+        /// is the client's own test: this rig has none.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_lost_ack_does_not_bring_a_removed_value_back() {
+            for resend_first in [true, false] {
+                let node = Node::fresh();
+                node.frontier.set_forget_lag_epochs(1);
+                let crdt = node.crdt();
+                seed_or_map(&node.factory, MAP, KEY, &["Y"], &[]).await;
+                assert_eq!(node.remove("filler0", &["L"], "T").await, 1);
+                node.sync("dev-carol", 0).await;
+                let carol = frontier_client_id(None, "dev-carol");
+                assert_eq!(node.frontier.cursor(&carol), Some(1), "fixture: tracked");
+
+                let (lost, _) = node.connect("dev-carol").await;
+                let add_x = or_add("1", KEY, "X");
+                // The answer is dropped with the connection.
+                let _ = node.send(&crdt, lost, add_x.clone()).await;
+                assert_eq!(node.slot(KEY).await.0, tags(&["X", "Y"]), "fixture");
+
+                let (alice, ..) = node.sync("dev-alice", 0).await;
+                let remove_x = ClientOp {
+                    or_record: None,
+                    or_tag: Some(Some("X".to_string())),
+                    id: Some("7".to_string()),
+                    op_origin: None,
+                    ..add_x.clone()
+                };
+                node.send(&crdt, alice, remove_x).await;
+                for filler in ["filler1", "filler2"] {
+                    node.remove(filler, &["L"], "T").await;
+                }
+                node.sync("dev-alice", 1).await;
+                node.frontier.set_durable_epoch_watermark(1_000);
+                node.prune().await;
+                assert!(!node.frontier.is_tracked(&carol), "fixture: forgotten");
+                assert_eq!(node.slot(KEY).await, (tags(&["Y"]), tags(&[])), "fixture");
+
+                let (back, _) = node.connect("dev-carol").await;
+                let mut root = None;
+                if !resend_first {
+                    root = Some(node.init(back, MAP, 1).await);
+                }
+                let answer = node.send(&crdt, back, add_x).await;
+                let root = match root {
+                    Some(root) => root,
+                    None => node.init(back, MAP, 1).await,
+                };
+                assert_eq!(
+                    answer,
+                    ["removed X", "ack 1"],
+                    "the answer to the resend, sent first: {resend_first}"
+                );
+                assert!(root.full_resync, "a forgotten device is resynced");
+                assert_eq!(node.walk(back, MAP).await[KEY], (tags(&["Y"]), tags(&[])));
+                let epoch = root.covering_epoch.expect("an epoch is conveyed");
+                node.ack(&carol, epoch, back).await;
+                assert_eq!(node.frontier.cursor(&carol), Some(epoch), "tracked again");
+                assert_eq!(
+                    node.send(&crdt, back, or_add("2", "mine", "Z")).await,
+                    ["ack 2"],
+                    "an add the server never saw"
+                );
+
+                let (next, full, ..) = node.sync("dev-carol", epoch).await;
+                assert!(!full, "the next connection is an ordinary one");
+                node.push(next, KEY, &["Y"]).await;
+                assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "X stays gone");
+                assert_eq!(node.slot("mine").await.0, tags(&["Z"]));
+            }
         }
 
         fn engine() -> Arc<ProbeEngine<MemKvEngine>> {
