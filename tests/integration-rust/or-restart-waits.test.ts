@@ -155,17 +155,25 @@ const confirmedEpoch = (device: Device): number => engineOf(device).lastAckedEpo
 
 /**
  * Closes an epoch, then confirms the next one on a new connection. Two removes, because the first
- * one after a start goes into an epoch that is open already and may be confirmed.
+ * one after a start goes into an epoch that is open already and may be confirmed. And again where
+ * they closed none: a remove made while the walk of the connection runs can reach the server with
+ * the walk's push first, and a tombstone that came by a push gets no epoch.
  */
 async function closeAndConfirm(device: Device, round: string): Promise<void> {
   const before = confirmedEpoch(device);
-  for (const value of [round, `${round}+`]) {
-    device.map.add(FILLER, value);
-    device.map.remove(FILLER, value);
-  }
-  await acknowledged(device);
-  await reconnect(device);
-  await until(`epoch confirmed, ${round}`, () => confirmedEpoch(device) > before);
+  let attempt = 0;
+  await until(`epoch confirmed, ${round}`, async () => {
+    if (confirmedEpoch(device) > before) return true;
+    attempt += 1;
+    for (const value of [`${round}.${attempt}`, `${round}.${attempt}+`]) {
+      device.map.add(FILLER, value);
+      device.map.remove(FILLER, value);
+    }
+    await acknowledged(device);
+    await reconnect(device);
+    await sleep(100);
+    return confirmedEpoch(device) > before;
+  });
 }
 
 /** The highest epoch whose tombstones are durable. A prune takes none above it. */
