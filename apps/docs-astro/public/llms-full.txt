@@ -484,8 +484,9 @@ Every event in TopGun is tagged with an HLC timestamp. This timestamp combines:
 
   <h4 className="font-semibold text-brand mb-2">Why is this important?</h4>
   <p className="text-sm text-brand">
-    It allows TopGun to correctly order events across devices even if their clocks are slightly off.
-    "Last-Write-Wins" is determined by comparing HLCs, not unreliable system time.
+    It gives every write a place in one order without trusting a device's wall clock. The server
+    stamps each client write with its own HLC as it applies it, so "Last-Write-Wins" on the server
+    means the write that reached it last, not the one with the latest device time.
   </p>
 
   <h4 className="font-semibold text-amber-800 dark:text-amber-300 mb-2">Clock Drift Tolerance</h4>
@@ -498,8 +499,9 @@ Every event in TopGun is tagged with an HLC timestamp. This timestamp combines:
 
 ## Conflict-Free Replicated Data Types (CRDTs)
 
-TopGun guarantees that all clients eventually converge to the same state without manual conflict resolution code.
-It uses a **Last-Write-Wins (LWW) Map** CRDT structure.
+Clients that sync with the same server converge on the server's state without manual conflict resolution code.
+For a **Last-Write-Wins (LWW) Map**, that state is the write of each key that reached the server last; the earlier write is replaced, and neither device is told.
+On `@topgunbuild/client` 2.0.2 and earlier, a device whose clock runs ahead can keep its own write instead; see [Data reverted after reconnect](/docs/guides/troubleshooting#data-reverted-after-reconnect).
 
   <CodeBlock
     title="Concept: LWW Register Merge"
@@ -943,7 +945,7 @@ Most apps treat the network as a requirement: reads block on a fetch, writes fai
 
 - **Reads are local.** `useQuery` pulls from the in-memory CRDT map, which is backed by IndexedDB. No network round-trip required.
 - **Writes are local first.** `useMutation` writes immediately to the local map. The sync engine queues the write and ships it to the server when connected.
-- **Merges are automatic.** When two offline clients reconnect, TopGun reconciles their writes using HLC (Hybrid Logical Clock) timestamps. The most recent write per key wins (LWW semantics). No manual conflict handling.
+- **Merges are automatic.** When two offline clients reconnect, the server stamps their writes with its own HLC (Hybrid Logical Clock) as they arrive. In an `LWWMap` the write of a key that reaches the server last wins, even if it was made earlier while offline; in an `ORMap` concurrent adds are kept side by side. No manual merge code.
 
 ---
 

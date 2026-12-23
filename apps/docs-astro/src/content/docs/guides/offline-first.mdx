@@ -28,7 +28,7 @@ Most apps treat the network as a requirement: reads block on a fetch, writes fai
 
 - **Reads are local.** `useQuery` pulls from the in-memory CRDT map, which is backed by IndexedDB. No network round-trip required.
 - **Writes are local first.** `useMutation` writes immediately to the local map. The sync engine queues the write and ships it to the server when connected.
-- **Merges are automatic.** When two offline clients reconnect, TopGun reconciles their writes using HLC (Hybrid Logical Clock) timestamps. The most recent write per key wins (LWW semantics). No manual conflict handling.
+- **Merges are automatic.** When two offline clients reconnect, the server stamps their writes with its own HLC (Hybrid Logical Clock) as they arrive. In an `LWWMap` the write of a key that reaches the server last wins, even if it was made earlier while offline; in an `ORMap` concurrent adds are kept side by side. No manual merge code.
 
 ---
 
@@ -127,7 +127,7 @@ function TodoItem({ id }: { id: string }) {
       <input
         type="checkbox"
         checked={todo.completed}
-        onChange={(e) => update(id, { completed: e.target.checked })}
+        onChange={(e) => update(id, { ...todo, completed: e.target.checked })}
       />
       <span>{todo.text}</span>
       {syncState === 'pending' && <span className="badge">Saving...</span>}

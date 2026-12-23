@@ -1,0 +1,97 @@
+---
+title: "Last-Write-Wins Picks a Loser: Which Write an Offline Sync Drops"
+excerpt: "Two devices edit the same record, one of them offline. Last-write-wins keeps one edit and drops the other without telling anyone. Which one it drops depends on what \"last\" means, and the two meanings lose different writes."
+date: "Dec 24, 2026"
+readTime: "7 min read"
+author: "Ivan Kalashnik"
+role: "Creator"
+category: "Engineering"
+image: "/images/blog-conflict-resolution.png"
+avatar: "/images/ivan-avatar.jpeg"
+---
+
+I went back over how TopGun orders conflicting writes to one record and found that our own docs described it wrong, and that the client had a bug in the same place. Both are fixed on main, and both are below. Most of this post is the mechanism, though, and none of it needs TopGun installed.
+
+A commenter on r/Supabase put it in one line: "local-first just means you own all the conflict resolution now, thats the regret nobody puts in the pitch." The usual default for that is last-write-wins, and docs often stop at the name.
+
+## Two meanings of "last"
+
+Take one note and two devices:
+
+```text
+10:00  phone (offline)    title = "Groceries"
+10:05  laptop (online)    title = "Groceries + batteries"     -> reaches the server
+11:00  phone reconnects   replays its 10:00 write             -> reaches the server
+```
+
+"Last" can mean the write made last, by the clock of whoever made it, or the write that reached the server last. The two rules keep different notes:
+
+| "Last" means | Kept | Dropped |
+|---|---|---|
+| Made last (edit timestamp) | laptop, 10:05 | the phone's edit, when it finally arrives |
+| Reached the server last | phone, 10:00 | the laptop's newer edit, replaced by an hour-old one |
+
+Neither rule keeps both. Each one drops a real edit, and in both cases the person who made it is not told. The only difference is whose edit goes.
+
+## Why "made last" is harder than it looks
+
+Ordering by edit time means trusting the timestamp the client sends. Device clocks can be wrong, and a hybrid logical clock (HLC) keeps honest nodes ordered within a drift bound. It can't stop a client that sends a timestamp far in the future: that write beats every later write from a device that hasn't seen it yet.
+
+So a server that orders by edit time has to trust its clients, or bound and check every timestamp it receives. A server that stamps writes itself on arrival doesn't have that problem, and gets the second row of the table instead.
+
+## What TopGun does
+
+TopGun is an offline-first sync engine: TypeScript client, Rust server, Apache-2.0. As of main on Dec 18, 2026 (commit `7ffa2033`, which the line numbers below refer to), the server takes the second rule for every write that comes from a client:
+
+- Each client write is stamped by the server, with the server's HLC, inside the per-key critical section (`StampPolicy::Mint`, `packages/server-rust/src/service/domain/crdt.rs:1209-1212`). The client's own timestamp is not kept. Writes between server nodes keep theirs, so cross-node convergence is not disturbed.
+- The comment on the critical section says it plainly: "the store keeps whichever write arrived last without comparing stamps" (`crdt.rs:1147-1148`).
+- A write replaces the whole value under its key. `LWWMap.set(key, value)` stores `{ value, timestamp }` (`packages/core/src/LWWMap.ts:97-118`), and the React hook's `update` calls it directly. Two people changing different fields of one object still overwrite each other.
+
+The trade-off is the one in the table. A forged timestamp can't win, and an offline edit that arrives late replaces whatever reached the server before it.
+
+The [idempotency post](/blog/idempotency-keys-offline-outbox) described a second way to lose a newer write: a resend of an operation the server had already applied got a fresh stamp and was applied again. That one changed on Dec 12. While it runs, the server remembers the operations it applied for an authenticated client, acknowledges a resend and skips it. After a restart it remembers only part of them.
+
+## Does anyone hear about it?
+
+Not today. The client tracks a per-record state (`packages/client/src/RecordSyncState.ts`): `synced`, `pending`, `local-only` and `conflicted`. `conflicted` means the server refused your write (or a conflict resolver rejected it, which can't happen until resolvers ship). A write that was accepted and then replaced by someone else's later arrival was acknowledged, so it reads `synced`. Nothing on either device marks the lost edit.
+
+The place to hook a smarter merge would be a server-side conflict resolver. In TopGun those are on the roadmap: `getConflictResolvers().register` throws with a pointer there, because user-defined merge code needs a sandbox on the server.
+
+## The bug: comparing two clocks
+
+There was a worse case, and it was a bug in TopGun's client. The server sends the winning write to the other devices with its own stamp. A device took it only if that stamp was higher than the stamp on its local copy, and the local stamp came from the device's clock. So a device kept its own losing edit, marked `synced`, if its clock ran ahead of the server by more than the time between that edit and the other write's arrival. The server and every other device held the winner.
+
+In the example above the laptop's clock would have to be more than 55 minutes fast. If the other write arrives a second after yours, two seconds is enough. I found it while checking this post, and held the post until it was fixed.
+
+The fix landed on main on Dec 14 ([#349](https://github.com/TopGunBuild/topgun/pull/349)), and the idea is to never compare stamps from two clocks:
+
+- The acknowledgement names the stamp the server gave the write, and the device puts that stamp on its own copy.
+- While a write is still waiting for its acknowledgement, a record from the server for the same key is held, and the higher server stamp wins once the answer arrives (`settleLwwKey` and `placeServerLwwRecord`, `packages/client/src/SyncEngine.ts:2978-3000` and `3212-3236`).
+
+An integration test runs three clients against one server, one an hour ahead, one an hour behind and one on time, and each has to end on the server's value (`tests/integration-rust/clock-skew.test.ts`). Two limits: it needs a WebSocket connection to a single server that has the change too, so not cluster mode or HTTP sync, and no published npm release has it yet. On the published client, device clocks kept in sync (NTP) narrow the window.
+
+## What an app can do with last-write-wins
+
+None of this needs a new sync engine. These are the things I would do first, whichever one you use.
+
+**Make the conflict surface small.** Last-write-wins works per key, so put fields that people edit independently under keys of their own: `note:42:title` and `note:42:body` instead of one `note:42` object. Two people editing the title and the body then don't collide at all. For lists that several devices add to and remove from, use an observed-remove set (an ORMap in TopGun) so concurrent adds both survive.
+
+**Detect an edit made on a stale copy.** Send the version the device read along with the write, and let the server refuse a write based on an older version:
+
+```sql
+UPDATE notes
+SET title = $1, version = version + 1
+WHERE id = $2 AND version = $3;
+-- 0 rows: someone wrote since this device read it.
+-- Keep both versions and ask the user, instead of choosing silently.
+```
+
+This turns a silent loss into a visible conflict. It costs you a UI for "two versions of this note exist", and an offline device that edited a stale copy will hit it often. TopGun can't run this check for you today: a map write has no condition, and entry processors, where one would go, are on the roadmap too. With TopGun it belongs on a backend of your own.
+
+**Test the bad order on purpose.** Two devices offline, an edit on one, a delete on the other, then reconnect in both orders. It's the cheapest way to see which edit your stack drops. Then set one device's clock an hour ahead and run it again. That second run is the one that would have caught our bug.
+
+## Correction to our docs
+
+Our troubleshooting page said that edits revert after a reconnect because the client clock decides the order. On the server it doesn't: arrival does. The page also called last-write-wins per-field, and it is per key; the data-structures example wrote only `{ status }` and so dropped the rest of the profile. Those pages, and two more with the same mistake, were corrected on Dec 6. Three more are corrected together with this post: the HLC page, the offline-first guide and the whitepaper, which also gave the order to the edit's timestamp. The HLC page and the whitepaper also promised that every client converges to the same state, which was not true for a device with a fast clock until the fix above. They now say what happens on a single server. Three older posts here, on CRDTs, hybrid logical clocks and Merkle sync, still describe the winner as the write with the later edit time; on the server it is the one that arrived last.
+
+The part I'm least sure about is what the conflict UI should look like on a phone that was offline for a day and comes back with twenty stale edits. If you've shipped a version check on top of an offline queue, I'd like to hear what you show the user when it fails.

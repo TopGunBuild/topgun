@@ -69,8 +69,8 @@ import { ArrowLeft } from 'lucide-react';
         The UI updates in &lt;16ms. Behind the scenes, an <strong>Operation Log (OpLog)</strong> queues the mutation.
       </p>
       <p>
-        Consistency is guaranteed via <strong>Hybrid Logical Clocks (HLC)</strong> and <strong>CRDTs</strong>,
-        ensuring all clients eventually converge to the same state without manual conflict resolution.
+        Consistency comes from <strong>Hybrid Logical Clocks (HLC)</strong> and <strong>CRDTs</strong>:
+        clients that sync with the same server converge on the server's state without manual conflict resolution.
       </p>
 
       <h3>2.3. Sync vs Request</h3>
@@ -124,8 +124,8 @@ import { ArrowLeft } from 'lucide-react';
 
       <h3>4.1. Hybrid Logical Clocks (HLC)</h3>
       <p>
-        Every event is tagged with an HLC timestamp. This allows ordering events across devices with drifting clocks.
-        "Last-Write-Wins" is determined by comparing HLCs, not unreliable wall clocks.
+        Every event is tagged with an HLC timestamp. The server stamps each client write with its own HLC as it applies it,
+        so "Last-Write-Wins" means the write that reached the server last, whatever the clocks of the devices say.
       </p>
 
       <h3>4.2. Merkle Tree Synchronization</h3>
