@@ -201,7 +201,8 @@ async function run(seed: number, transport: Transport): Promise<string[]> {
   const hasDeadNode = chance(0.5);
   const limit = chance(0.15) ? 20 : 100_000;
   const strategy = limit === 20 && chance(0.3) ? 'drop-oldest' : 'pause';
-  const bodyLimit = chance(0.3) ? 80_000 : 2 ** 21;
+  // Above what one frame of several ops takes, or such a frame would never pass.
+  const bodyLimit = transport === 'HTTP' && chance(0.3) ? 200_000 : Infinity;
   const pad = chance(0.4) ? 'p'.repeat(30_000) : '';
   server.reversed = chance(0.7);
 
@@ -329,6 +330,7 @@ async function run(seed: number, transport: Transport): Promise<string[]> {
       backpressure: { maxPendingOps: limit, strategy },
     });
     engines.push(engine);
+    engine.onWriteRejected(({ id }) => refusedForGood.add(id));
     // Over HTTP the token goes in a header, and no AUTH is answered.
     if (transport !== 'HTTP') engine.setAuthToken('token');
   };
@@ -340,7 +342,8 @@ async function run(seed: number, transport: Transport): Promise<string[]> {
   let n = 0;
   const write = (opType: OpLogEntry['opType'], key: string, tag?: string) => {
     const timestamp: Timestamp = { millis: ++n, counter: 0, nodeId: 'device' };
-    const value = opType === 'PUT' ? `${n}${pad}` : opType;
+    const isTooLarge = bodyLimit < Infinity && chance(0.03);
+    const value = opType === 'PUT' ? `${n}${isTooLarge ? 'x'.repeat(bodyLimit) : pad}` : opType;
     const mapName = tag === undefined ? 'm' : 'tags';
     const orRecord = opType === 'OR_ADD' ? { value, timestamp, tag: tag! } : undefined;
     const record = tag ? undefined : { value: opType === 'PUT' ? value : null, timestamp };
