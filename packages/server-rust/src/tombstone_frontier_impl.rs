@@ -2895,9 +2895,9 @@ struct DeviceRows {
     /// the durable store the first time a client is seen, so a fresh worker after a
     /// restart can never regress a cursor a previous process persisted higher.
     high_water: HashMap<ClientId, Epoch>,
-    /// The latest row of each device whose write failed. A device that left for good
-    /// sends nothing that would write its row once more, and without it a restart does
-    /// not wait for the device.
+    /// The latest row of each device whose write failed, pin or cursor. A device that left
+    /// for good sends nothing that would write its row once more, and a restart does not wait
+    /// for a device whose latest row is not on disk: an older one may lie below the boundary.
     kept: HashMap<ClientId, DeviceRow>,
     /// Clients whose seed load has already warned. A PERSISTENT store read fault
     /// stalls a client's cursor durability indefinitely, so surface the FIRST failure
@@ -2931,16 +2931,23 @@ impl DeviceRows {
         }
     }
 
-    /// Offer the kept rows again. Ends at the first refused write: the store is refusing,
-    /// and the others would meet the same. A row that cannot be read is that device's alone.
+    /// Offer the kept rows again, each kind until its first refused write: the store is
+    /// refusing, and the others would meet the same. The pins come first, because a cursor may
+    /// wait for the boundary row alone, which is refused where the write buffer still takes a pin.
+    /// A row that cannot be read is that device's alone.
     async fn retry(&mut self) {
-        let waiting: Vec<(ClientId, DeviceRow)> =
-            self.kept.iter().map(|(c, row)| (c.clone(), *row)).collect();
-        for (client, row) in waiting {
-            if self.store_row(&client, row).await {
-                self.kept.remove(&client);
-            } else if !self.seed_load_warned.contains(&client) {
-                return;
+        let (pins, cursors): (Vec<_>, Vec<_>) = self
+            .kept
+            .iter()
+            .map(|(client, row)| (client.clone(), *row))
+            .partition(|(_, row)| matches!(row, DeviceRow::Pin(_)));
+        for waiting in [pins, cursors] {
+            for (client, row) in waiting {
+                if self.store_row(&client, row).await {
+                    self.kept.remove(&client);
+                } else if !self.seed_load_warned.contains(&client) {
+                    break;
+                }
             }
         }
     }
@@ -3115,17 +3122,19 @@ async fn load_cursor(store: &dyn MapDataStore, client: &ClientId) -> anyhow::Res
     })
 }
 
-/// Every device row of the cursor map ([`CURSOR_MAP`]), one per device.
+/// Every device row of the cursor map ([`CURSOR_MAP`]), one per device. A row that does not decode
+/// is left out and reported: it stands for a device the prune then does not wait for.
 async fn scan_device_rows(store: &dyn MapDataStore) -> anyhow::Result<Vec<(ClientId, DeviceRow)>> {
     let mut rows = Vec::new();
+    let mut undecodable = 0u64;
     let mut batch = store.scan_values(CURSOR_MAP, false, 0).await?;
     loop {
-        rows.extend(
-            batch
-                .records
-                .iter()
-                .filter_map(|(client, value)| Some((client.clone(), DeviceRow::decode(value)?))),
-        );
+        for (client, value) in &batch.records {
+            match DeviceRow::decode(value) {
+                Some(row) => rows.push((client.clone(), row)),
+                None => undecodable += 1,
+            }
+        }
         match batch.next_cursor.take() {
             None => break,
             Some(cursor) => {
@@ -3134,6 +3143,13 @@ async fn scan_device_rows(store: &dyn MapDataStore) -> anyhow::Result<Vec<(Clien
                     .await?;
             }
         }
+    }
+    if undecodable > 0 {
+        warn!(
+            rows = undecodable,
+            "device rows that cannot be read: the tombstone prune does not wait for their devices \
+             until they add or sync again"
+        );
     }
     Ok(rows)
 }
@@ -9206,6 +9222,8 @@ pub(crate) mod prune_boundary_tests {
     pub(crate) struct ProbeEngine<E> {
         inner: Arc<E>,
         calls: Mutex<Vec<Call>>,
+        /// The batches turned away by `refuse_boundary` or `refuse_records`.
+        refused: AtomicU64,
         refuse_boundary: AtomicBool,
         refuse_records: AtomicBool,
         break_records: AtomicBool,
@@ -9218,6 +9236,7 @@ pub(crate) mod prune_boundary_tests {
             Arc::new(Self {
                 inner,
                 calls: Mutex::new(Vec::new()),
+                refused: AtomicU64::new(0),
                 refuse_boundary: AtomicBool::new(false),
                 refuse_records: AtomicBool::new(false),
                 break_records: AtomicBool::new(false),
@@ -9278,10 +9297,12 @@ pub(crate) mod prune_boundary_tests {
                     let _ = release.recv();
                 }
                 if self.refuse_boundary.load(Ordering::SeqCst) {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
                     return Err(KvError::Other(anyhow::anyhow!("boundary refused")));
                 }
             }
             if !records.is_empty() && self.refuse_records.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
                 return Err(KvError::Other(anyhow::anyhow!("records refused")));
             }
             if !records.is_empty() && self.break_records.load(Ordering::SeqCst) {
@@ -10630,5 +10651,99 @@ pub(crate) mod prune_boundary_tests {
         })
         .await;
         p.close().await;
+    }
+
+    /// A cursor can wait for the boundary row, which is written past the write buffer and may be
+    /// refused where a pin is taken. So it must not keep the pins from the disk; and a round
+    /// offers no more than it takes to see that the store still refuses.
+    #[tokio::test]
+    async fn refused_pins_are_offered_before_refused_cursors() {
+        const DEVICES: u64 = 8;
+        let engine = mem();
+        let p = Process::start(&engine).await;
+        p.remove("a").await;
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        engine.refuse_boundary.store(true, Ordering::SeqCst);
+        let named = |kind: &str| -> Vec<ClientId> {
+            (0..DEVICES)
+                .map(|n| device(&format!("{kind}{n}")))
+                .collect()
+        };
+        let (pinned, confirmed) = (named("pinned"), named("confirmed"));
+        for (n, client) in (0..).zip(&confirmed) {
+            p.resync(n, client).await;
+        }
+        for client in &pinned {
+            p.frontier.hold_tombstones_for(client);
+        }
+        p.frontier.quiesce_persists().await;
+        engine.refused.store(0, Ordering::SeqCst);
+        tokio::time::sleep(ROW_RETRY_INTERVAL * 5 / 2).await;
+        let refused = engine.refused.load(Ordering::SeqCst);
+        assert!(
+            (2..=6).contains(&refused),
+            "one pin and one cursor a round, at most three rounds: {refused}"
+        );
+
+        engine.refuse_records.store(false, Ordering::SeqCst);
+        until("every pin is stored", async || {
+            for client in &pinned {
+                if p.row(client).await.is_none() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        for client in &confirmed {
+            assert_eq!(p.row(client).await, None, "fixture: no boundary row yet");
+        }
+        engine.refuse_boundary.store(false, Ordering::SeqCst);
+        until("every cursor is stored", async || {
+            for client in &confirmed {
+                if p.row(client).await != Some(DeviceRow::Cursor(2)) {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        p.close().await;
+    }
+
+    /// A start does not wait for a device whose row it cannot read, and says how many there are.
+    #[tokio::test]
+    async fn a_start_reports_rows_it_cannot_read() {
+        let engine = mem();
+        let p = Process::open(&engine);
+        p.store.raise_prune_boundary(1).expect("raise");
+        p.put_row(&device("good"), DeviceRow::Cursor(5)).await;
+        p.close().await;
+        for broken in 0..=2 {
+            let p = Process::open(&engine);
+            if broken > 0 {
+                let row = RecordValue::Lww {
+                    value: Value::Bytes(vec![7; 3]),
+                    timestamp: Timestamp {
+                        millis: 1,
+                        counter: 0,
+                        node_id: String::new(),
+                    },
+                    ttl_ms: None,
+                };
+                let name = device(&format!("broken{broken}"));
+                p.store.add(CURSOR_MAP, &name, &row, 0).await.expect("add");
+            }
+            p.close().await;
+            let (p, warned) = warnings_of(Process::start(&engine)).await;
+            assert_eq!(p.claim(&device("good")), Some(5));
+            if broken == 0 {
+                assert_eq!(warned, Vec::<String>::new());
+            } else {
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                assert!(warned[0].contains(&format!("rows={broken} ")), "{warned:?}");
+            }
+            p.close().await;
+        }
     }
 }
