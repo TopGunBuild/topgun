@@ -6593,11 +6593,14 @@ weaker than a test.
     and `predicate` given together are not both applied by
     the server; and `_key` in a filter names the key in the first answer only. A null or undefined value
     in `where` matches nothing on either side.
-  - What differs between the two engines of regular expressions, listed with both answers as
-    `differences` in the vectors: `\w`, `\d`, `\s`, `\b` beyond ASCII; `.` on a carriage return and on
-    U+2028 and U+2029; inline flags, `\z`, `\<` and `\>`, classes of POSIX, `&&` in a class, possessive
-    quantifiers; a `]` or `}` that closes nothing beside `\p{…}`; lookaround and backreferences, which
-    the server refuses (`TG-LIVE-006`).
+  - What differs between the two engines of regular expressions. The `differences` of the vectors give
+    examples with both answers and are not a complete list; among them `\w`, `\d`, `\s`, `\b` beyond
+    ASCII; `.` on a carriage return and on U+2028 and U+2029; inline flags, `\A`, `\z`, `\<` and `\>`,
+    `\x{41}`, classes of POSIX; set operations (`&&`, `--`, `~~`) and nested classes; repeated
+    quantifiers such as `a++`; lookaround and backreferences, which the server refuses (`TG-LIVE-006`).
+    A pattern with `\p` or `\P` that the client's engine cannot read, such as `\p{Cyrillic}`, `\pL` or
+    one with a `]` that closes nothing, throws there instead of being read without `\p`: the query then
+    has no first list from the device and does not show its own writes before the server confirms them.
   - `valueRef`, which the client ignores and offers nowhere; a field set to `undefined` inside an object
     given as a value, and `undefined` inside a list given to `equal` or `notEqual`, which the server
     receives as null; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
