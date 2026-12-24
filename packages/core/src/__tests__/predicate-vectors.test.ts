@@ -71,9 +71,9 @@ const compiled = (node: PredicateNode): PredicateNode => ({
 
 describe('predicate vectors', () => {
   test('every case is read', () => {
-    expect(cases).toHaveLength(215);
+    expect(cases).toHaveLength(221);
     expect(cases.filter((c) => c.literal)).toHaveLength(21);
-    expect(differences).toHaveLength(16);
+    expect(differences).toHaveLength(23);
   });
 
   test('every operator has a case', () => {
@@ -127,6 +127,16 @@ describe('predicate vectors', () => {
   test.each(differences)('differs from the server: $name', (c) => {
     expect(answer(predicateOf(c), given(c.record))).toBe(c.client);
   });
+});
+
+// The server's side is `an_escaped_sign_is_the_sign_itself` (`agreement_tests.rs`).
+test.each([...' !"#%&\',-:;=@_`~'])('an escaped %s is the sign itself, beside \\p{L}', (sign) => {
+  const found = (pattern: string, a: string) =>
+    evaluatePredicate(Predicates.regex('a', pattern), { a });
+  for (const pattern of [`^\\p{L}\\${sign}$`, `^\\p{L}[\\${sign}]$`]) {
+    expect(found(pattern, `é${sign}`)).toBe(true);
+    expect(found(pattern, 'éx')).toBe(false);
+  }
 });
 
 describe('literal text, as the caller gives it', () => {

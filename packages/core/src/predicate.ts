@@ -291,10 +291,15 @@ function matchesPattern(value: string, pattern: string): boolean {
   if (escapeText(text) === pattern) return value.includes(text);
   let regex: RegExp;
   try {
-    // By characters and with `\p{…}`, as the server reads a pattern.
-    regex = new RegExp(pattern, 'u');
+    // By characters and with `\p{…}`, as the server reads a pattern. The flag forbids the
+    // escape of a sign that needs none, which is that sign on the server: by its number it is
+    // legal. `\\` is taken as a pair, so a sign after it stays; `\<` and `\>` mean something there.
+    const signs = pattern.replace(/\\([^])/g, (escape, sign: string) =>
+      /[ !"#%&',\-:;=@_`~]/.test(sign) ? `\\x${sign.charCodeAt(0).toString(16)}` : escape,
+    );
+    regex = new RegExp(signs, 'u');
   } catch {
-    // `\@` is legal on the server, and here only without the flag.
+    // Such as `a{`, which no server compiles.
     regex = new RegExp(pattern);
   }
   return regex.test(value);

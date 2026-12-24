@@ -1640,6 +1640,54 @@
       "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a25c40"
     },
     {
+      "name": "regex: \\p{L} beside an escaped dash",
+      "record": {"a":"\u0410\u043d\u043d\u0430-\u041c\u0430\u0440\u0456\u044f"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}+\\-\\p{L}+$"}},
+      "expect": true,
+      "recordHex": "de0001a161b3d090d0bdd0bdd0b02dd09cd0b0d180d196d18f",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565b05e5c707b4c7d2b5c2d5c707b4c7d2b24"
+    },
+    {
+      "name": "regex: \\p{L} beside an escaped @",
+      "record": {"a":"\u0436\u0443\u043a@x"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}+\\@x$"}},
+      "expect": true,
+      "recordHex": "de0001a161a8d0b6d183d0ba4078",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ab5e5c707b4c7d2b5c407824"
+    },
+    {
+      "name": "regex: . is one character beside an escaped @",
+      "record": {"a":"\ud83d\ude00@"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^.\\@$"}},
+      "expect": true,
+      "recordHex": "de0001a161a5f09f988040",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a55e2e5c4024"
+    },
+    {
+      "name": "regex: an escaped @ in a class with \\p{L}",
+      "record": {"a":"\u0436\u0443\u043a@"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[\\p{L}\\@]+$"}},
+      "expect": true,
+      "recordHex": "de0001a161a7d0b6d183d0ba40",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ac5e5b5c707b4c7d5c405d2b24"
+    },
+    {
+      "name": "regex: an escaped dash in a class is no range",
+      "record": {"a":"m"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[a\\-z\\@]$"}},
+      "expect": false,
+      "recordHex": "de0001a161a16d",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565aa5e5b615c2d7a5c405d24"
+    },
+    {
+      "name": "regex: a dash after an escaped backslash, beside \\p{L}",
+      "record": {"a":"\u00e9\\-@"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}\\\\-\\@$"}},
+      "expect": true,
+      "recordHex": "de0001a161a5c3a95c2d40",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ac5e5c707b4c7d5c5c2d5c4024"
+    },
+    {
       "name": "regex: a value that is not a text",
       "record": {"a":"5"},
       "filter": {"predicate":{"op":"regex","attribute":"a","value":5}},
@@ -1780,6 +1828,69 @@
       "server": true,
       "recordHex": "de0001a161a10d",
       "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35e2e24"
+    },
+    {
+      "name": "regex: . on a line separator",
+      "record": {"a":"a\u2028b"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^a.b$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a561e280a862",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a55e612e6224"
+    },
+    {
+      "name": "regex: \\s on a next line",
+      "record": {"a":"\u0085"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\s$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a2c285",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a45e5c7324"
+    },
+    {
+      "name": "regex: \\s on a byte order mark",
+      "record": {"a":"\ufeff"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\s$"}},
+      "client": true,
+      "server": false,
+      "recordHex": "de0001a161a3efbbbf",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a45e5c7324"
+    },
+    {
+      "name": "regex: && in a class",
+      "record": {"a":"&"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[a&&b]$"}},
+      "client": true,
+      "server": false,
+      "recordHex": "de0001a161a126",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5b612626625d24"
+    },
+    {
+      "name": "regex: a possessive quantifier",
+      "record": {"a":"aa"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a++"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a26161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a3612b2b"
+    },
+    {
+      "name": "regex: \\<",
+      "record": {"a":"b a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\<a"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a3622061",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35c3c61"
+    },
+    {
+      "name": "regex: \\p{L} beside a ] that closes nothing",
+      "record": {"a":"\u00e9]"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}]$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a3c3a95d",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5c707b4c7d5d24"
     },
     {
       "name": "regex: a lookahead",

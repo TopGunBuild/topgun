@@ -740,7 +740,7 @@ fn compiled(mut predicate: PredicateNode) -> PredicateNode {
 #[test]
 fn the_vectors_hold() {
     let Vectors { cases, differences } = vectors();
-    assert_eq!((cases.len(), differences.len()), (215, 16));
+    assert_eq!((cases.len(), differences.len()), (221, 23));
     assert_eq!(cases.iter().filter(|case| case.literal).count(), 21);
 
     let mut wrong = Vec::new();
@@ -801,6 +801,27 @@ fn a_null_value_in_where_matches_nothing() {
     }
     assert!(!evaluate_where(&wanted(V::Nil), &object(&[])));
     assert!(evaluate_where(&wanted(yx()), &object(&[("o", xy())])));
+}
+
+/// TG-PRED-001: the client rewrites these escapes, because its engine knows
+/// them only in the mode without `\p{…}`. Each is the sign and nothing else,
+/// inside a class too, where a dash makes no range.
+#[test]
+fn an_escaped_sign_is_the_sign_itself() {
+    let ascii: Vec<String> = (0_u8..128).map(|c| char::from(c).to_string()).collect();
+    for sign in " !\"#%&',-:;=@_`~".chars() {
+        for pattern in [format!(r"^\{sign}$"), format!(r"^[\{sign}]$")] {
+            let regex = regex::Regex::new(&pattern).expect("compiles");
+            let found: Vec<_> = ascii.iter().filter(|s| regex.is_match(s)).collect();
+            assert_eq!(found, [&sign.to_string()], "{pattern}");
+        }
+        let class = regex::Regex::new(&format!(r"^[+\{sign}z]$")).expect("compiles");
+        assert_eq!(
+            ascii.iter().filter(|s| class.is_match(s)).count(),
+            3,
+            "no range or set operation: {sign}"
+        );
+    }
 }
 
 /// TG-PRED-001: what `contains` sends for a long text, and what comes near it.
