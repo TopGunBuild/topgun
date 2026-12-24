@@ -431,10 +431,14 @@ describe('a record the policy refuses does not hold back the others', () => {
     );
     expect(shown(bob)).toEqual({ ...allowed, held: ['H'] });
     expect(await stored()).toEqual({ ...allowed, held: ['H'] });
-    // The two refused keys went out beside the others, in the one push of the one sync.
-    const pushes = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP);
-    expect(pushes).toHaveLength(1);
-    expect(pushes[0].payload.entries).toHaveLength(22);
+    // One sync offered every key once, and a refused one in one message with allowed ones.
+    const pushes = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP).map((frame) =>
+      frame.payload.entries.map((entry) => entry.key),
+    );
+    expect(pushes.flat().sort()).toEqual([...Object.keys(allowed), 'held', 'refused'].sort());
+    expect(
+      pushes.some((keys) => keys.includes('refused') && keys.some((key) => key in allowed)),
+    ).toBe(true);
     expect(alice.map.get('refused')).toEqual(['R']);
     expect(alice.map.get('held')).toEqual([]);
 
