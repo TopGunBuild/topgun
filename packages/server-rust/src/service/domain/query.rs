@@ -36,6 +36,7 @@ use topgun_core::messages::{Message, ServerEventPayload};
 use topgun_core::vector::distance::DistanceMetric;
 
 use crate::dag::coordinator::{run_dag_local, ClusterQueryCoordinator};
+use crate::dag::types::QueryConfig;
 use crate::query::cursor::{
     build_next_cursor, classify_cursor_status, cursor_query_hashes, decode_cursor, SortValue,
 };
@@ -2474,7 +2475,7 @@ impl QueryService {
     /// TG-LIVE-006). Before the steps it compiles the query's regular
     /// expressions, one at a time; one that does not compile ends it, with
     /// `QUERY_FAILED` for a one-shot and for a live subscribe whose reservation
-    /// is still its own. Then:
+    /// is still its own, and so does the time limit of a scan. Then:
     /// 1. For a live subscribe, waits for a slot on its connection's outbound
     ///    queue, holding no node permit while it waits, then, for every
     ///    subscribe, for a scan permit. The node permit is dropped with the
@@ -2519,30 +2520,46 @@ impl QueryService {
         // can hold thousands of patterns that take long to compile, so this is
         // not the prefix's: the global worker would run nobody's subscribe
         // meanwhile. The yield lets this thread's other tasks run, and the
-        // connection's end stop this one, after every pattern.
-        for pattern in query.predicate.iter().flat_map(patterns_of) {
-            if is_bad_pattern(pattern) {
-                if let Some(LiveReservation {
-                    reservation,
-                    mut guard,
-                    ..
-                }) = live
-                {
-                    guard.armed = false;
-                    if !self
-                        .query_registry
-                        .release_reservation(&guard.key, &reservation)
-                    {
-                        return TailOutcome::ReservationLost;
-                    }
+        // connection's end or the limit stop this one, after every pattern. The
+        // limit is a scan's: the check holds a node permit too.
+        let limit = Duration::from_millis(QueryConfig::default().timeout_ms);
+        let checked = tokio::time::timeout(limit, async {
+            for pattern in query.predicate.iter().flat_map(patterns_of) {
+                if is_bad_pattern(pattern) {
+                    return false;
                 }
-                return TailOutcome::Done(Ok(OperationResponse::Message(Box::new(
-                    unreadable_query_frame(&query_id, UnreadableQuery::Pattern),
-                ))));
+                #[cfg(test)]
+                self.pattern_hold.pass(&query_id).await;
+                tokio::task::yield_now().await;
             }
-            #[cfg(test)]
-            self.pattern_hold.pass(&query_id).await;
-            tokio::task::yield_now().await;
+            true
+        })
+        .await;
+        if !matches!(checked, Ok(true)) {
+            if let Some(LiveReservation {
+                reservation,
+                mut guard,
+                ..
+            }) = live
+            {
+                guard.armed = false;
+                if !self
+                    .query_registry
+                    .release_reservation(&guard.key, &reservation)
+                {
+                    return TailOutcome::ReservationLost;
+                }
+                owned_at_end.store(true, AtomicOrdering::Release);
+            }
+            return TailOutcome::Done(if checked.is_ok() {
+                Ok(OperationResponse::Message(Box::new(
+                    unreadable_query_frame(&query_id, UnreadableQuery::Pattern),
+                )))
+            } else {
+                Err(OperationError::Internal(anyhow::anyhow!(
+                    "the check of the query's regular expressions ran into its limit"
+                )))
+            });
         }
 
         // A live subscribe waits for its snapshot's frame slot, with no
@@ -3158,7 +3175,7 @@ impl QueryService {
                 map_name,
                 partition_ids,
                 Arc::clone(&self.record_store_factory),
-                &crate::dag::types::QueryConfig::default(),
+                &QueryConfig::default(),
             )
             .await
             .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
@@ -11894,6 +11911,58 @@ mod tests {
                 assert_eq!(fx.registry.subscription_count(), 0);
                 assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
                 assert_eq!(fx.svc.scan_permits.available_permits(), 1);
+            }
+        });
+    }
+
+    /// TG-LIVE-006: a check of regular expressions that outlasts the limit of a
+    /// scan is answered as such a scan is, live and one-shot, and gives back its
+    /// reservation and its node permit; until then it holds them.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_pattern_check_past_the_limit_of_a_scan_is_answered_and_releases() {
+        with_recorder(|render| async move {
+            let mut fx = live_bounded(1, 1);
+            tokio::time::pause();
+            let limit = Duration::from_millis(QueryConfig::default().timeout_ms);
+            for (count, snapshot_only) in [(1.0, false), (2.0, true)] {
+                // Never released: only the limit ends this check.
+                let mut hold = fx.svc.test_hold_in_pattern_check(LIVE_ID);
+                let mut end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+                let mut op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, with_a_bad_pattern());
+                if let Operation::QuerySubscribe { payload, .. } = &mut op {
+                    payload.payload.snapshot_only = snapshot_only;
+                }
+                let started = tokio::time::Instant::now();
+                fx.prefix(op).await.expect("admitted");
+                hold.wait_reached().await;
+                tokio::time::sleep_until(started + limit - Duration::from_millis(100)).await;
+                assert!(!end.is_ended(), "ended before the limit");
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 0);
+
+                let ended = end.ended().await;
+                assert!(
+                    matches!(ended, TailEnd::Completed(Err(OperationError::Internal(_)))),
+                    "{ended:?}"
+                );
+                let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+                assert!(
+                    matches!(frames.as_slice(), [Message::QueryResp(resp)]
+                        if resp.payload.code.as_deref() == Some(QUERY_FAILED)
+                            && resp.payload.error.as_deref()
+                                == Some("the query could not be served: internal")),
+                    "{frames:?}"
+                );
+                assert_eq!(
+                    rendered_value(
+                        &render.render(),
+                        "topgun_query_sub_failures_total{kind=\"internal\"}",
+                    ),
+                    Some(count)
+                );
+                assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                assert_eq!(fx.registry.subscription_count(), 0);
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
             }
         });
     }
