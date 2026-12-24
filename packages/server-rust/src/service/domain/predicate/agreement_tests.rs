@@ -740,7 +740,7 @@ fn compiled(mut predicate: PredicateNode) -> PredicateNode {
 #[test]
 fn the_vectors_hold() {
     let Vectors { cases, differences } = vectors();
-    assert_eq!((cases.len(), differences.len()), (211, 16));
+    assert_eq!((cases.len(), differences.len()), (215, 16));
     assert_eq!(cases.iter().filter(|case| case.literal).count(), 21);
 
     let mut wrong = Vec::new();
@@ -772,6 +772,23 @@ fn the_vectors_hold() {
     }
     assert!(wrong.is_empty(), "{} of them: {wrong:#?}", wrong.len());
     assert_eq!(seen.len(), OPERATORS, "an operator has no case: {seen:?}");
+}
+
+/// TG-PRED-001: no leaf of a query matches a null it is given. A null off the
+/// wire decodes to no value at all, so the vectors do not show this.
+#[test]
+fn a_null_value_given_to_a_leaf_matches_nothing() {
+    for (op, _) in POLICY_ANSWERS {
+        if matches!(op, PredicateOp::IsNull | PredicateOp::IsNotNull) {
+            continue;
+        }
+        let given = leaf(op.clone(), "a", Some(V::Nil));
+        for a in [V::from(1), text("x"), V::Array(vec![V::Nil]), xy(), V::Nil] {
+            let data = object(&[("a", a)]);
+            assert!(!answer(&given, &data), "{op:?} on {data}");
+            assert!(answer(&not(given.clone()), &data), "not {op:?} on {data}");
+        }
+    }
 }
 
 /// TG-PRED-001: a client sends null for a value its caller does not have, so a

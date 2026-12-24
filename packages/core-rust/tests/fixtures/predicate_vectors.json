@@ -435,6 +435,38 @@
       "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565c0"
     },
     {
+      "name": "eq null on a value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "neq null on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "neq null on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "not neq null on a value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"not","children":[{"op":"neq","attribute":"a","value":null}]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e91de0003a26f70a36e6571a9617474726962757465a161a576616c7565c0"
+    },
+    {
       "name": "in [null] on null",
       "record": {"a":null},
       "filter": {"predicate":{"op":"in","attribute":"a","value":[null]}},

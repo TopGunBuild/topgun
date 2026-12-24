@@ -342,10 +342,13 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
             return false;
         };
         resolved
-    } else if let Some(val) = &predicate.value {
-        val
     } else {
-        return false;
+        match &predicate.value {
+            // A null off the wire is no value, as an absent one is. The leaf does
+            // not rely on the decoder for it: `!equal` would match every row.
+            Some(val) if scope.is_some() || !val.is_nil() => val,
+            _ => return false,
+        }
     };
 
     // A stored policy is evaluated as it always was: an allow that begins to
