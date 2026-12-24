@@ -40,7 +40,7 @@ use crate::storage::record::{OrMapEntry, RecordValue};
 use crate::storage::wal::{OrDelta, RecoveredOpMark};
 use crate::storage::{CallerProvenance, MutateOutcome, RecordStore, RecordStoreFactory};
 use crate::tombstone_frontier::{Epoch, PruneEpochRecord, PruneExit, PrunePassRecord};
-use crate::tombstone_frontier_impl::{TombstoneFrontier, TombstoneRef};
+use crate::tombstone_frontier_impl::{PruneRequest, TombstoneFrontier, TombstoneRef};
 use crate::traits::SchemaProvider;
 
 pub mod applied_ops;
@@ -404,6 +404,8 @@ impl CrdtService {
     ) -> Result<OperationResponse, OperationError> {
         let op = &msg.payload;
         let partition_id = ctx.partition_id.unwrap_or(0);
+        // Dropped after the op was applied.
+        let _prune_request;
 
         // Acquire metadata snapshot if a connection_id is present.
         // None means internal/system call — skip validation.
@@ -420,7 +422,8 @@ impl CrdtService {
             self.validate_schema_for_op(op)?;
             // Last, so an unauthorised op is refused before its slot is read.
             self.admit_or_op(op, Some(partition_id), true).await?;
-            self.hold_tombstones_for_adder(&metadata_snapshot, std::slice::from_ref(op));
+            _prune_request =
+                self.hold_tombstones_for_adder(&metadata_snapshot, std::slice::from_ref(op));
             (
                 StampPolicy::Mint,
                 ctx.principal.as_ref().map(ReplayScope::of),
@@ -554,7 +557,7 @@ impl CrdtService {
                 // Last, so an unauthorised op is refused before its slot is read.
                 self.admit_or_op(op, None, true).await?;
             }
-            self.hold_tombstones_for_adder(&metadata_snapshot, ops);
+            let _prune_request = self.hold_tombstones_for_adder(&metadata_snapshot, ops);
             // All ops validated — apply them sequentially with sanitized timestamps.
             // Each op's partition is derived from its own key. A batch a transport
             // dispatches is already split and carries its partition; a batch built
@@ -660,14 +663,19 @@ impl CrdtService {
     /// only the tombstone tells the resend from a new add.
     ///
     /// The identity is read off the connection, never off the wire.
-    fn hold_tombstones_for_adder(&self, connection: &ConnectionMetadata, ops: &[ClientOp]) {
-        let (Some(frontier), Some(device_id)) = (&self.frontier, &connection.device_id) else {
-            return;
-        };
-        if ops.iter().any(|op| classify_op(op) == OpClass::OrAdd) {
-            let principal = connection.principal.as_ref().map(|p| p.id.as_str());
-            frontier.hold_tombstones_for(&frontier_client_id(principal, device_id));
+    ///
+    /// The result is to be kept until the ops are applied.
+    fn hold_tombstones_for_adder(
+        &self,
+        connection: &ConnectionMetadata,
+        ops: &[ClientOp],
+    ) -> Option<PruneRequest<'_>> {
+        let (frontier, device_id) = (self.frontier.as_ref()?, connection.device_id.as_ref()?);
+        if !ops.iter().any(|op| classify_op(op) == OpClass::OrAdd) {
+            return None;
         }
+        let principal = connection.principal.as_ref().map(|p| p.id.as_str());
+        frontier.hold_tombstones_for(&frontier_client_id(principal, device_id))
     }
 
     /// Snapshots connection metadata by ID, releasing the read lock immediately.
@@ -10402,6 +10410,62 @@ mod tests {
         }
         let frontier = svc.frontier.as_ref().expect("wired");
         assert_eq!(frontier.reclamation().live_claims(ClaimScope::Global), 0);
+    }
+
+    /// The first add of a device nobody waited for asks for a prune pass, but only once it is
+    /// applied: the add may be one the server had applied and seen removed, and then the
+    /// tombstone that this pass will take is what tells.
+    #[tokio::test]
+    async fn a_new_pin_wakes_the_prune_after_its_add_is_applied() {
+        for batch in [false, true] {
+            let (svc, factory, conn) = armed_service_with_untracked_device().await;
+            let frontier = Arc::clone(svc.frontier.as_ref().expect("wired"));
+            seed_or_tombstone(&svc, "k1", "X", "R").await;
+            seed_or_tombstone(&svc, "k2", "other", "S").await;
+            let wake = frontier.prune_wake();
+            let requested = || async {
+                tokio::time::timeout(std::time::Duration::from_millis(1), wake.notified())
+                    .await
+                    .is_ok()
+            };
+            assert!(requested().await, "fixture: by the removes");
+
+            let mut op = or_add_op("m", "k1", "X", "R");
+            if let Operation::ClientOp { ctx, payload } = op {
+                let mut ctx = ctx;
+                ctx.connection_id = Some(conn);
+                op = if batch {
+                    Operation::OpBatch {
+                        ctx,
+                        payload: OpBatchMessage {
+                            payload: topgun_core::messages::OpBatchPayload {
+                                ops: vec![payload.payload],
+                                ..Default::default()
+                            },
+                        },
+                    }
+                } else {
+                    Operation::ClientOp { ctx, payload }
+                };
+            } else {
+                panic!("fixture: a client op");
+            }
+            let mut parked = svc.test_park_before_acquire("m", "k1");
+            let resend = tokio::spawn(Arc::clone(&svc).oneshot(op));
+            parked.wait_parked().await;
+            if requested().await {
+                prune_epoch_tombstones(&frontier, &factory, &svc.key_writer).await;
+            }
+            parked.release();
+            resend.await.expect("join").expect("accepted");
+            let (live, removed) = read_or_map(&factory, "m", "k1").await;
+            assert!(live.is_empty(), "batch {batch}: the removed value is back");
+            assert_eq!(removed, vec!["R".to_string()], "batch {batch}");
+
+            assert!(requested().await, "batch {batch}: by the pin");
+            prune_epoch_tombstones(&frontier, &factory, &svc.key_writer).await;
+            assert!(read_or_map(&factory, "m", "k1").await.1.is_empty());
+        }
     }
 
     #[tokio::test]

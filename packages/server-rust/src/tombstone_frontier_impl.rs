@@ -2084,12 +2084,16 @@ impl TombstoneFrontier {
     ///
     /// For a device in good order this is one lock and one lookup. Only a device without a
     /// claim gets one, with a row; nobody waits for that row.
-    pub fn hold_tombstones_for(&self, client: &ClientId) {
+    ///
+    /// A new claim may be the first of this process, which makes tombstones eligible, and no
+    /// remove or ACK may follow it. So it comes with a request for a prune pass, to be kept until
+    /// the adds are applied: one of them may be the resend of an add whose value was removed, and
+    /// a pass that ran first could take the tombstone that tells.
+    #[must_use = "dropping it at once lets the prune run before the adds are applied"]
+    pub fn hold_tombstones_for(&self, client: &ClientId) -> Option<PruneRequest<'_>> {
         let mut state = self.lock();
         let was_tracked = state.is_tracked(client);
-        let Some(epoch) = state.pin(client) else {
-            return;
-        };
+        let epoch = state.pin(client)?;
         // Under the lock, so the worker sees pins, cursors and deletes in the order in which
         // they took effect.
         self.enqueue_persist(PersistMsg::Pin {
@@ -2104,6 +2108,7 @@ impl TombstoneFrontier {
         if let Some((epochs_advanced, split)) = movement {
             self.publish_lwm_movement(epochs_advanced, &split);
         }
+        Some(PruneRequest(self))
     }
 
     /// The prune low-water-mark: MIN cursor across all tracked clients (vacuous case
@@ -2832,6 +2837,15 @@ impl TombstoneFrontier {
             retained_truncated,
             "conjunct snapshot"
         );
+    }
+}
+
+/// Asks for a prune pass when it is dropped, however the work it was kept for ended.
+pub struct PruneRequest<'a>(&'a TombstoneFrontier);
+
+impl Drop for PruneRequest<'_> {
+    fn drop(&mut self) {
+        self.0.request_prune();
     }
 }
 
@@ -9527,6 +9541,14 @@ pub(crate) mod prune_boundary_tests {
             prune_epoch_tombstones(&self.frontier, &self.factory, &self.key_writer).await;
         }
 
+        /// Whether the prune task was woken and has not run since. Takes the wake.
+        async fn prune_requested(&self) -> bool {
+            let wake = self.frontier.prune_wake();
+            tokio::time::timeout(Duration::from_millis(1), wake.notified())
+                .await
+                .is_ok()
+        }
+
         /// The cursor a connection of `device` gets back, if it is honoured.
         async fn reconnect(&self, device: &ClientId) -> Option<Epoch> {
             self.frontier.rehydrate(device).await;
@@ -10139,7 +10161,7 @@ pub(crate) mod prune_boundary_tests {
             p.prune().await;
             expect(&p, 1);
             burst_on(&p).await;
-            p.frontier.hold_tombstones_for(&carol);
+            drop(p.frontier.hold_tombstones_for(&carol));
             p.remove("x").await;
             p.confirm(2, &alice, p.frontier.current_epoch()).await;
             p.prune().await;
@@ -10272,8 +10294,10 @@ pub(crate) mod prune_boundary_tests {
             p.resync(1_000 + start, &newcomer).await;
             silent.push(newcomer);
             for epoch in 0..epochs {
-                p.frontier
-                    .hold_tombstones_for(&device(&format!("visitor{start}-{epoch}")));
+                drop(
+                    p.frontier
+                        .hold_tombstones_for(&device(&format!("visitor{start}-{epoch}"))),
+                );
                 for _ in 0..width {
                     removed += 1;
                     p.remove(&format!("k{removed}")).await;
@@ -10309,6 +10333,30 @@ pub(crate) mod prune_boundary_tests {
         }
     }
 
+    /// Every process removes first and its only claim comes with an add after that, so nothing but
+    /// this claim can ask for the pass that takes the tombstones of the start.
+    #[tokio::test]
+    async fn an_add_after_the_last_remove_keeps_the_bound_over_restarts() {
+        const LAG: u64 = 20;
+        let engine = mem();
+        for start in 0..100 {
+            let p = Process::start_with(&engine, 1, LAG).await;
+            p.remove(&format!("k{start}")).await;
+            p.prune().await;
+            drop(
+                p.frontier
+                    .hold_tombstones_for(&device(&format!("visitor{start}"))),
+            );
+            if p.prune_requested().await {
+                p.prune().await;
+            }
+            p.frontier.quiesce_persists().await;
+            let held = p.held();
+            assert!(held <= 2 * LAG + 3, "start {start}: {held} held");
+            p.close().await;
+        }
+    }
+
     /// The margin holds tombstones longer and uses up nothing of the lag limit: a device that is
     /// away while nobody removes much is waited for over many short restarts.
     #[tokio::test]
@@ -10318,7 +10366,7 @@ pub(crate) mod prune_boundary_tests {
         let start = || Process::start_with_margin(&engine, 1000, DEFAULT_FORGET_LAG_EPOCHS, MARGIN);
         let (alice, carol) = (device("alice"), device("carol"));
         let (p, _) = start().await;
-        p.frontier.hold_tombstones_for(&carol);
+        drop(p.frontier.hold_tombstones_for(&carol));
         p.remove("x").await;
         p.close().await;
         for restart in 1..=30 {
@@ -10434,12 +10482,12 @@ pub(crate) mod prune_boundary_tests {
             p.remove(key).await;
         }
         assert_eq!(p.frontier.current_epoch(), 4, "fixture");
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         assert_eq!(p.ceiling(), 4);
         assert!(!p.frontier.is_tracked(&c) && p.frontier.is_forgotten(&c));
         assert_eq!(p.frontier.low_water_mark(), 0);
         p.remove("d").await;
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         assert_eq!(p.claim(&c), Some(4), "a later add does not move the pin");
 
         // An ACK its connection was not delivered is refused, and the pin stays.
@@ -10454,7 +10502,7 @@ pub(crate) mod prune_boundary_tests {
                 p.remove(key).await;
             }
             let (pin, init) = (
-                || p.frontier.hold_tombstones_for(&c),
+                || drop(p.frontier.hold_tombstones_for(&c)),
                 || p.frontier.reset_delivered(ConnectionId(1)),
             );
             if pin_first {
@@ -10480,14 +10528,14 @@ pub(crate) mod prune_boundary_tests {
 
         // A tracked device, and one without any epoch yet.
         let p = Process::open(&mem());
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         assert_eq!(p.claim(&c), Some(1), "a claim of 0 would be refused");
         for key in ["a", "b"] {
             p.remove(key).await;
         }
         let t = device("t");
         p.confirm(1, &t, 1).await;
-        p.frontier.hold_tombstones_for(&t);
+        drop(p.frontier.hold_tombstones_for(&t));
         assert_eq!(
             p.claim(&t),
             Some(1),
@@ -10504,13 +10552,13 @@ pub(crate) mod prune_boundary_tests {
         let p = Process::start_with(&engine, 1, 3).await;
         let (c, v, a) = (device("c"), device("v"), device("a"));
         p.confirm(1, &c, 2).await;
-        p.frontier.hold_tombstones_for(&v);
+        drop(p.frontier.hold_tombstones_for(&v));
         assert_eq!(p.claim(&v), Some(2), "fixture");
         for n in 0..5 {
             p.remove(&format!("k{n}")).await;
         }
         assert_eq!(p.frontier.current_epoch(), 6, "fixture: both are 4 behind");
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         p.frontier.quiesce_persists().await;
         assert_eq!((p.claim(&c), p.frontier.cursor(&c)), (Some(6), None));
         assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(6)));
@@ -10547,7 +10595,7 @@ pub(crate) mod prune_boundary_tests {
         for key in ["a", "b"] {
             p.remove(key).await;
         }
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         p.frontier.quiesce_persists().await;
         assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(3)));
         assert_eq!(load_cursor(&*p.store, &c).await.expect("load"), None);
@@ -10575,7 +10623,7 @@ pub(crate) mod prune_boundary_tests {
         for key in ["d", "e", "f"] {
             p.remove(key).await;
         }
-        p.frontier.hold_tombstones_for(&c);
+        drop(p.frontier.hold_tombstones_for(&c));
         p.frontier.quiesce_persists().await;
         assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(7)));
         let lower = 4;
@@ -10610,7 +10658,7 @@ pub(crate) mod prune_boundary_tests {
         p.remove("a").await;
         engine.refuse_records.store(true, Ordering::SeqCst);
         for client in [&left, &came, &gone] {
-            p.frontier.hold_tombstones_for(client);
+            drop(p.frontier.hold_tombstones_for(client));
         }
         p.resync(1, &came).await;
         p.frontier.forget_client(&gone).await;
@@ -10627,7 +10675,7 @@ pub(crate) mod prune_boundary_tests {
         // Not offered again once a later row is stored.
         engine.refuse_records.store(true, Ordering::SeqCst);
         let late = device("late");
-        p.frontier.hold_tombstones_for(&late);
+        drop(p.frontier.hold_tombstones_for(&late));
         p.frontier.quiesce_persists().await;
         engine.refuse_records.store(false, Ordering::SeqCst);
         engine.take_calls();
@@ -10649,7 +10697,7 @@ pub(crate) mod prune_boundary_tests {
         engine.refuse_records.store(true, Ordering::SeqCst);
         let p = Process::over(WriteBehindDataStore::new(inner, config));
         p.store_tombstone("a").await;
-        p.frontier.hold_tombstones_for(&left);
+        drop(p.frontier.hold_tombstones_for(&left));
         p.frontier.quiesce_persists().await;
         assert!(p.row(&left).await.is_none(), "fixture: the buffer is full");
         engine.refuse_records.store(false, Ordering::SeqCst);
@@ -10681,7 +10729,7 @@ pub(crate) mod prune_boundary_tests {
             p.resync(n, client).await;
         }
         for client in &pinned {
-            p.frontier.hold_tombstones_for(client);
+            drop(p.frontier.hold_tombstones_for(client));
         }
         p.frontier.quiesce_persists().await;
         engine.refused.store(0, Ordering::SeqCst);
@@ -10736,7 +10784,7 @@ pub(crate) mod prune_boundary_tests {
         }
         engine.refuse_records.store(true, Ordering::SeqCst);
         for client in &clients {
-            p.frontier.hold_tombstones_for(client);
+            drop(p.frontier.hold_tombstones_for(client));
             assert_eq!(p.frontier.cursor(client), None, "fixture: pinned");
         }
         p.frontier.quiesce_persists().await;
