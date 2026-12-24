@@ -121,6 +121,13 @@ export const topGunAdapter = (
       if (!where || where.length === 0) return undefined;
 
       const toPredicate = (w: Where): PredicateNode => {
+        // It would find nothing, or by null everything, without a word: a sign-up would then make
+        // a second account.
+        if (w.field.includes('.')) {
+          throw new Error(
+            `The better-auth adapter cannot filter by the field "${w.field}": a dot in its name is a step into an object. Rename it in the options of better-auth ("fields" or "fieldName").`,
+          );
+        }
         const anyCase = w.mode === 'insensitive';
         if (anyCase && storage) return Predicates.and();
         const field = anyCase ? lowered(w.field) : w.field;

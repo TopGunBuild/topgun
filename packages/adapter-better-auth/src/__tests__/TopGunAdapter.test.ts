@@ -1408,6 +1408,28 @@ describe('TopGunAdapter - filters on texts', () => {
     expect(await adapter.deleteMany(byName(operator, value))).toBe(count);
   });
 
+  // A row holds it under that name, and a predicate reads a dot as a step into an object:
+  // it would find no user, and a sign-up would make a second account.
+  it.each<[Where['operator'], unknown, Where['mode']]>([
+    ['eq', 'ada@example.com', undefined],
+    ['eq', 'ada@example.com', 'insensitive'],
+    ['eq', null, undefined],
+    ['in', [], undefined],
+  ])(
+    'refuses a filter by a field whose name contains a dot: %s %j',
+    async (operator, value, mode) => {
+      const user = { fields: { email: 'contact.email' } };
+      const adapter = topGunAdapter({ client: open() })({ user });
+      await adapter.create({ model: 'user', data: { name: 'Ada', email: 'ada@example.com' } });
+      const args = { model: 'user', where: [{ field: 'email', operator, value, mode } as Where] };
+
+      const refused = /"contact\.email".*dot.*Rename it/;
+      await expect(adapter.findOne(args)).rejects.toThrow(refused);
+      await expect(adapter.deleteMany(args)).rejects.toThrow(refused);
+      expect(await adapter.findMany({ model: 'user' })).toHaveLength(1);
+    },
+  );
+
   it('ne and not_in leave out a row without the field', async () => {
     const client = open();
     const users = client.getMap<string, object>('auth_user');

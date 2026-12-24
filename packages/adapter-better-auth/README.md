@@ -75,6 +75,10 @@ Use one auth server process, with a storage that survives a restart.
 - As with SQL, `ne` and `not_in` leave out rows without the field, and an empty text or an empty
   `not_in` list matches every row: `deleteMany` with `contains ''`, `starts_with ''`, `ends_with ''` or
   `not_in []` **deletes them all**. Check the value before you delete by it.
+- A field whose stored name contains a dot, as with `user: { fields: { email: 'contact.email' } }`,
+  cannot be used in a filter: a request that needs it, such as a sign-in, fails with an error that names
+  the field. Give it a name without a dot. Rows already written keep the old name: write them again
+  under the new one.
 
 ### One-time codes
 
