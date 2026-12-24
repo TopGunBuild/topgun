@@ -4474,9 +4474,10 @@ export class SyncEngine {
     this.writeRejectionEmitter.emit(rejection);
 
     // Feed the per-record tracker only when the target is known: a slot keyed by
-    // two empty strings would be a record no application can ever look up.
+    // two empty strings would be a record no application can ever look up. Not
+    // the event object: a listener has had it and may have changed it.
     if (mapName && key) {
-      this.recordSyncStateTracker.onRejection(rejection);
+      this.recordSyncStateTracker.onRejection({ mapName, key, timestamp });
     }
   }
 
