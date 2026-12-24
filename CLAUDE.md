@@ -203,7 +203,7 @@ The full operator reference is under `packages/server-rust/docs/`. **Read the ma
 
 Variables, by group:
 
-- Store: `TOPGUN_DATA_DIR`, `TOPGUN_REDB_PATH` (legacy store file only), `TOPGUN_WAL_DIR`, `STORAGE_BACKEND`, `TOPGUN_ENGINE_CACHE_MB`
+- Store: `TOPGUN_DATA_DIR`, `TOPGUN_REDB_PATH` (the legacy store file and the marker file; while `TOPGUN_DATA_DIR` is unset, its directory also decides where the store lives, so do not just remove it), `TOPGUN_WAL_DIR`, `STORAGE_BACKEND` (`null` keeps nothing), `TOPGUN_ENGINE_CACHE_MB`
 - Record cache: `TOPGUN_MAX_RAM_MB`, `TOPGUN_EVICTION_HIGH_PCT`, `TOPGUN_EVICTION_LOW_PCT`, `TOPGUN_EVICTION_INTERVAL_MS`
 - Write-behind: `TOPGUN_WRITEBEHIND_FLUSH_INTERVAL_MS`, `TOPGUN_WRITEBEHIND_BATCH_SIZE` (no effect), `TOPGUN_WRITEBEHIND_CAPACITY`, `TOPGUN_WRITEBEHIND_CAPACITY_MB`, `TOPGUN_WRITEBEHIND_SHUTDOWN_TIMEOUT_MS`
 - WAL: `TOPGUN_WAL_FSYNC_POLICY`, `TOPGUN_WAL_WATERMARK_STALL_BOUND_MS`, `TOPGUN_OR_DELTA_WAL`
@@ -213,11 +213,13 @@ Variables, by group:
 
 What to know without opening them:
 
-- **The default does not guarantee acked-implies-durable.** `TOPGUN_WAL_FSYNC_POLICY=batched` acks a write before its fsync, so an operating-system crash or a power loss can lose acknowledged writes (a process crash does not). `per_op` is the policy that guarantees it. Never state the stronger promise for the default in code, docs or marketing copy.
+- **The default does not guarantee acked-implies-durable.** `TOPGUN_WAL_FSYNC_POLICY=batched` acks a write before its fsync, so an operating-system crash or a power loss can lose acknowledged writes (a process crash does not). `per_op` is the policy that guarantees it. Both statements hold for the durable store only: `STORAGE_BACKEND=null` has no WAL and loses everything at a stop. Never state the stronger promise for the default in code, docs or marketing copy.
 - **A failed WAL fsync or stream write aborts the process** (exit 134), under every policy. It is never retried.
-- **A refused store write is retried, never dropped**, and a full write-behind buffer refuses new keys with a transient error. An I/O error or corruption from RocksDB stops the node with exit 72 instead; a panic of the flush task or the watchdog gives 70, a failed shutdown 71.
+- **While the node runs, an acknowledged write the store refuses is retried, never dropped**, and a full write-behind buffer refuses new keys with a transient error. Startup recovery is different: a WAL frame the store refuses there is logged and skipped until the next restart, and the node serves the key's previous value (TODO-823).
+- **Exit codes.** 72: a flush or drain commit met an I/O error, corruption or an inconsistent row in RocksDB. 70: the flush task or the watchdog panicked. 71: the shutdown after such a failure failed itself. 1: a refused start, a store that does not open included. A read that meets an I/O error or corruption returns the error and does not stop the node.
 - **One server process per data directory; nothing enforces it.** The data directory and the WAL directory are one unit: back up, restore and move them together, with the server stopped by a stop that exits 0 and logs `drained=true`.
-- **A rollback to a binary built before the RocksDB engine loses, on the server, every write acknowledged since the migration.** Follow the steps in `ROLLBACK.md`; never delete `engine.redb.pre-rocksdb`, the `.pre-migration` file or the marker file at `TOPGUN_REDB_PATH` without reading it.
+- **With encryption on, a backup is unreadable without the master key that wrapped it.** Keep a retired master key until every backup taken under it has expired. Turning encryption off does not end the need for the key: the store refuses every later start without it.
+- **A rollback to a binary built before the RocksDB engine loses, on the server, every write acknowledged since the migration**, and also the acknowledged writes the older binary left in its WAL if its last stop before the upgrade was a crash or logged `drained=false`. So stop the older binary with `drained=true` before upgrading. Follow the steps in `ROLLBACK.md`; never delete `engine.redb.pre-rocksdb`, the `.pre-migration` file or the marker file at `TOPGUN_REDB_PATH` without reading it.
 
 **Keep it there.** A new or changed variable, log line, metric, exit code or on-disk format is documented in these files, in the same change as the code. This file gets at most the variable's name in the list above, or a changed line of the summary.
 
