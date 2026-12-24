@@ -12,12 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
   dropping a query it cannot read.
-- **Changed (breaking, core and client): a predicate means the same offline and on the server
+- **Changed (breaking, core and client): a filter means the same offline and on the server
   (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
   unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished
   again. The device now follows the server:
-  - **Nested fields work:** `Predicates.equal('address.city', 'Kyiv')`. A dot always means a step, so a
-    field whose own name contains a dot can no longer be named in a predicate.
+  - **Nested fields work:** `Predicates.equal('address.city', 'Kyiv')`, and the same path in `where`. A
+    dot always means a step, so a field whose own name contains a dot can no longer be named.
   - `notEqual`, comparisons and `isIn` no longer match a field that is null or missing.
     `equal(field, null)` matches nothing: use `isNull`. `undefined` as a value matches nothing.
   - Numbers are not compared with text, and booleans have no order. Arrays and objects are equal if
@@ -43,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client it returns none; a 2.x client still sends the query without the condition, so update the
   clients. `where: { owner: null }` returns none either: use `isNull`. `useQuery` and `useHybridQuery`
   kept the rows of the query before when only an `undefined` was added.
+- **Fixed (server): a query with both `where` and `predicate`** was answered by `where` alone and updated
+  by `predicate` alone. Both must hold now. A nested path in `where`, and `_key` in a filter, gave rows
+  that left the list at their next change. `_key` in a query's filter is always the key of the record,
+  also offline: a field of your own with that name can no longer be filtered by there.
+- **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
+  types or missing fields the local list could keep other rows, and with a `limit` but no `sort` it
+  kept the first ones of the storage instead of the first by key.
 - **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
   of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
   client, which does not show the error), or a `regex` that does not compile. Permission policies are

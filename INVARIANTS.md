@@ -5829,14 +5829,16 @@ weaker than a test.
 - **Scope:** the query subscriptions of one map on one node (`MapIndex`, `query/sub_index.rs`),
   and the writes `QueryRegistry::deliver_mutation` delivers to them.
 - **Statement:** the candidates of a write contain every subscription of the map, registered when
-  they are read, whose predicate accepts the new value, whose window holds the key, or whose delta
+  they are read, whose filter accepts the new value, whose window holds the key, or whose delta
   buffer is active. A subscription placed in `always` is a candidate of every write. At a close, the
   fold's reverse-index inserts are published before the subscription leaves the capturing list, and
   a candidate reader reads the capturing list before the reverse index. A removed subscription
   leaves no entry in any index structure.
 - **How it is enforced:** a subscription is placed once, at `register`, under one conjunct every
   record its filter accepts satisfies (an `Eq`, an `In`, a range bound), or in `always` when it has
-  none the index can hold. A field is resolved, and a number normalized, by the evaluator's own
+  none the index can hold. An entry of `where` is an `Eq` conjunct beside those of the predicate, its
+  name a path as in the evaluator; `_key` is never one, because a write's value does not hold the key.
+  A field is resolved, and a number normalized, by the evaluator's own
   functions (`predicate.rs`), and the whole filter is evaluated per candidate, so the index may say
   more than the filter and never less. The placement and the capturing list are read in one critical
   section. A window changes its keys in the reverse index under its own lock, together with its
@@ -5854,8 +5856,7 @@ weaker than a test.
   elements under a 1 MiB attribute, the map holding no other subscription of that field, took
   138–142 µs to register and 195–202 µs to remove, against 20–24 µs and about 1 µs.
 - **Maintaining code:** `query/sub_index.rs`; `query/window.rs` (`apply_batch`, `attach`,
-  `detach`, `reset`); `service/domain/predicate.rs` (`resolve_dot_path`, `find_field_in_map`,
-  `as_f64`); `service/domain/query.rs` — `deliver_mutation`, the registry's `register` and removals,
+  `detach`, `reset`); `service/domain/predicate.rs` (`resolve_dot_path`, `as_f64`); `service/domain/query.rs` — `deliver_mutation`, the registry's `register` and removals,
   and the close in `deliver_live_snapshot`. Lock order: as `TG-FAN-001` states it.
 - **Enforcing test:** `the_candidates_contain_every_subscription_a_write_concerns`
   (`sub_index.rs`); `the_reverse_index_follows_the_placed_windows`,
@@ -5876,7 +5877,7 @@ weaker than a test.
 
 | Enforcer | What it covers | Where it runs |
 |----------|----------------|---------------|
-| `the_candidates_contain_every_subscription_a_write_concerns` (`sub_index.rs`, proptest, 10 000 cases) | the superset over arbitrary filters and values from a small, colliding domain, each candidate once, and no dangling entry after replacements and removals. Shown red on nine trees: an integer and its float apart; integers keyed unrounded; `where` names read as paths; `In` listed under its first element only; a `gte` bound treated as strict; a `value_ref` leaf listed under its `value`; an `Or` child, or a `Not` one, taken as a conjunct; a nil `where` constant placed as a miss | CI (`cargo test`) |
+| `the_candidates_contain_every_subscription_a_write_concerns` (`sub_index.rs`, proptest, 10 000 cases) | the superset over arbitrary filters and values from a small, colliding domain, each candidate once, and no dangling entry after replacements and removals. Shown red on ten trees: an integer and its float apart; integers keyed unrounded; `where` names read literally; `_key` indexed as a field; `In` listed under its first element only; a `gte` bound treated as strict; a `value_ref` leaf listed under its `value`; an `Or` child, or a `Not` one, taken as a conjunct; a nil `where` constant placed as a miss | CI (`cargo test`) |
 | `a_write_a_conjunct_excludes_has_no_candidate`, `the_placement_is_the_most_selective_conjunct` (`sub_index.rs`) | the index filters, and which conjunct it chooses | CI (`cargo test`) |
 | `the_reverse_index_follows_the_placed_windows` (`query.rs`) | the reverse index is exactly the placed windows' keys. Shown red on four trees: an entered key is not inserted; the trim does not remove; a LEAVE does not remove; an emptied key stays | CI (`cargo test`) |
 | `a_row_moved_out_of_the_filter_leaves` (`query.rs`) | the LEAVE of a row moved out of the filter. Shown red on the tree that does not insert an entered key | CI (`cargo test`) |
@@ -6499,8 +6500,9 @@ weaker than a test.
 ### TG-SORT-001: Query rows have one total order, and no value a client writes panics a server sort
 
 - **Scope:** the order of query rows on one server version: the bounded scan (`FullScanPager`), the
-  `Sort` vertex and the coordinator's global sort, the page cursor, the live window; and the order
-  the TypeScript client shows an online live query's rows in. The agreement is over values as the
+  `Sort` vertex and the coordinator's global sort, the page cursor, the live window; the order
+  the TypeScript client shows an online live query's rows in; and the rows a `sort` and a `limit`
+  leave of the ones a device holds, for a plain and a hybrid query without a server. The agreement is over values as the
   store returns them; the totality over every value.
 - **Statement:**
   (O1) a sort field names a top-level entry of the record's map, by its literal name (no dot path);
@@ -6536,15 +6538,14 @@ weaker than a test.
   - A projected query that omits a sort field: its cursor is built from the projected row
     (TODO-1083).
   - A record map with its own `_value` field (TODO-1084).
-  - The client's offline comparator (TODO-1086) and `execute_query`'s sort, which no client reaches
-    (TODO-1087).
+  - `execute_query`'s sort, which no client reaches (TODO-1087).
   - A mixed-version cluster, and a cursor carried across an upgrade or a rollback.
   - The order of an unsorted query on a cluster.
 - **Maintaining code:** `query/sort_key.rs` (`SortFieldValue`, `SortKey`), `query/cursor.rs`
   (`is_after_cursor`, `build_next_cursor`), `query/window.rs` (`LiveWindow`), `dag/processors.rs`
   (`dag_row`, `SortProcessor`, `CursorProcessor`, `ScanProcessor`),
   `service/domain/index/hnsw/heuristic.rs` (`select_neighbors`),
-  `packages/client/src/QueryHandle.ts` (`compareSortValues`, `sortKeyOf`).
+  `packages/client/src/QueryHandle.ts` (`compareSortValues`, `sortKeyOf`, `sortedRows`).
 - **Enforcing test:** `sort_key_order_is_total`, `two_rows_are_equal_only_with_one_key`,
   `extraction_maps_each_kind`, `the_cursor_codec_round_trips`,
   `is_after_cursor_equals_the_sort_key_order`, `an_older_cursor_is_read`,
@@ -6558,20 +6559,23 @@ weaker than a test.
   `paging_tied_groups_returns_each_group_once` (`processors.rs`),
   `select_neighbors_orders_nan_distances_last` (`hnsw/tests.rs`), and on the client
   `sortOrderVectors.test.ts` (the vectors of `sort_order_vectors_hold`), `sort by _key desc`
-  (`QueryHandle.live.test.ts`) and `live-query-order.test.ts` on the real server.
+  (`QueryHandle.live.test.ts`), the vectors again over local rows in `filterVectors.test.ts`, and
+  `live-query-order.test.ts` and `predicate-agreement.test.ts` on the real server.
 - **Violation consequence:** a page, a live window and the next page disagree on a row, which is
   then skipped or repeated; a comparator that is not total can panic the sort, on a value any writer
   can store.
 - **Discovered by:** TODO-1011; fixed by SPEC-437.
 - **Status:** decided, **enforced**.
 
-### TG-PRED-001: A predicate means the same on the client and on the server, and a stored policy keeps its answers
+### TG-PRED-001: A filter means the same on the client and on the server, and a stored policy keeps its answers
 
-- **Scope:** the predicate of a query: `evaluatePredicate` of the TypeScript core (the first list from
-  the device, own writes, `allowLocal`, the better-auth adapter) and `evaluate_predicate` of the server
-  (first answers, live updates, the filters of vector and hybrid search); and the conditions of
-  permission policies, which the server evaluates with the same leaves.
-- **Statement:** for a record and a predicate a client can send, both give the same answer, the server's:
+- **Scope:** the `where` and the predicate of a query: `matchesFilter` of the client (the first list from
+  the device, own writes, `allowLocal`) and `matches_query` and the `Filter` vertex of the server (live
+  updates, first answers); a predicate alone, in `evaluatePredicate` of the TypeScript core (the
+  better-auth adapter) and `evaluate_predicate` of the server (the filters of vector and hybrid search);
+  the filter over HTTP `/sync` (`evaluate_where`); and the conditions of permission policies, which the
+  server evaluates with the same leaves.
+- **Statement:** for a record and a filter a client can send, both give the same answer, the server's:
   (a) *Paths.* A dot is always a step into a field an object holds itself. Nothing is read from an array,
   a text or a prototype, and a field whose own name holds a dot is not tried. `auth.…` is a field too.
   (b) *Null.* A leaf other than `isNull` and `isNotNull` is false when its field is null or missing or
@@ -6584,15 +6588,17 @@ weaker than a test.
   `startsWith`, `endsWith` and what `Predicates.contains` builds are literal and case-sensitive; the last
   is `or(containsAll [value], regex escaped-text)`, of operators every 2.x server knows. A `regex` that is
   exactly the escaped form of a text is searched as that text, whatever its length, not compiled.
-  (f) *Policies.* A condition answers as before (a) to (e) were stated: objects are compared with the
+  (f) *`where`.* Each entry is an `eq` of its name and value, paths included, and all must hold; with no
+  entry every record matches. If a query has `where` and a predicate, both must hold.
+  (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
+  record holds under that name, and `_key.x` names nothing. A first answer asks the record itself and not
+  the row that carries it, so a record that is not an object has no field `_value`. Over HTTP `/sync`, in
+  the filters of vector and hybrid search, in a policy and in a direct call without a key `_key` is a
+  field.
+  (h) *Policies.* A condition answers as before (a) to (g) were stated: objects are compared with the
   order of their names, a null element of a list equals a null, `auth` is the caller, every pattern is
   compiled. An allow that began to match would admit what it refused.
 - **Not claimed:**
-  - `where` still has rules of its own: the client and the live path take a top-level field by its literal
-    name, the first answer takes a path; the client holds no two arrays or objects equal there; `where`
-    and `predicate` given together are not both applied by
-    the server; and `_key` in a filter names the key in the first answer only. A null or undefined value
-    in `where` matches nothing on either side.
   - What differs between the two engines of regular expressions. The `differences` of the vectors give
     examples with both answers and are not a complete list; among them `\w`, `\d`, `\s`, `\b` beyond
     ASCII; `.` on a carriage return and on U+2028 and U+2029; inline flags, `\A`, `\z`, `\<` and `\>`,
@@ -6607,15 +6613,20 @@ weaker than a test.
     asks; a `like` pattern above an engine's size limit.
   - A 2.x server or client: they answer by their own rules.
 - **Maintaining code:** `packages/core/src/predicate.ts` (`evaluatePredicate`, `matchesPattern`,
-  `Predicates.contains`), `packages/core/src/deepEqual.ts` (`sameContent`);
-  `service/domain/predicate.rs` (`evaluate_scoped`, `query_equal`, `literal_text`).
+  `Predicates.contains`), `packages/core/src/deepEqual.ts` (`sameContent`),
+  `packages/client/src/QueryHandle.ts` (`matchesFilter`); `service/domain/predicate.rs`
+  (`evaluate_scoped`, `matches_query`, `record_field`, `query_equal`, `literal_text`),
+  `dag/converter.rs` (`filter_predicate`), `dag/processors.rs` (`FilterProcessor`).
 - **Enforcing test:** the vectors `packages/core-rust/tests/fixtures/predicate_vectors.json`, read by
   `the_vectors_hold` (`service/domain/predicate/agreement_tests.rs`),
-  `packages/core/src/__tests__/predicate-vectors.test.ts` and, over a real server as first answers, live
-  updates and offline, `tests/integration-rust/predicate-agreement.test.ts`; for (c) and (e) at length
+  `packages/core/src/__tests__/predicate-vectors.test.ts`,
+  `packages/client/src/__tests__/filterVectors.test.ts` and, over a real server as first answers, live
+  updates and offline, `tests/integration-rust/predicate-agreement.test.ts`; for (f) across a partition
+  `a_nested_where_and_a_predicate_agree_across_partition_and_heal` (`sim/cluster.rs`); for a field
+  `_key` `without_a_key_the_name_is_a_field`; for (c) and (e) at length
   `equal_objects_of_many_names_are_compared_without_a_nested_search` and
   `a_long_literal_pattern_is_searched_as_text`, and for the escapes the client rewrites
-  `an_escaped_sign_is_the_sign_itself`; for (f) `policy_conditions_keep_their_answers`
+  `an_escaped_sign_is_the_sign_itself`; for (h) `policy_conditions_keep_their_answers`
   (`agreement_tests.rs`).
 - **Violation consequence:** rows shown from the device vanish or appear when the server answers; a
   filter that matches too much shows, and through the better-auth adapter deletes, rows nobody named; a
