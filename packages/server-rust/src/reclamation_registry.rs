@@ -820,6 +820,13 @@ impl ReclamationRegistry {
         }
     }
 
+    /// For tests that build the registry through a frontier, which takes the margin from the
+    /// environment.
+    #[cfg(test)]
+    pub(crate) fn set_margin_epochs(&self, margin_epochs: u64) {
+        self.lock().margin_epochs = margin_epochs;
+    }
+
     /// Restore the executed watermark an earlier process stored. `max`, like every advance, so a
     /// call never lowers it.
     ///

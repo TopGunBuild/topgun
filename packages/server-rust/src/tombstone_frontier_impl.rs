@@ -607,9 +607,11 @@ impl FrontierState {
     ///
     /// A server that is not restarted holds the epochs from the lag limit back to the open one,
     /// so one more than the limit, and a pass can lag another behind. A start that finds no more
-    /// than that finds an ordinary node.
+    /// than that finds an ordinary node. The ceiling lies the margin below the lowest claim, so a
+    /// margin keeps that many epochs more.
     fn most_tombstones_waited_for(&self) -> u64 {
         self.forget_lag_epochs
+            .saturating_add(self.registry.margin_epochs())
             .saturating_add(2)
             .saturating_mul(self.epoch_width.max(1))
     }
@@ -1015,7 +1017,10 @@ impl FrontierState {
     /// epoch `e_rec`. All older epochs become empty, so nothing is prunable until
     /// every claimant confirms past `e_rec`. That epoch is closed at once: the counter
     /// starts one above it, so a device that syncs before the first remove confirms past
-    /// `e_rec` instead of holding it. The recovery epoch's bytes
+    /// `e_rec` instead of holding it. Where the start raised the boundary to `e_rec` the counter
+    /// starts the margin higher, so that the first claim lets `e_rec` go at any margin. Only there:
+    /// no claim came back, and for one that did, every epoch skipped here would use up the lag limit
+    /// although nobody removed anything. The recovery epoch's bytes
     /// are already durable (WAL-replayed into the inner store before this runs),
     /// so its `epoch_max_seq` is 0 — the low-water-mark, not byte durability, is
     /// the operative gate.
@@ -1039,11 +1044,17 @@ impl FrontierState {
         self.epoch_tags.clear();
         self.epoch_max_seq.clear();
         let width = self.epoch_width.max(1);
-        self.current_epoch = e_rec.saturating_add(1);
+        let skipped = if self.registry.executed_watermark(ClaimScope::Global) < e_rec {
+            0
+        } else {
+            self.registry.margin_epochs()
+        };
+        let last_closed = e_rec.saturating_add(skipped);
+        self.current_epoch = last_closed.saturating_add(1);
         self.current_max_epoch = self.current_epoch;
-        // Position op_seq so the NEXT genuinely-new tombstone lands in e_rec + 1,
-        // which is open already, with its whole width ahead of it.
-        self.op_seq = e_rec.saturating_mul(width);
+        // Position op_seq so the NEXT genuinely-new tombstone lands in the counter's
+        // epoch, which is open already, with its whole width ahead of it.
+        self.op_seq = last_closed.saturating_mul(width);
         // The rebuild replaces the index wholesale, so the carried ref count is
         // re-seeded from the restamped set rather than adjusted.
         self.indexed_refs = u64::try_from(live.len()).unwrap_or(u64::MAX);
@@ -2310,7 +2321,7 @@ impl TombstoneFrontier {
     /// device is tracked once it connects. If the store holds more tombstones than the lag
     /// limit allows a running server to keep ([`FrontierState::most_tombstones_waited_for`]), the
     /// boundary is raised to `E_rec` instead, in the store first. That refuses every row, also
-    /// of a device that connects later, and the first device that confirms lets them all go.
+    /// of a device that connects later, and the first claim after the start lets them all go.
     /// Without it each restart would gather all tombstones under the claims of that moment
     /// once more, and their number would have no bound.
     ///
@@ -9374,15 +9385,26 @@ pub(crate) mod prune_boundary_tests {
             width: u64,
             lag: u64,
         ) -> Self {
+            Self::start_with_margin(engine, width, lag, 0).await.0
+        }
+
+        /// As [`Self::start_with`] at a reclamation margin; also returns the recovery epoch.
+        async fn start_with_margin<E: KvEngine>(
+            engine: &Arc<ProbeEngine<E>>,
+            width: u64,
+            lag: u64,
+            margin: u64,
+        ) -> (Self, Epoch) {
             let process = Self::open(engine);
             process.frontier.set_epoch_width(width);
             process.frontier.set_forget_lag_epochs(lag);
-            process
+            process.frontier.reclamation().set_margin_epochs(margin);
+            let recovery = process
                 .frontier
                 .rebuild_from_durable_store()
                 .await
                 .expect("rebuild");
-            process
+            (process, recovery)
         }
 
         /// Stores the slot of `key` with a tombstone, without a stamp, as a push does.
@@ -10202,13 +10224,13 @@ pub(crate) mod prune_boundary_tests {
     /// epoch and leaves, and one more confirms once per start, comes back at every later one and
     /// confirms nothing any more. Returns the most tombstones held at any time and how many
     /// starts raised the boundary.
-    async fn held_over_restarts(width: u64, lag: u64, epochs: u64) -> (u64, u32) {
+    async fn held_over_restarts(width: u64, lag: u64, margin: u64, epochs: u64) -> (u64, u32) {
         let engine = mem();
         let (mut most, mut raised, mut removed) = (0, 0, 0);
         let mut silent: Vec<ClientId> = Vec::new();
         for start in 0..100u64 {
-            let p = Process::start_with(&engine, width, lag).await;
-            raised += u32::from(p.stored() == Some(p.frontier.current_epoch() - 1));
+            let (p, recovery) = Process::start_with_margin(&engine, width, lag, margin).await;
+            raised += u32::from(p.stored() == Some(recovery));
             let regular = device("regular");
             p.frontier.rehydrate(&regular).await;
             for device in &silent {
@@ -10237,25 +10259,49 @@ pub(crate) mod prune_boundary_tests {
         (most, raised)
     }
 
-    /// However often the server restarts, it holds at most twice the lag limit and three epochs;
-    /// and a start that finds no more than a server without restarts would hold keeps waiting.
+    /// However often the server restarts, it holds at most twice the lag limit and the margin, and
+    /// three epochs; and a start that finds no more than a server without restarts would hold keeps
+    /// waiting.
     #[tokio::test]
     async fn the_tombstones_stay_bounded_whatever_the_restarts() {
         const LAG: u64 = 20;
-        for width in [1, 3] {
-            for epochs in [5, 10, 19, 30] {
-                let (most, raised) = held_over_restarts(width, LAG, epochs).await;
-                let bound = (2 * LAG + 3) * width;
-                assert!(
-                    most <= bound,
-                    "width {width}, a restart every {epochs} epochs: {most} held, over {bound}"
-                );
+        for (margin, width) in [(0, 1), (0, 3), (1, 1), (3, 1), (3, 3)] {
+            for epochs in [2, 10, 19, 30] {
+                let (most, raised) = held_over_restarts(width, LAG, margin, epochs).await;
+                let bound = (2 * (LAG + margin) + 3) * width;
+                let case =
+                    format!("margin {margin}, width {width}, a restart every {epochs} epochs");
+                assert!(most <= bound, "{case}: {most} held, over {bound}");
                 if epochs == 30 {
-                    assert_eq!(raised, 0, "width {width}: an ordinary node is not given up");
+                    assert_eq!(raised, 0, "{case}: an ordinary node is not given up");
                 } else if epochs <= 10 {
-                    assert!(raised > 0, "fixture: width {width}, {epochs} epochs");
+                    assert!(raised > 0, "fixture: {case}");
                 }
             }
+        }
+    }
+
+    /// The margin holds tombstones longer and uses up nothing of the lag limit: a device that is
+    /// away while nobody removes much is waited for over many short restarts.
+    #[tokio::test]
+    async fn a_margin_does_not_shorten_the_wait_for_an_absent_device() {
+        const MARGIN: u64 = 100;
+        let engine = mem();
+        let start = || Process::start_with_margin(&engine, 1000, DEFAULT_FORGET_LAG_EPOCHS, MARGIN);
+        let (alice, carol) = (device("alice"), device("carol"));
+        let (p, _) = start().await;
+        p.frontier.hold_tombstones_for(&carol);
+        p.remove("x").await;
+        p.close().await;
+        for restart in 1..=30 {
+            let (p, _) = start().await;
+            p.frontier.rehydrate(&alice).await;
+            p.resync(1, &alice).await;
+            p.remove("same").await;
+            p.prune().await;
+            assert!(p.claim(&carol).is_some(), "given up at restart {restart}");
+            assert!(p.held() >= 1, "restart {restart}");
+            p.close().await;
         }
     }
 
@@ -10264,8 +10310,8 @@ pub(crate) mod prune_boundary_tests {
     #[tokio::test]
     async fn a_start_above_the_limit_gives_the_absent_devices_up() {
         const LAG: u64 = 20;
-        for width in [1, 3] {
-            let limit = (LAG + 2) * width;
+        for (margin, width) in [(0, 1), (0, 3), (1, 1), (3, 3)] {
+            let limit = (LAG + margin + 2) * width;
             for (stored, given_up) in [(limit, false), (limit + 1, true)] {
                 let engine = mem();
                 let p = Process::open(&engine);
@@ -10277,17 +10323,10 @@ pub(crate) mod prune_boundary_tests {
                 }
                 p.close().await;
 
-                let warnings = Warnings::default();
-                let p = {
-                    use tracing_subscriber::layer::SubscriberExt as _;
-                    let subscriber = tracing_subscriber::registry().with(warnings.clone());
-                    let _guard = tracing::subscriber::set_default(subscriber);
-                    Process::start_with(&engine, width, LAG).await
-                };
-                let recovery = p.frontier.current_epoch() - 1;
+                let start = Process::start_with_margin(&engine, width, LAG, margin);
+                let ((p, recovery), warned) = warnings_of(start).await;
                 let claims = ["a", "p"].map(|name| p.claim(&device(name)));
-                let warned = warnings.0.lock().unwrap().clone();
-                let case = format!("width {width}, {stored} tombstones");
+                let case = format!("margin {margin}, width {width}, {stored} tombstones");
                 if !given_up {
                     assert_eq!(claims, [Some(5), Some(6)], "{case}");
                     assert_eq!(
@@ -10314,6 +10353,17 @@ pub(crate) mod prune_boundary_tests {
                 p.close().await;
             }
         }
+    }
+
+    /// Runs `work` and returns the fields of every `WARN` it logged.
+    async fn warnings_of<T>(work: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let done = work.await;
+        let warned = warnings.0.lock().unwrap().clone();
+        (done, warned)
     }
 
     /// The fields of every `WARN`.
