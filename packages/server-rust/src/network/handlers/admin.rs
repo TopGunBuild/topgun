@@ -29,7 +29,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 use utoipa::ToSchema;
 
-use super::admin_auth::AdminClaims;
+use super::admin_auth::{AdminClaims, LOGIN_ISSUER};
 use super::admin_types::{
     self, BackfillProgress, BackfillStatusResponse, ClusterStatusResponse, CreateIndexRequest,
     CreatePolicyRequest, CreateVectorIndexRequest, ErrorResponse, IndexInfoResponse,
@@ -60,6 +60,7 @@ use topgun_core::types::tenant_owns;
 /// `jsonwebtoken::encode`.
 #[derive(Serialize)]
 struct AdminJwtClaims {
+    iss: &'static str,
     sub: String,
     roles: Vec<String>,
     exp: u64,
@@ -212,6 +213,7 @@ fn login_as(
         + 86_400; // 24 hours
 
     let claims = AdminJwtClaims {
+        iss: LOGIN_ISSUER,
         sub: expected_username,
         roles: vec!["admin".to_string()],
         exp,
@@ -2195,6 +2197,126 @@ mod login_tests {
             login_with(Some("s3cret"), "nimda", "s3cret"),
             Err(StatusCode::UNAUTHORIZED)
         );
+    }
+
+    const SECRET: &str = "login-test-secret";
+
+    /// Every combination of a configured issuer and audience.
+    const CONFIGURED: [(Option<&str>, Option<&str>); 4] = [
+        (None, None),
+        (Some("https://idp.example"), None),
+        (None, Some("this-app")),
+        (Some("https://idp.example"), Some("this-app")),
+    ];
+
+    fn state_with((issuer, audience): (Option<&str>, Option<&str>)) -> AppState {
+        AppState {
+            jwt_secret: Some(SECRET.to_string()),
+            config: Arc::new(crate::network::config::NetworkConfig {
+                jwt_issuer: issuer.map(str::to_string),
+                jwt_audience: audience.map(str::to_string),
+                ..Default::default()
+            }),
+            ..AppState::for_test()
+        }
+    }
+
+    fn login_token(state: &AppState) -> String {
+        let req = LoginRequest {
+            username: "admin".to_string(),
+            password: "s3cret".to_string(),
+        };
+        let Ok(Json(response)) =
+            login_as(state, &req, "admin".to_string(), Some("s3cret".to_string()))
+        else {
+            panic!("the login succeeds");
+        };
+        response.token
+    }
+
+    /// The status the admin extractor answers `token` with; 200 when it passes.
+    async fn admin_verdict(state: &AppState, token: &str) -> StatusCode {
+        let (mut parts, ()) = axum::http::Request::builder()
+            .header("authorization", format!("Bearer {token}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        match <AdminClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+            &mut parts, state,
+        )
+        .await
+        {
+            Ok(_) => StatusCode::OK,
+            Err(refusal) => refusal.into_response().status(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_token_opens_the_admin_api_whatever_is_configured() {
+        let sign = |secret: &str, role: &str, expires_in: i64| {
+            let now = i64::try_from(jsonwebtoken::get_current_timestamp()).unwrap();
+            jsonwebtoken::encode(
+                &Header::default(),
+                &serde_json::json!({
+                    "iss": "topgun-admin-login",
+                    "sub": "admin",
+                    "roles": [role],
+                    "exp": now + expires_in,
+                }),
+                &EncodingKey::from_secret(secret.as_bytes()),
+            )
+            .unwrap()
+        };
+        for configured in CONFIGURED {
+            let state = state_with(configured);
+            assert_eq!(
+                admin_verdict(&state, &login_token(&state)).await,
+                StatusCode::OK,
+                "{configured:?}"
+            );
+            // The issuer alone opens nothing.
+            for (case, token, expected) in [
+                ("the control", sign(SECRET, "admin", 3600), StatusCode::OK),
+                (
+                    "no admin role",
+                    sign(SECRET, "viewer", 3600),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    "expired",
+                    sign(SECRET, "admin", -3600),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    "another key",
+                    sign("another-secret", "admin", 3600),
+                    StatusCode::UNAUTHORIZED,
+                ),
+            ] {
+                assert_eq!(
+                    admin_verdict(&state, &token).await,
+                    expected,
+                    "{configured:?}, {case}"
+                );
+            }
+        }
+    }
+
+    /// A login token is not a client token once an issuer or audience is asked
+    /// for: only the admin API knows its issuer.
+    #[tokio::test]
+    async fn a_login_token_opens_a_client_connection_only_with_nothing_configured() {
+        for configured in CONFIGURED {
+            let state = state_with(configured);
+            let verdict = crate::network::handlers::auth::AuthHandler::from_state(SECRET, &state)
+                .verify_token(&login_token(&state), 60)
+                .await;
+            assert_eq!(
+                verdict.is_ok(),
+                configured == (None, None),
+                "{configured:?}: {verdict:?}"
+            );
+        }
     }
 }
 
