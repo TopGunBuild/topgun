@@ -328,9 +328,10 @@ export class HybridQueryHandle<T> {
   private getSortedResults(): HybridResultItem<T>[] {
     const rows = Array.from(this.currentResults, ([key, entry]) => ({ key, ...entry }));
     const { sort, limit } = this.filter;
-    // Without a sort the rows stay in the order they were given in: the server ranks by score.
-    // The cursor is the server's to apply.
-    const shown = sort ? sortedRows(rows, { sort, limit }) : rows.slice(0, limit ?? undefined);
+    // Without a sort the rows stay as they were given, because the server ranks by score; but a
+    // key that was already shown keeps its place. The cursor is the server's to apply.
+    const sorted = sort && Object.keys(sort).length > 0;
+    const shown = sorted ? sortedRows(rows, { sort, limit }) : rows.slice(0, limit ?? undefined);
     return shown.map((row) => ({
       value: row.value,
       _key: row.key,

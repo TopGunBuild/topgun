@@ -110,6 +110,7 @@ test('a hybrid query sorts by the score, then by the key, and keeps the given or
   };
   expect(shown({ sort: { _score: 'desc' } })).toEqual(['d', 'a', 'c', 'b']);
   expect(shown({})).toEqual(['c', 'b', 'a', 'd']);
+  expect(shown({ sort: {} })).toEqual(['c', 'b', 'a', 'd']);
 });
 
 test('the key of the row, not of another one, is asked for', async () => {
