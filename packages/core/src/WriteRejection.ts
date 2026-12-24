@@ -38,9 +38,9 @@ export type WriteRejectionCause =
 /**
  * A write the server will never accept, reported to the application.
  *
- * The local value is deliberately **kept**: a refusal is presented, not rolled
- * back, so the user's data is never silently destroyed by a server decision.
- * That is what {@link WriteRejection.keptLocally} records.
+ * The refusal itself is presented, not rolled back: the map keeps the value the
+ * caller wrote, unless the server sent another value of the key while the write
+ * was pending; that value then takes its place.
  *
  * These events are session-scoped and do not survive a page reload — after a
  * reload a refused record reads as synced while holding a value the server
@@ -72,9 +72,10 @@ export interface WriteRejection {
   /** Human-readable reason, server-provided where available. */
   reason: string;
   /**
-   * Whether the local value was kept despite the refusal. Always `true` today:
-   * no code path rolls back a locally-applied write because the server refused
-   * it. The field exists so an application never has to assume it.
+   * Whether the refusal left the local write in place. Always `true` today: no
+   * code path rolls a write back because the server refused it. It does not say
+   * that the map still shows the value: another one the server sent while the
+   * write was pending may have taken its place.
    */
   keptLocally: boolean;
   /**

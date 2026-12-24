@@ -108,9 +108,9 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  * - `'timeout'` — the server did not acknowledge in time, or the device's storage
  *   did not take the write in time. The write stays queued and may still be accepted.
  * - `'rejected'` — **the server refused this write and retrying cannot help.**
- *   Terminal, and a decision made by the server. The local value is
- *   deliberately kept rather than rolled back, so the application must present
- *   the refusal instead of assuming the data is gone.
+ *   Terminal, and a decision made by the server. It is not rolled back: the map
+ *   keeps the value written, unless the server sent another value of the key
+ *   while the write was pending. The application must present the refusal.
  * - `'failed'` — a **local** outcome, not a server decision: there was no
  *   recordable write to confirm (no tracked op for that map and key, or the
  *   local write itself failed). The write never reached the wire, so the fix is
@@ -1069,8 +1069,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    *   storage did not take the write in that time, connected or not.
    * - `'rejected'` — the server refused this write and **retrying cannot help**.
    *   A server decision and terminal, so it is never a `'timeout'` in disguise.
-   *   The local value is deliberately kept rather than rolled back: present the
-   *   refusal to the user instead of assuming their data is gone.
+   *   It is not rolled back: the map keeps the value written, unless the server
+   *   sent another value of the key while the write was pending. Present the
+   *   refusal to the user.
    * - `'failed'` — a **local** outcome, not a server decision: there was no
    *   recordable write to confirm (no tracked op, or the local op could not be
    *   committed), so the write never reached the wire. Fix the caller; do not
