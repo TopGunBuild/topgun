@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server has never run a processor. `SyncEngine.executeOnKey` / `executeOnKeys` go too: they sent the
   request, and the server always answered "not implemented". For a counter use `client.getPNCounter`.
   There is no direct replacement for other read-modify-write steps. The wire messages are unchanged.
+- **Security (server): an empty `TOPGUN_ADMIN_PASSWORD` no longer admits anyone.** Set to an empty
+  value, as `${TOPGUN_ADMIN_PASSWORD:-}` in a compose file gives when nobody set one, it was taken as
+  the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.
+  An empty value now counts as no password: the server starts, and every login is answered 500
+  `admin password not configured`. On an earlier version, set a password or remove the variable.
 - **Fixed (client): values that were lost without an error.** A `Date`, a `Map` and other objects without
   plain fields reached the server and other devices as `{}`. A write of a reactive object (Vue
   `reactive`, MobX `observable`) was neither stored in IndexedDB nor sent; it is now stored like a plain
