@@ -291,16 +291,12 @@ test.each([
     await until('Carol has confirmed', () => confirmedEpoch(carol) > 0);
     await reconnect(carol);
     await acknowledged(carol);
-    const fresh = await newDevice('fresh');
-    await until('a fresh device has synced', () => values(fresh, 'mine').length === 1);
     // Whatever Carol's walk pushed is read by the server before this add of hers.
     carol.map.add('mine', 'Z2');
     await acknowledged(carol);
-    await until('and has synced once more', async () => {
-      await reconnect(fresh);
-      await sleep(200);
-      return values(fresh, 'mine').length === 2;
-    });
+    // The keys of a map arrive in several answers. A device confirms once it has merged them all.
+    const fresh = await newDevice('fresh');
+    await until('a fresh device has synced', () => confirmedEpoch(fresh) > 0);
     // One comparison, so that a server that lost the tombstone also shows what follows.
     expect({
       heldBefore,
