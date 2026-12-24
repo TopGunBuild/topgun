@@ -97,7 +97,6 @@ export const ConflictResolverDefSchema = z.object({
 
 /**
  * Patterns that are denied in resolver code for security reasons.
- * Same patterns as EntryProcessor for consistency.
  */
 export const RESOLVER_FORBIDDEN_PATTERNS = [
   /\beval\b/,

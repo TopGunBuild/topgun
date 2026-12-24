@@ -7,10 +7,14 @@
  * in the built ES module that is up to Node or the application's bundler.
  * Then bundles a client the way a browser application does, runs it, and fails
  * if the bundle is over budget or holds zod, which a client never calls.
+ * And checks what core publishes: which names it exports, and that it ships no
+ * module its entry point does not reach.
  *
  * Needs `pnpm -r build`.
  */
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
@@ -19,6 +23,61 @@ const require = createRequire(import.meta.url);
 const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 'schema'];
 // The size when this was set (78,191) plus 3%. Raise it only for a feature that is worth its bytes.
 const BUNDLE_BUDGET_GZIP = 80_500;
+
+const names = (text) => text.trim().split(/\s+/);
+// The indexed maps answer some queries wrongly, and no server runs an entry processor.
+const NOT_IN_CORE = names(`
+  IndexedLWWMap IndexedORMap ORMapQueryResult ORMapSearchResult
+  SimpleAttribute MultiValueAttribute simpleAttribute multiAttribute Attribute
+  HashIndex NavigableIndex StandingQueryIndex FallbackIndex InvertedIndex createPredicateMatcher
+  IndexRegistry Index IndexQuery IndexStats InvertedIndexStats IndexRegistryStats
+  StandingQueryChange StandingQueryIndexOptions
+  TokenizationPipeline WhitespaceTokenizer WordBoundaryTokenizer NGramTokenizer LowercaseFilter
+  StopWordFilter MinLengthFilter MaxLengthFilter TrimFilter UniqueFilter DEFAULT_STOP_WORDS
+  Tokenizer TokenFilter TokenizationPipelineOptions
+  SetResultSet LazyResultSet IntersectionResultSet UnionResultSet FilteringResultSet
+  SortedResultSet LimitResultSet createFieldComparator
+  ResultSet IteratorFactory PredicateFn CompareFn
+  QueryOptimizer COST_WEIGHTS calculateTotalCost isSimpleQuery isLogicalQuery
+  QueryOptimizerOptions QueryExpression QueryNode SimpleQueryNode LogicalQueryNode QueryOptions
+  QueryPlan PlanStep IndexScanStep FullScanStep IntersectionStep UnionStep FilterStep NotStep
+  QueryContext DistributedCost
+  StandingQueryRegistry LiveQueryManager StandingQueryRegistryOptions StandingQueryRegistryStats
+  LiveQueryManagerOptions LiveQueryManagerStats LiveQueryCallback LiveQueryEvent
+  LiveQueryInitialEvent LiveQueryDeltaEvent
+  QueryCursor DEFAULT_QUERY_CURSOR_MAX_AGE_MS QueryCursorData CursorableQueryResult
+  QueryCursorOptions QueryResultWithCursor
+  BuiltInProcessors EntryProcessorDefSchema validateProcessorCode FORBIDDEN_PATTERNS
+  DEFAULT_PROCESSOR_RATE_LIMITS EntryProcessorDef EntryProcessorFn EntryProcessorResult
+  ProcessorRateLimitConfig
+`);
+// What the other packages import, the messages of the wire, and the full-text search.
+const CORE_VALUES = names(`
+  DEFAULT_CIRCUIT_BREAKER_CONFIG DEFAULT_CONNECTION_POOL_CONFIG DEFAULT_PARTITION_ROUTER_CONFIG
+  HLC LWWMap ORMap ORMapMerkleTree PARTITION_COUNT PNCounterImpl Predicates SortedMap bytesToVector
+  decodeBase64Url deserialize evaluatePredicate hashString serialize toStorable vectorToBytes
+  EntryProcessRequestSchema EntryProcessBatchRequestSchema EntryProcessResponseSchema
+  EntryProcessBatchResponseSchema EntryProcessorSchema EntryProcessKeyResultSchema
+  FTSTokenizer FTSInvertedIndex BM25Scorer FullTextIndex ENGLISH_STOPWORDS porterStem
+`);
+const CORE_TYPES = names(`
+  Aggregation AuthAckMessage AuthFailMessage AuthMessage BatchMessage CircuitBreakerConfig
+  ClusterClientConfig ConflictResolverDef ConnectionPoolConfig ConnectionState DeviceAckMessage
+  DeviceHelloMessage ErrorMessage GcPruneMessage JournalEvent JournalEventType LWWRecord
+  ListResolversResponse MatchOptions MergeRejectedMessage MergeRejection NodeHealth
+  ORMapDiffResponsePayload ORMapRecord ORMapSyncRespBucketsPayload ORMapSyncRespLeafPayload
+  ORMapSyncRespRootPayload OpAckMessage OpRejectedMessage PNCounter PNCounterState
+  PNCounterStateObject PartitionChange PartitionMap PartitionMapDeltaMessage PartitionMapMessage
+  PartitionRouterConfig PredicateNode PredicateOp QueryRespMessage QueryRespPayload
+  QueryUpdateMessage QueryUpdatePayload RegisterResolverResponse SearchMethodType SearchOptions
+  SearchRespPayload SearchUpdateType ServerBatchEventMessage ServerEventMessage
+  SyncResetRequiredPayload SyncRespBucketsPayload SyncRespLeafPayload SyncRespRootPayload Timestamp
+  UnregisterResolverResponse WriteRejection WriteRejectionCause
+  EntryProcessRequest EntryProcessBatchRequest EntryProcessResponse EntryProcessBatchResponse
+  EntryProcessor EntryProcessKeyResult
+  FTSTokenizerOptions TermInfo Posting BM25Options ScoredDocument FullTextIndexConfig
+  FTSSearchOptions FTSSearchResult SerializedIndex
+`);
 
 const storage = () => {
   const never = () => undefined;
@@ -98,11 +157,62 @@ async function bundledClient() {
   if (problems.length > 0) throw new Error(problems.join('; '));
 }
 
-let failed = 0;
-for (const [format, load] of [
+const FORMATS = [
   ['esm', (p) => import(new URL(`../packages/${p}/dist/index.mjs`, import.meta.url))],
   ['cjs', async (p) => require(`../packages/${p}/dist/index.js`)],
-]) {
+];
+const dist = (name) => fileURLToPath(new URL(`../packages/${name}/dist`, import.meta.url));
+
+/** What the declarations of a package export, read by the compiler: comments and aliases name more. */
+function declarations(name) {
+  const ts = require('typescript');
+  return ['index.d.ts', 'index.d.mts'].map((entry) => {
+    const program = ts.createProgram([join(dist(name), entry)], { skipLibCheck: true, types: [] });
+    const checker = program.getTypeChecker();
+    const file = program.getSourceFile(join(dist(name), entry));
+    const exported = new Map(
+      checker.getExportsOfModule(checker.getSymbolAtLocation(file)).map((s) => [s.name, s]),
+    );
+    return { entry, exported };
+  });
+}
+
+async function coreExports() {
+  const problems = [];
+  const compare = (where, has, wanted) => {
+    const extra = NOT_IN_CORE.filter(has);
+    const missing = wanted.filter((name) => !has(name));
+    if (extra.length > 0) problems.push(`${where} exports ${extra.join(', ')}`);
+    if (missing.length > 0) problems.push(`${where} does not export ${missing.join(', ')}`);
+  };
+  for (const [format, load] of FORMATS) {
+    const core = await load('core');
+    compare(format, (name) => name in core, CORE_VALUES);
+  }
+  for (const { entry, exported } of declarations('core'))
+    compare(entry, (name) => exported.has(name), [...CORE_VALUES, ...CORE_TYPES]);
+  if (problems.length > 0) throw new Error(problems.join('\n     '));
+}
+
+/**
+ * The CommonJS file is built from `src/index.ts` alone, so its map names every
+ * module the entry point reaches; the ES module is built file by file.
+ */
+async function coreFiles() {
+  const sources = (map) =>
+    JSON.parse(readFileSync(map, 'utf8')).sources.map((source) => resolve(dirname(map), source));
+  const reached = new Set(sources(join(dist('core'), 'index.js.map')));
+  const shipped = readdirSync(dist('core'), { recursive: true })
+    .filter((file) => file.endsWith('.mjs.map'))
+    .flatMap((file) => sources(join(dist('core'), file)));
+  if (reached.size === 0 || shipped.length === 0) throw new Error('its source maps name no source');
+  const extra = [...new Set(shipped)].filter((source) => !reached.has(source));
+  if (extra.length > 0)
+    throw new Error(`it ships modules that src/index.ts does not reach: ${extra.join(', ')}`);
+}
+
+let failed = 0;
+for (const [format, load] of FORMATS) {
   for (const name of PACKAGES) {
     try {
       const loaded = await load(name);
@@ -114,11 +224,17 @@ for (const [format, load] of [
     }
   }
 }
-try {
-  await bundledClient();
-  console.log('ok   bundled client');
-} catch (err) {
-  failed++;
-  console.error(`FAIL bundled client: ${err?.message ?? err}`);
+for (const [what, check] of [
+  ['bundled client', bundledClient],
+  ['exports of core', coreExports],
+  ['files of core', coreFiles],
+]) {
+  try {
+    await check();
+    console.log(`ok   ${what}`);
+  } catch (err) {
+    failed++;
+    console.error(`FAIL ${what}: ${err?.message ?? err}`);
+  }
 }
 process.exit(failed === 0 ? 0 : 1);

@@ -32,21 +32,6 @@ export type {
   JournalEventListener,
 };
 
-// Entry Processor exports
-export {
-  EntryProcessorDefSchema,
-  validateProcessorCode,
-  BuiltInProcessors,
-  FORBIDDEN_PATTERNS,
-  DEFAULT_PROCESSOR_RATE_LIMITS,
-} from './EntryProcessor';
-export type {
-  EntryProcessorFn,
-  EntryProcessorDef,
-  EntryProcessorResult,
-  ProcessorRateLimitConfig,
-} from './EntryProcessor';
-
 // Conflict Resolver exports
 export {
   ConflictResolverDefSchema,
@@ -154,63 +139,8 @@ export {
   DEFAULT_REPLICATION_CONFIG,
 } from './types/cluster';
 
-// Query Engine exports
-// Note: Query from schemas conflicts with Query from query/QueryTypes
-// We rename query engine Query to QueryExpression to avoid conflict
-export {
-  // Data structures
-  SortedMap,
-  // Attribute system
-  SimpleAttribute,
-  MultiValueAttribute,
-  simpleAttribute,
-  multiAttribute,
-  // Indexes
-  HashIndex,
-  NavigableIndex,
-  StandingQueryIndex,
-  FallbackIndex,
-  createPredicateMatcher,
-  InvertedIndex,
-  // Tokenization
-  TokenizationPipeline,
-  WhitespaceTokenizer,
-  WordBoundaryTokenizer,
-  NGramTokenizer,
-  LowercaseFilter,
-  StopWordFilter,
-  MinLengthFilter,
-  MaxLengthFilter,
-  TrimFilter,
-  UniqueFilter,
-  DEFAULT_STOP_WORDS,
-  // ResultSet
-  SetResultSet,
-  LazyResultSet,
-  IntersectionResultSet,
-  UnionResultSet,
-  FilteringResultSet,
-  SortedResultSet,
-  createFieldComparator,
-  LimitResultSet,
-  // Type Guards
-  isSimpleQuery,
-  isLogicalQuery,
-  // Index Registry
-  IndexRegistry,
-  // Query Optimizer
-  QueryOptimizer,
-  // Distributed Cost Model
-  COST_WEIGHTS,
-  calculateTotalCost,
-  // Standing Query Registry
-  StandingQueryRegistry,
-  // Live Query Manager
-  LiveQueryManager,
-  // Query Cursor
-  QueryCursor,
-  DEFAULT_QUERY_CURSOR_MAX_AGE_MS,
-} from './query';
+// From the file, not from the `./query` barrel, which would bring the unpublished query engine along.
+export { SortedMap } from './query/ds/SortedMap';
 
 // Base64URL utilities
 export { encodeBase64Url, decodeBase64Url } from './utils/base64url';
@@ -224,69 +154,6 @@ export { compareValues } from './utils/compare';
 // Logger utilities
 export { logger } from './utils/logger';
 export type { Logger } from './utils/logger';
-
-export type {
-  // Attribute system
-  Attribute,
-  // Indexes
-  StandingQueryChange,
-  StandingQueryIndexOptions,
-  Index,
-  IndexQuery,
-  IndexStats,
-  InvertedIndexStats,
-  // Tokenization
-  Tokenizer,
-  TokenFilter,
-  TokenizationPipelineOptions,
-  // ResultSet
-  ResultSet,
-  IteratorFactory,
-  PredicateFn,
-  CompareFn,
-  // Query Types (renamed to avoid conflict with schemas.Query)
-  QueryNode,
-  SimpleQueryNode,
-  LogicalQueryNode,
-  QueryOptions,
-  PlanStep,
-  IndexScanStep,
-  FullScanStep,
-  IntersectionStep,
-  UnionStep,
-  FilterStep,
-  NotStep,
-  QueryPlan,
-  // Distributed Cost Model
-  QueryContext,
-  DistributedCost,
-  // Index Registry
-  IndexRegistryStats,
-  // Query Optimizer
-  QueryOptimizerOptions,
-  // Standing Query Registry
-  StandingQueryRegistryOptions,
-  StandingQueryRegistryStats,
-  // Live Query Manager
-  LiveQueryManagerOptions,
-  LiveQueryManagerStats,
-  LiveQueryCallback,
-  LiveQueryEvent,
-  LiveQueryInitialEvent,
-  LiveQueryDeltaEvent,
-  // Query Cursor
-  QueryCursorData,
-  CursorableQueryResult,
-  QueryCursorOptions,
-  QueryResultWithCursor,
-} from './query';
-
-// Re-export Query from query module as QueryExpression to avoid conflict
-export type { Query as QueryExpression } from './query';
-
-// Indexed CRDT exports
-export { IndexedLWWMap } from './IndexedLWWMap';
-export { IndexedORMap, type ORMapQueryResult, type ORMapSearchResult } from './IndexedORMap';
 
 // Full-Text Search exports
 export {
