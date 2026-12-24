@@ -598,7 +598,8 @@ export class QueryManager implements IQueryManager {
     // Apply the same ordering + windowing the server would, so an offline
     // `query`/`queryOnce({ allowLocal: true })` returns results shaped like the
     // online answer instead of an unsorted, unlimited set. The projection is last, as on
-    // the server: a sort field need not be among `fields`.
+    // the server, so a sort field that is not among `fields` still decides which rows are
+    // left; their order is lost where a handle sorts the projected rows again.
     return sortedRows(results, filter).map(({ key, value }) => ({
       key,
       value: projectFields(filter.fields, value),

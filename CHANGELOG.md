@@ -46,10 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (server): a query with both `where` and `predicate`** was answered by `where` alone and updated
   by `predicate` alone. Both must hold now. A nested path in `where`, and `_key` in a filter, gave rows
   that left the list at their next change. `_key` in a query's filter is always the key of the record,
-  also offline: a field of your own with that name can no longer be filtered by there.
+  also offline: a field of your own with that name can no longer be filtered by there. `where: {}`
+  now matches every record live and over HTTP `/sync` too, also one that is not an object.
 - **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
   types or missing fields the local list could keep other rows, and with a `limit` but no `sort` it
-  kept the first ones of the storage instead of the first by key.
+  kept the first ones of the storage instead of the first by key. `limit: 0` gives no row offline;
+  before, it gave all. If `fields` leaves out a sort field, the right rows are shown but their order may
+  be wrong, online too: name the sort field in `fields`.
 - **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
   of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
   client, which does not show the error), or a `regex` that does not compile. Permission policies are

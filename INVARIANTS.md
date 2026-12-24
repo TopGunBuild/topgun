@@ -5846,7 +5846,8 @@ weaker than a test.
   last three end before the subscription leaves the capturing list. A removal takes the registration
   out of every list in one critical section and then detaches its window, for good.
 - **Not claimed:** that a candidate is concerned (a two-sided range is listed at its lower bound;
-  a filter with `Or`, `Not`, `Like`, `Neq` and the like is a candidate of every write); that a
+  a filter with `Or`, `Not`, `Like`, `Neq` and the like is a candidate of every write, and so is one on
+  `_key` alone, TODO-1208); that a
   delivery that read its candidates before a removal does not deliver to it; that registering and
   removing cost what they did. Measured on a Mac, three runs against the release before it:
   registering 10 000 subscriptions of distinct values took 4.8–6.2 ms against 3.3–3.5 ms, of one
@@ -6536,7 +6537,10 @@ weaker than a test.
     non-string map keys) ranks on the live path as written (TODO-1085); it panics nothing.
   - `Date` values an earlier client wrote, which reached the server as `{}` (`TG-VAL-001`).
   - A projected query that omits a sort field: its cursor is built from the projected row
-    (TODO-1083).
+    (TODO-1083), and the client orders the projected rows, so the rows of a page are right but their
+    order may not be, and an own write may be placed wrongly (TODO-1207).
+  - `limit: 0` on the client: neither the server nor a device without one gives a row, but a live handle
+    takes 0 for no limit and shows its own writes.
   - A record map with its own `_value` field (TODO-1084).
   - `execute_query`'s sort, which no client reaches (TODO-1087).
   - A mixed-version cluster, and a cursor carried across an upgrade or a rollback.
@@ -6607,7 +6611,8 @@ weaker than a test.
     A pattern with `\p` or `\P` that the client's engine cannot read, such as `\p{Cyrillic}`, `\pL` or
     one with a `]` that closes nothing, throws there instead of being read without `\p`: the query then
     has no first list from the device and does not show its own writes before the server confirms them.
-  - `valueRef`, which the client ignores and offers nowhere; a field set to `undefined` inside an object
+  - `valueRef`, which the client ignores and offers nowhere, and for whose `data._key` the first answer
+    and the live updates of one query may differ; a field set to `undefined` inside an object
     given as a value, and `undefined` inside a list given to `equal` or `notEqual`, which the server
     receives as null; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
     asks; a `like` pattern above an engine's size limit.
