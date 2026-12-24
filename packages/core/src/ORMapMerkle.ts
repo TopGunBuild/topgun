@@ -15,9 +15,12 @@ export function timestampToString(ts: Timestamp): string {
  * The default `Array.prototype.sort` compares UTF-16 code units, which puts an
  * astral character (encoded as a surrogate pair, 0xD800-0xDFFF) BEFORE a BMP
  * character at or above U+E000. The server sorts tags as UTF-8 bytes, which is
- * code-point order, so the two would hash different strings for such tags.
+ * code-point order, so the two would hash different strings for such tags. The order
+ * of rows and the filters use it for the same reason.
+ *
+ * @internal
  */
-function compareCodePoints(a: string, b: string): number {
+export function compareCodePoints(a: string, b: string): number {
   const shared = Math.min(a.length, b.length);
   for (let i = 0; i < shared; i++) {
     const unitA = a.charCodeAt(i);

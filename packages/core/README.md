@@ -51,7 +51,7 @@ const filter = Predicates.and(
   Predicates.greaterThan('priority', 5),
   Predicates.or(
     Predicates.contains('tags', 'urgent'),
-    Predicates.match('title', 'critical'),
+    Predicates.startsWith('title', 'Critical'),
   ),
 );
 ```
@@ -59,9 +59,9 @@ const filter = Predicates.and(
 Available operators (verbose names only):
 
 - Comparison: `equal`, `notEqual`, `greaterThan`, `greaterThanOrEqual`, `lessThan`, `lessThanOrEqual`, `between`
-- Membership: `isIn`, `isNull`, `isNotNull`
-- Text: `like`, `regex`, `contains`, `containsAll`, `containsAny`
-- Full-text search: `match`, `matchPhrase`, `matchPrefix`
+- Membership: `isIn`, `containsAll`, `containsAny`, `isNull`, `isNotNull`
+- Text: `contains` (also an element of an array), `startsWith`, `endsWith`, `like`, `regex`
+- Full-text search, in hybrid queries only: `match`, `matchPhrase`, `matchPrefix`
 - Logical: `and`, `or`, `not`
 
 ### Hybrid Logical Clock

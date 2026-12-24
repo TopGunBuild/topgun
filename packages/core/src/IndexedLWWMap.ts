@@ -42,7 +42,7 @@ import { SetResultSet } from './query/resultset/SetResultSet';
 import { IntersectionResultSet } from './query/resultset/IntersectionResultSet';
 import { UnionResultSet } from './query/resultset/UnionResultSet';
 import { FilteringResultSet } from './query/resultset/FilteringResultSet';
-import { evaluatePredicate, PredicateNode } from './predicate';
+import { evaluatePredicate, PredicateNode, Predicates } from './predicate';
 import { toStorable } from './storable';
 
 // Adaptive indexing imports
@@ -528,11 +528,10 @@ export class IndexedLWWMap<K extends string, V> extends LWWMap<K, V> {
             children: [this.queryToPredicate((query as { child: Query }).child)],
           };
         case 'contains':
-          return {
-            op: 'contains',
-            attribute: (query as { attribute: string }).attribute,
-            value: (query as { value: unknown }).value,
-          };
+          return Predicates.contains(
+            (query as { attribute: string }).attribute,
+            (query as { value: unknown }).value,
+          );
         case 'containsAll':
           return {
             op: 'containsAll',

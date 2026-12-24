@@ -1,0 +1,257 @@
+/**
+ * Integration: a filter means the same on the client and on the server (TG-PRED-001),
+ * against the release binary. Every vector of `predicate_vectors.json` is asked three
+ * times: as the first answer of a query, as a live update after a write, and of a client
+ * that holds the row and has no server. And a query the server cannot read is answered.
+ *
+ * Runs the binary named by RUST_SERVER_BINARY. Waits poll with a ceiling.
+ */
+
+import { readFileSync } from 'fs';
+import { join } from 'path';
+
+import { deserialize, Predicates } from '@topgunbuild/core';
+import type { PredicateNode } from '@topgunbuild/core';
+import { QueryError, SyncState, TopGunClient } from '@topgunbuild/client';
+
+import {
+  createLWWRecord,
+  createRustTestClient,
+  createTestToken,
+  MemoryStorageAdapter,
+  spawnRustServer,
+  SpawnedServer,
+  TestClient,
+  waitForSync,
+  waitUntil,
+} from './helpers';
+
+interface VectorCase {
+  name: string;
+  recordHex: string;
+  filterHex: string;
+}
+
+const { cases, differences } = JSON.parse(
+  readFileSync(
+    join(__dirname, '../../packages/core-rust/tests/fixtures/predicate_vectors.json'),
+    'utf8',
+  ),
+) as {
+  cases: (VectorCase & { expect: boolean })[];
+  differences: (VectorCase & { client: boolean | 'throws'; server: boolean | 'refused' })[];
+};
+
+type Answer = boolean | 'refused' | 'silent';
+type Filter = { predicate: PredicateNode };
+
+const ANSWER_MS = 10_000;
+const all: VectorCase[] = [...cases, ...differences];
+const fromHex = <T>(hex: string) => deserialize<T>(Buffer.from(hex, 'hex'));
+const filters = all.map((c) => fromHex<Filter>(c.filterHex));
+
+describe('Integration: a filter means the same on the client and the server', () => {
+  let server: SpawnedServer;
+  let writer: TestClient;
+  let reader: TestClient;
+  const raw: TestClient[] = [];
+  const opened: TopGunClient[] = [];
+  let sent = 0;
+
+  beforeAll(async () => {
+    server = await spawnRustServer();
+    [writer, reader] = [await connectRaw('writer'), await connectRaw('reader')];
+  });
+
+  afterAll(async () => {
+    for (const client of raw) client.close();
+    await Promise.all(opened.map((client) => client.close()));
+    await server.cleanup();
+  });
+
+  async function connectRaw(nodeId: string): Promise<TestClient> {
+    const client = await createRustTestClient(server.port, { nodeId, roles: ['ADMIN'] });
+    raw.push(client);
+    await client.waitForMessage('AUTH_ACK');
+    return client;
+  }
+
+  async function connect(): Promise<TopGunClient> {
+    const client = new TopGunClient({
+      serverUrl: `ws://localhost:${server.port}/ws`,
+      storage: new MemoryStorageAdapter(),
+      auth: { getToken: async () => createTestToken('admin-1', ['admin']) },
+    });
+    opened.push(client);
+    await client.start();
+    await waitUntil(() => client.getConnectionState() === SyncState.CONNECTED, ANSWER_MS, 10);
+    return client;
+  }
+
+  /** Writes the rows and returns once the server has acknowledged the last one. */
+  async function put(rows: { mapName: string; key: string; value: unknown }[]): Promise<void> {
+    const ops = rows.map((row) => ({
+      id: String(++sent),
+      opType: 'PUT',
+      mapName: row.mapName,
+      key: row.key,
+      record: createLWWRecord(row.value, 'writer'),
+    }));
+    writer.messages.length = 0;
+    writer.send({ type: 'OP_BATCH', payload: { ops } });
+    await writer.waitForMessage('OP_ACK', ANSWER_MS);
+  }
+
+  /** The answer to each query id: whether it had a row, `refused`, or `silent`. */
+  async function answers(ids: string[]): Promise<Answer[]> {
+    const byId = () =>
+      new Map(
+        reader.messages
+          .filter((m) => m.type === 'QUERY_RESP')
+          .map((m) => [m.payload.queryId as string, m.payload]),
+      );
+    // The assertion after it names the queries that got no answer.
+    await waitUntil(() => ids.every((id) => byId().has(id)), 5_000, 20).catch(() => undefined);
+    const got = byId();
+    return ids.map((id) => {
+      const payload = got.get(id);
+      if (!payload) return 'silent';
+      return payload.code ? 'refused' : payload.results.length === 1;
+    });
+  }
+
+  const named = (given: Answer[]) => all.map((c, i) => [c.name, given[i]]);
+  const expected = [...cases.map((c) => c.expect), ...differences.map((c) => c.server)];
+
+  test('as the first answer of a query', async () => {
+    await put(all.map((c, i) => ({ mapName: `snap-${i}`, key: 'k', value: fromHex(c.recordHex) })));
+    const ids = filters.map((query, i) => {
+      const queryId = `s${i}`;
+      reader.send({ type: 'QUERY_SUB', payload: { queryId, mapName: `snap-${i}`, query } });
+      return queryId;
+    });
+    expect(named(await answers(ids))).toEqual(named(expected));
+  });
+
+  test('as a live update after a write', async () => {
+    const ids: string[] = [];
+    for (const [i, query] of filters.entries()) {
+      const mapName = `live-${i}`;
+      for (const [queryId, q] of [
+        [`l${i}`, query],
+        // Sees every write, so its update says that the other one is not coming.
+        [`every${i}`, {}],
+      ] as const) {
+        ids.push(queryId);
+        reader.send({ type: 'QUERY_SUB', payload: { queryId, mapName, query: q } });
+      }
+    }
+    const first = await answers(ids);
+    await put(all.map((c, i) => ({ mapName: `live-${i}`, key: 'k', value: fromHex(c.recordHex) })));
+    const updated = (queryId: string) =>
+      reader.messages.some((m) => m.type === 'QUERY_UPDATE' && m.payload.queryId === queryId);
+    await waitUntil(() => all.every((_, i) => updated(`every${i}`)), ANSWER_MS, 20);
+    await waitForSync(300);
+    const live = all.map((_, i) => (first[2 * i] === false ? updated(`l${i}`) : first[2 * i]));
+    expect(named(live)).toEqual(named(expected));
+  });
+
+  test('of a client that holds the row and has no server', async () => {
+    const client = new TopGunClient({ storage: new MemoryStorageAdapter() });
+    opened.push(client);
+    await client.start();
+    for (const [i, c] of all.entries()) {
+      client.getMap<string, unknown>(`device-${i}`).set('k', fromHex(c.recordHex));
+    }
+    await waitForSync(100);
+    const device = await Promise.all(
+      filters.map(async (query, i): Promise<Answer> => {
+        const failure = await client
+          .queryOnce(`device-${i}`, query, { allowLocal: true, timeoutMs: 1_000 })
+          .catch((error) => error);
+        // Without a server the rows come inside the error that says so.
+        return failure.localData.length === 1;
+      }),
+    );
+    expect(named(device)).toEqual(
+      // A query whose evaluation throws has no rows.
+      named([...cases.map((c) => c.expect), ...differences.map((c) => c.client === true)]),
+    );
+  });
+
+  test('contains, startsWith and endsWith, as an app writes them', async () => {
+    await put([
+      { mapName: 'texts', key: 'literal', value: { name: 'xa*y', tags: ['a*', 'b'] } },
+      { mapName: 'texts', key: 'other', value: { name: 'aaa', tags: ['aa'] } },
+    ]);
+    const client = await connect();
+    for (const [predicate, keys] of [
+      [Predicates.contains('name', 'a*'), ['literal']],
+      [Predicates.contains('tags', 'a*'), ['literal']],
+      [Predicates.contains('name', 'A'), []],
+      [Predicates.contains('name', undefined), []],
+      [Predicates.startsWith('name', 'aa'), ['other']],
+      [Predicates.endsWith('name', '*y'), ['literal']],
+    ] as const) {
+      const rows = await client.queryOnce('texts', { predicate });
+      expect(rows.map((row) => row._key)).toEqual(keys);
+    }
+  });
+
+  test.each([undefined, null])('`where` with %s selects no row, at first and live', async (o) => {
+    const mapName = `where-${o}`;
+    const rows = [
+      { mapName, key: 'text', value: { o: 'bob', n: 1 } },
+      { mapName, key: 'null', value: { o: null, n: 1 } },
+      { mapName, key: 'none', value: { n: 1 } },
+    ];
+    await put(rows);
+    const client = await connect();
+    const everyRow = client.query<{ n: number }>(mapName, {});
+    const live = [{ o }, { o, n: 1 }].map((where) => client.query(mapName, { where }));
+    for (const handle of [everyRow, ...live]) handle.subscribe(() => undefined);
+    await Promise.all([everyRow, ...live].map((handle) => handle.whenSettled()));
+    expect(live.map((handle) => handle.getSnapshot())).toEqual([[], []]);
+    for (const where of [{ o }, { o, n: 1 }]) {
+      expect(await client.queryOnce(mapName, { where })).toEqual([]);
+    }
+
+    // What a query shows live is decided by another function than its first answer.
+    await waitForSync(5);
+    const shown: number[] = [];
+    for (const handle of live) handle.subscribe((list) => shown.push(list.length));
+    await put(rows.map((row) => ({ ...row, value: { ...row.value, again: true } })));
+    await waitUntil(() => everyRow.getSnapshot().every((row) => 'again' in row), ANSWER_MS, 10);
+    await waitForSync(200);
+    expect(everyRow.getSnapshot()).toHaveLength(3);
+    expect(live.map((handle) => handle.getSnapshot())).toEqual([[], []]);
+    expect(shown.filter((length) => length > 0)).toEqual([]);
+  });
+
+  test.each<[string, PredicateNode, string]>([
+    [
+      'an operator it does not know',
+      Predicates.match('name', 'x'),
+      'QUERY_FAILED: the query could not be read by this server',
+    ],
+    [
+      'a pattern it cannot compile',
+      Predicates.regex('name', 'a(?=b)'),
+      'QUERY_FAILED: a regular expression of the query does not compile on this server',
+    ],
+  ])('a query with %s is answered with an error', async (_name, predicate, message) => {
+    const client = await connect();
+    const startedAt = Date.now();
+    const failure = { name: 'QueryError', code: 'QUERY_FAILED', message };
+    await expect(client.queryOnce('refused', { predicate })).rejects.toMatchObject(failure);
+
+    const live = client.query('refused', { predicate });
+    const errors: (QueryError | null)[] = [];
+    live.onError((error) => errors.push(error));
+    live.subscribe(() => undefined);
+    await waitUntil(() => errors.some(Boolean), ANSWER_MS, 10);
+    // Neither ran into a timeout, the earliest of which is 5 s.
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
+    expect(live.getError()).toMatchObject(failure);
+  });
+});

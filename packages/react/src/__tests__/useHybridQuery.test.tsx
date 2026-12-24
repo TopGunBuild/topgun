@@ -236,4 +236,19 @@ describe('useHybridQuery', () => {
 
     expect(result.current.results[0]._matchedTerms).toEqual(['test', 'testing']);
   });
+
+  it('makes a new query when a field of `where` becomes undefined, and none for an equal one', () => {
+    const { rerender } = renderHook(({ where }) => useHybridQuery('m', { where }), {
+      wrapper,
+      initialProps: { where: {} as { owner?: string } },
+    });
+    expect(mockHybridQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ where: { owner: undefined } });
+    expect(mockHybridQuery).toHaveBeenCalledTimes(2);
+    expect(mockHybridQuery.mock.calls[1][1].where).toStrictEqual({ owner: undefined });
+
+    rerender({ where: { owner: undefined } });
+    expect(mockHybridQuery).toHaveBeenCalledTimes(2);
+  });
 });

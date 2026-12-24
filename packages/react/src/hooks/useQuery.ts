@@ -9,6 +9,7 @@ import {
 } from '@topgunbuild/client';
 import type { RecordSyncState } from '@topgunbuild/client';
 import { useClient } from './useClient';
+import { filterKeyOf } from './internal/filterKey';
 import { useExternalStore } from './internal/useExternalStore';
 
 const EMPTY_SYNC_STATE: ReadonlyMap<string, RecordSyncState> = new Map();
@@ -130,7 +131,7 @@ export function useQuery<T = any>(
   const client = useClient();
 
   // We serialize the query to use it as a stable dependency.
-  const queryJson = JSON.stringify(query);
+  const queryJson = filterKeyOf(query);
 
   // Construct the handle in render, memoized by [client, mapName, queryJson].
   // client.query() is a pure constructor — it only news up a QueryHandle; the

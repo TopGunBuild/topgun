@@ -7,6 +7,7 @@ import type {
   PaginationInfo,
 } from '@topgunbuild/client';
 import { useClient } from './useClient';
+import { filterKeyOf } from './internal/filterKey';
 import { useExternalStore } from './internal/useExternalStore';
 
 const EMPTY_HYBRID_RESULTS: HybridResultItem<unknown>[] = [];
@@ -137,7 +138,7 @@ export function useHybridQuery<T = unknown>(
   const skip = options?.skip ?? false;
 
   // Stable filter dependency key.
-  const filterKey = JSON.stringify({
+  const filterKey = filterKeyOf({
     predicate: filter.predicate,
     where: filter.where,
     sort: filter.sort,

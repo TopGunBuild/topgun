@@ -127,6 +127,22 @@ describe('QueryManager', () => {
       });
     });
 
+    it('sends a field of `where` that is undefined as null, which matches nothing', () => {
+      mockIsAuthenticated.mockReturnValue(true);
+      // Left out of the frame, the condition would be gone: every row would match.
+      const where = { status: 'active', owner: undefined };
+      const predicate = { op: 'match' as const, attribute: 'body', query: 'x' };
+
+      queryManager.subscribeToQuery(new QueryHandle<any>(mockSyncEngine, 'test-map', { where }));
+      queryManager.subscribeToHybridQuery(
+        new HybridQueryHandle<any>(mockSyncEngine, 'test-map', { where, predicate }),
+      );
+
+      const [[plain], [hybrid]] = mockSendMessage.mock.calls;
+      expect(plain.payload.query.where).toStrictEqual({ status: 'active', owner: null });
+      expect(hybrid.payload.where).toStrictEqual({ status: 'active', owner: null });
+    });
+
     it('should serialize sort as ordered array on the wire', () => {
       mockIsAuthenticated.mockReturnValue(true);
       const query = new QueryHandle<any>(mockSyncEngine, 'test-map', {

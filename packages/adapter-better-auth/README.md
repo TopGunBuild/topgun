@@ -66,6 +66,20 @@ Use one auth server process, with a storage that survives a restart.
   storage once: about 3 ms with 10 000 users and 35 ms with 100 000 (on a laptop, storage in
   memory; a slower storage adds its own time).
 
+### Filters
+
+- `contains`, `starts_with` and `ends_with` look for exactly the text given: `%`, `_`, `*` and `?` are
+  ordinary characters. Upper and lower case count unless a clause says `mode: 'insensitive'`, which holds
+  for every operator on texts. So the search in the admin plugin's list of users distinguishes case.
+- A value that is not a text (`null`, a number) finds nothing in a text field.
+- As with SQL, `ne` and `not_in` leave out rows without the field, and an empty text or an empty
+  `not_in` list matches every row: `deleteMany` with `contains ''`, `starts_with ''`, `ends_with ''` or
+  `not_in []` **deletes them all**. Check the value before you delete by it.
+- A field whose stored name contains a dot, as with `user: { fields: { email: 'contact.email' } }`,
+  cannot be used in a filter: a request that needs it, such as a sign-in, fails with an error that names
+  the field. Give it a name without a dot. Rows already written keep the old name: write them again
+  under the new one.
+
 ### One-time codes
 
 - A code that was used is gone for every later request to the same process, also when the storage is

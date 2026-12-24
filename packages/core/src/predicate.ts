@@ -1,3 +1,6 @@
+import { ownField, sameContent } from './deepEqual';
+import { compareCodePoints } from './ORMapMerkle';
+
 export type PredicateOp =
   | 'eq'
   | 'neq'
@@ -11,9 +14,10 @@ export type PredicateOp =
   | 'between'
   | 'isNull'
   | 'isNotNull'
-  | 'contains'
   | 'containsAll'
   | 'containsAny'
+  | 'startsWith'
+  | 'endsWith'
   | 'and'
   | 'or'
   | 'not'
@@ -140,35 +144,40 @@ export class Predicates {
   }
 
   /**
-   * Create a 'contains' predicate for text search.
-   * Matches if attribute value contains the search text.
+   * Finds exactly the text given, the case included: a part of a text, or an element of an
+   * array. A value that is not a text finds elements only; an array is one element, so for
+   * several values use `containsAny` or `containsAll`. `null` and `undefined` find nothing.
    *
    * @param attribute - Attribute name
-   * @param value - Text to search for
+   * @param value - Text or element to look for
    */
-  static contains(attribute: string, value: string): PredicateNode {
-    return { op: 'contains', attribute, value };
+  static contains(attribute: string, value: unknown): PredicateNode {
+    if (value === null || value === undefined) return Predicates.or();
+    // Of operators that every server knows: one that does not know an operator drops the
+    // query without an answer.
+    const element = Predicates.containsAll(attribute, [value]);
+    return typeof value === 'string'
+      ? Predicates.or(element, Predicates.regex(attribute, escapeText(value)))
+      : Predicates.or(element);
   }
 
-  /**
-   * Create a 'containsAll' predicate for text search.
-   * Matches if attribute value contains ALL search values.
-   *
-   * @param attribute - Attribute name
-   * @param values - Text values that must all be present
-   */
-  static containsAll(attribute: string, values: string[]): PredicateNode {
+  /** Matches a text that begins with exactly the text given, the case included. */
+  static startsWith(attribute: string, text: string): PredicateNode {
+    return { op: 'startsWith', attribute, value: text };
+  }
+
+  /** Matches a text that ends with exactly the text given, the case included. */
+  static endsWith(attribute: string, text: string): PredicateNode {
+    return { op: 'endsWith', attribute, value: text };
+  }
+
+  /** Matches an array that holds every one of the values. */
+  static containsAll(attribute: string, values: unknown[]): PredicateNode {
     return { op: 'containsAll', attribute, value: values };
   }
 
-  /**
-   * Create a 'containsAny' predicate for text search.
-   * Matches if attribute value contains ANY search value.
-   *
-   * @param attribute - Attribute name
-   * @param values - Text values, any of which can match
-   */
-  static containsAny(attribute: string, values: string[]): PredicateNode {
+  /** Matches an array that holds at least one of the values. */
+  static containsAny(attribute: string, values: unknown[]): PredicateNode {
     return { op: 'containsAny', attribute, value: values };
   }
 
@@ -271,9 +280,50 @@ export class Predicates {
   }
 }
 
+/** The pattern that matches exactly `text`: a `\` before each sign that means something. */
+const escapeText = (text: string): string => text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+function matchesPattern(value: string, pattern: string): boolean {
+  // What `contains` sends is searched as the text it stands for: a long pattern is slow, and
+  // above some length no engine compiles it. Only a pattern that is the escaped form of a
+  // text to the letter counts, so `\d` and `a.c` stay patterns.
+  const text = pattern.replace(/\\([\\^$.*+?()[\]{}|])/g, '$1');
+  if (escapeText(text) === pattern) return value.includes(text);
+  let regex: RegExp;
+  let byProperty = false;
+  try {
+    // By characters and with `\p{…}`, as the server reads a pattern. The flag forbids the
+    // escape of a sign that needs none, which is that sign on the server: by its number it is
+    // legal. `\\` is taken as a pair, so a sign after it stays; `\<` and `\>` mean something there.
+    const signs = pattern.replace(/\\([^])/g, (escape, sign: string) => {
+      byProperty ||= sign === 'p' || sign === 'P';
+      return /[ !"#%&',\-:;=@_`~]/.test(sign) ? `\\x${sign.charCodeAt(0).toString(16)}` : escape;
+    });
+    regex = new RegExp(signs, 'u');
+  } catch (error) {
+    // Without the flag `\p` is the letter p: a pattern read as another one would find other rows
+    // without a word. `\p{Cyrillic}` is the server's; `\p{Script=Cyrillic}` is legal on both.
+    if (byProperty) throw error;
+    // Such as `a{`, which no server compiles.
+    regex = new RegExp(pattern);
+  }
+  return regex.test(value);
+}
+
+/** `<0`, `0` or `>0` for two numbers or two texts; `NaN`, which fits no comparison, for others. */
+function order(a: unknown, b: unknown): number {
+  if (typeof a === 'string' && typeof b === 'string') return compareCodePoints(a, b);
+  if (typeof a !== 'number' || typeof b !== 'number') return NaN;
+  return a < b ? -1 : a > b ? 1 : a === b ? 0 : NaN;
+}
+
+/**
+ * Whether a record matches, as the server answers it (TG-PRED-001). The two must agree: rows
+ * shown from the device would vanish, or be missing, when the server's answer arrives.
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- data is a raw record object from LWWMap; shape is unknown until the predicate's attribute is accessed
 export function evaluatePredicate(predicate: PredicateNode, data: any): boolean {
-  if (!data) return false;
+  if (data === null || data === undefined) return false;
 
   switch (predicate.op) {
     case 'and':
@@ -287,58 +337,64 @@ export function evaluatePredicate(predicate: PredicateNode, data: any): boolean 
     }
   }
 
-  // Leaf nodes require an attribute
-  if (!predicate.attribute) return false;
+  // Leaf nodes require an attribute; the empty text is a name like any other.
+  if (typeof predicate.attribute !== 'string') return false;
 
-  const value = data[predicate.attribute];
+  // A dot is always a step into an object.
+  const value = predicate.attribute.split('.').reduce<unknown>(ownField, data);
   const target = predicate.value;
+  const missing = value === null || value === undefined;
+
+  if (predicate.op === 'isNull') return missing;
+  if (predicate.op === 'isNotNull') return !missing;
+  if (missing || target === null || target === undefined) return false;
+
+  // Null among the values of a list finds nothing, as null does alone.
+  const holds = (item: unknown) =>
+    item !== null &&
+    item !== undefined &&
+    Array.isArray(value) &&
+    value.some((element) => sameContent(element, item));
+  const targets: unknown[] = Array.isArray(target) ? target : [target];
 
   switch (predicate.op) {
     case 'eq':
-      return value === target;
+      return sameContent(value, target);
     case 'neq':
-      return value !== target;
+      return !sameContent(value, target);
     case 'gt':
-      return value > target;
+      return order(value, target) > 0;
     case 'gte':
-      return value >= target;
+      return order(value, target) >= 0;
     case 'lt':
-      return value < target;
+      return order(value, target) < 0;
     case 'lte':
-      return value <= target;
-    case 'like':
-      if (typeof value !== 'string' || typeof target !== 'string') return false;
-      const pattern = target
-        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/%/g, '.*')
-        .replace(/_/g, '.');
-      return new RegExp(`^${pattern}$`, 'i').test(value);
-    case 'regex':
-      if (typeof value !== 'string' || typeof target !== 'string') return false;
-      return new RegExp(target).test(value);
-    case 'in':
-      return Array.isArray(target) && target.some((t) => t === value);
+      return order(value, target) <= 0;
     case 'between':
-      return (
-        Array.isArray(target) && target.length === 2 && value >= target[0] && value <= target[1]
-      );
-    case 'isNull':
-      return value === null || value === undefined;
-    case 'isNotNull':
-      return value !== null && value !== undefined;
-    case 'contains':
-      if (typeof value !== 'string' || typeof target !== 'string') return false;
-      return value.toLowerCase().includes(target.toLowerCase());
+      return targets.length === 2 && order(value, targets[0]) >= 0 && order(value, targets[1]) <= 0;
+    case 'in':
+      return Array.isArray(target)
+        ? target.some((item) => sameContent(value, item))
+        : holds(target);
     case 'containsAll':
-      if (typeof value !== 'string' || !Array.isArray(target)) return false;
-      return target.every(
-        (t) => typeof t === 'string' && value.toLowerCase().includes(t.toLowerCase()),
-      );
+      return Array.isArray(value) && targets.every(holds);
     case 'containsAny':
-      if (typeof value !== 'string' || !Array.isArray(target)) return false;
-      return target.some(
-        (t) => typeof t === 'string' && value.toLowerCase().includes(t.toLowerCase()),
-      );
+      return targets.some(holds);
+  }
+
+  if (typeof value !== 'string' || typeof target !== 'string') return false;
+  switch (predicate.op) {
+    case 'like': {
+      // Neither wildcard stands for a line feed, as on the server.
+      const pattern = escapeText(target).replace(/%/g, '[^\\n]*').replace(/_/g, '[^\\n]');
+      return new RegExp(`^${pattern}$`, 'iu').test(value);
+    }
+    case 'regex':
+      return matchesPattern(value, target);
+    case 'startsWith':
+      return value.startsWith(target);
+    case 'endsWith':
+      return value.endsWith(target);
     default:
       return false;
   }

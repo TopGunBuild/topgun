@@ -75,6 +75,13 @@ const LONG_AGO = new Date(0).toISOString();
 const sortValue = (value: unknown) =>
   value === undefined || typeof value === 'object' ? null : (value as string | number | boolean);
 
+/** For `mode: 'insensitive'`; what is not a text stays as it is. */
+const lower = (value: unknown): unknown =>
+  Array.isArray(value) ? value.map(lower) : typeof value === 'string' ? value.toLowerCase() : value;
+
+/** The name under which a row is given the lower-case copy of a field. */
+const lowered = (field: string) => `lower ${field}`;
+
 const compare = (a: unknown, b: unknown): number => {
   const [x, y] = [sortValue(a), sortValue(b)];
   if (x === y) return 0;
@@ -102,15 +109,33 @@ export const topGunAdapter = (
       if (shouldWaitForReady) await storageOpened();
     };
 
-    const whereToPredicate = (where: Where[] | undefined): PredicateNode | undefined => {
+    /**
+     * @param storage For storage and the server, which have no lower-case copies: a clause
+     *   without case lets every row through, and `matcher` decides. A clause sent with case
+     *   would leave out rows that match.
+     */
+    const whereToPredicate = (
+      where: Where[] | undefined,
+      storage = false,
+    ): PredicateNode | undefined => {
       if (!where || where.length === 0) return undefined;
 
       const toPredicate = (w: Where): PredicateNode => {
-        const field = w.field;
+        // It would find nothing, or by null everything, without a word: a sign-up would then make
+        // a second account.
+        if (w.field.includes('.')) {
+          throw new Error(
+            `The better-auth adapter cannot filter by the field "${w.field}": a dot in its name is a step into an object. Rename it in the options of better-auth ("fields" or "fieldName").`,
+          );
+        }
+        const anyCase = w.mode === 'insensitive';
+        if (anyCase && storage) return Predicates.and();
+        const field = anyCase ? lowered(w.field) : w.field;
         // BetterAuth makes text of a single date, but not of the dates in a list.
-        const value = Array.isArray(w.value)
+        const given = Array.isArray(w.value)
           ? (w.value as unknown[]).map((v) => (v instanceof Date ? v.toISOString() : v))
           : w.value;
+        const value = anyCase ? lower(given) : given;
         // A value the caller does not have must not select the rows that lack it too.
         if (value === undefined) return Predicates.or();
 
@@ -131,11 +156,11 @@ export const topGunAdapter = (
           case 'gte':
             return Predicates.greaterThanOrEqual(field, value);
           case 'contains':
-            return Predicates.like(field, `%${value}%`);
+            return Predicates.contains(field, value);
           case 'starts_with':
-            return Predicates.like(field, `${value}%`);
+            return Predicates.startsWith(field, value as string);
           case 'ends_with':
-            return Predicates.like(field, `%${value}`);
+            return Predicates.endsWith(field, value as string);
           case 'in':
             if (Array.isArray(value)) {
               return Predicates.or(...value.map((v) => Predicates.equal(field, v)));
@@ -210,14 +235,22 @@ export const topGunAdapter = (
         return row;
       };
 
-      /** Tells whether a stored row matches; it is copied only for a question about its dates. */
+      /**
+       * Tells whether a stored row matches; it is copied only for a question about its dates or
+       * without case.
+       */
       const matcher = (model: string, where: Where[] | undefined) => {
         const predicate = whereToPredicate(where);
         if (!predicate) return () => true;
         const dates = new Set(dateFields(model).map(({ key }) => key));
-        return where?.some((w) => dates.has(w.field))
-          ? (row: AuthRecord) => evaluatePredicate(predicate, withDates(model, row))
-          : (row: AuthRecord) => evaluatePredicate(predicate, row);
+        const hasDates = where?.some((w) => dates.has(w.field));
+        const anyCase = where?.filter((w) => w.mode === 'insensitive').map((w) => w.field) ?? [];
+        return (stored: AuthRecord) => {
+          const row = hasDates ? withDates(model, stored) : stored;
+          if (anyCase.length === 0) return evaluatePredicate(predicate, row);
+          const copies = anyCase.map((field) => [lowered(field), lower(row[field])]);
+          return evaluatePredicate(predicate, { ...row, ...Object.fromEntries(copies) });
+        };
       };
 
       /**
@@ -234,7 +267,7 @@ export const topGunAdapter = (
         const map = mapOf(model);
         const stored = await readStored(
           getMapName(getDefaultModelName(model)),
-          whereToPredicate(where),
+          whereToPredicate(where, true),
         );
 
         const rows: AuthRecord[] = [];

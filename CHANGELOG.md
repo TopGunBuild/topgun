@@ -10,6 +10,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
+  dropping a query it cannot read.
+- **Changed (breaking, core and client): a predicate means the same offline and on the server
+  (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
+  unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished
+  again. The device now follows the server:
+  - **Nested fields work:** `Predicates.equal('address.city', 'Kyiv')`. A dot always means a step, so a
+    field whose own name contains a dot can no longer be named in a predicate.
+  - `notEqual`, comparisons and `isIn` no longer match a field that is null or missing.
+    `equal(field, null)` matches nothing: use `isNull`. `undefined` as a value matches nothing.
+  - Numbers are not compared with text, and booleans have no order. Arrays and objects are equal if
+    their content is. `evaluatePredicate` holds a `Date`, `Map` or `Set` equal to nothing.
+  - **`contains` is case-sensitive** and also finds an element of an array; a value that is not a text
+    finds elements only. With a server it never worked: the query got no answer. For a search without
+    case use `like`.
+  - **`containsAll` and `containsAny` work on arrays only.** For words in a text combine `contains`
+    with `and` / `or`.
+  - New: `Predicates.startsWith` and `Predicates.endsWith`, literal and case-sensitive.
+  - In `like`, `*` and `?` are ordinary characters; on the device they matched too much, or threw.
+- **Fixed (adapter-better-auth): `contains`, `starts_with` and `ends_with` took characters of the value
+  as wildcards.** A `deleteMany` for a name containing `a*` or `%` deleted every row of the table, and
+  `_` matched any character. They are now literal, and `mode: 'insensitive'` is honoured; without it they
+  are case-sensitive, as better-auth defines it. As with its SQL adapters, `ne` and `not_in` no longer
+  return rows without the field. **You see it in the admin plugin:** the search in the list of users
+  distinguishes upper and lower case, and the filter `ne` on `banned` leaves out users who have no such
+  field; ask for `eq` null as well. **A field renamed to a name with a dot**
+  (`fields: { email: 'contact.email' }`) can no longer be filtered by, because a dot is a step into an
+  object: such a request, a sign-in included, now throws an error that names the field. Rename the field
+  and write its rows again before you upgrade.
+- **Fixed (client, react, server): `where: { owner: undefined }` returned every row.** With a 3.0
+  client it returns none; a 2.x client still sends the query without the condition, so update the
+  clients. `where: { owner: null }` returns none either: use `isNull`. `useQuery` and `useHybridQuery`
+  kept the rows of the query before when only an `undefined` was added.
+- **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
+  of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
+  client, which does not show the error), or a `regex` that does not compile. Permission policies are
+  evaluated as before.
 - **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
   cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
   `topic.publish` and the values in a query's filter.

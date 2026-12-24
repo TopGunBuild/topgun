@@ -282,4 +282,19 @@ describe('useQuery', () => {
       expect(result.current.loading).toBe(false);
     });
   });
+
+  it('makes a new query when a field of `where` becomes undefined, and none for an equal one', () => {
+    const { rerender } = renderHook(({ where }) => useQuery('m', { where }), {
+      wrapper,
+      initialProps: { where: {} as { owner?: string } },
+    });
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+
+    rerender({ where: { owner: undefined } });
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockQuery.mock.calls[1][1].where).toStrictEqual({ owner: undefined });
+
+    rerender({ where: { owner: undefined } });
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+  });
 });

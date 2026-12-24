@@ -10,7 +10,7 @@ Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
 indexes, VEC vector indexes, TTL record expiry, VAL values, LIVE live queries, QRY queries,
-EPH ephemeral class). Cite the ID
+PRED filters, EPH ephemeral class). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
 `aspirational`. Precedent: omnigraph `docs/invariants.md` (structure) — improved here with the
@@ -4766,7 +4766,8 @@ weaker than a test.
 - **Not claimed:**
   - **An answer to what the envelope does not accept.** A `DeviceHello`, a `ClientApplyAck` or a
     nested `BATCH` inside an envelope is dropped with a log line and the client gets no frame.
-    The same holds for an inner item that does not decode and for a truncated tail: the rest of
+    The same holds for an inner item that does not decode, except a `QUERY_SUB` answered by
+    `TG-LIVE-006` (d), and for a truncated tail: the rest of
     a truncated envelope is not dispatched and nothing says so. Tracker TODO-785.
   - **That nothing can build a batch without a partition.** An operation can still be constructed
     by hand with no partition and passed to a service directly; simulation and unit tests do. The
@@ -5906,7 +5907,13 @@ weaker than a test.
   authorization layer refuses, or that the operation timeout ends while the policy gate is pending,
   runs no part of the prefix.
   (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
-  operation timeout: a live subscribe first takes a slot on its connection's outbound queue,
+  operation timeout. It first compiles the query's regular expressions one at a time and yields after
+  each, so a frame full of costly ones holds neither the global worker nor a runtime thread for longer
+  than one of them takes; one that does not compile ends the task as (d) says. The whole check has the
+  time limit of a scan, 30 s (`QueryConfig::timeout_ms`), measured after each pattern: past it the query
+  is answered as a scan is that runs into the limit, with `QUERY_FAILED` of kind `internal`, and its
+  reservation, node permit and slot are released. Then a live subscribe
+  takes a slot on its connection's outbound queue,
   which its snapshot is later sent through (`TG-LIVE-001`(c)); when none is free it gives its
   node permit (c) back, waits for a slot with no timeout, and then waits for a node permit again,
   so an admitted subscribe is never refused afterwards; that wait is metered by depth
@@ -5953,18 +5960,36 @@ weaker than a test.
   `QUERY_FAILED`, for a live subscribe only if its registration was still its own when the
   failure removed it (the removal by buffer identity says so). The `error` text is
   `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
-  message. A panic in the task is counted in `topgun_operation_panics_total` and logged once at
+  message. A `QUERY_SUB` this server cannot read is answered once with `QUERY_FAILED` as well, live or
+  one-shot, top-level or inside a `BATCH`: one that does not decode (`TopGunMessage`) but whose type and
+  query id do, and one with a regular expression that does not compile and is not a literal
+  (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
+  registered — for the second a live subscribe's reservation is removed first, and if that was no longer
+  its own (a `QUERY_UNSUB`, a newer subscribe of the id) nothing is sent — and it costs one operation (`TG-RATE-001`). A frame refused for its depth or as
+  malformed, one before authentication and one of another type get no frame. A panic in the task is
+  counted in `topgun_operation_panics_total` and logged once at
   `ERROR` without the query id (`TG-DISP-002`).
   (e) **Metrics**, registered at zero: `topgun_query_subscribe_tasks` (running subscribe tasks,
   those waiting for their client included, so it can pass 256), the two scan waiter gauges, the
   two subscribe slot gauges, the two node-permit waiter gauges of (b),
-  `topgun_query_sub_failures_total{kind}` with every error kind (every error answer sent).
+  `topgun_query_sub_failures_total{kind}` with every error kind and `unreadable_query` (every error
+  answer sent).
   **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
   `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
   (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
   is fixed and carries no map name, tenant or text of the error. It tells the caller only that its
   own request was refused.
 - **Not claimed:**
+  - The place among the answers of a `QUERY_SUB` that does not decode: nothing of it reaches the global
+    worker, so the read loop does not wait for it as (c) says for the others, and its `QUERY_FAILED` may
+    come after the answer to a later frame.
+  - That the node permits are free of costly patterns: a check holds its permit for up to 30 s and one
+    pattern more, so eight connections with 32 such queries each can have every other `QUERY_SUB` of the
+    node refused as `Overloaded` for that long (TODO-1203).
+  - That regular expressions are cheap once a query is admitted. They are compiled again for every row:
+    in the scan, on a runtime thread in batches of up to 1024 rows without a yield, so the scan's own
+    limit of 30 s fires only between batches, and for every write of the map on the map's fan-out lane,
+    which nothing cuts. The operation timeout reaches neither.
   - A frame of a subscription already in flight when the client sends `QUERY_UNSUB` and a
     `QUERY_SUB` reusing the id is routed to the new subscription: a wire race every frame of a
     reused id shares (the TypeScript client uses a fresh id per send).
@@ -6019,18 +6044,23 @@ weaker than a test.
   `service/domain/query.rs` — `subscribe_prefix`, `spawn_subscribe_task`,
   `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
   `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
-  `query_sub_failed_frame`, `QueryService::resnapshot` (its scan permit);
+  `query_sub_failed_frame`, `unreadable_query_frame`, `QueryService::resnapshot` (its scan permit);
   `acquire_subscribe_slot`, `SUBSCRIBE_SLOT_WAITERS`, `SUBSCRIBE_SLOTS_PER_CONNECTION`;
   `service/operation.rs` — `SubscribeSlot`;
   `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms, the slot
-  take and release, the single `handed_on` after `enqueue`), `InboundFrame::query_messages` and
-  `is_counted_query_message` (the frame admission), `dispatch_envelope` (the stop at a cancelled
+  take and release, the single `handed_on` after `enqueue`), `decode_message` (the query id of a frame
+  that does not decode), `InboundFrame::query_messages` and `is_counted_query_message` (the frame
+  admission), `dispatch_envelope` (the stop at a cancelled
   admission) and `handle_socket` (the cancel at read-loop exit, the subscribe-slot wait). Lock order: as `TG-FAN-001` states it.
   Citations are line-number-free.
 - **Enforcing test:** `a_held_subscribe_does_not_hold_the_global_worker`,
   `a_subscribe_slower_than_the_operation_timeout_delivers_its_snapshot`,
   `a_closed_socket_ends_its_held_subscribe`,
   `a_failed_one_shot_and_live_subscribe_are_answered_query_failed`,
+  `a_query_sub_the_server_cannot_read_is_answered_once_and_charged_once`,
+  `what_names_no_query_gets_no_frame`,
+  `an_unreadable_query_sub_over_the_budget_gets_the_back_off_alone`,
+  `a_query_is_served_while_the_patterns_of_another_are_compiled`,
   `a_parked_subscribe_whose_node_permits_close_is_answered_query_failed`,
   `a_policy_refused_subscribe_registers_nothing_and_is_answered`,
   `one_connection_burst_past_the_task_bound_gets_every_snapshot`,
@@ -6044,6 +6074,8 @@ weaker than a test.
   (`websocket.rs`);
   `a_cancelled_connection_ends_its_subscribe_task`,
   `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
+  `a_refused_pattern_releases_what_the_subscribe_held`,
+  `a_pattern_check_past_the_limit_of_a_scan_is_answered_and_releases`,
   `an_unsubscribe_while_waiting_for_a_permit_leaves_nothing`,
   `a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing`,
   `subscribe_tasks_past_the_bound_are_refused_before_registering`,
@@ -6533,6 +6565,64 @@ weaker than a test.
 - **Discovered by:** TODO-1011; fixed by SPEC-437.
 - **Status:** decided, **enforced**.
 
+### TG-PRED-001: A predicate means the same on the client and on the server, and a stored policy keeps its answers
+
+- **Scope:** the predicate of a query: `evaluatePredicate` of the TypeScript core (the first list from
+  the device, own writes, `allowLocal`, the better-auth adapter) and `evaluate_predicate` of the server
+  (first answers, live updates, the filters of vector and hybrid search); and the conditions of
+  permission policies, which the server evaluates with the same leaves.
+- **Statement:** for a record and a predicate a client can send, both give the same answer, the server's:
+  (a) *Paths.* A dot is always a step into a field an object holds itself. Nothing is read from an array,
+  a text or a prototype, and a field whose own name holds a dot is not tried. `auth.…` is a field too.
+  (b) *Null.* A leaf other than `isNull` and `isNotNull` is false when its field is null or missing or
+  its given value is null or absent; a null element of a given list matches nothing. `not` of such a leaf
+  is true.
+  (c) *Equality* is by content: texts, numbers, booleans, arrays, bytes, and objects whatever the order of
+  their names. Any other value, which only a direct call can hold (`Date`, `Map`), equals nothing.
+  (d) *Order* is among numbers, or among texts by code point; everything else has none.
+  (e) *Text.* `like` knows `%` and `_`, neither of which stands for a line feed, no escape and no case.
+  `startsWith`, `endsWith` and what `Predicates.contains` builds are literal and case-sensitive; the last
+  is `or(containsAll [value], regex escaped-text)`, of operators every 2.x server knows. A `regex` that is
+  exactly the escaped form of a text is searched as that text, whatever its length, not compiled.
+  (f) *Policies.* A condition answers as before (a) to (e) were stated: objects are compared with the
+  order of their names, a null element of a list equals a null, `auth` is the caller, every pattern is
+  compiled. An allow that began to match would admit what it refused.
+- **Not claimed:**
+  - `where` still has rules of its own: the client and the live path take a top-level field by its literal
+    name, the first answer takes a path; the client holds no two arrays or objects equal there; `where`
+    and `predicate` given together are not both applied by
+    the server; and `_key` in a filter names the key in the first answer only. A null or undefined value
+    in `where` matches nothing on either side.
+  - What differs between the two engines of regular expressions. The `differences` of the vectors give
+    examples with both answers and are not a complete list; among them `\w`, `\d`, `\s`, `\b` beyond
+    ASCII; `.` on a carriage return and on U+2028 and U+2029; inline flags, `\A`, `\z`, `\<` and `\>`,
+    `\x{41}`, classes of POSIX; set operations (`&&`, `--`, `~~`) and nested classes; repeated
+    quantifiers such as `a++`; lookaround and backreferences, which the server refuses (`TG-LIVE-006`).
+    A pattern with `\p` or `\P` that the client's engine cannot read, such as `\p{Cyrillic}`, `\pL` or
+    one with a `]` that closes nothing, throws there instead of being read without `\p`: the query then
+    has no first list from the device and does not show its own writes before the server confirms them.
+  - `valueRef`, which the client ignores and offers nowhere; a field set to `undefined` inside an object
+    given as a value, and `undefined` inside a list given to `equal` or `notEqual`, which the server
+    receives as null; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
+    asks; a `like` pattern above an engine's size limit.
+  - A 2.x server or client: they answer by their own rules.
+- **Maintaining code:** `packages/core/src/predicate.ts` (`evaluatePredicate`, `matchesPattern`,
+  `Predicates.contains`), `packages/core/src/deepEqual.ts` (`sameContent`);
+  `service/domain/predicate.rs` (`evaluate_scoped`, `query_equal`, `literal_text`).
+- **Enforcing test:** the vectors `packages/core-rust/tests/fixtures/predicate_vectors.json`, read by
+  `the_vectors_hold` (`service/domain/predicate/agreement_tests.rs`),
+  `packages/core/src/__tests__/predicate-vectors.test.ts` and, over a real server as first answers, live
+  updates and offline, `tests/integration-rust/predicate-agreement.test.ts`; for (c) and (e) at length
+  `equal_objects_of_many_names_are_compared_without_a_nested_search` and
+  `a_long_literal_pattern_is_searched_as_text`, and for the escapes the client rewrites
+  `an_escaped_sign_is_the_sign_itself`; for (f) `policy_conditions_keep_their_answers`
+  (`agreement_tests.rs`).
+- **Violation consequence:** rows shown from the device vanish or appear when the server answers; a
+  filter that matches too much shows, and through the better-auth adapter deletes, rows nobody named; a
+  changed policy answer opens or closes data without anybody having edited the policy.
+- **Discovered by:** TODO-1189, TODO-1179, TODO-1196.
+- **Status:** decided, **enforced**.
+
 ### TG-RATE-001: The cost a frame presents to the budget it is charged to is not less than the number of client operations it hands to dispatch
 
 - **Scope:** every inbound WebSocket frame that reaches the charge of the budget it is charged to
@@ -6577,8 +6667,9 @@ weaker than a test.
     above and costs one.
   - **The number of dispatch calls.** The per-op fallback dispatches an operation of a
     permanently refused sub-batch a second time, as a singleton, for the one token it was charged.
-  - **An undecodable top-level frame,** which is dropped before the charge, **and decode before
-    refusal:** an envelope the bucket then refuses has already been decoded. Tracker TODO-798.
+  - **An undecodable top-level frame,** which is dropped before the charge — except a `QUERY_SUB`
+    answered by `TG-LIVE-006` (d), which costs one — **and decode before refusal:** an envelope the
+    bucket then refuses has already been decoded. Tracker TODO-798.
   - **Cost by bytes or CPU.**
   - **An answer to a nested envelope or to an inner item that does not decode.** Still
     `TG-DISP-001`'s; tracker TODO-785.
@@ -7885,7 +7976,9 @@ weaker than a test.
   another realm), a `bigint` beyond the safe integers, an invalid date, a field named `__proto__`, more
   than 200 levels, which ends a cycle too. The record, memory, listeners, live queries, the local
   storage, the op and the wire hold that copy. A query's filter is converted by the same function,
-  where `undefined` stays as given, so a stored date is never compared with a `Date`.
+  where `undefined` stays as given, so a stored date is never compared with a `Date`. `undefined` as
+  the value of a filter selects nothing (`TG-PRED-001`); in `where` it is sent as null, because the
+  encoding leaves it out and the server would then answer with every row.
 - **Why before the record:** Merkle leaves hash keys, stamps and tags, never values, so two devices
   that hold different values have equal roots and no sync ever repairs them. An op that cannot be
   encoded would keep every later one from being sent.

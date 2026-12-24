@@ -88,7 +88,7 @@ Note: The server is implemented in Rust (`packages/server-rust/`). The TS-side `
 | `core-rust` | Rust port of CRDT primitives (`MerkleTree`, `HLC`, `Timestamp`); depended on by `server-rust`. Internal — not published to crates.io |
 | `client` | Browser/Node SDK: `TopGunClient`, `SyncEngine`, `QueryHandle`, storage adapter interface |
 | `server-rust` | Rust server: axum WebSocket, clustering, embedded RocksDB storage, tokio runtime |
-| `react` | React bindings: `TopGunProvider`, `useQuery`, `useMap`, `useORMap`, `useMutation`, `useTopic`, `useSyncState`, `useMergeRejections` |
+| `react` | React bindings: `TopGunProvider`, `useQuery`, `useMap`, `useORMap`, `useMutation`, `useTopic`, `useSyncState`, `useWriteRejections` |
 | `adapters` | Storage implementations: `IDBAdapter` (IndexedDB for browsers) |
 | `adapter-better-auth` | BetterAuth integration |
 | `mcp-server` | `@topgunbuild/mcp-server` — MCP server (Claude Desktop, Cursor); eight tools over stdio |

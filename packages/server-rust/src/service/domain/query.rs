@@ -36,6 +36,7 @@ use topgun_core::messages::{Message, ServerEventPayload};
 use topgun_core::vector::distance::DistanceMetric;
 
 use crate::dag::coordinator::{run_dag_local, ClusterQueryCoordinator};
+use crate::dag::types::QueryConfig;
 use crate::query::cursor::{
     build_next_cursor, classify_cursor_status, cursor_query_hashes, decode_cursor, SortValue,
 };
@@ -61,8 +62,8 @@ use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
-    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, value_to_rmpv,
-    EvalContext,
+    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, is_bad_pattern,
+    patterns_of, value_to_rmpv, EvalContext,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -107,6 +108,8 @@ const SCAN_PERMITS_MAX: usize = 16;
 const SUBSCRIBE_TASKS: &str = "topgun_query_subscribe_tasks";
 /// Counter of the error answers sent to a `QUERY_SUB`, by error kind.
 const QUERY_SUB_FAILURES_TOTAL: &str = "topgun_query_sub_failures_total";
+/// The `kind` of a `QUERY_SUB` this server could not read.
+const UNREADABLE_QUERY: &str = "unreadable_query";
 /// Gauge of the scans waiting for a scan permit.
 const SCAN_WAITERS: &str = "topgun_query_scan_waiters";
 /// Gauge of how long the oldest waiting scan has waited, in seconds.
@@ -169,7 +172,8 @@ fn register_query_sub_metrics() {
     metrics::gauge!(SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS).set(0.0);
     metrics::gauge!(SUBSCRIBE_TASK_WAITERS).set(0.0);
     metrics::gauge!(SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS).set(0.0);
-    for kind in ALL_ERROR_KINDS {
+    // `UNREADABLE_QUERY` is no error an operation ends with, so it is not among them.
+    for kind in ALL_ERROR_KINDS.into_iter().chain([UNREADABLE_QUERY]) {
         metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => kind).increment(0);
     }
 }
@@ -180,17 +184,45 @@ fn register_query_sub_metrics() {
 /// (TG-LIVE-006). The transport and the subscribe task both build it here.
 #[must_use]
 pub(crate) fn query_sub_failed_frame(query_id: &str, error: &OperationError) -> Message {
+    query_failed_frame(
+        query_id,
+        format!("the query could not be served: {}", error.error_kind()),
+    )
+}
+
+/// `QUERY_FAILED` for `query_id`; `error` is a text of the server's own.
+fn query_failed_frame(query_id: &str, error: String) -> Message {
     Message::QueryResp(QueryRespMessage {
         payload: QueryRespPayload {
             query_id: query_id.to_string(),
-            error: Some(format!(
-                "the query could not be served: {}",
-                error.error_kind()
-            )),
+            error: Some(error),
             code: Some(QUERY_FAILED.to_string()),
             ..Default::default()
         },
     })
+}
+
+/// Why a `QUERY_SUB` cannot be read by this server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadableQuery {
+    /// It does not decode, such as one with an operator the server does not know.
+    Frame,
+    /// A regular expression in it does not compile.
+    Pattern,
+}
+
+/// The answer to a `QUERY_SUB` this server cannot read, counted under a kind of
+/// its own. The text says which of the two it is and holds nothing of the
+/// request (TG-LIVE-006).
+pub(crate) fn unreadable_query_frame(query_id: &str, why: UnreadableQuery) -> Message {
+    metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => UNREADABLE_QUERY).increment(1);
+    let error = match why {
+        UnreadableQuery::Frame => "the query could not be read by this server",
+        UnreadableQuery::Pattern => {
+            "a regular expression of the query does not compile on this server"
+        }
+    };
+    query_failed_frame(query_id, error.to_string())
 }
 
 /// Counts one error answer sent to a `QUERY_SUB`.
@@ -1838,6 +1870,9 @@ pub struct QueryService {
     #[cfg(test)]
     resnapshots_running: parking_lot::Mutex<(HashMap<ConnectionId, usize>, usize)>,
     #[cfg(test)]
+    /// The hold a test may arm between two patterns of a subscribe's check.
+    pattern_hold: DrainHold,
+    #[cfg(test)]
     /// The hold a test may arm right after a live subscribe registers, before
     /// its scan.
     register_hold: DrainHold,
@@ -2009,6 +2044,8 @@ impl QueryService {
             close_hold: parking_lot::RwLock::default(),
             #[cfg(test)]
             resnapshots_running: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            pattern_hold: DrainHold::default(),
             #[cfg(test)]
             register_hold: DrainHold::default(),
             #[cfg(test)]
@@ -2435,7 +2472,10 @@ impl QueryService {
     }
 
     /// The tail of an admitted subscribe, in its own task (TG-LIVE-001,
-    /// TG-LIVE-006):
+    /// TG-LIVE-006). Before the steps it compiles the query's regular
+    /// expressions, one at a time; one that does not compile ends it, with
+    /// `QUERY_FAILED` for a one-shot and for a live subscribe whose reservation
+    /// is still its own, and so does the time limit of a scan. Then:
     /// 1. For a live subscribe, waits for a slot on its connection's outbound
     ///    queue, holding no node permit while it waits, then, for every
     ///    subscribe, for a scan permit. The node permit is dropped with the
@@ -2475,6 +2515,52 @@ impl QueryService {
             input_cursor,
             live,
         } = tail;
+
+        // Evaluated, a bad pattern would match nothing without a word. One frame
+        // can hold thousands of patterns that take long to compile, so this is
+        // not the prefix's: the global worker would run nobody's subscribe
+        // meanwhile. The yield lets this thread's other tasks run, and the
+        // connection's end or the limit stop this one, after every pattern. The
+        // limit is a scan's: the check holds a node permit too.
+        let limit = Duration::from_millis(QueryConfig::default().timeout_ms);
+        let checked = tokio::time::timeout(limit, async {
+            for pattern in query.predicate.iter().flat_map(patterns_of) {
+                if is_bad_pattern(pattern) {
+                    return false;
+                }
+                #[cfg(test)]
+                self.pattern_hold.pass(&query_id).await;
+                tokio::task::yield_now().await;
+            }
+            true
+        })
+        .await;
+        if !matches!(checked, Ok(true)) {
+            if let Some(LiveReservation {
+                reservation,
+                mut guard,
+                ..
+            }) = live
+            {
+                guard.armed = false;
+                if !self
+                    .query_registry
+                    .release_reservation(&guard.key, &reservation)
+                {
+                    return TailOutcome::ReservationLost;
+                }
+                owned_at_end.store(true, AtomicOrdering::Release);
+            }
+            return TailOutcome::Done(if checked.is_ok() {
+                Ok(OperationResponse::Message(Box::new(
+                    unreadable_query_frame(&query_id, UnreadableQuery::Pattern),
+                )))
+            } else {
+                Err(OperationError::Internal(anyhow::anyhow!(
+                    "the check of the query's regular expressions ran into its limit"
+                )))
+            });
+        }
 
         // A live subscribe waits for its snapshot's frame slot, with no
         // timeout, as a re-snapshot does: a slow reader's queue drains, so a
@@ -3046,6 +3132,10 @@ impl QueryService {
                     false,
                 );
             }
+            // Tests only. The indexes do not answer as the evaluator does: a
+            // `like` pattern is looked up as one word, for one. Before a
+            // production path uses them, the vectors of TG-PRED-001 have to pass
+            // through them.
             let entries = if let (Some(factory), Some(predicate)) = (
                 self.index_observer_factory.as_ref(),
                 query.predicate.as_ref(),
@@ -3085,7 +3175,7 @@ impl QueryService {
                 map_name,
                 partition_ids,
                 Arc::clone(&self.record_store_factory),
-                &crate::dag::types::QueryConfig::default(),
+                &QueryConfig::default(),
             )
             .await
             .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
@@ -3735,6 +3825,12 @@ impl QueryService {
     /// rows fixed and the window still empty.
     pub(crate) fn test_hold_after_scan(&self, query_id: &str) -> DrainHoldHandle {
         self.scan_hold.arm(query_id)
+    }
+
+    /// Arms the hold for the next subscribe of `query_id` on this service: it
+    /// stops after the first regular expression it has compiled.
+    pub(crate) fn test_hold_in_pattern_check(&self, query_id: &str) -> DrainHoldHandle {
+        self.pattern_hold.arm(query_id)
     }
 
     /// Arms the hold for the next live subscribe of `query_id` on this service:
@@ -11750,6 +11846,125 @@ mod tests {
             1,
             "the permit is back"
         );
+    }
+
+    /// A query with one good and then one bad regular expression.
+    fn with_a_bad_pattern() -> Query {
+        let regex = |pattern: &str| PredicateNode {
+            op: PredicateOp::Regex,
+            attribute: Some("a".to_string()),
+            value: Some(pattern.into()),
+            ..PredicateNode::default()
+        };
+        Query {
+            predicate: Some(PredicateNode {
+                op: PredicateOp::Or,
+                // Compiled from the last to the first.
+                children: Some(vec![regex("a(?=b)"), regex("^a")]),
+                ..PredicateNode::default()
+            }),
+            ..Query::default()
+        }
+    }
+
+    /// TG-LIVE-006: while a live subscribe's regular expressions are compiled,
+    /// an unsubscribe removes its reservation: the subscribe then sends nothing
+    /// and counts nothing, though a pattern is bad. Left alone, it is answered
+    /// once. Either way its reservation and its node permit are gone.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_refused_pattern_releases_what_the_subscribe_held() {
+        with_recorder(|render| async move {
+            let refused = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_sub_failures_total{kind=\"unreadable_query\"}",
+                )
+            };
+            let mut fx = live_bounded(1, 1);
+            for unsubscribe in [true, false] {
+                let mut hold = fx.svc.test_hold_in_pattern_check(LIVE_ID);
+                let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+                let op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, with_a_bad_pattern());
+                let answered = fx.prefix(op).await;
+                assert!(matches!(answered, Ok(OperationResponse::Empty)));
+                hold.wait_reached().await;
+                assert!(fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                if unsubscribe {
+                    Arc::clone(&fx.svc)
+                        .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+                        .await
+                        .expect("unsubscribe");
+                    assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                }
+                hold.release();
+                let ended = end.ended().await;
+                assert_eq!(
+                    matches!(ended, TailEnd::ReservationLost),
+                    unsubscribe,
+                    "{ended:?}"
+                );
+                let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+                assert_eq!(frames.len(), usize::from(!unsubscribe), "{frames:?}");
+                assert_eq!(refused(), Some(f64::from(u8::from(!unsubscribe))));
+                assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                assert_eq!(fx.registry.subscription_count(), 0);
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
+                assert_eq!(fx.svc.scan_permits.available_permits(), 1);
+            }
+        });
+    }
+
+    /// TG-LIVE-006: a check of regular expressions that outlasts the limit of a
+    /// scan is answered as such a scan is, live and one-shot, and gives back its
+    /// reservation and its node permit; until then it holds them.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_pattern_check_past_the_limit_of_a_scan_is_answered_and_releases() {
+        with_recorder(|render| async move {
+            let mut fx = live_bounded(1, 1);
+            tokio::time::pause();
+            let limit = Duration::from_millis(QueryConfig::default().timeout_ms);
+            for (count, snapshot_only) in [(1.0, false), (2.0, true)] {
+                // Never released: only the limit ends this check.
+                let mut hold = fx.svc.test_hold_in_pattern_check(LIVE_ID);
+                let mut end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+                let mut op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, with_a_bad_pattern());
+                if let Operation::QuerySubscribe { payload, .. } = &mut op {
+                    payload.payload.snapshot_only = snapshot_only;
+                }
+                let started = tokio::time::Instant::now();
+                fx.prefix(op).await.expect("admitted");
+                hold.wait_reached().await;
+                tokio::time::sleep_until(started + limit - Duration::from_millis(100)).await;
+                assert!(!end.is_ended(), "ended before the limit");
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 0);
+
+                let ended = end.ended().await;
+                assert!(
+                    matches!(ended, TailEnd::Completed(Err(OperationError::Internal(_)))),
+                    "{ended:?}"
+                );
+                let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+                assert!(
+                    matches!(frames.as_slice(), [Message::QueryResp(resp)]
+                        if resp.payload.code.as_deref() == Some(QUERY_FAILED)
+                            && resp.payload.error.as_deref()
+                                == Some("the query could not be served: internal")),
+                    "{frames:?}"
+                );
+                assert_eq!(
+                    rendered_value(
+                        &render.render(),
+                        "topgun_query_sub_failures_total{kind=\"internal\"}",
+                    ),
+                    Some(count)
+                );
+                assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                assert_eq!(fx.registry.subscription_count(), 0);
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
+            }
+        });
     }
 
     /// TG-LIVE-006: a live subscribe that fails after the client unsubscribed

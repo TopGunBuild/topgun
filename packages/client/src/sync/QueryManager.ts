@@ -7,7 +7,6 @@
  * - Local query execution against storage adapter
  */
 
-import { evaluatePredicate } from '@topgunbuild/core';
 import type { QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbuild/core';
 import { logger } from '../utils/logger';
 import { QueryError } from '../errors/QueryError';
@@ -63,6 +62,15 @@ interface QueryHold {
   updates: QueryUpdatePayload[];
   overflow: QueryRespPayload | null;
 }
+
+/**
+ * A `where` as it is sent: a field that is undefined goes out as null, which matches
+ * nothing. Left out, as the encoding does with undefined, the condition would be gone and
+ * the server would answer with every row.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- equality filters compare field values of unknown type
+const wireWhere = (where: Record<string, any>) =>
+  Object.fromEntries(Object.entries(where).map(([field, value]) => [field, value ?? null]));
 
 /**
  * QueryManager handles all query-related operations for SyncEngine.
@@ -239,12 +247,13 @@ export class QueryManager implements IQueryManager {
     // Serialize sort as an ordered array so the Rust server receives Vec<SortField>
     // rather than a plain object (whose key iteration order is not guaranteed on the wire).
     // Sort order is defined by JavaScript object key insertion order — accepted by design.
-    const wireQuery = filter.sort
-      ? {
-          ...filter,
-          sort: Object.entries(filter.sort).map(([field, direction]) => ({ field, direction })),
-        }
-      : filter;
+    const wireQuery = {
+      ...filter,
+      ...(filter.where && { where: wireWhere(filter.where) }),
+      ...(filter.sort && {
+        sort: Object.entries(filter.sort).map(([field, direction]) => ({ field, direction })),
+      }),
+    };
     const previous = this.wireIds.get(query.id);
     if (previous !== undefined) this.byWireId.delete(previous);
     const wireId = crypto.randomUUID();
@@ -505,9 +514,10 @@ export class QueryManager implements IQueryManager {
     }
 
     // Load initial local data
-    this.runLocalHybridQuery<T>(mapName, filter).then((results) => {
-      query.onResult(results, 'local');
-    });
+    this.runLocalHybridQuery<T>(mapName, filter).then(
+      (results) => query.onResult(results, 'local'),
+      (err) => logger.error({ err }, 'QueryManager: the local read of a hybrid query failed'),
+    );
   }
 
   /**
@@ -542,7 +552,7 @@ export class QueryManager implements IQueryManager {
         subscriptionId: queryId,
         mapName,
         predicate: filter.predicate,
-        where: filter.where,
+        where: filter.where && wireWhere(filter.where),
         sort: filter.sort,
         limit: filter.limit,
         cursor: filter.cursor,
@@ -574,7 +584,8 @@ export class QueryManager implements IQueryManager {
     const results: { key: string; value: any }[] = [];
     for (const fullKey of mapKeys) {
       const record = await this.config.storageAdapter.get(fullKey);
-      if (record && record.value) {
+      // A remove leaves a null; 0, '' and false are values.
+      if (record && record.value !== null && record.value !== undefined) {
         // Extract actual key from "mapName:key"
         const actualKey = fullKey.slice(mapName.length + 1);
 
@@ -677,28 +688,10 @@ export class QueryManager implements IQueryManager {
     }
 
     for (const [key, record] of entries) {
-      if (record === null || record.value === null) continue;
+      if (record.value === null || record.value === undefined) continue;
 
       const value = record.value as T;
-
-      // Evaluate predicate (including FTS predicates - basic local evaluation)
-      if (filter.predicate) {
-        const matches = evaluatePredicate(filter.predicate, value as Record<string, unknown>);
-        if (!matches) continue;
-      }
-
-      // Evaluate where clause
-      if (filter.where) {
-        let whereMatches = true;
-        for (const [field, expected] of Object.entries(filter.where)) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- value is cast to any for dynamic field access by string key in the where clause
-          if ((value as any)[field] !== expected) {
-            whereMatches = false;
-            break;
-          }
-        }
-        if (!whereMatches) continue;
-      }
+      if (!matchesFilter(filter, value)) continue;
 
       results.push({
         key,

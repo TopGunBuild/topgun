@@ -221,7 +221,7 @@ data.status == 'draft' && auth.id == 'alice'
 
 `resource.map` and `resource.key` name the map and key being evaluated, never a record field: `resource.key == auth.id` holds only on the caller's own key. An operation with no key (a read, a counter, a topic) has no `resource.key`: a comparison with it is unknown, and `resource.key == null` is true. The admin API refuses any other reference — a `value_ref` outside `auth`, `data` and `resource`, bare `resource`, or another `resource` field (`resource.to` is reserved). A condition stored by an earlier version with such a reference loads with one startup `WARN` naming the policy, and is now unknown: an allow with it does not match, a deny with it applies. Because `resource` names the evaluated resource, a `conditionExpr` cannot reference a record field named `resource`.
 
-Supported operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `in`, `contains`, `containsAll`, `containsAny`, `startsWith`, `endsWith`, combined with `&&`, `||`, `!`, and parentheses. Values are strings (`'...'`), numbers, or booleans. If you prefer to pass a structured predicate directly, send a `condition` JSON object instead — it takes precedence over `conditionExpr`.
+Supported operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `in`, `contains`, `containsAll`, `containsAny`, `startsWith`, `endsWith`, combined with `&&`, `||`, `!`, and parentheses. Values are strings (`'...'`), numbers, or booleans. `contains` finds an element of an array only, never a part of a text. If you prefer to pass a structured predicate directly, send a `condition` JSON object instead — it takes precedence over `conditionExpr`.
 
 ## Roles
 
