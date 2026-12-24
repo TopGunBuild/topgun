@@ -2276,14 +2276,14 @@ mod tests {
             auth: None,
             data: &data,
         };
-        assert!(evaluate_predicate(&node, &ctx));
+        assert!(evaluate_policy_condition(&node, &ctx, false));
         // With auth context — should be false (auth is not null).
         let auth = make_auth(vec![("id", rmpv::Value::String("u1".into()))]);
         let ctx_with_auth = EvalContext {
             auth: Some(&auth),
             data: &data,
         };
-        assert!(!evaluate_predicate(&node, &ctx_with_auth));
+        assert!(!evaluate_policy_condition(&node, &ctx_with_auth, false));
     }
 
     // ---- evaluate_contains_all tests ----
