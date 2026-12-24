@@ -514,9 +514,10 @@ export class QueryManager implements IQueryManager {
     }
 
     // Load initial local data
-    this.runLocalHybridQuery<T>(mapName, filter).then((results) => {
-      query.onResult(results, 'local');
-    });
+    this.runLocalHybridQuery<T>(mapName, filter).then(
+      (results) => query.onResult(results, 'local'),
+      (err) => logger.error({ err }, 'QueryManager: the local read of a hybrid query failed'),
+    );
   }
 
   /**

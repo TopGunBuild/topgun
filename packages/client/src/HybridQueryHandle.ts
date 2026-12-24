@@ -126,11 +126,15 @@ export class HybridQueryHandle<T> {
     }
 
     // Load initial local data
-    this.loadInitialLocalData().then((data) => {
-      if (this.currentResults.size === 0) {
-        this.onResult(data, 'local');
-      }
-    });
+    this.loadInitialLocalData().then(
+      (data) => {
+        if (this.currentResults.size === 0) {
+          this.onResult(data, 'local');
+        }
+      },
+      // A filter this device cannot read, for one. Unhandled, it would end a Node process.
+      (err) => logger.error({ err }, 'HybridQueryHandle: the local read failed'),
+    );
 
     return () => {
       this.listeners.delete(callback);

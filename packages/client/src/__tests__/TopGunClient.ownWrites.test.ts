@@ -475,6 +475,41 @@ describe('own writes in live queries, through the client (TG-LIVE-008)', () => {
     });
   });
 
+  // The device cannot read every pattern the server can. What it cannot read it throws on.
+  test('a query whose filter throws shows what the server sends, and breaks nothing', async () => {
+    const unhandled: unknown[] = [];
+    const note = (error: unknown) => unhandled.push(error);
+    process.on('unhandledRejection', note);
+    try {
+      await scene.online();
+      await scene.write('stored', { v: 'жук' });
+      const predicate: PredicateNode = { op: 'regex', attribute: 'v', value: '^\\p{Cyrillic}+$' };
+      const broken = scene.view({ predicate });
+      const hybrid: unknown[] = [];
+      scene.client.hybridQuery(MAP, { predicate }).subscribe((rows) => hybrid.push(rows));
+      await turns();
+      // The first list: none from the device, and the failed read is told to whoever asks.
+      expect(broken.emissions).toEqual([]);
+      await expect(broken.handle.whenLocalRead()).rejects.toThrow(SyntaxError);
+
+      broken.snapshot({ k: V0 }, { watermark: at(10) });
+      expect(broken.rows()).toEqual({ k: V0 });
+      broken.frame('k', F, at(15));
+      expect(broken.rows()).toEqual({ k: F });
+
+      expect(scene.client.getMap<string, Row>(MAP).set('k', W)).toBeDefined();
+      await turns();
+      expect(scene.client.getMap(MAP).get('k')).toEqual(W);
+      expect(scene.socket.ops()).toHaveLength(2);
+      expect(broken.rows()).toEqual({ k: F });
+      broken.frame('k', W, at(20));
+      expect(broken.rows()).toEqual({ k: W });
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', note);
+    }
+  });
+
   describe('a write that is refused', () => {
     test('the only one gives way to the stream row, with what arrived meanwhile', async () => {
       await scene.online();
