@@ -1318,3 +1318,170 @@ describe('the contract of a BetterAuth adapter', () => {
     expect(await among('not_in')).toEqual(['u3']);
   });
 });
+
+describe('TopGunAdapter - filters on texts', () => {
+  const clients: TopGunClient[] = [];
+  const open = (storage: IStorageAdapter = new MemoryStorageAdapter()) => {
+    const client = new TopGunClient({ serverUrl: 'ws://fake-url', storage, nodeId: 'texts' });
+    clients.push(client);
+    return client;
+  };
+  /** An adapter over users of these names; the id of each is its name. */
+  const usersNamed = async (...names: string[]) => {
+    const adapter = topGunAdapter({ client: open() })({});
+    for (const name of names) {
+      await adapter.create({
+        forceAllowId: true,
+        model: 'user',
+        data: { id: name, name, email: `${name}@example.com` },
+      });
+    }
+    return adapter;
+  };
+  const byName = (operator: Where['operator'], value: unknown, mode?: Where['mode']) => ({
+    model: 'user',
+    where: [{ field: 'name', operator, value, ...(mode && { mode }) } as Where],
+  });
+  const idsOf = async (adapter: TopGunDBAdapter, args: { model: string; where?: Where[] }) =>
+    (await adapter.findMany<{ id: string }>(args)).map((row) => row.id).sort();
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.close();
+  });
+
+  const FOUR = ['aaa', 'bbb', 'john_doe', 'johnXdoe'];
+
+  // Where the value was a pattern, `a*` and `%` matched every row.
+  it.each<[Where['operator'], string, string[]]>([
+    ['contains', 'a*', []],
+    ['contains', '%', []],
+    ['ends_with', '?', []],
+    ['starts_with', 'john_doe', ['john_doe']],
+  ])('%s %j touches only the rows that hold the text', async (operator, value, found) => {
+    const adapter = await usersNamed(...FOUR);
+    const args = byName(operator, value);
+
+    expect(await idsOf(adapter, args)).toEqual(found);
+    expect(await adapter.updateMany({ ...args, update: { image: 'x' } })).toBe(found.length);
+    const changed = { model: 'user', where: [{ field: 'image', value: 'x' }] };
+    expect(await idsOf(adapter, changed)).toEqual(found);
+    expect(await adapter.deleteMany(args)).toBe(found.length);
+    expect(await idsOf(adapter, { model: 'user' })).toEqual(
+      FOUR.filter((name) => !found.includes(name)).sort(),
+    );
+  });
+
+  // Not the text that JavaScript would make of the value.
+  it.each(
+    (['contains', 'starts_with', 'ends_with'] as const).flatMap((operator) =>
+      [null, undefined, 5].flatMap((value) =>
+        ([undefined, 'insensitive'] as const).map((mode) => [operator, value, mode] as const),
+      ),
+    ),
+  )('%s %j, mode %s, deletes nothing', async (operator, value, mode) => {
+    const names = ['nullable', 'x null', 'undefined x', 'x undefined', '5'];
+    const adapter = await usersNamed(...names);
+
+    expect(await adapter.deleteMany(byName(operator, value, mode))).toBe(0);
+    expect(await idsOf(adapter, { model: 'user' })).toEqual([...names].sort());
+  });
+
+  it('contains finds an element of a list, a number too', async () => {
+    const client = open();
+    client.getMap<string, object>('auth_user').set('u1', { id: 'u1', name: [5, 'x'] });
+    const adapter = topGunAdapter({ client })({});
+
+    expect(await idsOf(adapter, byName('contains', 5))).toEqual(['u1']);
+    expect(await idsOf(adapter, byName('contains', 'x'))).toEqual(['u1']);
+    expect(await idsOf(adapter, byName('contains', 6))).toEqual([]);
+  });
+
+  // As the adapters for SQL answer it.
+  it.each<[Where['operator'], unknown, number]>([
+    ['contains', '', 4],
+    ['starts_with', '', 4],
+    ['ends_with', '', 4],
+    ['not_in', [], 4],
+    ['in', [], 0],
+  ])('%s %j deletes %i rows of 4', async (operator, value, count) => {
+    const adapter = await usersNamed(...FOUR);
+    expect(await adapter.deleteMany(byName(operator, value))).toBe(count);
+  });
+
+  it('ne and not_in leave out a row without the field', async () => {
+    const client = open();
+    const users = client.getMap<string, object>('auth_user');
+    users.set('none', { id: 'none' });
+    users.set('null', { id: 'null', name: null });
+    users.set('ada', { id: 'ada', name: 'ada' });
+    const adapter = topGunAdapter({ client })({});
+
+    expect(await idsOf(adapter, byName('ne', 'bob'))).toEqual(['ada']);
+    expect(await idsOf(adapter, byName('not_in', ['bob']))).toEqual(['ada']);
+  });
+
+  const ANY_CASE: [Where['operator'], unknown, string[]][] = [
+    ['eq', 'ADA', ['Ada', 'ada']],
+    ['ne', 'ADA', ['Bob']],
+    ['in', ['ADA', 'BOB'], ['Ada', 'Bob', 'ada']],
+    ['not_in', ['ADA'], ['Bob']],
+    ['contains', 'D', ['Ada', 'ada']],
+    ['starts_with', 'aD', ['Ada', 'ada']],
+    ['ends_with', 'DA', ['Ada', 'ada']],
+    ['gt', 'ADA', ['Bob']],
+    ['gte', 'BOB', ['Bob']],
+    ['lt', 'BOB', ['Ada', 'ada']],
+    ['lte', 'ADA', ['Ada', 'ada']],
+  ];
+
+  it.each(ANY_CASE)('%s %j without case', async (operator, value, found) => {
+    const adapter = await usersNamed('Ada', 'ada', 'Bob');
+    expect(await idsOf(adapter, byName(operator, value, 'insensitive'))).toEqual(found);
+  });
+
+  it.each<[Where['operator'], unknown]>([
+    ['eq', 'ADA'],
+    ['in', ['ADA', 'BOB']],
+    ['contains', 'DA'],
+    ['starts_with', 'AD'],
+    ['ends_with', 'DA'],
+  ])('%s %j with case, as without a mode', async (operator, value) => {
+    const adapter = await usersNamed('Ada', 'ada', 'Bob');
+    expect(await idsOf(adapter, byName(operator, value))).toEqual([]);
+    expect(await idsOf(adapter, byName(operator, value, 'sensitive'))).toEqual([]);
+  });
+
+  it('a clause without case beside others, and one of several', async () => {
+    const adapter = await usersNamed('Ada', 'ada', 'Bob');
+    const [anyAda] = byName('eq', 'ADA', 'insensitive').where;
+    const id = (value: string, connector?: 'OR') => ({ field: 'id', value, connector });
+
+    expect(await idsOf(adapter, { model: 'user', where: [anyAda, id('ada')] })).toEqual(['ada']);
+    expect(
+      await idsOf(adapter, {
+        model: 'user',
+        where: [{ ...anyAda, connector: 'OR' }, id('Bob', 'OR')],
+      }),
+    ).toEqual(['Ada', 'Bob', 'ada']);
+  });
+
+  it.each(ANY_CASE)(
+    '%s %j without case, of rows only storage has',
+    async (operator, value, found) => {
+      const storage = new MemoryStorageAdapter();
+      const writer = open(storage);
+      for (const id of ['Ada', 'ada', 'Bob']) {
+        writer.getMap<string, object>('auth_user').set(id, { id, name: id });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      const reader = open(storage);
+      // The map as it is before it has loaded: a client opens it empty and fills it later.
+      const empty = open().getMap<string, object>('auth_user');
+      jest.spyOn(reader, 'getMap').mockReturnValue(empty as never);
+      const adapter = topGunAdapter({ client: reader })({});
+
+      expect(await idsOf(adapter, byName(operator, value, 'insensitive'))).toEqual(found);
+    },
+  );
+});
