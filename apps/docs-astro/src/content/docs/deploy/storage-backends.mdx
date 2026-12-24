@@ -148,9 +148,8 @@ startup the server logs a one-line `WARN` reporting how many legacy tombstone ro
 it found.
 
 There is no supported way to reclaim a legacy corpus while keeping your data, and
-leaving it in place costs only the space it takes. The `WARN` line ends with
-`recreate the datastore to reclaim`: **do that only if you can do without the data in
-the store.** A fresh store holds nothing, and
+leaving it in place costs only the space it takes. **Do not recreate the datastore to
+reclaim it**; the `WARN` line says so too. A fresh store holds nothing, and
 the clients do not restore it: LWW-Map data does not come back from them, and of the
 OR-Map data only what devices that stayed open still hold, including removed values
 whose remove those devices never heard of. There is intentionally no

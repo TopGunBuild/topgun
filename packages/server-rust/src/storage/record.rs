@@ -175,9 +175,10 @@ pub(crate) fn sub_live_census_of(value: &RecordValue) {
 ///
 /// Pre-epoch stores are not supported for tombstone reclamation: an untouched
 /// legacy blob is excluded from the epoch scan and so never becomes GC-eligible.
-/// The supported way to reclaim such a corpus is a fresh datastore (server wipe +
-/// clients re-sync). This surfaces that at boot so an operator sees the pinned
-/// bytes are deliberate, not a leak.
+/// It is inert and costs only its space. Recreating the datastore would reclaim
+/// it and lose the data: a client does not restore what the server no longer
+/// has. This says so at boot, so an operator sees the pinned bytes are
+/// deliberate, not a leak, and leaves them.
 ///
 /// Kept a pure `count -> Option<message>` decision so it is unit-testable
 /// independently of `reconcile_tombstone_bytes`, the boot walk that supplies
@@ -187,7 +188,8 @@ pub fn legacy_tombstone_warning(legacy_row_count: u64) -> Option<String> {
     (legacy_row_count > 0).then(|| {
         format!(
             "legacy tombstone corpus present ({legacy_row_count} row(s)) — excluded from GC; \
-             recreate the datastore to reclaim"
+             leave it in place: it is inert and costs only its space. Do not recreate the \
+             datastore to reclaim it: clients do not restore the data"
         )
     })
 }
@@ -1278,14 +1280,15 @@ mod or_map_tombstone_tests {
             "a clean store logs no legacy-corpus warning"
         );
 
-        let warning = legacy_tombstone_warning(3).expect("legacy rows present → warn");
-        assert!(
-            warning.contains('3'),
-            "the warning reports the accurate legacy-row count"
-        );
-        assert!(
-            warning.contains("excluded from GC") && warning.contains("recreate the datastore"),
-            "the warning states the clean-slate reclamation posture"
+        // The whole line: an operator acts on it, and the advice to recreate the
+        // store would lose every record, because clients do not restore them.
+        assert_eq!(
+            legacy_tombstone_warning(3).as_deref(),
+            Some(
+                "legacy tombstone corpus present (3 row(s)) — excluded from GC; leave it in \
+                 place: it is inert and costs only its space. Do not recreate the datastore to \
+                 reclaim it: clients do not restore the data"
+            )
         );
     }
 }

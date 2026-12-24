@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 
 use tower::{Layer, Service};
 
-use crate::service::operation::{CallerOrigin, Operation, OperationError, OperationResponse};
+use crate::service::domain::sync::{PushRefusal, RefusedPushLog, REFUSED_PUSH_LOG};
+use crate::service::operation::{
+    CallerOrigin, Operation, OperationContext, OperationError, OperationResponse,
+};
 use crate::service::policy::{GateDecision, PermissionAction, PolicyDecision, PolicyEvaluator};
 use crate::storage::map_data_store::{check_map_name, MapNameViolation};
+use topgun_core::messages::sync::ORMapPushDiff;
 use topgun_core::types::tenant_owns;
 
 // ---------------------------------------------------------------------------
@@ -46,8 +50,9 @@ impl<S> Layer<S> for AuthorizationLayer {
 
     fn layer(&self, inner: S) -> Self::Service {
         AuthorizationService {
-            inner,
+            inner: Arc::new(parking_lot::Mutex::new(inner)),
             evaluator: Arc::clone(&self.evaluator),
+            refused_push_log: &REFUSED_PUSH_LOG,
         }
     }
 }
@@ -62,8 +67,15 @@ impl<S> Layer<S> for AuthorizationLayer {
 /// `Arc`). All transport handlers set `ctx.principal` eagerly before pipeline
 /// dispatch, so the middleware reads only `ctx.principal`.
 pub struct AuthorizationService<S> {
-    inner: S,
+    /// Shared with the future of an OR-Map push, which calls the service only
+    /// once the verdicts are in. A worker awaits one operation before it takes
+    /// the next, so the lock is never contended and no other call comes between
+    /// `poll_ready` and that late one. It is held for the call, never across an
+    /// await.
+    inner: Arc<parking_lot::Mutex<S>>,
     evaluator: Arc<PolicyEvaluator>,
+    /// The process-wide limiter of the operator line for refused entries.
+    refused_push_log: &'static RefusedPushLog,
 }
 
 impl<S> AuthorizationService<S>
@@ -122,10 +134,34 @@ where
             }
         }
         let Some(action) = action else {
-            return Box::pin(self.inner.call(op));
+            return Box::pin(self.inner.lock().call(op));
+        };
+        // An `ORMapPushDiff` is judged entry by entry and goes on without the
+        // denied ones (`TG-AUTHZ-004`): the refusal of a key would come out the
+        // same at every sync, so its neighbours would never be stored. The
+        // service must not see a denied entry, so it is called after the verdicts.
+        // A push that names no key is judged below as the one keyless target.
+        let op = match op {
+            Operation::ORMapPushDiff { ctx, payload } if !payload.payload.entries.is_empty() => {
+                let inner = Arc::clone(&self.inner);
+                let log = self.refused_push_log;
+                return Box::pin(async move {
+                    let op = match evaluator.should_evaluate().await {
+                        GateDecision::AllowAll => Operation::ORMapPushDiff { ctx, payload },
+                        GateDecision::Evaluate => {
+                            admit_push(&evaluator, principal.as_ref(), action, ctx, payload, log)
+                                .await?
+                        }
+                        GateDecision::Deny => return Err(OperationError::Forbidden { map_name }),
+                    };
+                    let fut = inner.lock().call(op);
+                    fut.await
+                });
+            }
+            op => op,
         };
         let targets = extract_targets(&op, &map_name);
-        let fut = self.inner.call(op);
+        let fut = self.inner.lock().call(op);
         Box::pin(async move {
             // Single fail-closed gate shared with the HTTP sync read path.
             // AllowAll = never-configured store (backward-compat passthrough);
@@ -153,7 +189,7 @@ where
     type Future = Pin<Box<dyn Future<Output = Result<OperationResponse, OperationError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+        self.inner.lock().poll_ready(cx)
     }
 
     fn call(&mut self, op: Operation) -> Self::Future {
@@ -164,7 +200,7 @@ where
             caller_origin,
             CallerOrigin::Client | CallerOrigin::HttpClient | CallerOrigin::Anonymous
         ) {
-            return Box::pin(self.inner.call(op));
+            return Box::pin(self.inner.lock().call(op));
         }
 
         // Anonymous callers have no principal; pass None through RBAC evaluation.
@@ -202,8 +238,9 @@ struct Target {
 }
 
 /// Every resource an operation touches, each evaluated on its own
-/// (`TG-AUTHZ-004`): one per op of an `OpBatch`, per entry of an
-/// `ORMapPushDiff` and per key of an `EntryProcessBatch`. An operation that
+/// (`TG-AUTHZ-004`): one per op of an `OpBatch` and per key of an
+/// `EntryProcessBatch`. The entries of an `ORMapPushDiff` are judged by
+/// [`admit_push`]; only one without entries comes here. An operation that
 /// names no key is one keyless target under its classified name, so a
 /// `keyPattern` allow does not match it and a `keyPattern` deny applies.
 fn extract_targets(op: &Operation, map_name: &str) -> Vec<Target> {
@@ -232,12 +269,6 @@ fn extract_targets(op: &Operation, map_name: &str) -> Vec<Target> {
             &payload.payload.key,
             extract_op_data(&payload.payload),
         )],
-        Operation::ORMapPushDiff { payload, .. } if !payload.payload.entries.is_empty() => payload
-            .payload
-            .entries
-            .iter()
-            .map(|entry| keyed(&entry.key, rmpv::Value::Nil))
-            .collect(),
         Operation::EntryProcess { payload, .. } => vec![keyed(&payload.key, rmpv::Value::Nil)],
         Operation::EntryProcessBatch { payload, .. } if !payload.keys.is_empty() => payload
             .keys
@@ -246,6 +277,52 @@ fn extract_targets(op: &Operation, map_name: &str) -> Vec<Target> {
             .collect(),
         _ => vec![keyless()],
     }
+}
+
+/// The push without the entries whose key the policy denies, each judged as an
+/// OR write op on its key is; `Forbidden` when none is left.
+///
+/// The denied entries are counted and reported here: the sender is not told,
+/// and the domain service never learns of them.
+async fn admit_push(
+    evaluator: &PolicyEvaluator,
+    principal: Option<&topgun_core::Principal>,
+    action: PermissionAction,
+    ctx: OperationContext,
+    mut payload: ORMapPushDiff,
+    log: &RefusedPushLog,
+) -> Result<Operation, OperationError> {
+    let push = &mut payload.payload;
+    let offered = push.entries.len();
+    let mut admitted = Vec::with_capacity(offered);
+    // Read once for the push: one message can carry tens of thousands of
+    // entries, and a caller without any right has them all judged.
+    let rules = evaluator.rules_for(principal, action, &push.map_name).await;
+    for entry in std::mem::take(&mut push.entries) {
+        let verdict = rules.decide(Some(&entry.key), &rmpv::Value::Nil);
+        if verdict == PolicyDecision::Allow {
+            admitted.push(entry);
+        }
+    }
+    let denied = (offered - admitted.len()) as u64;
+    if denied > 0 {
+        PushRefusal::Policy.count(denied);
+        log.report(
+            PushRefusal::Policy,
+            &push.map_name,
+            ctx.connection_id,
+            denied,
+            None,
+            Instant::now(),
+        );
+    }
+    if admitted.is_empty() {
+        return Err(OperationError::Forbidden {
+            map_name: std::mem::take(&mut push.map_name),
+        });
+    }
+    push.entries = admitted;
+    Ok(Operation::ORMapPushDiff { ctx, payload })
 }
 
 /// Evaluates policies against a resolved principal and dispatches to the inner service.
@@ -723,7 +800,7 @@ mod tests {
     use tower::{Layer, Service, ServiceExt};
 
     use super::*;
-    use crate::service::operation::{service_names, OperationContext};
+    use crate::service::operation::service_names;
     use crate::service::policy::{InMemoryPolicyStore, PolicyStore};
     use crate::storage::map_data_store::MAX_MAP_NAME_BYTES;
 
@@ -3274,8 +3351,8 @@ mod tests {
                 batch(&[("t.presence", "alice:1"), ("t.cursor", "bob:1")]),
             ),
             (
-                "push diff, second entry foreign",
-                push_diff(&["alice:1", "bob:1"]),
+                "push diff, every entry foreign",
+                push_diff(&["bob:1", "bob:2"]),
             ),
             ("entry process", entry_process("bob:1")),
             (
@@ -3294,6 +3371,399 @@ mod tests {
             assert!(
                 matches!(&result, Err(OperationError::Forbidden { map_name }) if map_name == denied),
                 "{label}: {result:?}"
+            );
+        }
+    }
+
+    /// `TG-AUTHZ-004` for an OR-Map push: the domain service gets the entries
+    /// whose key the policy allows and nothing of the others.
+    mod push_entries {
+        use async_trait::async_trait;
+        use topgun_core::messages::sync::{ORMapEntry, ORMapPushDiff, ORMapPushDiffPayload};
+        use topgun_core::ORMapRecord;
+
+        use super::*;
+        use crate::service::policy::{PermissionPolicy, PolicyEffect, PolicyError};
+
+        const MAP: &str = "t.notes";
+
+        /// Inner service that keeps every operation that reaches it.
+        #[derive(Clone, Default)]
+        struct Reached(Arc<Mutex<Vec<Operation>>>);
+
+        impl Reached {
+            fn take(&self) -> Vec<Operation> {
+                std::mem::take(&mut self.0.lock().unwrap())
+            }
+
+            /// The entries of the one push that reached the service, if any did.
+            fn entries(&self) -> Option<Vec<ORMapEntry>> {
+                let mut reached = self.take();
+                assert!(reached.len() <= 1, "one push, one call: {reached:?}");
+                match reached.pop()? {
+                    Operation::ORMapPushDiff { payload, .. } => Some(payload.payload.entries),
+                    other => panic!("expected a push, got {other:?}"),
+                }
+            }
+        }
+
+        impl Service<Operation> for Reached {
+            type Response = OperationResponse;
+            type Error = OperationError;
+            type Future = std::future::Ready<Result<OperationResponse, OperationError>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, op: Operation) -> Self::Future {
+                self.0.lock().unwrap().push(op);
+                std::future::ready(Ok(OperationResponse::Empty))
+            }
+        }
+
+        /// How the policy store answers.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Answers {
+            AtOnce,
+            AfterAWait,
+            GateFails,
+            ReadFails,
+        }
+
+        struct Store {
+            inner: InMemoryPolicyStore,
+            answers: Answers,
+        }
+
+        impl Store {
+            async fn wait(&self) {
+                if self.answers == Answers::AfterAWait {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        #[async_trait]
+        impl PolicyStore for Store {
+            async fn get_policies(&self, map: &str) -> Result<Vec<PermissionPolicy>, PolicyError> {
+                self.wait().await;
+                if self.answers == Answers::ReadFails {
+                    return Err(PolicyError::Internal("injected".to_string()));
+                }
+                self.inner.get_policies(map).await
+            }
+            async fn list_policies(&self) -> Result<Vec<PermissionPolicy>, PolicyError> {
+                self.inner.list_policies().await
+            }
+            async fn upsert_policy(&self, policy: PermissionPolicy) -> Result<(), PolicyError> {
+                self.inner.upsert_policy(policy).await
+            }
+            async fn delete_policy(&self, id: &str) -> Result<(), PolicyError> {
+                self.inner.delete_policy(id).await
+            }
+            async fn is_configured(&self) -> Result<bool, PolicyError> {
+                self.wait().await;
+                if self.answers == Answers::GateFails {
+                    return Err(PolicyError::Internal("injected".to_string()));
+                }
+                self.inner.is_configured().await
+            }
+        }
+
+        /// The layer over `Reached`; a configured store allows writes of
+        /// `ok:*` keys in every map, `ok:secret` excepted.
+        async fn layered(
+            configured: bool,
+            answers: Answers,
+            tenancy: bool,
+        ) -> (AuthorizationService<Reached>, Reached) {
+            let store = Store {
+                inner: InMemoryPolicyStore::new(),
+                answers,
+            };
+            if configured {
+                for (id, key, effect) in [
+                    ("ok-keys", "ok:*", PolicyEffect::Allow),
+                    ("not-this-one", "ok:secret", PolicyEffect::Deny),
+                ] {
+                    store
+                        .upsert_policy(PermissionPolicy {
+                            id: id.to_string(),
+                            map_pattern: "**".to_string(),
+                            key_pattern: Some(key.to_string()),
+                            action: PermissionAction::Write,
+                            effect,
+                            condition: None,
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+            let reached = Reached::default();
+            let evaluator = PolicyEvaluator::new(Arc::new(store)).with_tenancy(tenancy);
+            let svc = AuthorizationLayer::new(Arc::new(evaluator)).layer(reached.clone());
+            (svc, reached)
+        }
+
+        fn ctx(service_name: &'static str) -> OperationContext {
+            let mut ctx = client_ctx(service_name, CallerOrigin::Client);
+            ctx.principal = Some(Principal {
+                id: "alice".to_string(),
+                roles: vec![],
+                tenant: Some("t".to_string()),
+                kind: PrincipalKind::User,
+            });
+            ctx
+        }
+
+        /// An entry whose content is unlike that of any other `n`.
+        fn entry(key: &str, n: u32) -> ORMapEntry {
+            ORMapEntry {
+                key: key.to_string(),
+                records: vec![ORMapRecord {
+                    value: rmpv::Value::from(n),
+                    timestamp: make_timestamp(),
+                    tag: format!("{n}:0:c"),
+                    ttl_ms: Some(u64::from(n)),
+                }],
+                tombstones: vec![format!("{n}:1:c")],
+            }
+        }
+
+        fn entries(keys: &[&str]) -> Vec<ORMapEntry> {
+            keys.iter().zip(1..).map(|(key, n)| entry(key, n)).collect()
+        }
+
+        fn push(map: &str, keys: &[&str]) -> Operation {
+            Operation::ORMapPushDiff {
+                ctx: ctx(service_names::SYNC),
+                payload: ORMapPushDiff {
+                    payload: ORMapPushDiffPayload {
+                        map_name: map.to_string(),
+                        entries: entries(keys),
+                    },
+                },
+            }
+        }
+
+        async fn call(
+            svc: &mut AuthorizationService<Reached>,
+            op: Operation,
+        ) -> Result<OperationResponse, OperationError> {
+            ServiceExt::ready(svc).await.unwrap().call(op).await
+        }
+
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)] // one filter, its shapes and its whole-push refusals
+        async fn a_push_reaches_the_service_without_its_denied_entries() {
+            let mixed: [(&str, &[&str]); 6] = [
+                ("first", &["no:1", "ok:1", "ok:2"]),
+                ("middle", &["ok:1", "no:1", "ok:2"]),
+                ("last", &["ok:1", "ok:2", "no:1"]),
+                ("several", &["no:1", "ok:1", "ok:secret", "no:2", "ok:2"]),
+                ("a denied key twice", &["no:1", "ok:1", "no:1", "ok:2"]),
+                ("an allowed key twice", &["ok:1", "no:1", "ok:1"]),
+            ];
+            for answers in [Answers::AtOnce, Answers::AfterAWait] {
+                let (mut svc, reached) = layered(true, answers, false).await;
+                for (label, keys) in mixed {
+                    let result = call(&mut svc, push(MAP, keys)).await;
+                    assert!(
+                        matches!(result, Ok(OperationResponse::Empty)),
+                        "{answers:?}, {label}: {result:?}"
+                    );
+                    let mut allowed = entries(keys);
+                    allowed.retain(|e| e.key == "ok:1" || e.key == "ok:2");
+                    assert_eq!(reached.entries(), Some(allowed), "{answers:?}, {label}");
+                }
+                // Without entries it is judged as an operation that names no
+                // key, which no allow with a `keyPattern` matches.
+                for (label, keys) in [
+                    ("all denied", &["no:1", "ok:secret"][..]),
+                    ("no entries", &[]),
+                ] {
+                    let result = call(&mut svc, push(MAP, keys)).await;
+                    assert!(
+                        matches!(&result, Err(OperationError::Forbidden { map_name }) if map_name == MAP),
+                        "{answers:?}, {label}: {result:?}"
+                    );
+                    let entries = reached.entries().unwrap_or_default();
+                    assert_eq!(entries, vec![], "{answers:?}, {label}");
+                }
+            }
+            // Not only without entries: the service is not called at all.
+            let (mut svc, reached) = layered(true, Answers::AtOnce, false).await;
+            let _ = call(&mut svc, push(MAP, &["no:1", "no:2"])).await;
+            assert!(reached.take().is_empty(), "all denied: not called");
+
+            let keys = ["no:1", "ok:1"];
+            let (mut svc, reached) = layered(false, Answers::AtOnce, false).await;
+            assert!(call(&mut svc, push(MAP, &keys)).await.is_ok());
+            assert_eq!(reached.entries(), Some(entries(&keys)), "no policy at all");
+
+            // The rules are read once for the push, so a read that fails denies
+            // all of it.
+            for answers in [Answers::GateFails, Answers::ReadFails] {
+                let (mut svc, reached) = layered(true, answers, false).await;
+                let result = call(&mut svc, push(MAP, &["ok:1", "ok:2"])).await;
+                assert!(
+                    matches!(&result, Err(OperationError::Forbidden { map_name }) if map_name == MAP),
+                    "{answers:?}: {result:?}"
+                );
+                assert_eq!(reached.entries(), None, "{answers:?}: not called");
+            }
+
+            // What the map's name decides refuses the push whole.
+            let (mut svc, reached) = layered(true, Answers::AtOnce, true).await;
+            assert!(call(&mut svc, push(MAP, &["ok:1"])).await.is_ok());
+            assert_eq!(reached.take().len(), 1, "fixture: a map of the tenant");
+            for map in ["_topgun_x", "other.notes"] {
+                let result = call(&mut svc, push(map, &["ok:1", "no:1"])).await;
+                assert!(
+                    matches!(result, Err(OperationError::Forbidden { .. })),
+                    "{map}: {result:?}"
+                );
+            }
+            let result = call(&mut svc, push("t.notes__backup", &["ok:1", "no:1"])).await;
+            assert!(
+                matches!(result, Err(OperationError::InvalidMapName { .. })),
+                "{result:?}"
+            );
+
+            // Every other operation of several keys is refused by one of them.
+            let batch = Operation::OpBatch {
+                ctx: ctx(service_names::CRDT),
+                payload: sync::OpBatchMessage {
+                    payload: sync::OpBatchPayload {
+                        ops: ["ok:1", "no:1", "ok:2"]
+                            .map(|key| base::ClientOp {
+                                map_name: MAP.to_string(),
+                                key: key.to_string(),
+                                ..Default::default()
+                            })
+                            .to_vec(),
+                        ..Default::default()
+                    },
+                },
+            };
+            let entry_batch = Operation::EntryProcessBatch {
+                ctx: ctx(service_names::PERSISTENCE),
+                payload: messaging::EntryProcessBatchData {
+                    request_id: "r".to_string(),
+                    map_name: MAP.to_string(),
+                    keys: ["ok:1", "no:1"].map(str::to_string).to_vec(),
+                    processor: noop_processor(),
+                },
+            };
+            let _ = reached.take();
+            for op in [batch, entry_batch] {
+                let result = call(&mut svc, op).await;
+                assert!(
+                    matches!(result, Err(OperationError::Forbidden { .. })),
+                    "{result:?}"
+                );
+            }
+        }
+
+        /// The service is called late for a push, from inside its future. A call
+        /// that panics there, and a push that is cut while it is judged, leave
+        /// the lock of the layer and the permit of the load shedder free.
+        #[tokio::test]
+        async fn a_late_call_that_panics_or_is_cut_blocks_no_later_operation() {
+            use crate::service::middleware::{LoadShedLayer, TimeoutLayer};
+
+            struct PanicsOnce(bool, Reached);
+            impl Service<Operation> for PanicsOnce {
+                type Response = OperationResponse;
+                type Error = OperationError;
+                type Future = std::future::Ready<Result<OperationResponse, OperationError>>;
+
+                fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                    Poll::Ready(Ok(()))
+                }
+
+                fn call(&mut self, op: Operation) -> Self::Future {
+                    assert!(std::mem::replace(&mut self.0, true), "injected");
+                    self.1.call(op)
+                }
+            }
+
+            let (layer, reached) = layered(true, Answers::AfterAWait, false).await;
+            let evaluator = Arc::clone(&layer.evaluator);
+            let mut svc = LoadShedLayer::new(1).layer(TimeoutLayer.layer(
+                AuthorizationLayer::new(evaluator).layer(PanicsOnce(false, reached.clone())),
+            ));
+
+            let call = ServiceExt::ready(&mut svc)
+                .await
+                .unwrap()
+                .call(push(MAP, &["ok:1"]));
+            let panicked = tokio::spawn(call).await.expect_err("the service panics");
+            assert!(panicked.is_panic(), "{panicked:?}");
+
+            // Cut at the first wait of the policy store.
+            let mut op = push(MAP, &["ok:1"]);
+            if let Operation::ORMapPushDiff { ctx, .. } = &mut op {
+                ctx.call_timeout_ms = 0;
+            }
+            let result = ServiceExt::ready(&mut svc).await.unwrap().call(op).await;
+            assert!(
+                matches!(result, Err(OperationError::Timeout { .. })),
+                "{result:?}"
+            );
+            assert_eq!(reached.entries(), None, "the cut push is not handed on");
+
+            let result = ServiceExt::ready(&mut svc)
+                .await
+                .unwrap()
+                .call(push(MAP, &["ok:1"]))
+                .await;
+            assert!(matches!(result, Ok(OperationResponse::Empty)), "{result:?}");
+            assert_eq!(reached.entries(), Some(entries(&["ok:1"])));
+        }
+
+        /// The line of a push that lost entries to the policy says how many and
+        /// from which connection, and names no key, value, tag or principal.
+        #[test]
+        fn refused_entries_are_counted_and_said_by_reason() {
+            use crate::network::connection::ConnectionId;
+
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let lines = metrics::with_local_recorder(&recorder, || {
+                crate::service::domain::sync::tests::warnings_of(async {
+                    let (mut svc, _) = layered(true, Answers::AtOnce, false).await;
+                    svc.refused_push_log = Box::leak(Box::new(RefusedPushLog::new()));
+                    for keys in [&["no:1", "ok:1", "no:2"][..], &["no:1", "no:2", "no:3"]] {
+                        let mut op = push(MAP, keys);
+                        op.set_connection_id(ConnectionId(77));
+                        let _ = call(&mut svc, op).await;
+                    }
+                })
+            });
+            let [line] = lines.as_slice() else {
+                panic!("want one line in the window, got {lines:#?}");
+            };
+            for part in [
+                "WARN",
+                MAP,
+                "connection_id=77",
+                "reason=\"policy\"",
+                "refused=2",
+                "suppressed=0",
+            ] {
+                assert!(line.contains(part), "{part} is missing: {line}");
+            }
+            for hidden in ["no:", "ok:", ":0:c", "alice"] {
+                assert!(!line.contains(hidden), "{hidden} is shown: {line}");
+            }
+            // Counted all the same, also for the push that lost everything.
+            let counted = "topgun_or_push_entries_refused_total{reason=\"policy\"} 5";
+            assert!(
+                handle.render().lines().any(|line| line == counted),
+                "{}",
+                handle.render()
             );
         }
     }
