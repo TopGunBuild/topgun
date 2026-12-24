@@ -3666,6 +3666,63 @@ mod tests {
             }
         }
 
+        /// The service is called late for a push, from inside its future. A call
+        /// that panics there, and a push that is cut while it is judged, leave
+        /// the lock of the layer and the permit of the load shedder free.
+        #[tokio::test]
+        async fn a_late_call_that_panics_or_is_cut_blocks_no_later_operation() {
+            use crate::service::middleware::{LoadShedLayer, TimeoutLayer};
+
+            struct PanicsOnce(bool, Reached);
+            impl Service<Operation> for PanicsOnce {
+                type Response = OperationResponse;
+                type Error = OperationError;
+                type Future = std::future::Ready<Result<OperationResponse, OperationError>>;
+
+                fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                    Poll::Ready(Ok(()))
+                }
+
+                fn call(&mut self, op: Operation) -> Self::Future {
+                    assert!(std::mem::replace(&mut self.0, true), "injected");
+                    self.1.call(op)
+                }
+            }
+
+            let (layer, reached) = layered(true, Answers::AfterAWait, false).await;
+            let evaluator = Arc::clone(&layer.evaluator);
+            let mut svc = LoadShedLayer::new(1).layer(TimeoutLayer.layer(
+                AuthorizationLayer::new(evaluator).layer(PanicsOnce(false, reached.clone())),
+            ));
+
+            let call = ServiceExt::ready(&mut svc)
+                .await
+                .unwrap()
+                .call(push(MAP, &["ok:1"]));
+            let panicked = tokio::spawn(call).await.expect_err("the service panics");
+            assert!(panicked.is_panic(), "{panicked:?}");
+
+            // Cut at the first wait of the policy store.
+            let mut op = push(MAP, &["ok:1"]);
+            if let Operation::ORMapPushDiff { ctx, .. } = &mut op {
+                ctx.call_timeout_ms = 0;
+            }
+            let result = ServiceExt::ready(&mut svc).await.unwrap().call(op).await;
+            assert!(
+                matches!(result, Err(OperationError::Timeout { .. })),
+                "{result:?}"
+            );
+            assert_eq!(reached.entries(), None, "the cut push is not handed on");
+
+            let result = ServiceExt::ready(&mut svc)
+                .await
+                .unwrap()
+                .call(push(MAP, &["ok:1"]))
+                .await;
+            assert!(matches!(result, Ok(OperationResponse::Empty)), "{result:?}");
+            assert_eq!(reached.entries(), Some(entries(&["ok:1"])));
+        }
+
         /// The line of a push that lost entries to the policy says how many and
         /// from which connection, and names no key, value, tag or principal.
         #[test]

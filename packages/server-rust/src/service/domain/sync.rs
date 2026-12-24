@@ -1638,8 +1638,10 @@ impl SyncService {
                 Some(record) => Some(record.tag.as_str()),
                 None => tombstones.next().map(String::as_str),
             });
+            let mut slot_read = false;
             let admitted = admit_or_tags(
                 || {
+                    slot_read = true;
                     self.record_store_factory
                         .get_or_create(&map_name, hash_to_partition(&entry.key))
                 },
@@ -1655,6 +1657,12 @@ impl SyncService {
                     first_refusal.get_or_insert(refusal);
                 }
                 Err(transient) => return Err(transient),
+            }
+            // The read of a resident slot copies it whole and never waits, and
+            // the time limit of an operation acts only where it waits: without
+            // this, one message could hold the worker for minutes.
+            if slot_read {
+                tokio::task::yield_now().await;
             }
         }
         if let Some(refusal) = first_refusal {
@@ -1923,6 +1931,11 @@ impl SyncService {
                 if e.downcast_ref::<RecordTooLarge>().is_some() {
                     *over_limit += 1;
                     PushRefusal::RecordLimit.count(1);
+                    // The refusal cloned and walked the whole slot and came
+                    // ahead of the write-ahead append, the wait at which the
+                    // time limit cuts a push. The key's writer is held as over
+                    // that append.
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 return Err(OperationError::Internal(anyhow::anyhow!("{e}")));
@@ -7555,6 +7568,116 @@ pub(crate) mod tests {
         assert_eq!(rig.slot(MAP, "refused").await, None);
         assert_eq!(rig.slot(MAP, "held").await, held, "not reached");
         assert_eq!(rig.announced(), ["fits"]);
+    }
+
+    /// Sends `entries` through the real time limit of `LIMIT_MS`, on a clock that
+    /// moves 1 ms each time the push gives its task back: the outcome depends on
+    /// how often it does, not on the speed of the machine.
+    async fn push_under_the_time_limit(
+        rig: &BufferedRig,
+        map: &str,
+        entries: Vec<ORMapEntry>,
+    ) -> Result<OperationResponse, OperationError> {
+        use tower::Layer;
+
+        const LIMIT_MS: u64 = 20;
+
+        tokio::time::pause();
+        let clock = tokio::spawn(async {
+            loop {
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let mut ctx = make_ctx(service_names::SYNC);
+        ctx.call_timeout_ms = LIMIT_MS;
+        let result = crate::service::middleware::TimeoutLayer
+            .layer(Arc::clone(&rig.svc))
+            .oneshot(push_entries(ctx, map, entries))
+            .await;
+        clock.abort();
+        result
+    }
+
+    /// Entries that each cost a read of their slot in the tag check, refused or
+    /// not, leave the push under the time limit, and a push cut there has merged
+    /// nothing (TG-MRK-001).
+    #[test]
+    fn a_push_is_cut_while_its_tags_are_judged() {
+        const MAP: &str = "cut-in-the-scan";
+        const HELD: &str = "1:0:n#1";
+
+        for (label, tag) in [("refused", "a|b"), ("held by the slot", HELD)] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            block_on_under(&recorder, async {
+                let mut rig = BufferedRig::new(MAP, 10_000, u64::MAX);
+                rig.factory
+                    .get_or_create(MAP, hash_to_partition("slot"))
+                    .put(
+                        &KeyWriteToken::for_test(MAP, "slot"),
+                        "slot",
+                        RecordValue::OrMap {
+                            records: Vec::new(),
+                            tombstones: vec![HELD.to_string()],
+                        },
+                        CallerProvenance::CrdtMerge,
+                    )
+                    .await
+                    .expect("seed the slot");
+
+                let mut entries = vec![pushed_entry("ahead", &["1:0:n-1"], &[])];
+                entries.extend((0..500).map(|_| pushed_entry("slot", &[], &[tag])));
+                let result = push_under_the_time_limit(&rig, MAP, entries).await;
+                assert!(
+                    matches!(result, Err(OperationError::Timeout { .. })),
+                    "{label}: {result:?}"
+                );
+                assert_eq!(rig.slot(MAP, "ahead").await, None, "{label}");
+                assert_eq!(rig.announced(), Vec::<String>::new(), "{label}");
+                assert_eq!(refused_series(&handle.render()), [Some(0); 3], "{label}");
+            });
+        }
+    }
+
+    /// Entries refused at the per-record limit leave the push under the time
+    /// limit; what it merged and counted before it is cut there stays, and the
+    /// writer of the key is free (TG-WB-012).
+    #[test]
+    fn a_push_is_cut_among_entries_over_the_record_limit() {
+        const MAP: &str = "cut-in-the-merge";
+        const OVER: u64 = 500;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        block_on_under(&recorder, async {
+            let mut rig = BufferedRig::new(MAP, 10_000, 4_000);
+            rig.push(MAP, vec![sized_entry("full", "s1", 2_500)])
+                .await
+                .expect("seed the slot above half the limit");
+            let seeded = rig.slot(MAP, "full").await;
+            let _ = rig.announced();
+
+            let mut entries = vec![sized_entry("ahead", "a1", 10)];
+            entries.extend((0..OVER).map(|n| sized_entry("full", &format!("x{n}"), 1_500)));
+            entries.push(sized_entry("behind", "b1", 10));
+            let result = push_under_the_time_limit(&rig, MAP, entries).await;
+            assert!(
+                matches!(result, Err(OperationError::Timeout { .. })),
+                "{result:?}"
+            );
+            assert_eq!(stored_record_count(&rig.factory, MAP, "ahead").await, 1);
+            assert_eq!(rig.slot(MAP, "behind").await, None, "not reached");
+            assert_eq!(rig.slot(MAP, "full").await, seeded, "the full slot");
+            assert_eq!(rig.announced(), ["ahead"]);
+            let [_, _, counted] = refused_series(&handle.render());
+            assert!(
+                counted.is_some_and(|n| 0 < n && n < OVER),
+                "the refusals before the cut are counted: {counted:?}"
+            );
+            rig.push(MAP, vec![sized_entry("full", "s2", 10)])
+                .await
+                .expect("the next write of the key");
+        });
     }
 
     /// The neighbours of a refused entry come back at every sync: each is
