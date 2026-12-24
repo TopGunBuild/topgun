@@ -5909,7 +5909,10 @@ weaker than a test.
   (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
   operation timeout. It first compiles the query's regular expressions one at a time and yields after
   each, so a frame full of costly ones holds neither the global worker nor a runtime thread for longer
-  than one of them takes; one that does not compile ends the task as (d) says. Then a live subscribe
+  than one of them takes; one that does not compile ends the task as (d) says. The whole check has the
+  time limit of a scan, 30 s (`QueryConfig::timeout_ms`), measured after each pattern: past it the query
+  is answered as a scan is that runs into the limit, with `QUERY_FAILED` of kind `internal`, and its
+  reservation, node permit and slot are released. Then a live subscribe
   takes a slot on its connection's outbound queue,
   which its snapshot is later sent through (`TG-LIVE-001`(c)); when none is free it gives its
   node permit (c) back, waits for a slot with no timeout, and then waits for a node permit again,
@@ -5977,6 +5980,12 @@ weaker than a test.
   is fixed and carries no map name, tenant or text of the error. It tells the caller only that its
   own request was refused.
 - **Not claimed:**
+  - The place among the answers of a `QUERY_SUB` that does not decode: nothing of it reaches the global
+    worker, so the read loop does not wait for it as (c) says for the others, and its `QUERY_FAILED` may
+    come after the answer to a later frame.
+  - That the node permits are free of costly patterns: a check holds its permit for up to 30 s and one
+    pattern more, so eight connections with 32 such queries each can have every other `QUERY_SUB` of the
+    node refused as `Overloaded` for that long (TODO-1203).
   - That regular expressions are cheap once a query is admitted. They are compiled again for every row:
     in the scan, on a runtime thread in batches of up to 1024 rows without a yield, so the scan's own
     limit of 30 s fires only between batches, and for every write of the map on the map's fan-out lane,
@@ -6066,6 +6075,7 @@ weaker than a test.
   `a_cancelled_connection_ends_its_subscribe_task`,
   `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
   `a_refused_pattern_releases_what_the_subscribe_held`,
+  `a_pattern_check_past_the_limit_of_a_scan_is_answered_and_releases`,
   `an_unsubscribe_while_waiting_for_a_permit_leaves_nothing`,
   `a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing`,
   `subscribe_tasks_past_the_bound_are_refused_before_registering`,
@@ -6584,10 +6594,13 @@ weaker than a test.
     the server; and `_key` in a filter names the key in the first answer only. A null or undefined value
     in `where` matches nothing on either side.
   - What differs between the two engines of regular expressions, listed with both answers as
-    `differences` in the vectors: `\w`, `\d`, `\b` beyond ASCII, `.` on a carriage return, inline
-    flags; lookaround and backreferences, which the server refuses (`TG-LIVE-006`).
+    `differences` in the vectors: `\w`, `\d`, `\s`, `\b` beyond ASCII; `.` on a carriage return and on
+    U+2028 and U+2029; inline flags, `\z`, `\<` and `\>`, classes of POSIX, `&&` in a class, possessive
+    quantifiers; a `]` or `}` that closes nothing beside `\p{…}`; lookaround and backreferences, which
+    the server refuses (`TG-LIVE-006`).
   - `valueRef`, which the client ignores and offers nowhere; a field set to `undefined` inside an object
-    given as a value; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
+    given as a value, and `undefined` inside a list given to `equal` or `notEqual`, which the server
+    receives as null; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
     asks; a `like` pattern above an engine's size limit.
   - A 2.x server or client: they answer by their own rules.
 - **Maintaining code:** `packages/core/src/predicate.ts` (`evaluatePredicate`, `matchesPattern`,
@@ -6598,7 +6611,8 @@ weaker than a test.
   `packages/core/src/__tests__/predicate-vectors.test.ts` and, over a real server as first answers, live
   updates and offline, `tests/integration-rust/predicate-agreement.test.ts`; for (c) and (e) at length
   `equal_objects_of_many_names_are_compared_without_a_nested_search` and
-  `a_long_literal_pattern_is_searched_as_text`; for (f) `policy_conditions_keep_their_answers`
+  `a_long_literal_pattern_is_searched_as_text`, and for the escapes the client rewrites
+  `an_escaped_sign_is_the_sign_itself`; for (f) `policy_conditions_keep_their_answers`
   (`agreement_tests.rs`).
 - **Violation consequence:** rows shown from the device vanish or appear when the server answers; a
   filter that matches too much shows, and through the better-auth adapter deletes, rows nobody named; a

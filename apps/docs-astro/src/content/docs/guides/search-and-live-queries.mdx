@@ -229,7 +229,7 @@ const inKyiv = Predicates.equal('address.city', 'Kyiv');
 - Numbers compare with numbers and text with text: `'10'` is not greater than `5`.
 - `contains`, `startsWith` and `endsWith` look for exactly the text you give, upper and lower case included. **Use them for text a user typed.** `contains` also finds an element of a list; a number finds elements only, never digits in a text. An empty text is contained in every text.
 - `like` is a pattern: `%` is any text on one line, `_` one character, case is ignored, and there is no way to escape the two.
-- `regex`: write classes out (`[0-9]`, `[A-Za-z]`). `\d`, `\w` and `\b` treat letters outside ASCII differently on the device and on the server. Lookahead and backreferences work on the device only; the server answers such a query with an error.
+- `regex`: write classes out (`[0-9]`, `[A-Za-z]`). `\d`, `\w`, `\s` and `\b` treat characters outside ASCII differently on the device and on the server. Do not rely on inline flags such as `(?i)`: the server knows them, a device may not. Lookahead and backreferences work on the device only; the server answers such a query with an error.
 
 ---
 

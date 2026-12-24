@@ -35,7 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are case-sensitive, as better-auth defines it. As with its SQL adapters, `ne` and `not_in` no longer
   return rows without the field. **You see it in the admin plugin:** the search in the list of users
   distinguishes upper and lower case, and the filter `ne` on `banned` leaves out users who have no such
-  field; ask for `eq` null as well.
+  field; ask for `eq` null as well. **A field renamed to a name with a dot**
+  (`fields: { email: 'contact.email' }`) can no longer be filtered by, because a dot is a step into an
+  object: such a request, a sign-in included, now throws an error that names the field. Rename the field
+  and write its rows again before you upgrade.
 - **Fixed (client, react, server): `where: { owner: undefined }` returned every row.** With a 3.0
   client it returns none; a 2.x client still sends the query without the condition, so update the
   clients. `where: { owner: null }` returns none either: use `isNull`. `useQuery` and `useHybridQuery`
