@@ -432,8 +432,8 @@ describe('a record the policy refuses does not hold back the others', () => {
     expect(shown(bob)).toEqual({ ...allowed, held: ['H'] });
     expect(await stored()).toEqual({ ...allowed, held: ['H'] });
     // One sync offered every key once, and a refused one in one message with allowed ones.
-    const pushes = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP).map((frame) =>
-      frame.payload.entries.map((entry) => entry.key),
+    const pushes: string[][] = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP).map((frame) =>
+      frame.payload.entries.map((entry: { key: string }) => entry.key),
     );
     expect(pushes.flat().sort()).toEqual([...Object.keys(allowed), 'held', 'refused'].sort());
     expect(
