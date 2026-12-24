@@ -2911,9 +2911,11 @@ impl DeviceRows {
     /// Take `row` as the device's latest: store it, or keep it for a retry.
     async fn put(&mut self, client: ClientId, row: DeviceRow) {
         match row {
-            // The cursor before a pin has ended; one after it may be lower.
+            // The cursor before a pin has ended; one after it may be lower. A pin needs no read,
+            // so a failed one no longer counts, or a refused pin would not end its round.
             DeviceRow::Pin(_) => {
                 self.high_water.insert(client.clone(), 0);
+                self.seed_load_warned.remove(&client);
             }
             // A stale racing advance must not displace the higher one that waits.
             DeviceRow::Cursor(epoch) => {
@@ -9226,6 +9228,7 @@ pub(crate) mod prune_boundary_tests {
         refused: AtomicU64,
         refuse_boundary: AtomicBool,
         refuse_records: AtomicBool,
+        refuse_reads: AtomicBool,
         break_records: AtomicBool,
         refuse_deletes: AtomicBool,
         hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -9239,6 +9242,7 @@ pub(crate) mod prune_boundary_tests {
                 refused: AtomicU64::new(0),
                 refuse_boundary: AtomicBool::new(false),
                 refuse_records: AtomicBool::new(false),
+                refuse_reads: AtomicBool::new(false),
                 break_records: AtomicBool::new(false),
                 refuse_deletes: AtomicBool::new(false),
                 hold: Mutex::new(None),
@@ -9333,6 +9337,9 @@ pub(crate) mod prune_boundary_tests {
         }
 
         fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
+            if self.refuse_reads.load(Ordering::SeqCst) {
+                return Err(KvError::Other(anyhow::anyhow!("read refused")));
+            }
             self.inner.snapshot()
         }
 
@@ -10708,6 +10715,39 @@ pub(crate) mod prune_boundary_tests {
             true
         })
         .await;
+        p.close().await;
+    }
+
+    /// A device whose row could not be read, and that was pinned since, has nothing left to read:
+    /// the refusal of its pin ends the round like any other.
+    #[tokio::test]
+    async fn a_refused_pin_ends_the_round_also_after_a_failed_read() {
+        const DEVICES: u64 = 8;
+        let engine = mem();
+        let p = Process::start_with(&engine, 1, 1).await;
+        p.remove("a").await;
+        engine.refuse_reads.store(true, Ordering::SeqCst);
+        let clients: Vec<ClientId> = (0..DEVICES).map(|n| device(&format!("d{n}"))).collect();
+        for (n, client) in (0..).zip(&clients) {
+            p.resync(n, client).await;
+        }
+        for tag in ["b", "c", "d"] {
+            p.frontier.stamp_tombstone(MAP, "other", tag);
+        }
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        for client in &clients {
+            p.frontier.hold_tombstones_for(client);
+            assert_eq!(p.frontier.cursor(client), None, "fixture: pinned");
+        }
+        p.frontier.quiesce_persists().await;
+        engine.refuse_reads.store(false, Ordering::SeqCst);
+        engine.refused.store(0, Ordering::SeqCst);
+        tokio::time::sleep(ROW_RETRY_INTERVAL * 5 / 2).await;
+        let refused = engine.refused.load(Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&refused),
+            "one pin a round, at most three rounds: {refused}"
+        );
         p.close().await;
     }
 
