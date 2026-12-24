@@ -20,6 +20,7 @@ on:
       - 'pnpm-workspace.yaml'
       - 'tsconfig.json'
       - 'eslint.config.mjs'
+      - 'scripts/check-built-packages.mjs'
       - '.github/workflows/node.yml'
   pull_request:
     branches: [main, develop]
@@ -40,6 +41,7 @@ on:
       - 'pnpm-workspace.yaml'
       - 'tsconfig.json'
       - 'eslint.config.mjs'
+      - 'scripts/check-built-packages.mjs'
       - '.github/workflows/node.yml'
 
 permissions:

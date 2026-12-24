@@ -170,6 +170,7 @@ function declarations(name) {
     const program = ts.createProgram([join(dist(name), entry)], { skipLibCheck: true, types: [] });
     const checker = program.getTypeChecker();
     const file = program.getSourceFile(join(dist(name), entry));
+    if (!file) throw new Error(`packages/${name}/dist/${entry} is missing`);
     const exported = new Map(
       checker.getExportsOfModule(checker.getSymbolAtLocation(file)).map((s) => [s.name, s]),
     );

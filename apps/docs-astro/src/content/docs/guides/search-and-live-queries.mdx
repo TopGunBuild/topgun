@@ -74,6 +74,10 @@ export function ActiveTodos() {
 
   const { update } = useMutation<Todo>('todos');
 
+  // update() replaces the whole value under the key, so write the full record back
+  const complete = ({ _key, ...todo }: (typeof todos)[number]) =>
+    update(_key, { ...todo, completed: true });
+
   if (loading) return <p>Loading...</p>;
   if (error) return <p>Error: {error.message}</p>;
 
@@ -84,7 +88,7 @@ export function ActiveTodos() {
           <input
             type="checkbox"
             checked={todo.completed}
-            onChange={() => update(todo._key, { completed: true })}
+            onChange={() => complete(todo)}
           />
           {todo.text}
         </li>
@@ -242,7 +246,21 @@ export function ProductSearch() {
   <CodeBlock title="components/ProductSearch.tsx" language="tsx" code={filterTextCode} />
 </div>
 
-If you need the results ranked by relevance, use `client.search()` below while the server is reachable. Offline, put the rows your app holds into a `FullTextIndex` from `@topgunbuild/core` (`buildFromEntries`) and call its `search`.
+If you need the results ranked by relevance, use `client.search()` below while the server is reachable. Offline, index the rows your app holds with `FullTextIndex` from `@topgunbuild/core`. Its `search` returns the key of each row as `docId`, best match first:
+
+```typescript
+import { FullTextIndex } from '@topgunbuild/core';
+
+const products = [
+  { _key: 'p1', name: 'Red running shoes' },
+  { _key: 'p2', name: 'Blue jacket' },
+];
+
+const index = new FullTextIndex({ fields: ['name'] });
+index.buildFromEntries(products.map((p) => [p._key, { ...p }]));
+
+const found = index.search('running'); // [{ docId: 'p1', score: …, matchedTerms: […] }]
+```
 
 ---
 

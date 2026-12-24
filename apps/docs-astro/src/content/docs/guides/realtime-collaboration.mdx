@@ -98,8 +98,9 @@ export function CollaborativeDocument({ docId }: { docId: string }) {
   // Mutations apply locally first, sync to server in the background
   const { update } = useMutation<DocumentBlock>(mapName);
 
-  const handleEdit = (blockKey: string, content: string) => {
-    update(blockKey, { content, updatedAt: Date.now() });
+  // update() replaces the whole value under the key, so write the full record back
+  const handleEdit = ({ _key, ...block }: (typeof blocks)[number], content: string) => {
+    update(_key, { ...block, content, updatedAt: Date.now() });
   };
 
   if (loading) return <p>Loading document...</p>;
@@ -110,7 +111,7 @@ export function CollaborativeDocument({ docId }: { docId: string }) {
         <textarea
           key={block._key}
           defaultValue={block.content}
-          onBlur={(e) => handleEdit(block._key, e.target.value)}
+          onBlur={(e) => handleEdit(block, e.target.value)}
         />
       ))}
     </div>

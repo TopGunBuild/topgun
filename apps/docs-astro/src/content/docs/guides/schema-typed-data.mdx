@@ -150,8 +150,9 @@ function TodoList() {
     // TS ERROR if you omit a required field or pass the wrong type
   };
 
-  const toggle = (key: string, current: boolean) => {
-    update(key, { completed: !current });
+  // update() replaces the whole value under the key, so write the full record back
+  const toggle = ({ _key, ...todo }: (typeof todos)[number]) => {
+    update(_key, { ...todo, completed: !todo.completed });
   };
 
   if (loading) return <p>Loading...</p>;
@@ -161,7 +162,7 @@ function TodoList() {
       <button onClick={addTodo}>Add</button>
       <ul>
         {todos.map(item => (
-          <li key={item._key} onClick={() => toggle(item._key, item.completed)}>
+          <li key={item._key} onClick={() => toggle(item)}>
             {item.text}
           </li>
         ))}

@@ -93,6 +93,10 @@ function TaskList() {
   const { data: tasks = [] } = useQuery<Task>('tasks');
   const { create, update } = useMutation<Task>('tasks');
 
+  // update() replaces the whole value under the key, so write the full record back
+  const toggle = ({ _key, ...task }: (typeof tasks)[number]) =>
+    update(_key, { ...task, done: !task.done });
+
   return (
     <ul>
       {tasks.map(task => (
@@ -100,7 +104,7 @@ function TaskList() {
           <input
             type="checkbox"
             checked={task.done}
-            onChange={() => update(task._key, { done: !task.done })}
+            onChange={() => toggle(task)}
           />
           {task.text}
         </li>
