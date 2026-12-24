@@ -177,9 +177,10 @@ describe('literal text, as the caller gives it', () => {
     });
   });
 
-  // The engine compiles no pattern above some 32 000 characters.
+  // The engine compiles no pattern with more than some 32 000 literal characters in a row.
   test.each([100_000, 500_000])('contains a text of %i characters', (length) => {
-    const long = 'ab.*'.repeat(length / 4);
+    const long = `${'x'.repeat(length - 4)}ab.*`;
+    expect(() => new RegExp(long).test('')).toThrow(SyntaxError);
     expect(evaluatePredicate(Predicates.contains('a', long), { a: `x${long}y` })).toBe(true);
     expect(evaluatePredicate(Predicates.contains('a', `${long}z`), { a: `x${long}y` })).toBe(false);
   });
