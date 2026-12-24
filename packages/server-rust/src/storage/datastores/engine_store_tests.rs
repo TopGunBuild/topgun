@@ -2500,7 +2500,8 @@ pub(super) mod cases {
 
     /// TG-OR-010: the prune boundary is one metadata row that is durable when a raise returns,
     /// never goes down, survives a reopen and a seal pass, and is no record. A refused raise is
-    /// not remembered as done; a malformed row refuses the open.
+    /// not remembered as done; a malformed row refuses the open, and so does the highest
+    /// number, because the recovery epoch has to lie above the boundary.
     pub(in super::super) fn s40<K: EngineKind>() {
         let fresh = K::fresh();
         let engine = &fresh.engine;
@@ -2546,6 +2547,7 @@ pub(super) mod cases {
         for (what, value) in [
             ("7 bytes", vec![0, 0, 0, 0, 0, 0, 5]),
             ("zero", 0u64.to_be_bytes().to_vec()),
+            ("the highest number", u64::MAX.to_be_bytes().to_vec()),
         ] {
             let fresh = K::fresh();
             let mut rows = meta_rows(1, 0, 1);
@@ -2553,6 +2555,13 @@ pub(super) mod cases {
             raw_put(&*fresh.engine, &rows);
             assert_refused_unchanged(&fresh.engine, what);
         }
+        let fresh = K::fresh();
+        let mut rows = meta_rows(1, 0, 1);
+        let highest = u64::MAX - 1;
+        rows.push((meta(b"prune_boundary"), highest.to_be_bytes().to_vec()));
+        raw_put(&*fresh.engine, &rows);
+        let store = open(&fresh.engine);
+        assert_eq!(store.prune_boundary().expect("read"), Some(highest));
     }
 
     fn median(mut samples: Vec<Duration>) -> Duration {

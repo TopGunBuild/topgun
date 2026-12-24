@@ -25,6 +25,7 @@ use tracing::Instrument;
 
 use crate::network::connection::{ConnectionId, ConnectionMetadata, ConnectionRegistry, OwedLoss};
 use crate::network::delta_stage::MapEventKind;
+use crate::network::device_identity::frontier_client_id;
 use crate::service::domain::journal::JournalStore;
 use crate::service::domain::key_writer::{KeyWriteToken, KeyWriterRegistry, OpMarkRef};
 use crate::service::domain::predicate::value_to_rmpv;
@@ -39,7 +40,7 @@ use crate::storage::record::{OrMapEntry, RecordValue};
 use crate::storage::wal::{OrDelta, RecoveredOpMark};
 use crate::storage::{CallerProvenance, MutateOutcome, RecordStore, RecordStoreFactory};
 use crate::tombstone_frontier::{Epoch, PruneEpochRecord, PruneExit, PrunePassRecord};
-use crate::tombstone_frontier_impl::{TombstoneFrontier, TombstoneRef};
+use crate::tombstone_frontier_impl::{PruneRequest, TombstoneFrontier, TombstoneRef};
 use crate::traits::SchemaProvider;
 
 pub mod applied_ops;
@@ -287,8 +288,9 @@ impl CrdtService {
     }
 
     /// Attaches the shared causal frontier, enabling server-authoritative epoch
-    /// stamping at `OR_REMOVE` apply and the dark wholesale prune over the OR
-    /// write path. Production wiring MUST pass the SAME `Arc<TombstoneFrontier>`
+    /// stamping at `OR_REMOVE` apply and the wake of the prune task after it; the
+    /// pass itself runs on that task ([`spawn_prune_task`]), not on the write
+    /// path. Production wiring MUST pass the SAME `Arc<TombstoneFrontier>`
     /// held in `AppState` and shared with `SyncService`.
     #[must_use]
     pub fn with_frontier(mut self, frontier: Arc<TombstoneFrontier>) -> Self {
@@ -402,6 +404,8 @@ impl CrdtService {
     ) -> Result<OperationResponse, OperationError> {
         let op = &msg.payload;
         let partition_id = ctx.partition_id.unwrap_or(0);
+        // Dropped after the op was applied.
+        let _prune_request;
 
         // Acquire metadata snapshot if a connection_id is present.
         // None means internal/system call — skip validation.
@@ -418,6 +422,8 @@ impl CrdtService {
             self.validate_schema_for_op(op)?;
             // Last, so an unauthorised op is refused before its slot is read.
             self.admit_or_op(op, Some(partition_id), true).await?;
+            _prune_request =
+                self.hold_tombstones_for_adder(&metadata_snapshot, std::slice::from_ref(op));
             (
                 StampPolicy::Mint,
                 ctx.principal.as_ref().map(ReplayScope::of),
@@ -551,6 +557,7 @@ impl CrdtService {
                 // Last, so an unauthorised op is refused before its slot is read.
                 self.admit_or_op(op, None, true).await?;
             }
+            let _prune_request = self.hold_tombstones_for_adder(&metadata_snapshot, ops);
             // All ops validated — apply them sequentially with sanitized timestamps.
             // Each op's partition is derived from its own key. A batch a transport
             // dispatches is already split and carries its partition; a batch built
@@ -648,6 +655,27 @@ impl CrdtService {
         }
 
         Ok(answer.into_response(last_id))
+    }
+
+    /// Makes the tombstone prune wait for the device behind `connection` before
+    /// admitted `ops` that hold an OR add are applied (`TG-OR-010`). The device may
+    /// lose the ack and send the add again after somebody removed the value, and then
+    /// only the tombstone tells the resend from a new add.
+    ///
+    /// The identity is read off the connection, never off the wire.
+    ///
+    /// The result is to be kept until the ops are applied.
+    fn hold_tombstones_for_adder(
+        &self,
+        connection: &ConnectionMetadata,
+        ops: &[ClientOp],
+    ) -> Option<PruneRequest<'_>> {
+        let (frontier, device_id) = (self.frontier.as_ref()?, connection.device_id.as_ref()?);
+        if !ops.iter().any(|op| classify_op(op) == OpClass::OrAdd) {
+            return None;
+        }
+        let principal = connection.principal.as_ref().map(|p| p.id.as_str());
+        frontier.hold_tombstones_for(&frontier_client_id(principal, device_id))
     }
 
     /// Snapshots connection metadata by ID, releasing the read lock immediately.
@@ -2578,8 +2606,12 @@ impl Drop for PrunePassGuard<'_> {
 /// Drains every currently prune-eligible epoch's tombstone refs out of the
 /// frontier index (BOTH call-site conjuncts —
 /// `is_epoch_prune_eligible(E) && durable_epoch_watermark >= E`) and drops each
-/// tag from its OR-Map record in storage (RAM + redb) under the per-key writer,
-/// so a concurrent OR write on the same key cannot flicker a pruned tag back in.
+/// tag from its OR-Map record in the engine and the durable store under the
+/// per-key writer, so a concurrent OR write on the same key cannot flicker a pruned
+/// tag back in.
+///
+/// The drain stores the prune boundary, synced, before it hands a ref out
+/// (TG-OR-010), and hands out nothing if the store refuses it.
 ///
 /// The real gate is the conjunction of both call-site checks:
 /// `is_epoch_prune_eligible(E)` (derived from the reclamation ceiling, which is
@@ -2588,8 +2620,9 @@ impl Drop for PrunePassGuard<'_> {
 /// recomputed from the live claim set per query, so it rises as tracked clients
 /// confirm-apply and falls when a laggard rejoins, and the durable watermark
 /// advances as the durable backend catches up, so the drained set grows over
-/// time in production rather than staying permanently empty. Shared by the OR
-/// write path (`crdt.rs`) and the SYNC leaf (`sync.rs`).
+/// time in production rather than staying permanently empty. Its one production
+/// caller is the prune task; the OR write path (`crdt.rs`) and the SYNC paths
+/// (`sync.rs`) only wake it (`request_prune`).
 ///
 /// A ref whose storage drop FAILS (read or write error) is handed back to the
 /// frontier via `restore_tombstone_ref` so a later sweep retries it — dropping
@@ -2629,10 +2662,12 @@ impl Drop for PrunePassGuard<'_> {
 /// - `epochs_drained` is the size of the per-epoch map, which only the same loop fills.
 ///
 /// So `considered = 0`, `empty_drain = true`, `epochs_drained = 0` is what this pass
-/// reports for BOTH of these, and it CANNOT DISTINGUISH THEM:
+/// reports for ALL of these, and it CANNOT DISTINGUISH THEM:
 ///
-/// 1. no epoch was eligible, so nothing was removed at all; and
-/// 2. an eligible epoch WAS removed from the index and returned zero refs.
+/// 1. no epoch was eligible, so nothing was removed at all;
+/// 2. an eligible epoch WAS removed from the index and returned zero refs; and
+/// 3. epochs were taken out and handed back, because the store refused the prune
+///    boundary. One `WARN` of the frontier names that.
 ///
 /// Case 2 is not hypothetical — the frontier attributes that removal as a completed
 /// drain and reports entry-side bytes for it, while this record reports the pass as
@@ -3144,7 +3179,6 @@ mod tests {
 
     use super::*;
     use crate::network::connection::{ConnectionKind, ConnectionRegistry};
-    use crate::network::device_identity::frontier_client_id;
     use crate::service::domain::query::QueryRegistry;
     use crate::service::domain::schema::SchemaService;
     use crate::service::operation::{service_names, OperationContext, OperationResponse};
@@ -6095,8 +6129,8 @@ mod tests {
     /// nothing on its own timeline. With an injected durability watermark and the
     /// low-water-mark STRICTLY past the epoch, the pass the trigger asks for then
     /// drops that epoch's tombstone from storage; a not-strictly-past epoch
-    /// survives. DARK by default — the injected watermark exercises the real drop
-    /// path.
+    /// survives. This frontier has no store, so its durability watermark stays 0 until
+    /// the test sets it.
     #[tokio::test]
     async fn ac4_prune_wired_into_or_write_path() {
         let (svc, factory, frontier) = make_service_with_frontier();
@@ -6115,7 +6149,7 @@ mod tests {
         let (_, tombs) = read_or_map(&factory, "m", "k1").await;
         assert!(
             tombs.contains(&"T1".to_string()),
-            "tombstone stored after OR_REMOVE (dark: watermark 0 -> no prune yet)"
+            "tombstone stored after OR_REMOVE (watermark 0 -> no prune yet)"
         );
         assert_eq!(frontier.current_epoch(), 2, "epochs 1..=2 stamped");
 
@@ -10267,6 +10301,171 @@ mod tests {
             "the writer is untracked (forgotten) from the frontier's view"
         );
         (svc, factory, conn)
+    }
+
+    /// The device behind an admitted OR add is waited for by the prune before the add changes
+    /// its slot (`TG-OR-010`); nobody else gets a claim here.
+    #[tokio::test]
+    async fn a_device_that_adds_is_waited_for() {
+        use crate::reclamation_registry::{ClaimScope, ReclamationBoundary as _};
+        use topgun_core::messages::base::ClientOp;
+        let or_add = |key: &str| ClientOp {
+            id: Some(format!("add-{key}")),
+            map_name: "m".to_string(),
+            key: key.to_string(),
+            or_record: Some(Some(topgun_core::ORMapRecord {
+                value: rmpv::Value::from(1),
+                timestamp: make_timestamp(),
+                tag: "R".to_string(),
+                ttl_ms: None,
+            })),
+            ..Default::default()
+        };
+        let or_remove = |key: &str, tag: &str| ClientOp {
+            or_record: None,
+            or_tag: Some(Some(tag.to_string())),
+            ..or_add(key)
+        };
+        let frame = |ctx: OperationContext, ops: &[ClientOp], batch: bool| {
+            if batch {
+                Operation::OpBatch {
+                    ctx,
+                    payload: OpBatchMessage {
+                        payload: topgun_core::messages::OpBatchPayload {
+                            ops: ops.to_vec(),
+                            ..Default::default()
+                        },
+                    },
+                }
+            } else {
+                Operation::ClientOp {
+                    ctx,
+                    payload: ClientOpMessage {
+                        payload: ops[0].clone(),
+                    },
+                }
+            }
+        };
+        let device = frontier_client_id(None, "dev-untracked");
+        let over = |conn: Option<ConnectionId>| {
+            let mut ctx = make_ctx_for_key("k1");
+            ctx.connection_id = conn;
+            ctx
+        };
+
+        for batch in [false, true] {
+            let (svc, factory, conn) = armed_service_with_untracked_device().await;
+            let frontier = Arc::clone(svc.frontier.as_ref().expect("wired"));
+            let ceiling = || frontier.reclamation().prune_ceiling(ClaimScope::Global);
+            assert_eq!(ceiling(), 0, "fixture: nobody is waited for");
+            let mut parked = svc.test_park_before_acquire("m", "k1");
+            let op = frame(over(Some(conn)), &[or_add("k1")], batch);
+            let adding = tokio::spawn(Arc::clone(&svc).oneshot(op));
+            parked.wait_parked().await;
+            assert_eq!(ceiling(), 1, "batch {batch}: before the slot changes");
+            assert!(read_or_map(&factory, "m", "k1").await.0.is_empty());
+            // Whoever removes the value now does so at the epoch of the claim or a later one.
+            frontier.stamp_tombstone("m", "k1", "R");
+            assert_eq!(ceiling(), 1);
+            parked.release();
+            adding.await.expect("join").expect("accepted");
+            assert!(!frontier.is_tracked(&device), "waited for, not admitted");
+        }
+
+        for (case, ops) in [
+            ("no OR add", vec![or_remove("k1", "R")]),
+            (
+                "a refused frame",
+                vec![or_add("k1"), or_remove("k1", "a|b")],
+            ),
+        ] {
+            let (svc, _, conn) = armed_service_with_untracked_device().await;
+            let answer = Arc::clone(&svc)
+                .oneshot(frame(over(Some(conn)), &ops, true))
+                .await;
+            assert_eq!(answer.is_err(), ops.len() > 1, "fixture: {case}");
+            let frontier = svc.frontier.as_ref().expect("wired");
+            assert_eq!(frontier.reclamation().claim(&device), None, "{case}");
+        }
+
+        // A connection without a device identity, and HTTP.
+        let (svc, _, conn) = armed_service_with_untracked_device().await;
+        let handle = svc.connection_registry.get(conn).expect("connected");
+        handle.metadata.write().await.device_id = None;
+        let mut http = over(None);
+        http.caller_origin = CallerOrigin::HttpClient;
+        http.principal = Some(topgun_core::Principal {
+            id: "user".to_string(),
+            roles: Vec::new(),
+            tenant: None,
+            kind: topgun_core::types::PrincipalKind::User,
+        });
+        for ctx in [over(Some(conn)), http] {
+            for batch in [false, true] {
+                Arc::clone(&svc)
+                    .oneshot(frame(ctx.clone(), &[or_add("k1")], batch))
+                    .await
+                    .expect("accepted");
+            }
+        }
+        let frontier = svc.frontier.as_ref().expect("wired");
+        assert_eq!(frontier.reclamation().live_claims(ClaimScope::Global), 0);
+    }
+
+    /// The first add of a device nobody waited for asks for a prune pass, but only once it is
+    /// applied: the add may be one the server had applied and seen removed, and then the
+    /// tombstone that this pass will take is what tells.
+    #[tokio::test]
+    async fn a_new_pin_wakes_the_prune_after_its_add_is_applied() {
+        for batch in [false, true] {
+            let (svc, factory, conn) = armed_service_with_untracked_device().await;
+            let frontier = Arc::clone(svc.frontier.as_ref().expect("wired"));
+            seed_or_tombstone(&svc, "k1", "X", "R").await;
+            seed_or_tombstone(&svc, "k2", "other", "S").await;
+            let wake = frontier.prune_wake();
+            let requested = || async {
+                tokio::time::timeout(std::time::Duration::from_millis(1), wake.notified())
+                    .await
+                    .is_ok()
+            };
+            assert!(requested().await, "fixture: by the removes");
+
+            let mut op = or_add_op("m", "k1", "X", "R");
+            if let Operation::ClientOp { ctx, payload } = op {
+                let mut ctx = ctx;
+                ctx.connection_id = Some(conn);
+                op = if batch {
+                    Operation::OpBatch {
+                        ctx,
+                        payload: OpBatchMessage {
+                            payload: topgun_core::messages::OpBatchPayload {
+                                ops: vec![payload.payload],
+                                ..Default::default()
+                            },
+                        },
+                    }
+                } else {
+                    Operation::ClientOp { ctx, payload }
+                };
+            } else {
+                panic!("fixture: a client op");
+            }
+            let mut parked = svc.test_park_before_acquire("m", "k1");
+            let resend = tokio::spawn(Arc::clone(&svc).oneshot(op));
+            parked.wait_parked().await;
+            if requested().await {
+                prune_epoch_tombstones(&frontier, &factory, &svc.key_writer).await;
+            }
+            parked.release();
+            resend.await.expect("join").expect("accepted");
+            let (live, removed) = read_or_map(&factory, "m", "k1").await;
+            assert!(live.is_empty(), "batch {batch}: the removed value is back");
+            assert_eq!(removed, vec!["R".to_string()], "batch {batch}");
+
+            assert!(requested().await, "batch {batch}: by the pin");
+            prune_epoch_tombstones(&frontier, &factory, &svc.key_writer).await;
+            assert!(read_or_map(&factory, "m", "k1").await.1.is_empty());
+        }
     }
 
     #[tokio::test]

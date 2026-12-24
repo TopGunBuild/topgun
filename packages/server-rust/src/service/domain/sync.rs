@@ -381,9 +381,10 @@ impl SyncService {
     ///
     /// The epoch is conveyed as metadata for EVERY client, but `delivered_conn`
     /// is advanced ONLY for a not-gated (tracked, non-forgotten, non-regressed)
-    /// one. For a gated client it is deferred to post-snapshot-resync
-    /// completion (its `CLIENT_APPLY_ACK`): advancing it here would re-enable
-    /// the client's ACKs before it received the full snapshot. Conveying an
+    /// one. For a gated client nothing in this service sets it: the
+    /// `CLIENT_APPLY_ACK` that reaches the epoch noted by `reset_delivered` does,
+    /// in the frontier's `advance_on_ack` (TG-OR-010). Advancing it here would
+    /// admit the client before it received the full snapshot. Conveying an
     /// epoch on the empty-diff root too is what lets an up-to-date client still
     /// advance its cursor instead of pinning the low-water-mark.
     ///
@@ -425,7 +426,8 @@ impl SyncService {
 
     /// Whether `conn` must be routed through the full-snapshot REPLACE resync AND have
     /// its eager `set_delivered` suppressed (a gated client). True only while the gate
-    /// is ACTIVE (SPEC-342j watermark raised — dark by construction until then) and the
+    /// is ACTIVE (`is_protection_active`: the durability watermark is above 0, or the
+    /// store has pruned before, TG-OR-010) and the
     /// connection resolves to a forgotten/unknown/regressed identity. `claimed_epoch`
     /// (present only on the sync-init path) enables the regressed-replica check
     /// (`claim < stored_cursor`); the merkle/diff handlers pass `None`.
@@ -433,10 +435,10 @@ impl SyncService {
         let Some(frontier) = self.frontier.as_ref() else {
             return false;
         };
-        // Dark by construction: while the durability watermark is 0 nothing can be
-        // pruned, so a re-admission cannot resurrect anything and full-resync routing
-        // would only force needless re-syncs on un-migrated clients. The routing goes
-        // live together with the prune (gate-before-activation).
+        // Transparent while nothing was pruned, by an earlier process of this store
+        // either, and nothing can be: a re-admission cannot resurrect anything then, and
+        // full-resync routing would only force needless re-syncs on un-migrated clients.
+        // The routing goes live together with the prune (gate-before-activation).
         if !frontier.is_protection_active() {
             return false;
         }
@@ -465,8 +467,8 @@ impl SyncService {
     /// completed its sync/resync admission (fresh, forgotten, or mid-resync) has
     /// `delivered == 0` until its `CLIENT_APPLY_ACK` advances it (R8) — the SAME signal
     /// the push-diff gate uses (a not-gated healthy client had `delivered` set > 0 by
-    /// `covering_epoch` at its own non-gated sync-init, so it is unaffected). Dark by
-    /// construction: only bites while the durability watermark is raised.
+    /// `covering_epoch` at its own non-gated sync-init, so it is unaffected). Only
+    /// bites while protection is active.
     async fn sync_gated_continuation(&self, conn: Option<ConnectionId>) -> bool {
         if self.sync_gated(conn, None).await {
             return true;
@@ -981,8 +983,8 @@ impl SyncService {
 
         // Forgotten/unknown/regressed detection (R6/R7): a gated client is routed
         // through an authoritative FULL-snapshot REPLACE resync (never an incremental
-        // delta), and its eager `set_delivered` is suppressed (deferred to resync
-        // completion). `claimed_epoch` carries the client's locally-persisted cursor so
+        // delta), and its eager `set_delivered` is suppressed (the ACK that ends the
+        // resync admits it, in the frontier). `claimed_epoch` carries the client's locally-persisted cursor so
         // a REGRESSED replica (a backup-restore clone, `claim < stored_cursor`) is
         // caught here too — routed through the same full-resync WITHOUT advancing
         // `delivered_conn` and WITHOUT rolling the stored cursor back.
@@ -1009,8 +1011,11 @@ impl SyncService {
         // have set `delivered > 0`, which the continuation/push gates key on —
         // without the reset a regressed replica would slip past them mid-resync
         // and could pull incremental deltas across pruned tombstones instead of
-        // the authoritative REPLACE. Strictly conservative (only defers
-        // re-admission until the snapshot lands and a fresh ACK arrives).
+        // the authoritative REPLACE. Strictly conservative: it only defers
+        // re-admission until an ACK arrives that reaches the epoch noted here; one
+        // below it changes nothing (TG-OR-010). The live epoch is read after this
+        // call, never before: the noted epoch has to be at most the conveyed one, or
+        // the client's ACK of what it was sent would never reach it.
         if gated {
             if let (Some(frontier), Some(conn)) = (self.frontier.as_ref(), ctx.connection_id) {
                 frontier.reset_delivered(conn);
@@ -1099,7 +1104,8 @@ impl SyncService {
 
         // Gate `set_delivered` for a forgotten/unknown/regressed client (R9): the
         // covering epoch is still conveyed as metadata, but `delivered_conn` is not
-        // advanced here — deferred to full-resync completion. Uses the continuation
+        // advanced here — the ACK that ends the full resync sets it, in the frontier's
+        // `advance_on_ack`. Uses the continuation
         // form so a REGRESSED replica mid-resync (undetectable here without a claim)
         // is also gated via the not-yet-admitted `delivered == 0` signal.
         let gated = self.sync_gated_continuation(ctx.connection_id).await;
@@ -1456,7 +1462,8 @@ impl SyncService {
         let keys = payload.payload.keys;
 
         // Gate `set_delivered` for a forgotten/unknown/regressed client (R9): convey
-        // the covering epoch as metadata only, do not advance `delivered_conn`. Uses
+        // the covering epoch as metadata only, do not advance `delivered_conn` (the ACK
+        // that ends the full resync sets it, in the frontier's `advance_on_ack`). Uses
         // the continuation form so a REGRESSED replica mid-resync (undetectable here
         // without a claim) is also gated via the not-yet-admitted `delivered == 0`.
         let gated = self.sync_gated_continuation(ctx.connection_id).await;
@@ -1561,8 +1568,10 @@ impl SyncService {
         }
         // A connection must complete its (non-gated) sync or full-resync admission
         // before any push merges — `delivered_conn` is the post-resync admission
-        // signal, advanced only on snapshot-resync completion (or eagerly by
-        // `covering_epoch` for a NOT-gated client), never for a gated one. A
+        // signal, set by the ACK that ends a full resync (or eagerly by
+        // `covering_epoch` for a NOT-gated client). A device that was unknown at an
+        // ungated init is not caught here once the first prune ran, although its
+        // `delivered` is above 0: it stays untracked, and the check above refuses it. A
         // not-yet-admitted connection (`delivered == 0`) that flushes a queued push
         // BEFORE finishing its sync/resync would carry a high STORED cursor
         // (`is_forgotten` = false) yet still be pre-admission; holding it here until
@@ -1656,10 +1665,11 @@ impl SyncService {
 
         // ---- Forgotten-client pre-apply gate, evaluated per entry ----
         //
-        // DARK until the durable epoch watermark leaves 0 (`is_protection_active`):
-        // while dark no tombstone can be pruned, so a re-admitted record is still
-        // suppressed by the live tombstone set (remove-wins) and blocking would only
-        // break an un-migrated client. Once active, the gate blocks a forgotten or
+        // Transparent until protection is active (`is_protection_active`): until then
+        // no tombstone was pruned, by an earlier process either, and none can be, so a
+        // re-admitted record is still suppressed by the live tombstone set
+        // (remove-wins) and blocking would only break an un-migrated client. A store
+        // that pruned before has it active from the start. Once active, the gate blocks a forgotten or
         // unknown client's push BEFORE the merge (gating both the inbound tombstone
         // union and the inbound records). It goes live together with the prune, so
         // there is no prune-without-gate window.
@@ -1667,9 +1677,9 @@ impl SyncService {
         // Activation is read per entry, under that entry's writer, not sampled once
         // per batch: the watermark can leave 0 while a batch is in flight, and an
         // entry merged ungated after that point could re-admit a record whose
-        // tombstone a prune has already dropped. The watermark is monotonic within a
-        // process, so once an entry has seen the gate active the answer is memoized
-        // for the rest of the batch.
+        // tombstone a prune has already dropped. The watermark and the prune boundary
+        // are monotonic within a process, so once an entry has seen the gate active
+        // the answer is memoized for the rest of the batch.
         let mut gate_seen_active = false;
         // The batch's admitted identity, resolved lazily the first time an entry
         // finds the gate active and cached for the rest of the batch.
@@ -1703,7 +1713,7 @@ impl SyncService {
                         client.clone()
                     } else {
                         // A rejected batch returns at once; entries merged earlier
-                        // in it, while the gate was still dark, stay merged. The
+                        // in it, while the gate was still inactive, stay merged. The
                         // push is answered with no frame: the refusal travels on
                         // its own channel, and an operation acknowledgement here
                         // would tell the client its pending writes were applied
@@ -1718,7 +1728,15 @@ impl SyncService {
                     // guard: a client that crosses the forget-lag threshold mid-batch
                     // (a concurrent stamp advancing `current_epoch`, or an active
                     // forget) is caught here and this key skipped, not merged.
-                    if !frontier.gate_decision_holds_at_commit(GateToken { client }) {
+                    //
+                    // So is a connection that lost its device to a newer one: the
+                    // device may have been admitted again there, over a snapshot this
+                    // connection never held.
+                    let owns_device = ctx.connection_id.is_some_and(|conn| {
+                        self.connection_registry.is_current_owner(&client, conn)
+                    });
+                    if !owns_device || !frontier.gate_decision_holds_at_commit(GateToken { client })
+                    {
                         continue;
                     }
                 }
@@ -5184,7 +5202,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // SPEC-342c — forgotten-client re-admission gate + sync-path closures
+    // Forgotten-client re-admission gate + sync-path closures
     // -----------------------------------------------------------------------
 
     use crate::network::config::ConnectionConfig;
@@ -5227,6 +5245,8 @@ mod tests {
         let (handle, _rx) = reg.register(ConnectionKind::Client, &ConnectionConfig::default());
         handle.metadata.write().await.device_id = Some(device_id.to_string());
         let client = frontier_client_id(None, device_id);
+        // As the server binds a device: the newest connection owns it.
+        reg.claim_device_ownership(client.clone(), handle.id);
         (handle.id, client)
     }
 
@@ -5261,8 +5281,8 @@ mod tests {
 
     /// AC5: with protection ACTIVE, a push from a FORGOTTEN/unknown client (a
     /// device-bound connection whose identity is untracked) is rejected BEFORE the
-    /// merge — nothing is stored. (Dark until 342j: without the watermark the same
-    /// push would merge; asserted by the tracked-client test below.)
+    /// merge — nothing is stored. (While protection is inactive the same push would
+    /// merge.)
     #[tokio::test]
     async fn ac5_forgotten_client_push_blocked_before_merge() {
         let (svc, factory, frontier, registry) = make_gated_service();
@@ -5335,6 +5355,63 @@ mod tests {
         );
     }
 
+    /// A connection that loses its device while its push is being merged: what was merged
+    /// before stays, the next entry is not taken, and the new owner's push is.
+    #[tokio::test]
+    async fn a_push_stops_where_its_connection_loses_the_device() {
+        let (svc, factory, frontier, registry) = make_gated_service();
+        let (old, client) = register_device(&registry, "dev-moving").await;
+        frontier.stamp_tombstone("omap", "seed", "seed-tag"); // current_epoch = 1
+        frontier.set_delivered(old, 100);
+        assert!(frontier.confirm_apply_ack(&client, 1, old).await, "track");
+        frontier.set_durable_epoch_watermark(1000); // protection active
+        let push = |conn: ConnectionId, keys: &[&str]| {
+            let mut ctx = make_ctx(service_names::SYNC);
+            ctx.connection_id = Some(conn);
+            let entries = keys
+                .iter()
+                .map(|key| match push_op(ctx.clone(), "omap", key, "R") {
+                    Operation::ORMapPushDiff { payload, .. } => payload.payload.entries[0].clone(),
+                    other => panic!("expected a push, got {other:?}"),
+                });
+            Operation::ORMapPushDiff {
+                payload: ORMapPushDiff {
+                    payload: ORMapPushDiffPayload {
+                        map_name: "omap".to_string(),
+                        entries: entries.collect(),
+                    },
+                },
+                ctx,
+            }
+        };
+
+        // The push waits for the writer of its second key, with the first one merged.
+        let second = svc.key_writer.acquire("omap", "k2").await;
+        let pushing = tokio::spawn(Arc::clone(&svc).oneshot(push(old, &["k1", "k2"])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stored_record_count(&factory, "omap", "k1").await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture: the first entry is merged");
+        let (new, _) = register_device(&registry, "dev-moving").await;
+        frontier.set_delivered(new, 100);
+        drop(second);
+        pushing.await.expect("join").expect("a push is answered");
+        assert_eq!(
+            stored_record_count(&factory, "omap", "k2").await,
+            0,
+            "the connection no longer owns its device"
+        );
+
+        Arc::clone(&svc)
+            .oneshot(push(new, &["k2"]))
+            .await
+            .expect("a push is answered");
+        assert_eq!(stored_record_count(&factory, "omap", "k2").await, 1);
+    }
+
     /// AC17 (fail-closed, identity dimension): an unknown identity (a connection
     /// with NO server-issued `device_id`) is treated as forgotten and rejected under
     /// active protection — the gate never silently admits an unverifiable client.
@@ -5364,7 +5441,7 @@ mod tests {
     /// the prune task and this fixture spawns none. The stamped tombstone
     /// survives the push.
     #[tokio::test]
-    async fn ac4_push_diff_prune_site_dark() {
+    async fn a_push_diff_only_asks_for_a_prune_pass() {
         use crate::storage::record::OrMapEntry as StoreOrMapEntry;
         let (svc, factory, frontier, registry) = make_gated_service();
         let (conn, client) = register_device(&registry, "dev-1").await;

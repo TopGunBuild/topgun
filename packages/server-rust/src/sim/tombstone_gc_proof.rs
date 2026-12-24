@@ -124,6 +124,8 @@ mod tests {
         let (handle, _rx) = reg.register(ConnectionKind::Client, &ConnectionConfig::default());
         handle.metadata.write().await.device_id = Some(device_id.to_string());
         let client = frontier_client_id(None, device_id);
+        // As the server binds a device: the newest connection owns it.
+        reg.claim_device_ownership(client.clone(), handle.id);
         (handle.id, client)
     }
 
@@ -2856,12 +2858,16 @@ mod tests {
             );
         }
 
-        /// The documented residue: a device with no live claim replays its add
-        /// after the tombstone was pruned, and the add is applied under its tag.
+        /// The documented residue: a connection whose device identity the server
+        /// does not know, so nothing waits for it, replays its add after the
+        /// tombstone was pruned, and the add is applied under its tag.
         #[tokio::test]
         async fn op_path_replay_after_prune_from_an_untracked_device_is_applied() {
             let mut rig = rig();
-            let (untracked, _) = register_device(&rig.registry, "dev-untracked").await;
+            let (handle, _rx) = rig
+                .registry
+                .register(ConnectionKind::Client, &ConnectionConfig::default());
+            let untracked = handle.id;
             let (tracked, client) = register_device(&rig.registry, "dev-tracked").await;
             rig.add_then_remove(untracked).await;
             track_client(&rig.frontier, &client, tracked, 2).await;
@@ -2903,6 +2909,7 @@ mod tests {
         use crate::storage::durable_merkle::DurableMerkle;
         use crate::storage::map_data_store::MapDataStore;
         use crate::tombstone_frontier_impl::prune_boundary_tests::ProbeEngine;
+        use crate::tombstone_frontier_impl::{CURSOR_MAP, DEFAULT_FORGET_LAG_EPOCHS};
         use topgun_core::messages::base::{ClientOp, OpOrigin};
         use topgun_core::messages::{
             ClientOpMessage, ORMapMerkleReqBucket, ORMapMerkleReqBucketPayload,
@@ -2991,9 +2998,15 @@ mod tests {
             /// A started server over `engine`: the frontier keeps its cursors and
             /// the boundary there, and has read them back.
             async fn start(engine: &Arc<ProbeEngine<MemKvEngine>>) -> Self {
+                Self::start_with(engine, DEFAULT_FORGET_LAG_EPOCHS).await
+            }
+
+            /// A start with a lag limit of `lag` epochs.
+            async fn start_with(engine: &Arc<ProbeEngine<MemKvEngine>>, lag: u64) -> Self {
                 let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
                 let store: Arc<dyn MapDataStore> = Arc::new(store);
                 let node = Self::new(&store, Some(Arc::clone(&store)));
+                node.frontier.set_forget_lag_epochs(lag);
                 node.frontier
                     .rebuild_from_durable_store()
                     .await
@@ -3355,10 +3368,11 @@ mod tests {
             assert!(node.init(conn, MAP, 0).await.full_resync, "fixture");
             node.push(conn, "early", &["E"]).await;
             assert_eq!(node.slot("early").await, Slot::default());
-            // Another connection of the device moves its cursor past the epoch
-            // this one has to reach.
+            // The device's cursor moves past the epoch this connection has to reach. Not by a
+            // connection that takes the device over: what a displaced one pushes is refused.
             assert_eq!(node.remove("late", &["L"], "T").await, 3);
-            node.sync("dev-d", 2).await;
+            node.frontier.set_delivered(ConnectionId(999), 3);
+            node.ack(&d, 3, ConnectionId(999)).await;
             assert_eq!(node.frontier.cursor(&d), Some(3), "fixture");
 
             node.ack(&d, 2, conn).await;
@@ -3497,10 +3511,8 @@ mod tests {
         async fn a_store_that_pruned_gates_without_a_tombstone_in_it() {
             for (boundary, gated) in [(3, true), (1, false)] {
                 let engine = store_with_boundary(boundary).await;
-                let before = Node::start(&engine).await;
                 let behind = frontier_client_id(None, "dev-behind");
-                seed_cursor(&before, &behind, 2).await;
-                before.frontier.shutdown().await;
+                seed_cursor(&engine, &behind, 2).await;
 
                 let node = Node::start(&engine).await;
                 for (device, claimed) in [("dev-new", 0), ("dev-behind", 2)] {
@@ -3516,12 +3528,20 @@ mod tests {
             }
         }
 
-        /// Stores `device`'s cursor row as an earlier process left it.
-        async fn seed_cursor(node: &Node, client: &ClientId, epoch: Epoch) {
-            let conn = ConnectionId(u64::MAX);
-            node.frontier.set_delivered(conn, epoch);
-            node.frontier.confirm_apply_ack(client, epoch, conn).await;
-            node.frontier.quiesce_persists().await;
+        /// Stores `client`'s cursor row as an earlier process left it. By hand: a frontier
+        /// takes no ACK below its boundary.
+        async fn seed_cursor(
+            engine: &Arc<ProbeEngine<MemKvEngine>>,
+            client: &ClientId,
+            epoch: Epoch,
+        ) {
+            let row = RecordValue::Lww {
+                value: Value::Bytes(epoch.to_be_bytes().to_vec()),
+                timestamp: make_timestamp(),
+                ttl_ms: None,
+            };
+            let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
+            store.add(CURSOR_MAP, client, &row, 0).await.expect("row");
         }
 
         /// Where every cursor row is lost, the recovery epoch still lies above the
@@ -3585,10 +3605,7 @@ mod tests {
             client: &ClientId,
         ) -> Option<RecordValue> {
             let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
-            store
-                .load(crate::tombstone_frontier_impl::CURSOR_MAP, client)
-                .await
-                .expect("load")
+            store.load(CURSOR_MAP, client).await.expect("load")
         }
 
         /// A reproducible stream of choices.
@@ -3606,7 +3623,7 @@ mod tests {
         }
 
         /// Kills the node, keeps `keep` of the commits it had not synced, and
-        /// starts another one over what is left.
+        /// starts another one over what is left. Its store deletes nothing.
         async fn kill_and_start(
             node: Node,
             mem: &Arc<MemKvEngine>,
@@ -3615,18 +3632,26 @@ mod tests {
             let image = Arc::new(mem.crash_image(keep));
             node.frontier.shutdown().await;
             let engine = ProbeEngine::new(Arc::clone(&image));
-            (Node::start(&engine).await, image, engine)
+            engine.refuse_deletes(true);
+            (Node::start_with(&engine, LAG).await, image, engine)
         }
+
+        /// The lag limit of the schedules below, in epochs, so that a start finds too many
+        /// tombstones to wait for the laggard and gives it up.
+        const LAG: u64 = 3;
 
         /// One schedule: a laggard holds X and Y and goes silent, another device
         /// removes X, and the node is killed inside prune passes until X's
-        /// tombstone is gone. Then the laggard returns with X and a new add.
+        /// tombstone is gone: the laggard falls behind the lag limit, but its row stays,
+        /// so only the boundary tells it from a device in good order. Then it returns
+        /// with X and a new add.
         /// Returns how many passes the kill cut and how many kills it took.
         async fn laggard_returns_after_kills(seed: u64) -> (u32, u32) {
             let mut choices = Choices(seed);
             let mut mem = Arc::new(MemKvEngine::new());
-            let engine = ProbeEngine::new(Arc::clone(&mem));
-            let mut node = Node::start(&engine).await;
+            let mut engine = ProbeEngine::new(Arc::clone(&mem));
+            engine.refuse_deletes(true);
+            let mut node = Node::start_with(&engine, LAG).await;
             node.remove("first", &["L"], "T").await;
             seed_or_map(&node.factory, MAP, KEY, &["X", "Y"], &[]).await;
             let (_, _, laggards_epoch, slots) = node.sync("dev-lag", 0).await;
@@ -3653,9 +3678,18 @@ mod tests {
                 node.prune().await;
                 cut += u32::from(mem.calls_so_far() > before + dies_after && dies_after < 6);
                 let keep = usize::try_from(choices.below(8)).expect("small");
-                (node, mem, _) = kill_and_start(node, &mem, keep).await;
+                (node, mem, engine) = kill_and_start(node, &mem, keep).await;
                 kills += 1;
             }
+            assert!(
+                load_cursor(&engine, &frontier_client_id(None, "dev-lag"))
+                    .await
+                    .is_some(),
+                "seed {seed}, fixture: the laggard's row is still there"
+            );
+            // Its lag would have it refused as well. Only the boundary may do that here.
+            node.frontier
+                .set_forget_lag_epochs(DEFAULT_FORGET_LAG_EPOCHS);
 
             let (conn, d) = node.connect("dev-lag").await;
             node.push(conn, KEY, &["X", "Y"]).await;
@@ -3704,6 +3738,199 @@ mod tests {
             assert!(
                 cut > 100,
                 "fixture: {cut} of {kills} passes were cut by a kill"
+            );
+        }
+
+        /// The old connection of a device that was taken over and admitted again on the new
+        /// one still holds a removed value, and its push comes late.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_displaced_connections_push_changes_nothing() {
+            let node = Node::with_x_removed().await;
+            let (old, _) = node.connect("dev-d").await;
+            assert!(!node.init(old, MAP, 0).await.full_resync, "fixture");
+            node.frontier.set_durable_epoch_watermark(2);
+            node.prune().await;
+            node.push(old, KEY, &["X", "Y"]).await;
+            assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "unknown: refused");
+
+            let (new, full, ..) = node.sync("dev-d", 0).await;
+            assert!(full, "fixture: admitted by a full resync");
+            node.push(old, KEY, &["X", "Y"]).await;
+            assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "X stays gone");
+            node.push(new, "mine", &["Z"]).await;
+            assert_eq!(node.slot("mine").await.0, tags(&["Z"]), "the owner's push");
+        }
+
+        /// **Fault: a node kill with more tombstones stored than absent devices are waited
+        /// for.** A device whose cursor the last process honoured is resynced, the value it
+        /// still holds does not come back, and it is in good order afterwards.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_start_above_the_limit_resyncs_the_devices_that_were_away() {
+            let mem = Arc::new(MemKvEngine::new());
+            let node = Node::start_with(&ProbeEngine::new(Arc::clone(&mem)), LAG).await;
+            seed_or_map(&node.factory, MAP, KEY, &["X", "Y"], &[]).await;
+            let (_, _, confirmed, _) = node.sync("dev-lag", 0).await;
+            node.remove(KEY, &["Y"], "X").await;
+            for n in 0..5 {
+                node.remove(&format!("filler{n}"), &["L"], "T").await;
+            }
+            node.frontier.quiesce_persists().await;
+            crate::storage::datastores::kv_engine::KvEngine::sync(&*mem).expect("sync");
+            let (node, ..) = kill_and_start(node, &mem, 0).await;
+
+            node.sync("dev-a", 0).await;
+            node.prune().await;
+            assert_eq!(node.slot(KEY).await, (tags(&["Y"]), tags(&[])), "pruned");
+            let (conn, d) = node.connect("dev-lag").await;
+            assert!(!node.frontier.is_tracked(&d), "the old cursor is refused");
+            node.push(conn, KEY, &["X", "Y"]).await;
+            let root = node.init(conn, MAP, confirmed).await;
+            assert!(root.full_resync);
+            assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "X stays gone");
+            node.ack(&d, root.covering_epoch.expect("epoch"), conn)
+                .await;
+            assert!(node.frontier.is_tracked(&d));
+            node.frontier.shutdown().await;
+        }
+
+        /// One schedule: Carol adds X and is cut off before the ack, Alice removes X and
+        /// confirms every epoch, and the node is killed inside prune passes. Then Carol sends
+        /// X again, and an add she made offline. Returns whether her pin's row was lost, and
+        /// whether X came back.
+        #[allow(clippy::too_many_lines)] // one schedule, read from top to bottom
+        async fn carol_returns_after_kills(seed: u64) -> (bool, bool) {
+            let mut choices = Choices(seed);
+            let [had_confirmed, lose_the_row, resend_first] =
+                [2, 4, 2].map(|of| choices.below(of) == 0);
+            let mut mem = Arc::new(MemKvEngine::new());
+            let mut node = Node::start(&ProbeEngine::new(Arc::clone(&mem))).await;
+            let mut crdt = node.crdt();
+            let carol = frontier_client_id(None, "dev-carol");
+            seed_or_map(&node.factory, MAP, KEY, &["Y"], &[]).await;
+            node.sync("dev-alice", 0).await;
+            if had_confirmed {
+                node.sync("dev-carol", 0).await;
+            }
+            for n in 0..choices.below(3) {
+                node.remove(&format!("early{n}"), &["L"], "T").await;
+            }
+            let (cut_off, _) = node.connect("dev-carol").await;
+            let add_x = or_add("1", KEY, "X");
+            let _ = node.send(&crdt, cut_off, add_x.clone()).await;
+            assert_eq!(node.slot(KEY).await.0, tags(&["X", "Y"]), "fixture");
+            node.frontier.remove_connection(cut_off);
+            let remove_x = ClientOp {
+                or_record: None,
+                or_tag: Some(Some("X".to_string())),
+                id: Some("7".to_string()),
+                op_origin: None,
+                ..add_x.clone()
+            };
+            let (alice, _) = node.connect("dev-alice").await;
+            node.send(&crdt, alice, remove_x).await;
+
+            let row_lost = lose_the_row && !had_confirmed;
+            let mut filler = 0;
+            for kill in 0..=choices.below(4) {
+                for _ in 0..=choices.below(3) {
+                    filler += 1;
+                    node.remove(&format!("filler{filler}"), &["L"], "T").await;
+                }
+                node.sync("dev-alice", node.frontier.current_epoch()).await;
+                node.frontier.quiesce_persists().await;
+                crate::storage::datastores::kv_engine::KvEngine::sync(&*mem).expect("sync");
+                let dies_after = choices.below(8);
+                if dies_after < 6 {
+                    mem.arm_death(mem.calls_so_far() + dies_after);
+                }
+                node.prune().await;
+                let keep = usize::try_from(choices.below(8)).expect("small");
+                mem = Arc::new(mem.crash_image(keep));
+                node.frontier.shutdown().await;
+                let engine = ProbeEngine::new(Arc::clone(&mem));
+                if row_lost && kill == 0 {
+                    let store = EngineMapDataStore::open(Arc::clone(&engine)).expect("open");
+                    store.remove(CURSOR_MAP, &carol, 0).await.expect("remove");
+                }
+                node = Node::start(&engine).await;
+                crdt = node.crdt();
+                // A pass of the new process, with the others past the recovery epoch.
+                node.sync("dev-alice", node.frontier.current_epoch()).await;
+                node.prune().await;
+                assert!(
+                    row_lost || node.slot(KEY).await.1.contains("X"),
+                    "seed {seed}: X's tombstone did not wait for Carol"
+                );
+            }
+
+            let (back, _) = node.connect("dev-carol").await;
+            let mut root = None;
+            if !resend_first {
+                root = Some(node.init(back, MAP, 0).await);
+            }
+            let answer = node.send(&crdt, back, add_x).await;
+            let root = match root {
+                Some(root) => root,
+                None => node.init(back, MAP, 0).await,
+            };
+            let came_back = node.slot(KEY).await.0.contains("X");
+            if !came_back {
+                assert_eq!(answer, ["removed X", "ack 1"], "seed {seed}");
+            }
+            assert_eq!(
+                node.send(&crdt, back, or_add("2", "mine", "Z")).await,
+                ["ack 2"],
+                "seed {seed}: a genuine add"
+            );
+            node.walk(back, MAP).await;
+            node.ack(&carol, root.covering_epoch.expect("epoch"), back)
+                .await;
+            assert!(node.frontier.is_tracked(&carol), "seed {seed}");
+            assert_eq!(node.slot("mine").await.0, tags(&["Z"]), "seed {seed}");
+            if !came_back {
+                node.push(back, KEY, &["X", "Y"]).await;
+                assert_eq!(node.slot(KEY).await.0, tags(&["Y"]), "seed {seed}: pushed");
+                // Everybody has seen the remove, so its tombstone goes.
+                node.remove("last", &["L"], "T").await;
+                for device in ["dev-carol", "dev-alice"] {
+                    node.sync(device, node.frontier.current_epoch()).await;
+                }
+                node.prune().await;
+                assert_eq!(
+                    node.slot(KEY).await,
+                    (tags(&["Y"]), tags(&[])),
+                    "seed {seed}: the tombstone waits for nobody any more"
+                );
+            }
+            node.frontier.shutdown().await;
+            (row_lost, came_back)
+        }
+
+        /// **Fault: a node killed at random points while the device that added X is away.** Its
+        /// resend does not bring X back, whether it had confirmed an epoch before or not. The
+        /// one exception is counted: a device without a cursor whose pin was not on disk when
+        /// the node died.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_node_killed_while_the_device_is_away_brings_nothing_back() {
+            let (mut lost, mut revived) = (Vec::new(), Vec::new());
+            for seed in 0..200 {
+                let (row_lost, came_back) = carol_returns_after_kills(seed).await;
+                assert!(row_lost || !came_back, "seed {seed}: X came back");
+                if row_lost {
+                    lost.push(seed);
+                }
+                if came_back {
+                    revived.push(seed);
+                }
+            }
+            println!(
+                "schedules in which the pin's row was lost: {lost:?}; X came back in {revived:?}"
+            );
+            assert!(
+                (10..50).contains(&lost.len()) && !revived.is_empty(),
+                "fixture: {} of 200 schedules lost the row, X came back in {}",
+                lost.len(),
+                revived.len()
             );
         }
     }

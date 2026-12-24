@@ -131,8 +131,14 @@ The `null` backend is used in the TopGun integration test suite for deterministi
 
 When an OR-Map entry is removed, the server keeps a small tombstone so the deletion
 converges across every replica. Tombstones are reclaimed automatically once every
-tracked client has synced past them — no operator action is required on a store
-created by a current server.
+device the server waits for has synced past them — no operator action is required on
+a store created by a current server. The server waits for a device from its first
+OR-Map add or sync on, also over restarts, until the device is more than 1000 epochs
+(about a million removes by default) behind, so it can hold up to about two million
+tombstones in memory (about 400 MB by estimate), on top of `TOPGUN_MAX_RAM_MB`. A
+start that finds more than about a million logs the `WARN` `more OR-Map tombstones
+are stored than absent devices are waited for`: it stops waiting for the devices that
+are away, and every device takes over the server's state once.
 
 Stores first written by a **pre-epoch server** may still carry a legacy
 tombstone corpus in an older on-disk form. That corpus is **excluded from

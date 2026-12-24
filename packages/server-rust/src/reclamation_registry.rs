@@ -240,22 +240,26 @@ pub struct ClaimSetObservation {
 ///
 /// # Restart and durability semantics (HARD)
 ///
-/// 1. **Claims are IN-MEMORY ONLY.** They are constructed fresh at every registry construction and
-///    survive no restart, so a restarted registry licenses nothing until a claim is registered. The
-///    executed watermark is in memory too, but the consumer keeps it in its store and restores it
-///    ([`ReclamationRegistry::restore_executed_watermark`]) before it registers the first claim.
+/// 1. **The registry keeps claims IN MEMORY ONLY,** constructed fresh at every registry construction,
+///    so a restarted registry licenses nothing until a claim is registered or restored. A consumer
+///    that stores its claims restores them in one step
+///    ([`ReclamationRegistry::restore_claims`]), as the tombstone consumer does. The executed
+///    watermark is in memory too, but the consumer keeps it in its store and restores it
+///    ([`ReclamationRegistry::restore_executed_watermark`]) before the first claim.
 /// 2. **The restored watermark MUST NOT go down across restarts**, or a claim below reclaimed
 ///    content is admitted. `boot_floor` is another matter: it is the ceiling with no live claim,
 ///    and stays `0`.
-/// 3. **A restart drops the whole fold, and the resync fence is the fallback, not the
-///    prevention.** A claimant protected before a restart is unprotected after it and MUST
-///    re-register before it needs the content. This is a conscious decision, not an oversight.
+/// 3. **A claimant whose claim is not restored is unprotected after a restart,** and MUST
+///    re-register before it needs the content; the resync fence is what catches it. The tombstone
+///    consumer restores the claim of every device it has a row of, unless it finds more tombstones
+///    than its lag limit allows: then it raises the watermark over all of them, and every absent
+///    claimant is behind the fence.
 /// 4. **A consumer that PERSISTS the executed watermark MUST make it durable strictly BEFORE the
 ///    first reclamation it covers.** Written after, a crash in between leaves it BEHIND reality,
 ///    which admits a claimant into a range whose content is physically gone. Ahead of reality is
 ///    the safe side: it costs a resync.
 ///
-/// The tombstone consumer discharges items 1, 2 and 4 (`TG-OR-010`).
+/// The tombstone consumer discharges all four (`TG-OR-010`).
 ///
 /// # How a claim leaves the fold
 ///
@@ -702,6 +706,12 @@ struct RegistryState {
     /// `true` between a granted `begin_sweep` and its `end_sweep`. The single-sweep guard, and
     /// the value behind the in-progress gauge — registry state, not a calling convention.
     sweep_in_progress: bool,
+    /// The minimum the gauge shows. For the gauge only: every ceiling is folded anew. It lets a
+    /// claim be counted without a fold, unless it is the lowest one and goes up.
+    shown_min: Option<Epoch>,
+    /// How often the claims were folded for their minimum.
+    #[cfg(test)]
+    folds: std::cell::Cell<u64>,
 }
 
 impl RegistryState {
@@ -711,6 +721,8 @@ impl RegistryState {
     /// against a previous one would reintroduce the first-claimant latch the two-phase split
     /// exists to prevent.
     fn min_live_claim(&self, scope: ClaimScope) -> Option<Epoch> {
+        #[cfg(test)]
+        self.folds.set(self.folds.get() + 1);
         self.claims
             .iter()
             .filter(|((_, claim_scope), _)| *claim_scope == scope)
@@ -800,9 +812,19 @@ impl ReclamationRegistry {
                 boot_floor,
                 margin_epochs,
                 sweep_in_progress: false,
+                shown_min: None,
+                #[cfg(test)]
+                folds: std::cell::Cell::new(0),
             }),
             metrics: RegistryMetrics::new(margin_epochs),
         }
+    }
+
+    /// For tests that build the registry through a frontier, which takes the margin from the
+    /// environment.
+    #[cfg(test)]
+    pub(crate) fn set_margin_epochs(&self, margin_epochs: u64) {
+        self.lock().margin_epochs = margin_epochs;
     }
 
     /// Restore the executed watermark an earlier process stored. `max`, like every advance, so a
@@ -820,44 +842,71 @@ impl ReclamationRegistry {
         self.metrics.executed_watermark.set(restored as f64);
     }
 
-    /// Acquire the state lock, recovering from poisoning rather than propagating a panic.
+    /// Record the claims an earlier process stored, in one step, so the gauges are computed once.
     ///
-    /// The state is a plain claim map with no partially-applied invariant, so a guard recovered
-    /// from a panicking holder is usable; taking the server down over it would turn a bounded
-    /// failure into an outage.
-    fn lock(&self) -> MutexGuard<'_, RegistryState> {
-        self.state.lock().unwrap_or_else(|poison: PoisonError<_>| {
-            warn!("recovered a poisoned reclamation-registry mutex (a prior holder panicked)");
-            poison.into_inner()
-        })
+    /// To be called after [`Self::restore_executed_watermark`]. A claim below the watermark, or a
+    /// `0`, gives nothing: what its holder needs may be gone.
+    pub fn restore_claims(&self, claims: impl IntoIterator<Item = (ClaimantId, Epoch)>) {
+        let mut state = self.lock();
+        let executed = state.executed_watermark(ClaimScope::Global).max(1);
+        let before = state.claims.len();
+        state.claims.extend(
+            claims
+                .into_iter()
+                .filter(|(_, claim)| *claim >= executed)
+                .map(|(claimant, claim)| ((claimant, ClaimScope::Global), claim)),
+        );
+        let restored = u64::try_from(state.claims.len() - before).unwrap_or(u64::MAX);
+        self.metrics.claims_registered.increment(restored);
+        self.publish_claim_gauges(&mut state, ClaimScope::Global);
     }
 
-    /// Publish the claim-set gauges from an ALREADY-HELD guard.
-    ///
-    /// Takes the state by reference rather than re-locking. Re-entering the registry mutex from
-    /// inside a critical section would self-deadlock on a non-reentrant `std::sync::Mutex`, and
-    /// re-reading it after releasing the guard would publish a claim set that a concurrent writer
-    /// may already have moved past the one the caller acted on.
-    #[allow(clippy::cast_precision_loss)]
-    fn publish_claim_gauges(&self, state: &RegistryState, scope: ClaimScope) {
-        // The `0` published for an empty claim set is the no-claim sentinel, and it is unambiguous
-        // only because a `0` claim is refused at admission — no recorded claim can collide with
-        // it.
-        self.metrics
-            .min_live_claim
-            .set(state.min_live_claim(scope).map_or(0.0, |min| min as f64));
-        self.metrics
-            .live_claims
-            .set(state.live_claims(scope) as f64);
+    /// `claimant`'s live claim, if it has one.
+    #[must_use]
+    pub fn claim(&self, claimant: &ClaimantId) -> Option<Epoch> {
+        self.lock()
+            .claims
+            .get(&(claimant.clone(), ClaimScope::Global))
+            .copied()
     }
-}
 
-impl ReclamationBoundary for ReclamationRegistry {
-    fn register_claim(
+    /// Set `claimant`'s claim to `claim`, also where it held a higher one; refused, and nothing
+    /// changed, like a registration.
+    ///
+    /// For a claim that stood in for a position the claimant had not reported yet and now reports.
+    pub fn replace_claim(&self, claimant: &ClaimantId, claim: Epoch) -> ClaimAdmission {
+        self.admit(claimant, ClaimScope::Global, claim, |_, new| new)
+    }
+
+    /// Release every claim below `floor` and return the claimants.
+    #[must_use]
+    pub fn release_claims_below(&self, floor: Epoch) -> Vec<ClaimantId> {
+        let mut state = self.lock();
+        let released: Vec<ClaimantId> = state
+            .claims
+            .iter()
+            .filter(|(_, claim)| **claim < floor)
+            .map(|((claimant, _), _)| claimant.clone())
+            .collect();
+        if !released.is_empty() {
+            for claimant in &released {
+                state.claims.remove(&(claimant.clone(), ClaimScope::Global));
+            }
+            let count = u64::try_from(released.len()).unwrap_or(u64::MAX);
+            self.metrics.claims_released.increment(count);
+            self.publish_claim_gauges(&mut state, ClaimScope::Global);
+        }
+        released
+    }
+
+    /// The admission rule of [`ReclamationBoundary::register_claim`]; `merge` decides what a
+    /// claimant that already holds a claim (first argument) gets.
+    fn admit(
         &self,
         claimant: &ClaimantId,
         scope: ClaimScope,
         claim: Epoch,
+        merge: fn(Epoch, Epoch) -> Epoch,
     ) -> ClaimAdmission {
         let mut state = self.lock();
 
@@ -892,18 +941,73 @@ impl ReclamationBoundary for ReclamationRegistry {
             return ClaimAdmission::BelowExecuted { claim, executed };
         }
 
-        // Monotone per claimant, and unconditional above the watermark: where the claim sits
-        // relative to the ceiling proposal or to any other claimant is not an admission input.
-        let stored = *state
-            .claims
-            .entry((claimant.clone(), scope))
-            .and_modify(|existing| *existing = (*existing).max(claim))
-            .or_insert(claim);
-
+        // Unconditional above the watermark: where the claim sits relative to the ceiling proposal
+        // or to any other claimant is not an admission input.
         self.metrics.claims_registered.increment(1);
-        self.publish_claim_gauges(&state, scope);
+        let key = (claimant.clone(), scope);
+        let held = state.claims.get(&key).copied();
+        let stored = held.map_or(claim, |held| merge(held, claim));
+        state.claims.insert(key, stored);
+        if held.is_some_and(|held| held < stored && state.shown_min == Some(held)) {
+            // The lowest claim went up, so the minimum may be any other one now.
+            self.publish_claim_gauges(&mut state, scope);
+        } else {
+            // Every device that adds or confirms registers here under the frontier's lock, and the
+            // claims are as many as the devices: one that can only lower the minimum, or was above
+            // it, is counted, not folded over.
+            let min = state.shown_min.map_or(stored, |min| min.min(stored));
+            self.show_claim_gauges(&mut state, Some(min));
+        }
 
         ClaimAdmission::Honoured { claim: stored }
+    }
+
+    /// Acquire the state lock, recovering from poisoning rather than propagating a panic.
+    ///
+    /// The state is a plain claim map with no partially-applied invariant, so a guard recovered
+    /// from a panicking holder is usable; taking the server down over it would turn a bounded
+    /// failure into an outage.
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(|poison: PoisonError<_>| {
+            warn!("recovered a poisoned reclamation-registry mutex (a prior holder panicked)");
+            poison.into_inner()
+        })
+    }
+
+    /// Publish the claim-set gauges from an ALREADY-HELD guard.
+    ///
+    /// Takes the state by reference rather than re-locking. Re-entering the registry mutex from
+    /// inside a critical section would self-deadlock on a non-reentrant `std::sync::Mutex`, and
+    /// re-reading it after releasing the guard would publish a claim set that a concurrent writer
+    /// may already have moved past the one the caller acted on.
+    fn publish_claim_gauges(&self, state: &mut RegistryState, scope: ClaimScope) {
+        let min = state.min_live_claim(scope);
+        self.show_claim_gauges(state, min);
+    }
+
+    /// Show `min` and the number of claims. The number is the size of the map, because every claim
+    /// is under the one scope there is.
+    #[allow(clippy::cast_precision_loss)]
+    fn show_claim_gauges(&self, state: &mut RegistryState, min: Option<Epoch>) {
+        state.shown_min = min;
+        // The `0` published for an empty claim set is the no-claim sentinel, and it is unambiguous
+        // only because a `0` claim is refused at admission — no recorded claim can collide with
+        // it.
+        self.metrics
+            .min_live_claim
+            .set(min.map_or(0.0, |min| min as f64));
+        self.metrics.live_claims.set(state.claims.len() as f64);
+    }
+}
+
+impl ReclamationBoundary for ReclamationRegistry {
+    fn register_claim(
+        &self,
+        claimant: &ClaimantId,
+        scope: ClaimScope,
+        claim: Epoch,
+    ) -> ClaimAdmission {
+        self.admit(claimant, scope, claim, Epoch::max)
     }
 
     fn release_claim(&self, claimant: &ClaimantId, scope: ClaimScope) {
@@ -916,7 +1020,7 @@ impl ReclamationBoundary for ReclamationRegistry {
         if removed {
             self.metrics.claims_released.increment(1);
         }
-        self.publish_claim_gauges(&state, scope);
+        self.publish_claim_gauges(&mut state, scope);
     }
 
     fn begin_sweep(&self) -> Option<SweepToken> {
@@ -986,11 +1090,11 @@ impl ReclamationBoundary for ReclamationRegistry {
 
     #[allow(clippy::cast_precision_loss)]
     fn prune_ceiling(&self, scope: ClaimScope) -> Epoch {
-        let state = self.lock();
+        let mut state = self.lock();
         let ceiling = state.prune_ceiling(scope);
         // A live claim, rather than the boot floor, determined the proposal.
         let pinned = state.min_live_claim(scope).is_some();
-        self.publish_claim_gauges(&state, scope);
+        self.publish_claim_gauges(&mut state, scope);
         drop(state);
 
         // Observation only — this query moves no boundary state. Every emit below is a metric
@@ -1116,6 +1220,93 @@ mod tests {
         );
         assert_eq!(registry.min_live_claim(ClaimScope::Global), Some(30));
         assert_eq!(registry.live_claims(ClaimScope::Global), 1);
+    }
+
+    /// What the two claim gauges show, and what a fold over the claims gives.
+    fn shown_and_folded(registry: &ReclamationRegistry) -> [Option<Epoch>; 2] {
+        let state = registry.lock();
+        [state.shown_min, state.min_live_claim(ClaimScope::Global)]
+    }
+
+    fn folds(registry: &ReclamationRegistry) -> u64 {
+        registry.lock().folds.get()
+    }
+
+    /// Every stored claim comes back at a start, every device that adds registers one on the write
+    /// path, and every ACK raises one, so none of them may cost a pass over all the others. Only a
+    /// raise of the lowest claim needs it.
+    #[test]
+    fn claims_are_counted_without_a_fold() {
+        const DEVICES: u64 = 10_000;
+        let registry = ReclamationRegistry::with_margin(0, 0);
+        registry.restore_executed_watermark(5);
+        let before = folds(&registry);
+        registry.restore_claims((0..DEVICES).map(|n| (format!("old{n}"), n)));
+        assert_eq!(folds(&registry) - before, 1, "one fold for all of them");
+        assert_eq!(
+            registry.live_claims(ClaimScope::Global) as u64,
+            DEVICES - 5,
+            "those below the watermark give nothing"
+        );
+        assert_eq!(shown_and_folded(&registry), [Some(5); 2]);
+
+        let before = folds(&registry);
+        for n in 0..DEVICES {
+            registry.register_claim(&format!("new{n}"), ClaimScope::Global, 20_000 - n);
+        }
+        assert_eq!(folds(&registry), before, "a new claimant is counted");
+        assert_eq!(shown_and_folded(&registry), [Some(5); 2]);
+
+        let before = folds(&registry);
+        for n in 6..DEVICES {
+            registry.register_claim(&format!("old{n}"), ClaimScope::Global, n + 1);
+            registry.replace_claim(&format!("old{n}"), n);
+        }
+        registry.register_claim(&claimant("old5"), ClaimScope::Global, 5);
+        assert_eq!(
+            folds(&registry),
+            before,
+            "a claim that is not raised from the minimum is counted"
+        );
+        assert_eq!(shown_and_folded(&registry), [Some(5); 2]);
+
+        let (lowest, next) = (claimant("old5"), claimant("old6"));
+        registry.register_claim(&lowest, ClaimScope::Global, 30_000);
+        assert_eq!(shown_and_folded(&registry), [Some(6); 2], "after a raise");
+        registry.release_claim(&next, ClaimScope::Global);
+        assert_eq!(shown_and_folded(&registry), [Some(7); 2], "after a release");
+        registry.replace_claim(&lowest, 6);
+        assert_eq!(
+            shown_and_folded(&registry),
+            [Some(6); 2],
+            "after a replacement"
+        );
+        assert_eq!(
+            registry.replace_claim(&lowest, 4),
+            ClaimAdmission::BelowExecuted {
+                claim: 4,
+                executed: 5
+            }
+        );
+        assert_eq!(
+            registry.claim(&lowest),
+            Some(6),
+            "a refusal changes nothing"
+        );
+        assert_eq!(registry.release_claims_below(9).len(), 3, "6, 7 and 8");
+        assert_eq!(
+            shown_and_folded(&registry),
+            [Some(9); 2],
+            "after those below"
+        );
+        registry.register_claim(&next, ClaimScope::Global, 8);
+        assert_eq!(
+            shown_and_folded(&registry),
+            [Some(8); 2],
+            "a new lowest one"
+        );
+        let state = registry.lock();
+        assert_eq!(state.claims.len(), state.live_claims(ClaimScope::Global));
     }
 
     #[test]

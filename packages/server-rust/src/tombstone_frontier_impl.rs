@@ -57,11 +57,16 @@
 //! resync (the durability of the prune itself is fenced at prune time in 342b, not
 //! here). How far the prune got is durable, though: the store holds the prune
 //! boundary, raised before the first tombstone it covers goes, so a cursor
-//! below it is refused after a restart too (`TG-OR-010`). On connection
-//! establishment for a KNOWN identity the persisted cursor is
-//! rehydrated into the in-memory frontier BEFORE any ACK, so a reconnecting device
-//! pins the low-water-mark at its true confirmed-apply cursor instead of falling
-//! through the "unknown == forgotten" path (which would let the LWM jump forward).
+//! below it is refused after a restart too (`TG-OR-010`).
+//!
+//! # A stored row is a claim
+//!
+//! The prune waits for every device that has a claim. A device gets one with its
+//! first OR add already, before it confirmed anything: a *pin*, which holds the
+//! prune and admits nothing. Cursors and pins are stored as one row per device, and
+//! at a start each row comes back as a claim and as nothing else. On connection
+//! establishment for a KNOWN identity the persisted cursor is rehydrated into the
+//! in-memory frontier BEFORE any ACK, which makes the device a tracked one again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -116,8 +121,10 @@ use crate::tombstone_frontier::{
 use metrics::{Counter, Gauge, Histogram};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// Default epoch width (stamped tombstone ops per epoch) when
 /// `TOPGUN_EPOCH_WIDTH` is unset. The server-authoritative epoch counter
@@ -443,6 +450,11 @@ impl FrontierState {
             .register_claim(client, ClaimScope::Global, epoch)
     }
 
+    /// Whether a claim or cursor at `epoch` is more than the lag limit behind.
+    fn is_beyond_lag_limit(&self, epoch: Epoch) -> bool {
+        self.current_epoch.saturating_sub(epoch) > self.forget_lag_epochs
+    }
+
     /// Whether `client` is FORGOTTEN for re-admission-gate purposes: either
     /// UNKNOWN (never tracked — "unknown == forgotten" per the 342a contract) OR a
     /// tracked client whose cursor has lagged MORE than `forget_lag_epochs` behind
@@ -454,7 +466,7 @@ impl FrontierState {
     fn is_forgotten(&self, client: &ClientId) -> bool {
         match self.cursors.get(client) {
             None => true,
-            Some(&cursor) => self.current_epoch.saturating_sub(cursor) > self.forget_lag_epochs,
+            Some(&cursor) => self.is_beyond_lag_limit(cursor),
         }
     }
 
@@ -476,6 +488,9 @@ impl FrontierState {
     /// - Once something was pruned, an untracked device served without the gate is
     ///   not tracked: no claim of its own kept the tombstones while it walked, so a
     ///   leaf may have reached it after they went.
+    ///
+    /// The ACK that tracks a device puts its claim at the cursor, also where the claim
+    /// was higher: a pin says when the device was seen, the cursor what it holds.
     ///
     /// One epoch is retained implicitly, and a derived margin must not re-add it: a cursor at `e`
     /// means *applied through `e` inclusive*, while the eligibility conjunct the sweep filters on is
@@ -516,7 +531,12 @@ impl FrontierState {
         }
         // Claimed at the frontier's OWN bounded value, also where a higher cursor is
         // stored: a resync is refused by what it covers, not by that cursor.
-        if let ClaimAdmission::BelowExecuted { .. } = self.register_claim(client, bound) {
+        let admission = if stored.is_none() {
+            self.registry.replace_claim(client, bound)
+        } else {
+            self.register_claim(client, bound)
+        };
+        if let ClaimAdmission::BelowExecuted { .. } = admission {
             // The claim sits below content already recorded as reclaimed, so no boundary
             // movement can serve it. An unknown client stays UNTRACKED: "unknown ==
             // forgotten" then routes it through the full resync again.
@@ -561,8 +581,17 @@ impl FrontierState {
     /// would leave the laggard sitting in the cursor map holding the fleet MIN down while
     /// contributing no claim, so the reclamation ceiling would advance straight past the epochs it
     /// has not applied — the fleet-wide-MIN regression this module exists to prevent.
+    ///
+    /// A cursor below the device's claim is not taken back: the device was forgotten and pinned
+    /// since, and the row is one its delete has not reached. The next pass would drop the device
+    /// for that cursor's lag, and the pin with it.
     fn rehydrate(&mut self, client: &ClientId, epoch: Epoch) {
-        if epoch == 0 {
+        if epoch == 0
+            || self
+                .registry
+                .claim(client)
+                .is_some_and(|claim| epoch < claim)
+        {
             return;
         }
         if let ClaimAdmission::BelowExecuted { .. } = self.register_claim(client, epoch) {
@@ -574,18 +603,52 @@ impl FrontierState {
         *entry = (*entry).max(epoch);
     }
 
-    /// Drop the cursor and the claim of every tracked device [`Self::is_forgotten`]
-    /// refuses, and return them. The gate and this share one predicate, so a device
-    /// loses its claim only where its push is refused already.
-    fn forget_lagging(&mut self) -> Vec<ClientId> {
-        let lagging: Vec<ClientId> = self
-            .cursors
-            .keys()
-            .filter(|client| self.is_forgotten(client))
-            .cloned()
-            .collect();
-        for client in &lagging {
+    /// The most tombstones a start keeps the stored claims for.
+    ///
+    /// A server that is not restarted holds the epochs from the lag limit back to the open one,
+    /// so one more than the limit, and a pass can lag another behind. A start that finds no more
+    /// than that finds an ordinary node. The ceiling lies the margin below the lowest claim, so a
+    /// margin keeps that many epochs more.
+    fn most_tombstones_waited_for(&self) -> u64 {
+        self.forget_lag_epochs
+            .saturating_add(self.registry.margin_epochs())
+            .saturating_add(2)
+            .saturating_mul(self.epoch_width.max(1))
+    }
+
+    /// Give `client` a claim at the current epoch, at least 1, unless it has one within the lag
+    /// limit; a claim and a cursor beyond it end here. Returns the epoch of a new claim.
+    ///
+    /// The device stays unknown to everything but the ceiling. A value it adds after this call
+    /// can only be removed at this epoch or a later one, and a prune takes epochs strictly below
+    /// the lowest claim, so the tombstone stays until the device confirmed it or fell behind.
+    fn pin(&mut self, client: &ClientId) -> Option<Epoch> {
+        // A tracked device, the ordinary case, is answered by its cursor alone.
+        if !self.is_forgotten(client) {
+            return None;
+        }
+        if let Some(claim) = self.registry.claim(client) {
+            if !self.is_beyond_lag_limit(claim) {
+                return None;
+            }
             self.forget_client(client);
+        }
+        let epoch = self.current_epoch.max(1);
+        match self.register_claim(client, epoch) {
+            ClaimAdmission::Honoured { claim } => Some(claim),
+            // Not reachable: the epoch counter lies above the boundary from the start on.
+            ClaimAdmission::BelowExecuted { .. } => None,
+        }
+    }
+
+    /// Drop the claim, and the cursor if there is one, of every device more than the lag limit
+    /// behind, and return them. A tracked device's claim is its cursor, so the gate, which goes by
+    /// the cursor, refuses such a device already.
+    fn forget_lagging(&mut self) -> Vec<ClientId> {
+        let floor = self.current_epoch.saturating_sub(self.forget_lag_epochs);
+        let lagging = self.registry.release_claims_below(floor);
+        for client in &lagging {
+            self.cursors.remove(client);
         }
         lagging
     }
@@ -952,7 +1015,12 @@ impl FrontierState {
     /// Unclean-recovery rebuild (index-as-cache): drop the RAM epoch index and
     /// re-stamp EVERY live tombstone into one fresh maximally-lagging recovery
     /// epoch `e_rec`. All older epochs become empty, so nothing is prunable until
-    /// every tracked client re-confirms past `e_rec`. The recovery epoch's bytes
+    /// every claimant confirms past `e_rec`. That epoch is closed at once: the counter
+    /// starts one above it, so a device that syncs before the first remove confirms past
+    /// `e_rec` instead of holding it. Where the start raised the boundary to `e_rec` the counter
+    /// starts the margin higher, so that the first claim lets `e_rec` go at any margin. Only there:
+    /// no claim came back, and for one that did, every epoch skipped here would use up the lag limit
+    /// although nobody removed anything. The recovery epoch's bytes
     /// are already durable (WAL-replayed into the inner store before this runs),
     /// so its `epoch_max_seq` is 0 — the low-water-mark, not byte durability, is
     /// the operative gate.
@@ -976,11 +1044,17 @@ impl FrontierState {
         self.epoch_tags.clear();
         self.epoch_max_seq.clear();
         let width = self.epoch_width.max(1);
-        self.current_epoch = e_rec;
-        self.current_max_epoch = e_rec;
-        // Position op_seq so the NEXT genuinely-new tombstone lands in e_rec + 1,
-        // keeping every epoch below e_rec empty.
-        self.op_seq = e_rec.saturating_mul(width);
+        let skipped = if self.registry.executed_watermark(ClaimScope::Global) < e_rec {
+            0
+        } else {
+            self.registry.margin_epochs()
+        };
+        let last_closed = e_rec.saturating_add(skipped);
+        self.current_epoch = last_closed.saturating_add(1);
+        self.current_max_epoch = self.current_epoch;
+        // Position op_seq so the NEXT genuinely-new tombstone lands in the counter's
+        // epoch, which is open already, with its whole width ahead of it.
+        self.op_seq = last_closed.saturating_mul(width);
         // The rebuild replaces the index wholesale, so the carried ref count is
         // re-seeded from the restamped set rather than adjusted.
         self.indexed_refs = u64::try_from(live.len()).unwrap_or(u64::MAX);
@@ -1350,6 +1424,10 @@ impl CausalFrontier for FrontierState {
         // license the prune (342b) to drop tombstones a not-yet-reconnected laggard has
         // not applied → resurrection on that honest device. Only a genuinely tracked
         // client's cursor may ever raise the LWM above 0.
+        //
+        // The prune does not go by this value but by the ceiling over the claims, which also
+        // has the devices that are pinned or have not come back since the start. So this one can
+        // stand well above what holds the prune.
         self.cursors.values().copied().min().unwrap_or(0)
     }
 
@@ -1436,6 +1514,9 @@ enum PersistMsg {
     /// Persist `client`'s advanced cursor (monotone: dropped if not above the
     /// worker's high-water for that client).
     Advance { client: ClientId, epoch: Epoch },
+    /// Persist `client`'s pin over whatever row it has. A cursor that comes after it
+    /// is stored also where it is lower than one before it.
+    Pin { client: ClientId, epoch: Epoch },
     /// Delete `client`'s durable cursor row. FIFO ordering guarantees this runs
     /// after every prior `Advance` for the client; `done` reports the durable-delete
     /// OUTCOME (`true` = row removed, `false` = the store delete failed) so the caller
@@ -1998,6 +2079,38 @@ impl TombstoneFrontier {
         }
     }
 
+    /// Make the prune wait for `client`, which is about to add OR values, unless it does
+    /// already (`TG-OR-010`). To be called before the adds are applied.
+    ///
+    /// For a device in good order this is one lock and one lookup. Only a device without a
+    /// claim gets one, with a row; nobody waits for that row.
+    ///
+    /// A new claim may be the first of this process, which makes tombstones eligible, and no
+    /// remove or ACK may follow it. So it comes with a request for a prune pass, to be kept until
+    /// the adds are applied: one of them may be the resend of an add whose value was removed, and
+    /// a pass that ran first could take the tombstone that tells.
+    #[must_use = "dropping it at once lets the prune run before the adds are applied"]
+    pub fn hold_tombstones_for(&self, client: &ClientId) -> Option<PruneRequest<'_>> {
+        let mut state = self.lock();
+        let was_tracked = state.is_tracked(client);
+        let epoch = state.pin(client)?;
+        // Under the lock, so the worker sees pins, cursors and deletes in the order in which
+        // they took effect.
+        self.enqueue_persist(PersistMsg::Pin {
+            client: client.clone(),
+            epoch,
+        });
+        // Only the end of a cursor moves the low-water mark; a pin has no part in it.
+        let movement = was_tracked
+            .then(|| state.observe_cursor_movement(now_millis()))
+            .flatten();
+        drop(state);
+        if let Some((epochs_advanced, split)) = movement {
+            self.publish_lwm_movement(epochs_advanced, &split);
+        }
+        Some(PruneRequest(self))
+    }
+
     /// The prune low-water-mark: MIN cursor across all tracked clients (vacuous case
     /// = 0, i.e. prune nothing — the conservative direction, since rehydration is lazy
     /// and an empty frontier post-restart does not mean "no client to protect").
@@ -2200,20 +2313,28 @@ impl TombstoneFrontier {
     /// durable store for every live OR-Map tombstone and re-stamps them all into
     /// one fresh maximally-lagging recovery epoch:
     ///
-    /// `E_rec = 1 + max(persisted counter hint, max epoch referenced by any
-    /// persisted cursor, prune boundary, ceil(flushed_watermark / EPOCH_WIDTH))`.
+    /// `E_rec = 1 + max(persisted counter hint, max epoch of any stored row,
+    /// cursor or pin, prune boundary, ceil(flushed_watermark / EPOCH_WIDTH))`.
     ///
-    /// The max-cursor term is load-bearing: it guarantees no tracked client is
-    /// ever considered already-past `E_rec`, killing the stale-counter-hint
-    /// resurrection trace. So is the boundary term: a counter at or below the
-    /// boundary would convey epochs whose ACK is refused, and no device could ever
-    /// come back.
+    /// The row term is load-bearing: every tombstone goes into `E_rec`, and a prune
+    /// takes the epochs strictly below the lowest claim, so a row above `E_rec` would
+    /// hold nothing of what it is there for. So is the boundary term: a counter at or
+    /// below the boundary would convey epochs whose ACK is refused, and no device could
+    /// ever come back.
+    ///
+    /// Every row at or above the boundary comes back as a claim and as nothing else: its
+    /// device is tracked once it connects. If the store holds more tombstones than the lag
+    /// limit allows a running server to keep ([`FrontierState::most_tombstones_waited_for`]), the
+    /// boundary is raised to `E_rec` instead, in the store first. That refuses every row, also
+    /// of a device that connects later, and the first claim after the start lets them all go.
+    /// Without it each restart would gather all tombstones under the claims of that moment
+    /// once more, and their number would have no bound.
     ///
     /// The prune boundary (`TG-OR-010`) is the stored one. Its row is stored before
     /// a store's first cursor, so a store without a row either has no cursor and
     /// pruned nothing, or comes from an earlier version that pruned without
     /// recording it; the highest cursor, which such a prune can have reached, is
-    /// then taken over and stored.
+    /// then taken over and stored. Pins say nothing about a prune.
     ///
     /// The RAM index is never persisted on the hot path, so
     /// the counter hint is 0 (a clean-shutdown persist could supply one — an
@@ -2223,7 +2344,7 @@ impl TombstoneFrontier {
     ///
     /// # Errors
     ///
-    /// Returns an error if the durable keyspace scan (cursor namespace or live
+    /// Returns an error if the durable keyspace scan (device rows or live
     /// tombstones), or the read or write of the prune boundary, fails; the caller
     /// MUST fail closed (an empty index with an un-bumped counter would let a
     /// stale-high cursor prune a fresh epoch, and an unknown boundary would admit
@@ -2235,10 +2356,16 @@ impl TombstoneFrontier {
         if store.is_null() {
             return Ok(0);
         }
-        // Load-bearing term: the highest epoch any persisted cursor references
-        // (keyspace scan over the 342e cursor namespace).
-        let max_cursor_epoch = scan_max_cursor_epoch(store.as_ref()).await?;
-        let prune_boundary = if let Some(stored) = store.prune_boundary()? {
+        let rows = scan_device_rows(store.as_ref()).await?;
+        let max_cursor_epoch = rows
+            .iter()
+            .filter_map(|(_, row)| match row {
+                DeviceRow::Cursor(epoch) => Some(*epoch),
+                DeviceRow::Pin(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut prune_boundary = if let Some(stored) = store.prune_boundary()? {
             stored
         } else {
             if max_cursor_epoch > 0 {
@@ -2246,23 +2373,43 @@ impl TombstoneFrontier {
             }
             max_cursor_epoch
         };
+        let live = scan_live_tombstones(store.as_ref()).await?;
+        let restamped = u64::try_from(live.len()).unwrap_or(u64::MAX);
+
+        let flushed = store.flushed_watermark();
+        let (width, limit) = {
+            let state = self.lock();
+            (state.epoch_width.max(1), state.most_tombstones_waited_for())
+        };
+        let flushed_epochs = flushed.div_ceil(width);
+        // No persisted counter hint (index is RAM-only on the hot path).
+        let counter_hint = 0u64;
+        let max_row_epoch = rows.iter().map(|(_, row)| row.epoch()).max().unwrap_or(0);
+        let e_rec = max_row_epoch
+            .max(prune_boundary)
+            .max(flushed_epochs)
+            .max(counter_hint)
+            .saturating_add(1);
+
+        if restamped > limit {
+            // The store first: a device refused in this process has to be refused in the next.
+            store.raise_prune_boundary(e_rec)?;
+            prune_boundary = e_rec;
+            warn!(
+                tombstones = restamped,
+                limit,
+                "more OR-Map tombstones are stored than absent devices are waited for: devices \
+                 that are away are no longer waited for, and every device is resynced"
+            );
+        }
         self.registry.restore_executed_watermark(prune_boundary);
         info!(
             prune_boundary,
             "tombstone prune boundary: devices whose confirmed epoch is below it are resynced"
         );
-        let flushed = store.flushed_watermark();
-        let width = self.lock().epoch_width.max(1);
-        let flushed_epochs = flushed.div_ceil(width);
-        // No persisted counter hint (index is RAM-only on the hot path).
-        let counter_hint = 0u64;
-        let e_rec = 1 + max_cursor_epoch
-            .max(prune_boundary)
-            .max(flushed_epochs)
-            .max(counter_hint);
+        self.registry
+            .restore_claims(rows.into_iter().map(|(client, row)| (client, row.epoch())));
 
-        let live = scan_live_tombstones(store.as_ref()).await?;
-        let restamped = live.len();
         let (snapshot, exits) = {
             let mut state = self.lock();
             let exits = state.rebuild_into_epoch(e_rec, live);
@@ -2279,7 +2426,7 @@ impl TombstoneFrontier {
         }
         debug!(
             e_rec,
-            max_cursor_epoch,
+            max_row_epoch,
             flushed_epochs,
             restamped,
             "tombstone epoch index rebuilt into a maximally-lagging recovery epoch"
@@ -2348,9 +2495,8 @@ impl TombstoneFrontier {
     /// highest epoch it took, so the boundary is derived by the registry rather than
     /// proposed here.
     ///
-    /// Before the sweep the pass forgets every tracked device the re-admission gate
-    /// already refuses for its lag: such a claim protects nobody and would only hold the
-    /// tombstones back. After it, and with the lock released, the refs are handed out only
+    /// Before the sweep the pass forgets every device whose claim is beyond the lag limit. The
+    /// re-admission gate refuses such a device already. After it, and with the lock released, the refs are handed out only
     /// once the store holds the boundary they lie below (`TG-OR-010`).
     #[must_use]
     pub fn drain_prunable_tombstones(&self) -> Vec<(Epoch, TombstoneRef)> {
@@ -2694,20 +2840,176 @@ impl TombstoneFrontier {
     }
 }
 
+/// Asks for a prune pass when it is dropped, however the work it was kept for ended.
+pub struct PruneRequest<'a>(&'a TombstoneFrontier);
+
+impl Drop for PruneRequest<'_> {
+    fn drop(&mut self) {
+        self.0.request_prune();
+    }
+}
+
 /// The highest epoch among drained refs, `None` for an empty drain.
 fn highest_epoch(drained: &[(Epoch, TombstoneRef)]) -> Option<Epoch> {
     drained.iter().map(|(epoch, _)| *epoch).max()
 }
 
-/// Encode an epoch as a fixed 8-byte big-endian blob for lossless redb storage.
-fn encode_epoch(epoch: Epoch) -> Vec<u8> {
-    epoch.to_be_bytes().to_vec()
+/// What the cursor map holds for a device, one row each: the epoch it confirmed, or the pin of a
+/// device that has confirmed none.
+///
+/// A pin is told apart by its length, so every reader that expects a cursor's 8 bytes sees an
+/// unknown device in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceRow {
+    Cursor(Epoch),
+    Pin(Epoch),
 }
 
-/// Decode an 8-byte big-endian epoch blob. Returns `None` on a malformed length.
-fn decode_epoch(bytes: &[u8]) -> Option<Epoch> {
-    let arr: [u8; 8] = bytes.try_into().ok()?;
-    Some(Epoch::from_be_bytes(arr))
+impl DeviceRow {
+    /// The byte in front of a pin's epoch.
+    const PIN_TAG: u8 = b'P';
+
+    fn epoch(self) -> Epoch {
+        match self {
+            Self::Cursor(epoch) | Self::Pin(epoch) => epoch,
+        }
+    }
+
+    fn encode(self) -> Vec<u8> {
+        match self {
+            Self::Cursor(epoch) => epoch.to_be_bytes().to_vec(),
+            Self::Pin(epoch) => [&[Self::PIN_TAG][..], &epoch.to_be_bytes()].concat(),
+        }
+    }
+
+    /// `None` for a value neither form has.
+    fn decode(value: &RecordValue) -> Option<Self> {
+        let RecordValue::Lww {
+            value: Value::Bytes(bytes),
+            ..
+        } = value
+        else {
+            return None;
+        };
+        let epoch = |bytes: &[u8]| Some(Epoch::from_be_bytes(bytes.try_into().ok()?));
+        match bytes.as_slice() {
+            [Self::PIN_TAG, rest @ ..] if rest.len() == 8 => epoch(rest).map(Self::Pin),
+            cursor => epoch(cursor).map(Self::Cursor),
+        }
+    }
+}
+
+/// How long the persistence worker waits before it offers the rows the store refused again.
+const ROW_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the persistence worker knows about the rows it wrote.
+struct DeviceRows {
+    store: Arc<dyn MapDataStore>,
+    /// The highest cursor stored per client, 0 once a pin came after it. SEEDED from
+    /// the durable store the first time a client is seen, so a fresh worker after a
+    /// restart can never regress a cursor a previous process persisted higher.
+    high_water: HashMap<ClientId, Epoch>,
+    /// The latest row of each device whose write failed, pin or cursor. A device that left
+    /// for good sends nothing that would write its row once more, and a restart does not wait
+    /// for a device whose latest row is not on disk: an older one may lie below the boundary.
+    kept: HashMap<ClientId, DeviceRow>,
+    /// Clients whose seed load has already warned. A PERSISTENT store read fault
+    /// stalls a client's cursor durability indefinitely, so surface the FIRST failure
+    /// per client at `warn!` for operators and keep the repeats at `debug!`. A later
+    /// successful seed clears the flag so a NEW fault warns again. Bounded by client
+    /// count, like `high_water`.
+    seed_load_warned: HashSet<ClientId>,
+}
+
+impl DeviceRows {
+    /// Take `row` as the device's latest: store it, or keep it for a retry.
+    async fn put(&mut self, client: ClientId, row: DeviceRow) {
+        match row {
+            // The cursor before a pin has ended; one after it may be lower. A pin needs no read,
+            // so a failed one no longer counts, or a refused pin would not end its round.
+            DeviceRow::Pin(_) => {
+                self.high_water.insert(client.clone(), 0);
+                self.seed_load_warned.remove(&client);
+            }
+            // A stale racing advance must not displace the higher one that waits.
+            DeviceRow::Cursor(epoch) => {
+                if let Some(DeviceRow::Cursor(waiting)) = self.kept.get(&client) {
+                    if epoch <= *waiting {
+                        return;
+                    }
+                }
+            }
+        }
+        if self.store_row(&client, row).await {
+            self.kept.remove(&client);
+        } else {
+            self.kept.insert(client, row);
+        }
+    }
+
+    /// Offer the kept rows again, each kind until its first refused write: the store is
+    /// refusing, and the others would meet the same. The pins come first, because a cursor may
+    /// wait for the boundary row alone, which is refused where the write buffer still takes a pin.
+    /// A row that cannot be read is that device's alone.
+    async fn retry(&mut self) {
+        let (pins, cursors): (Vec<_>, Vec<_>) = self
+            .kept
+            .iter()
+            .map(|(client, row)| (client.clone(), *row))
+            .partition(|(_, row)| matches!(row, DeviceRow::Pin(_)));
+        for waiting in [pins, cursors] {
+            for (client, row) in waiting {
+                if self.store_row(&client, row).await {
+                    self.kept.remove(&client);
+                } else if !self.seed_load_warned.contains(&client) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether the store holds `row` now, or a higher cursor in its place.
+    async fn store_row(&mut self, client: &ClientId, row: DeviceRow) -> bool {
+        if let DeviceRow::Cursor(epoch) = row {
+            if !self.high_water.contains_key(client) {
+                match load_cursor(self.store.as_ref(), client).await {
+                    Ok(seed) => {
+                        self.seed_load_warned.remove(client);
+                        self.high_water.insert(client.clone(), seed.unwrap_or(0));
+                    }
+                    Err(e) => {
+                        // Do NOT seed 0 on a transient load error — that would let
+                        // this advance clobber a higher cursor a previous process
+                        // persisted (monotonicity regression).
+                        if self.seed_load_warned.insert(client.clone()) {
+                            warn!(client = %client, epoch, "cursor seed load failed: {e}; deferring advance (repeats logged at debug)");
+                        } else {
+                            debug!(client = %client, epoch, "cursor seed load failed: {e}; deferring advance");
+                        }
+                        return false;
+                    }
+                }
+            }
+            if epoch <= self.high_water.get(client).copied().unwrap_or(0) {
+                return true;
+            }
+            // Before the first cursor of a store the boundary row with 1, "nothing
+            // pruned", so that a restart never takes a cursor for a prune. Any
+            // later call finds a row and writes nothing.
+            if let Err(e) = self.store.raise_prune_boundary(1) {
+                debug!(client = %client, epoch, "prune boundary not stored: {e}; deferring advance");
+                return false;
+            }
+        }
+        if let Err(e) = persist_row(self.store.as_ref(), client, row).await {
+            debug!(client = %client, ?row, "device row not stored: {e}; it is offered again");
+            return false;
+        }
+        if let DeviceRow::Cursor(epoch) = row {
+            self.high_water.insert(client.clone(), epoch);
+        }
+        true
+    }
 }
 
 /// Background worker draining one frontier's cursor-persistence queue.
@@ -2716,70 +3018,48 @@ fn decode_epoch(bytes: &[u8]) -> Option<Epoch> {
 /// the persisted cursor monotone under a blind-clobber store (`MapDataStore::add`
 /// is last-write-by-arrival, not a timestamp LWW merge): it keeps an in-memory
 /// high-water per client and writes only on a STRICT advance, so a stale racing
-/// advance is dropped rather than clobbering a higher value. The high-water is
-/// SEEDED from the durable store the first time a client is seen, so a fresh
-/// worker after a restart can never regress a cursor a previous process persisted
-/// higher. `Forget` deletes the durable row and clears the high-water; FIFO
+/// advance is dropped rather than clobbering a higher value. `Pin` replaces whatever
+/// row the device has. `Forget` deletes the durable row and clears the high-water; FIFO
 /// ordering runs it strictly after every prior advance for that client, so a
 /// forgotten client cannot be resurrected by a late persist.
+///
+/// The latest row of a device is offered to the store until it is stored or the
+/// device is forgotten, about once a second and without a further message.
 async fn cursor_persist_worker(
     store: Arc<dyn MapDataStore>,
     mut rx: mpsc::UnboundedReceiver<PersistMsg>,
 ) {
-    let mut high_water: HashMap<ClientId, Epoch> = HashMap::new();
-    // Clients whose seed load has already warned. A PERSISTENT store read fault
-    // stalls a client's cursor durability indefinitely (each advance defers), and
-    // this arm runs per-ACK — so surface the FIRST failure per client at `warn!`
-    // for operators and keep the per-advance repeats at `debug!` to avoid flooding
-    // the hot path. A later successful seed clears the flag so a NEW fault warns
-    // again. Bounded by client count, like `high_water`.
-    let mut seed_load_warned: HashSet<ClientId> = HashSet::new();
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            PersistMsg::Advance { client, epoch } => {
-                if !high_water.contains_key(&client) {
-                    match load_cursor(store.as_ref(), &client).await {
-                        Ok(seed) => {
-                            seed_load_warned.remove(&client);
-                            high_water.insert(client.clone(), seed.unwrap_or(0));
-                        }
-                        Err(e) => {
-                            // Do NOT seed 0 on a transient load error — that would let
-                            // this advance clobber a higher cursor a previous process
-                            // persisted (monotonicity regression). Skip; a later advance
-                            // re-attempts the seed. Best-effort and safe: a missed
-                            // advance leaves a lower persisted cursor = less prune.
-                            if seed_load_warned.insert(client.clone()) {
-                                warn!(client = %client, epoch, "cursor seed load failed: {e}; deferring advance (repeats logged at debug)");
-                            } else {
-                                debug!(client = %client, epoch, "cursor seed load failed: {e}; deferring advance");
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let current = high_water.get(&client).copied().unwrap_or(0);
-                if epoch > current {
-                    // Before the first cursor of a store the boundary row with 1, "nothing
-                    // pruned", so that a restart never takes a cursor for a prune. Any
-                    // later call finds a row and writes nothing.
-                    if let Err(e) = store.raise_prune_boundary(1) {
-                        debug!(client = %client, epoch, "prune boundary not stored: {e}; deferring advance");
-                        continue;
-                    }
-                    match persist_cursor(store.as_ref(), &client, epoch).await {
-                        Ok(()) => {
-                            high_water.insert(client, epoch);
-                        }
-                        Err(e) => {
-                            // Best-effort: leave the high-water unchanged so a later
-                            // equal-or-higher advance retries the durable write.
-                            debug!(client = %client, epoch, "cursor persist failed: {e}");
-                        }
-                    }
+    let mut rows = DeviceRows {
+        store: Arc::clone(&store),
+        high_water: HashMap::new(),
+        kept: HashMap::new(),
+        seed_load_warned: HashSet::new(),
+    };
+    let mut retry_at = Instant::now();
+    loop {
+        let msg = if rows.kept.is_empty() {
+            rx.recv().await
+        } else {
+            tokio::select! {
+                msg = rx.recv() => msg,
+                () = tokio::time::sleep_until(retry_at) => {
+                    rows.retry().await;
+                    retry_at = Instant::now() + ROW_RETRY_INTERVAL;
+                    continue;
                 }
             }
+        };
+        let Some(msg) = msg else { break };
+        let none_kept = rows.kept.is_empty();
+        match msg {
+            PersistMsg::Advance { client, epoch } => {
+                rows.put(client, DeviceRow::Cursor(epoch)).await;
+            }
+            PersistMsg::Pin { client, epoch } => {
+                rows.put(client, DeviceRow::Pin(epoch)).await;
+            }
             PersistMsg::Forget { client, done } => {
+                rows.kept.remove(&client);
                 let now = i64::try_from(now_millis()).unwrap_or(i64::MAX);
                 // Report the DURABLE-DELETE OUTCOME, not merely "the worker saw the
                 // message". A swallowed store error here previously still signalled
@@ -2799,7 +3079,7 @@ async fn cursor_persist_worker(
                         // re-admission cursor could clobber the higher value the client
                         // previously reached — a durable monotonicity regression that
                         // can drop the low-water-mark below an already-pruned watermark.
-                        high_water.remove(&client);
+                        rows.high_water.remove(&client);
                         true
                     }
                     Err(e) => {
@@ -2813,22 +3093,25 @@ async fn cursor_persist_worker(
                 let _ = done.send(());
             }
         }
+        if none_kept {
+            retry_at = Instant::now() + ROW_RETRY_INTERVAL;
+        }
     }
 }
 
-/// Persist `client`'s cursor into the reserved redb keyspace as an LWW record.
+/// Persist `client`'s row into the reserved cursor map as an LWW record.
 ///
-/// A cursor row is a single-writer server artifact (not a merged CRDT value), so
+/// A row is a single-writer server artifact (not a merged CRDT value), so
 /// the LWW timestamp is unimportant; a monotone millis is used so a later write
 /// wins.
-async fn persist_cursor(
+async fn persist_row(
     store: &dyn MapDataStore,
     client: &ClientId,
-    epoch: Epoch,
+    row: DeviceRow,
 ) -> anyhow::Result<()> {
     let now = now_millis();
     let record = RecordValue::Lww {
-        value: Value::Bytes(encode_epoch(epoch)),
+        value: Value::Bytes(row.encode()),
         timestamp: Timestamp {
             millis: now,
             counter: 0,
@@ -2846,34 +3129,26 @@ async fn persist_cursor(
         .await
 }
 
-/// Load `client`'s persisted cursor from the reserved redb keyspace, if any.
+/// Load `client`'s persisted cursor from the reserved cursor map, if any. A pin is none.
 async fn load_cursor(store: &dyn MapDataStore, client: &ClientId) -> anyhow::Result<Option<Epoch>> {
-    match store.load(CURSOR_MAP, client).await? {
-        Some(RecordValue::Lww {
-            value: Value::Bytes(bytes),
-            ..
-        }) => Ok(decode_epoch(&bytes)),
-        _ => Ok(None),
-    }
+    let row = store.load(CURSOR_MAP, client).await?;
+    Ok(match row.as_ref().and_then(DeviceRow::decode) {
+        Some(DeviceRow::Cursor(epoch)) => Some(epoch),
+        Some(DeviceRow::Pin(_)) | None => None,
+    })
 }
 
-/// Scan the persisted cursor keyspace ([`CURSOR_MAP`]) and return the highest
-/// epoch any client cursor references, or 0 if none. This is the load-bearing
-/// `max-cursor-epoch` term of `E_rec`: `E_rec` must exceed it so no persisted
-/// client is ever considered already-past the fresh recovery epoch.
-async fn scan_max_cursor_epoch(store: &dyn MapDataStore) -> anyhow::Result<Epoch> {
-    let mut max_epoch: Epoch = 0;
+/// Every device row of the cursor map ([`CURSOR_MAP`]), one per device. A row that does not decode
+/// is left out and reported: it stands for a device the prune then does not wait for.
+async fn scan_device_rows(store: &dyn MapDataStore) -> anyhow::Result<Vec<(ClientId, DeviceRow)>> {
+    let mut rows = Vec::new();
+    let mut undecodable = 0u64;
     let mut batch = store.scan_values(CURSOR_MAP, false, 0).await?;
     loop {
-        for (_key, value) in &batch.records {
-            if let RecordValue::Lww {
-                value: Value::Bytes(bytes),
-                ..
-            } = value
-            {
-                if let Some(epoch) = decode_epoch(bytes) {
-                    max_epoch = max_epoch.max(epoch);
-                }
+        for (client, value) in &batch.records {
+            match DeviceRow::decode(value) {
+                Some(row) => rows.push((client.clone(), row)),
+                None => undecodable += 1,
             }
         }
         match batch.next_cursor.take() {
@@ -2885,7 +3160,14 @@ async fn scan_max_cursor_epoch(store: &dyn MapDataStore) -> anyhow::Result<Epoch
             }
         }
     }
-    Ok(max_epoch)
+    if undecodable > 0 {
+        warn!(
+            rows = undecodable,
+            "device rows that cannot be read: the tombstone prune does not wait for their devices \
+             until they add or sync again"
+        );
+    }
+    Ok(rows)
 }
 
 /// Scan the durable keyspace for every live OR-Map tombstone (post WAL-replay),
@@ -4904,30 +5186,29 @@ mod tests {
         }
 
         // ---- (f) EMPTY-EPOCH — the D3 obligation carried into this segment.
-        // A rebuild jump leaves the landing epoch with no residency slot; the
-        // next rollover past it therefore takes the
-        // `PruneEpochEntryRecord::default()` branch (R2.3a), exactly the path
-        // documented at the `stamp_tombstone` rollover site: "only reachable
-        // via an `epoch_width` change or a rebuild-induced jump, never via
-        // ordinary sequential stamping."
+        // A rebuild opens the epoch above the recovery epoch without a residency
+        // slot. An `epoch_width` that shrinks before the first stamp jumps over it,
+        // and the rollover past it takes the `PruneEpochEntryRecord::default()`
+        // branch (R2.3a), the path documented at the `stamp_tombstone` rollover site.
         {
             let f = frontier();
-            f.set_epoch_width(1);
+            f.set_epoch_width(10);
             {
                 let mut state = f.lock();
                 state.rebuild_into_epoch(50, Vec::new());
             }
+            f.set_epoch_width(1);
             let e_empty = {
                 let mut state = f.lock();
                 let (_epoch, rec) = state.stamp_tombstone("m", "kf1", "TAGF1", 0);
-                rec.expect("rolls past the empty landing epoch 50")
+                rec.expect("rolls past the empty landing epoch 51")
             };
             assert!(
                 !e_empty.entered_index,
                 "class (f): the landing epoch never entered the index"
             );
             assert_eq!(e_empty.stamped_bytes, 0);
-            assert_eq!(e_empty.epoch, 50);
+            assert_eq!(e_empty.epoch, 51);
             entries.push(offset_entry(e_empty, F_BASE));
         }
 
@@ -8188,7 +8469,7 @@ mod persistence_tests {
         // `CURSOR_MAP` constant).
         let store = Arc::new(RedbDataStore::new(&path).expect("open"));
         let record = RecordValue::Lww {
-            value: Value::Bytes(encode_epoch(999)),
+            value: Value::Bytes(DeviceRow::Cursor(999).encode()),
             timestamp: Timestamp {
                 millis: 1,
                 counter: 0,
@@ -8494,7 +8775,9 @@ mod persistence_tests {
         let (path, _dir) = temp_store();
         let store: Arc<dyn MapDataStore> = Arc::new(RedbDataStore::new(&path).expect("open"));
         let c: ClientId = "a5:alice|dev-1".into();
-        persist_cursor(store.as_ref(), &c, 100).await.unwrap();
+        persist_row(store.as_ref(), &c, DeviceRow::Cursor(100))
+            .await
+            .unwrap();
 
         let f = TombstoneFrontier::new(Some(Arc::clone(&store)));
         f.enqueue_advance_for_test(&c, 50);
@@ -8622,7 +8905,9 @@ mod persistence_tests {
         let inner: Arc<dyn MapDataStore> = Arc::new(RedbDataStore::new(&path).expect("open"));
         let c: ClientId = "a5:alice|dev-1".into();
         // A previous process persisted a high cursor.
-        persist_cursor(inner.as_ref(), &c, 100).await.unwrap();
+        persist_row(inner.as_ref(), &c, DeviceRow::Cursor(100))
+            .await
+            .unwrap();
 
         // The worker's store fails every `load`, so the seed load errors.
         let store: Arc<dyn MapDataStore> =
@@ -8953,8 +9238,11 @@ pub(crate) mod prune_boundary_tests {
     pub(crate) struct ProbeEngine<E> {
         inner: Arc<E>,
         calls: Mutex<Vec<Call>>,
+        /// The batches turned away by `refuse_boundary` or `refuse_records`.
+        refused: AtomicU64,
         refuse_boundary: AtomicBool,
         refuse_records: AtomicBool,
+        refuse_reads: AtomicBool,
         break_records: AtomicBool,
         refuse_deletes: AtomicBool,
         hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -8965,8 +9253,10 @@ pub(crate) mod prune_boundary_tests {
             Arc::new(Self {
                 inner,
                 calls: Mutex::new(Vec::new()),
+                refused: AtomicU64::new(0),
                 refuse_boundary: AtomicBool::new(false),
                 refuse_records: AtomicBool::new(false),
+                refuse_reads: AtomicBool::new(false),
                 break_records: AtomicBool::new(false),
                 refuse_deletes: AtomicBool::new(false),
                 hold: Mutex::new(None),
@@ -9025,10 +9315,12 @@ pub(crate) mod prune_boundary_tests {
                     let _ = release.recv();
                 }
                 if self.refuse_boundary.load(Ordering::SeqCst) {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
                     return Err(KvError::Other(anyhow::anyhow!("boundary refused")));
                 }
             }
             if !records.is_empty() && self.refuse_records.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
                 return Err(KvError::Other(anyhow::anyhow!("records refused")));
             }
             if !records.is_empty() && self.break_records.load(Ordering::SeqCst) {
@@ -9059,6 +9351,9 @@ pub(crate) mod prune_boundary_tests {
         }
 
         fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
+            if self.refuse_reads.load(Ordering::SeqCst) {
+                return Err(KvError::Other(anyhow::anyhow!("read refused")));
+            }
             self.inner.snapshot()
         }
 
@@ -9123,13 +9418,87 @@ pub(crate) mod prune_boundary_tests {
         }
 
         async fn start<E: KvEngine>(engine: &Arc<ProbeEngine<E>>) -> Self {
+            Self::start_with(engine, 1, DEFAULT_FORGET_LAG_EPOCHS).await
+        }
+
+        /// A start at `width` tombstones an epoch and a lag limit of `lag` epochs.
+        async fn start_with<E: KvEngine>(
+            engine: &Arc<ProbeEngine<E>>,
+            width: u64,
+            lag: u64,
+        ) -> Self {
+            Self::start_with_margin(engine, width, lag, 0).await.0
+        }
+
+        /// As [`Self::start_with`] at a reclamation margin; also returns the recovery epoch.
+        async fn start_with_margin<E: KvEngine>(
+            engine: &Arc<ProbeEngine<E>>,
+            width: u64,
+            lag: u64,
+            margin: u64,
+        ) -> (Self, Epoch) {
             let process = Self::open(engine);
-            process
+            process.frontier.set_epoch_width(width);
+            process.frontier.set_forget_lag_epochs(lag);
+            process.frontier.reclamation().set_margin_epochs(margin);
+            let recovery = process
                 .frontier
                 .rebuild_from_durable_store()
                 .await
                 .expect("rebuild");
-            process
+            (process, recovery)
+        }
+
+        /// Stores the slot of `key` with a tombstone, without a stamp, as a push does.
+        async fn store_tombstone(&self, key: &str) {
+            let slot = RecordValue::OrMap {
+                records: Vec::new(),
+                tombstones: vec!["gone".to_string()],
+            };
+            self.store.add(MAP, key, &slot, 0).await.expect("add");
+        }
+
+        /// A remove as the op path runs it; returns the epoch of its tombstone.
+        async fn remove(&self, key: &str) -> Epoch {
+            self.store_tombstone(key).await;
+            self.frontier.stamp_tombstone(MAP, key, "gone")
+        }
+
+        /// `device` ends a full resync with the ACK of the current epoch.
+        async fn resync(&self, conn: u64, device: &ClientId) {
+            self.frontier.reset_delivered(ConnectionId(conn));
+            self.acknowledge(conn, device, self.frontier.current_epoch())
+                .await;
+        }
+
+        async fn acknowledge(&self, conn: u64, device: &ClientId, epoch: Epoch) {
+            self.frontier
+                .confirm_apply_ack(device, epoch, ConnectionId(conn))
+                .await;
+            self.frontier.quiesce_persists().await;
+        }
+
+        async fn put_row(&self, device: &ClientId, row: DeviceRow) {
+            persist_row(&*self.store, device, row).await.expect("row");
+        }
+
+        async fn row(&self, device: &ClientId) -> Option<DeviceRow> {
+            let row = self.store.load(CURSOR_MAP, device).await.expect("load");
+            row.map(|value| DeviceRow::decode(&value).expect("a device row"))
+        }
+
+        fn claim(&self, device: &ClientId) -> Option<Epoch> {
+            self.frontier.reclamation().claim(device)
+        }
+
+        fn ceiling(&self) -> Epoch {
+            self.frontier
+                .reclamation()
+                .prune_ceiling(ClaimScope::Global)
+        }
+
+        fn held(&self) -> u64 {
+            self.frontier.index_conservation_snapshot().indexed_refs
         }
 
         /// Releases every hold on the engine.
@@ -9172,6 +9541,14 @@ pub(crate) mod prune_boundary_tests {
             prune_epoch_tombstones(&self.frontier, &self.factory, &self.key_writer).await;
         }
 
+        /// Whether the prune task was woken and has not run since. Takes the wake.
+        async fn prune_requested(&self) -> bool {
+            let wake = self.frontier.prune_wake();
+            tokio::time::timeout(Duration::from_millis(1), wake.notified())
+                .await
+                .is_ok()
+        }
+
         /// The cursor a connection of `device` gets back, if it is honoured.
         async fn reconnect(&self, device: &ClientId) -> Option<Epoch> {
             self.frontier.rehydrate(device).await;
@@ -9208,24 +9585,36 @@ pub(crate) mod prune_boundary_tests {
         first.prune().await;
         assert!(pruned(&*first.store, 4).await, "fixture: epochs 1 to 4 go");
         for cursor in 4..=6 {
-            persist_cursor(&*first.store, &device(&format!("c{cursor}")), cursor)
-                .await
-                .expect("cursor");
+            persist_row(
+                &*first.store,
+                &device(&format!("c{cursor}")),
+                DeviceRow::Cursor(cursor),
+            )
+            .await
+            .expect("cursor");
         }
         first.close().await;
 
         let second = Process::start(&engine).await;
         assert_eq!(second.reconnect(&device("c4")).await, None);
+        assert_eq!(second.ceiling(), 5, "the lowest row the boundary honours");
+        assert_eq!(second.reconnect(&device("c5")).await, Some(5));
+        assert_eq!(second.reconnect(&device("c6")).await, Some(6));
+        second.close().await;
+
+        // Only a row below the boundary: no claim, and the boundary is no ceiling.
+        let engine = mem();
+        let first = Process::open(&engine);
+        first.store.raise_prune_boundary(5).expect("raise");
+        first.put_row(&device("c4"), DeviceRow::Cursor(4)).await;
+        first.close().await;
+        let second = Process::start(&engine).await;
         assert_eq!(
-            second
-                .frontier
-                .reclamation()
-                .prune_ceiling(ClaimScope::Global),
+            second.ceiling(),
             0,
             "with no live claim nothing may be pruned"
         );
-        assert_eq!(second.reconnect(&device("c5")).await, Some(5));
-        assert_eq!(second.reconnect(&device("c6")).await, Some(6));
+        assert_eq!(second.reconnect(&device("c4")).await, None);
         second.close().await;
     }
 
@@ -9257,9 +9646,13 @@ pub(crate) mod prune_boundary_tests {
             "epochs 3 and 4 of 3 to 6 were taken, though the bytes of 6 are durable"
         );
         for cursor in [4, 5] {
-            persist_cursor(&*p.store, &device(&format!("c{cursor}")), cursor)
-                .await
-                .expect("cursor");
+            persist_row(
+                &*p.store,
+                &device(&format!("c{cursor}")),
+                DeviceRow::Cursor(cursor),
+            )
+            .await
+            .expect("cursor");
         }
         assert_eq!(p.reconnect(&device("c4")).await, None);
         assert_eq!(p.reconnect(&device("c5")).await, Some(5));
@@ -9315,9 +9708,13 @@ pub(crate) mod prune_boundary_tests {
         p.remove_up_to(4).await;
         p.confirm(1, &device("a"), 4).await;
         for cursor in [3, 4] {
-            persist_cursor(&*p.store, &device(&format!("c{cursor}")), cursor)
-                .await
-                .expect("cursor");
+            persist_row(
+                &*p.store,
+                &device(&format!("c{cursor}")),
+                DeviceRow::Cursor(cursor),
+            )
+            .await
+            .expect("cursor");
         }
         let (reached, release) = engine.hold_boundary();
         let pass = tokio::spawn({
@@ -9548,7 +9945,10 @@ pub(crate) mod prune_boundary_tests {
         let engine = mem();
         let p = Process::start(&engine).await;
         let epoch = p.frontier.current_epoch();
-        assert_eq!(epoch, 1, "an absent row does not raise the recovery epoch");
+        assert_eq!(
+            epoch, 2,
+            "an absent row does not raise the recovery epoch, 1"
+        );
         engine.take_calls();
 
         engine.refuse_boundary.store(true, Ordering::SeqCst);
@@ -9595,9 +9995,13 @@ pub(crate) mod prune_boundary_tests {
         let engine = mem();
         let p = Process::open(&engine);
         for cursor in [2, 4, 7] {
-            persist_cursor(&*p.store, &device(&format!("c{cursor}")), cursor)
-                .await
-                .expect("cursor");
+            persist_row(
+                &*p.store,
+                &device(&format!("c{cursor}")),
+                DeviceRow::Cursor(cursor),
+            )
+            .await
+            .expect("cursor");
         }
         p.close().await;
         let p = Process::start(&engine).await;
@@ -9653,5 +10057,781 @@ pub(crate) mod prune_boundary_tests {
         );
         assert!(pruned(&*p.store, 1).await && !pruned(&*p.store, 2).await);
         p.close().await;
+    }
+
+    /// What one step of [`rows_come_back_as_claims_and_nothing_else`] looks at.
+    #[derive(Debug, PartialEq, Eq)]
+    struct State {
+        current: Epoch,
+        /// Of Dora, Alice and Carol.
+        claims: [Option<Epoch>; 3],
+        ceiling: Epoch,
+        boundary: Option<Epoch>,
+        held: u64,
+    }
+
+    fn state(p: &Process) -> State {
+        State {
+            current: p.frontier.current_epoch(),
+            claims: ["dora", "alice", "carol"].map(|name| p.claim(&device(name))),
+            ceiling: p.ceiling(),
+            boundary: p.stored(),
+            held: p.held(),
+        }
+    }
+
+    /// Dora confirmed an epoch and Carol added a value, then both went away. Three restarts and
+    /// a prune pass after every round of the device that stays: the value's tombstone is kept
+    /// until Carol has confirmed, and goes then. At the start a device is waited for, not known.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one trace with its table, read side by side
+    async fn rows_come_back_as_claims_and_nothing_else() {
+        // Per width: the size of a burst of removes, then the epochs and counts of each step.
+        type Step = (Epoch, [u64; 3], Epoch, u64, u64);
+        let cases: [(u64, u64, [Step; 11]); 2] = [
+            (
+                1,
+                3,
+                [
+                    (4, [2, 2, 0], 2, 1, 3),
+                    (4, [4, 4, 0], 4, 4, 1),
+                    (8, [4, 8, 7], 4, 4, 5),
+                    (10, [4, 8, 7], 4, 4, 5),
+                    (12, [4, 12, 7], 4, 4, 8),
+                    (14, [4, 12, 7], 4, 4, 8),
+                    (16, [16, 16, 7], 7, 4, 11),
+                    (18, [16, 16, 7], 7, 4, 11),
+                    (20, [16, 20, 7], 7, 4, 14),
+                    (20, [16, 20, 20], 16, 4, 14),
+                    (23, [23, 23, 23], 23, 23, 1),
+                ],
+            ),
+            (
+                10,
+                25,
+                [
+                    (4, [2, 2, 0], 2, 1, 25),
+                    (4, [4, 4, 0], 4, 4, 5),
+                    (7, [4, 7, 6], 4, 4, 31),
+                    (9, [4, 7, 6], 4, 4, 31),
+                    (11, [4, 11, 6], 4, 4, 56),
+                    (13, [4, 11, 6], 4, 4, 56),
+                    (15, [15, 15, 6], 6, 4, 81),
+                    (17, [15, 15, 6], 6, 4, 81),
+                    (19, [15, 19, 6], 6, 4, 106),
+                    (19, [15, 19, 19], 15, 4, 106),
+                    (21, [21, 21, 21], 21, 21, 10),
+                ],
+            ),
+        ];
+        for (width, burst, steps) in cases {
+            let expect = |p: &Process, step: usize| {
+                let (current, claims, ceiling, boundary, held) = steps[step];
+                assert_eq!(
+                    state(p),
+                    State {
+                        current,
+                        claims: claims.map(|claim| (claim > 0).then_some(claim)),
+                        ceiling,
+                        boundary: Some(boundary),
+                        held,
+                    },
+                    "width {width}, step {step}"
+                );
+            };
+            let [dora, alice, carol] = ["dora", "alice", "carol"].map(device);
+            let engine = mem();
+            let mut removed = 0;
+            let mut burst_on = async |p: &Process| {
+                for _ in 0..burst {
+                    removed += 1;
+                    p.remove(&format!("k{removed}")).await;
+                }
+            };
+
+            let p = Process::start_with(&engine, width, 1000).await;
+            assert_eq!(p.frontier.current_epoch(), 2, "an empty store: 1, closed");
+            p.confirm(1, &dora, 2).await;
+            p.confirm(2, &alice, 2).await;
+            burst_on(&p).await;
+            p.prune().await;
+            expect(&p, 0);
+            p.confirm(1, &dora, 4).await;
+            p.confirm(2, &alice, 4).await;
+            p.prune().await;
+            expect(&p, 1);
+            burst_on(&p).await;
+            drop(p.frontier.hold_tombstones_for(&carol));
+            p.remove("x").await;
+            p.confirm(2, &alice, p.frontier.current_epoch()).await;
+            p.prune().await;
+            expect(&p, 2);
+            p.close().await;
+
+            let mut conn = 10;
+            for restart in 0..3 {
+                let p = Process::open(&engine);
+                p.frontier.set_epoch_width(width);
+                let rebuilt = p.frontier.rebuild_from_durable_store().await;
+                expect(&p, 3 + 2 * restart);
+                assert_eq!(
+                    rebuilt.expect("rebuild"),
+                    p.frontier.current_epoch() - 1,
+                    "the recovery epoch is closed at once"
+                );
+                for name in [&dora, &alice, &carol] {
+                    assert!(!p.frontier.is_tracked(name), "a restart tracks nobody");
+                }
+                assert_eq!(p.frontier.low_water_mark(), 0);
+
+                conn += 10;
+                assert!(p.reconnect(&alice).await.is_some());
+                p.confirm(conn, &alice, p.frontier.current_epoch()).await;
+                burst_on(&p).await;
+                p.confirm(conn, &alice, p.frontier.current_epoch()).await;
+                if restart == 1 {
+                    assert_eq!(p.reconnect(&dora).await, Some(4));
+                    p.confirm(conn + 1, &dora, p.frontier.current_epoch()).await;
+                }
+                p.prune().await;
+                expect(&p, 4 + 2 * restart);
+                if restart == 2 {
+                    assert_eq!(p.reconnect(&carol).await, None, "a pin is no cursor");
+                    p.resync(conn + 2, &carol).await;
+                    p.prune().await;
+                    expect(&p, 9);
+                    assert!(p.reconnect(&dora).await.is_some());
+                    burst_on(&p).await;
+                    for (n, name) in [&dora, &alice, &carol].into_iter().enumerate() {
+                        let conn = conn + 3 + n as u64;
+                        p.confirm(conn, name, p.frontier.current_epoch()).await;
+                    }
+                    p.prune().await;
+                    expect(&p, 10);
+                }
+                p.close().await;
+            }
+        }
+    }
+
+    /// The boundary decides which rows count, a pin among them, and the recovery epoch lies above
+    /// all of them.
+    #[tokio::test]
+    async fn a_start_waits_for_the_rows_at_or_above_the_boundary() {
+        let engine = mem();
+        let p = Process::open(&engine);
+        p.store.raise_prune_boundary(5).expect("raise");
+        for (name, row) in [
+            ("c4", DeviceRow::Cursor(4)),
+            ("c5", DeviceRow::Cursor(5)),
+            ("c9", DeviceRow::Cursor(9)),
+            ("p4", DeviceRow::Pin(4)),
+            ("p6", DeviceRow::Pin(6)),
+        ] {
+            p.put_row(&device(name), row).await;
+        }
+        p.close().await;
+        let p = Process::start(&engine).await;
+        let claims = ["c4", "c5", "c9", "p4", "p6"].map(|name| p.claim(&device(name)));
+        assert_eq!(claims, [None, Some(5), Some(9), None, Some(6)]);
+        for name in ["c4", "c5", "c9", "p4", "p6"] {
+            assert!(!p.frontier.is_tracked(&device(name)), "{name}");
+        }
+        assert_eq!(p.frontier.low_water_mark(), 0);
+        p.close().await;
+
+        // A pin above every cursor and the boundary: what it was made for stays when the
+        // others confirm past the recovery epoch.
+        let engine = mem();
+        let p = Process::open(&engine);
+        p.store.raise_prune_boundary(1).expect("raise");
+        p.put_row(&device("a"), DeviceRow::Cursor(5)).await;
+        p.put_row(&device("p"), DeviceRow::Pin(8)).await;
+        p.store_tombstone("x").await;
+        p.close().await;
+        let p = Process::start(&engine).await;
+        assert_eq!(p.reconnect(&device("a")).await, Some(5));
+        p.confirm(1, &device("a"), p.frontier.current_epoch()).await;
+        p.prune().await;
+        assert_eq!((p.held(), p.ceiling()), (1, 8), "the pin holds x");
+        p.close().await;
+
+        // One that syncs before the first remove does not hold the recovery epoch.
+        let engine = mem();
+        Process::open(&engine).store_tombstone("x").await;
+        let p = Process::start(&engine).await;
+        p.confirm(1, &device("a"), p.frontier.current_epoch()).await;
+        p.prune().await;
+        assert_eq!(
+            p.held(),
+            0,
+            "the first confirmation lets the recovery epoch go"
+        );
+        p.close().await;
+    }
+
+    /// One node over 100 restarts: a device confirms every epoch, one new device adds in every
+    /// epoch and leaves, and one more confirms once per start, comes back at every later one and
+    /// confirms nothing any more. Returns the most tombstones held at any time and how many
+    /// starts raised the boundary.
+    async fn held_over_restarts(width: u64, lag: u64, margin: u64, epochs: u64) -> (u64, u32) {
+        let engine = mem();
+        let (mut most, mut raised, mut removed) = (0, 0, 0);
+        let mut silent: Vec<ClientId> = Vec::new();
+        for start in 0..100u64 {
+            let (p, recovery) = Process::start_with_margin(&engine, width, lag, margin).await;
+            raised += u32::from(p.stored() == Some(recovery));
+            let regular = device("regular");
+            p.frontier.rehydrate(&regular).await;
+            for device in &silent {
+                p.frontier.rehydrate(device).await;
+            }
+            // A device silent for longer than the lag limit has lost its row.
+            if silent.len() > 40 {
+                silent.remove(0);
+            }
+            let newcomer = device(&format!("silent{start}"));
+            p.resync(1_000 + start, &newcomer).await;
+            silent.push(newcomer);
+            for epoch in 0..epochs {
+                drop(
+                    p.frontier
+                        .hold_tombstones_for(&device(&format!("visitor{start}-{epoch}"))),
+                );
+                for _ in 0..width {
+                    removed += 1;
+                    p.remove(&format!("k{removed}")).await;
+                }
+                p.resync(epoch, &regular).await;
+                p.prune().await;
+                most = most.max(p.held());
+            }
+            p.close().await;
+        }
+        (most, raised)
+    }
+
+    /// However often the server restarts, it holds at most twice the lag limit and the margin, and
+    /// three epochs; and a start that finds no more than a server without restarts would hold keeps
+    /// waiting.
+    #[tokio::test]
+    async fn the_tombstones_stay_bounded_whatever_the_restarts() {
+        const LAG: u64 = 20;
+        for (margin, width) in [(0, 1), (0, 3), (1, 1), (3, 1), (3, 3)] {
+            for epochs in [2, 10, 19, 30] {
+                let (most, raised) = held_over_restarts(width, LAG, margin, epochs).await;
+                let bound = (2 * (LAG + margin) + 3) * width;
+                let case =
+                    format!("margin {margin}, width {width}, a restart every {epochs} epochs");
+                assert!(most <= bound, "{case}: {most} held, over {bound}");
+                if epochs == 30 {
+                    assert_eq!(raised, 0, "{case}: an ordinary node is not given up");
+                } else if epochs <= 10 {
+                    assert!(raised > 0, "fixture: {case}");
+                }
+            }
+        }
+    }
+
+    /// Every process removes first and its only claim comes with an add after that, so nothing but
+    /// this claim can ask for the pass that takes the tombstones of the start.
+    #[tokio::test]
+    async fn an_add_after_the_last_remove_keeps_the_bound_over_restarts() {
+        const LAG: u64 = 20;
+        let engine = mem();
+        for start in 0..100 {
+            let p = Process::start_with(&engine, 1, LAG).await;
+            p.remove(&format!("k{start}")).await;
+            p.prune().await;
+            drop(
+                p.frontier
+                    .hold_tombstones_for(&device(&format!("visitor{start}"))),
+            );
+            if p.prune_requested().await {
+                p.prune().await;
+            }
+            p.frontier.quiesce_persists().await;
+            let held = p.held();
+            assert!(held <= 2 * LAG + 3, "start {start}: {held} held");
+            p.close().await;
+        }
+    }
+
+    /// The margin holds tombstones longer and uses up nothing of the lag limit: a device that is
+    /// away while nobody removes much is waited for over many short restarts.
+    #[tokio::test]
+    async fn a_margin_does_not_shorten_the_wait_for_an_absent_device() {
+        const MARGIN: u64 = 100;
+        let engine = mem();
+        let start = || Process::start_with_margin(&engine, 1000, DEFAULT_FORGET_LAG_EPOCHS, MARGIN);
+        let (alice, carol) = (device("alice"), device("carol"));
+        let (p, _) = start().await;
+        drop(p.frontier.hold_tombstones_for(&carol));
+        p.remove("x").await;
+        p.close().await;
+        for restart in 1..=30 {
+            let (p, _) = start().await;
+            p.frontier.rehydrate(&alice).await;
+            p.resync(1, &alice).await;
+            p.remove("same").await;
+            p.prune().await;
+            assert!(p.claim(&carol).is_some(), "given up at restart {restart}");
+            assert!(p.held() >= 1, "restart {restart}");
+            p.close().await;
+        }
+    }
+
+    /// A start with more tombstones than the limit gives the absent devices up, for good, and
+    /// says so; one with exactly the limit does not. Tombstones a push brought count.
+    #[tokio::test]
+    async fn a_start_above_the_limit_gives_the_absent_devices_up() {
+        const LAG: u64 = 20;
+        for (margin, width) in [(0, 1), (0, 3), (1, 1), (3, 3)] {
+            let limit = (LAG + margin + 2) * width;
+            for (stored, given_up) in [(limit, false), (limit + 1, true)] {
+                let engine = mem();
+                let p = Process::open(&engine);
+                p.store.raise_prune_boundary(1).expect("raise");
+                p.put_row(&device("a"), DeviceRow::Cursor(5)).await;
+                p.put_row(&device("p"), DeviceRow::Pin(6)).await;
+                for n in 0..stored {
+                    p.store_tombstone(&format!("k{n}")).await;
+                }
+                p.close().await;
+
+                let start = Process::start_with_margin(&engine, width, LAG, margin);
+                let ((p, recovery), warned) = warnings_of(start).await;
+                let claims = ["a", "p"].map(|name| p.claim(&device(name)));
+                let case = format!("margin {margin}, width {width}, {stored} tombstones");
+                if !given_up {
+                    assert_eq!(claims, [Some(5), Some(6)], "{case}");
+                    assert_eq!(
+                        (p.stored(), warned.len()),
+                        (Some(1), 0),
+                        "{case}: {warned:?}"
+                    );
+                    p.close().await;
+                    continue;
+                }
+                assert_eq!(claims, [None, None], "{case}");
+                assert_eq!(p.stored(), Some(recovery), "{case}: durable at the start");
+                assert_eq!(warned.len(), 1, "{case}: {warned:?}");
+                assert!(
+                    warned[0].contains(&format!("tombstones={stored} "))
+                        && warned[0].contains(&format!("limit={limit} ")),
+                    "{case}: {warned:?}"
+                );
+                assert_eq!(p.reconnect(&device("a")).await, None, "{case}");
+                assert_eq!(p.held(), stored, "{case}: nothing goes by itself");
+                p.resync(1, &device("a")).await;
+                p.prune().await;
+                assert_eq!(p.held(), 0, "{case}: the first confirmation lets all go");
+                p.close().await;
+            }
+        }
+    }
+
+    /// Runs `work` and returns the fields of every `WARN` it logged.
+    async fn warnings_of<T>(work: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let done = work.await;
+        let warned = warnings.0.lock().unwrap().clone();
+        (done, warned)
+    }
+
+    /// The fields of every `WARN`.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{field}={value:?} ");
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+
+    /// A device's first add makes the prune wait for it and admits nothing; its first accepted
+    /// ACK puts the claim at the cursor.
+    #[tokio::test]
+    async fn a_device_that_adds_is_waited_for() {
+        let engine = mem();
+        let p = Process::start(&engine).await;
+        let c = device("c");
+        for key in ["a", "b", "c"] {
+            p.remove(key).await;
+        }
+        assert_eq!(p.frontier.current_epoch(), 4, "fixture");
+        drop(p.frontier.hold_tombstones_for(&c));
+        assert_eq!(p.ceiling(), 4);
+        assert!(!p.frontier.is_tracked(&c) && p.frontier.is_forgotten(&c));
+        assert_eq!(p.frontier.low_water_mark(), 0);
+        p.remove("d").await;
+        drop(p.frontier.hold_tombstones_for(&c));
+        assert_eq!(p.claim(&c), Some(4), "a later add does not move the pin");
+
+        // An ACK its connection was not delivered is refused, and the pin stays.
+        p.acknowledge(1, &c, 5).await;
+        assert_eq!((p.frontier.cursor(&c), p.claim(&c)), (None, Some(4)));
+        p.close().await;
+
+        // The ACK of its resync, below the pin and above it.
+        for (noted, pin_first) in [(3, false), (4, true)] {
+            let p = Process::open(&mem());
+            for key in ["a", "b", "c"] {
+                p.remove(key).await;
+            }
+            let (pin, init) = (
+                || drop(p.frontier.hold_tombstones_for(&c)),
+                || p.frontier.reset_delivered(ConnectionId(1)),
+            );
+            if pin_first {
+                pin();
+            } else {
+                init();
+            }
+            p.remove("d").await;
+            if pin_first {
+                init();
+            } else {
+                pin();
+            }
+            assert_eq!(p.claim(&c), Some(7 - noted), "fixture");
+            p.acknowledge(1, &c, noted).await;
+            assert_eq!(
+                (p.frontier.cursor(&c), p.claim(&c)),
+                (Some(noted), Some(noted)),
+                "the claim is what the device confirmed"
+            );
+            p.close().await;
+        }
+
+        // A tracked device, and one without any epoch yet.
+        let p = Process::open(&mem());
+        drop(p.frontier.hold_tombstones_for(&c));
+        assert_eq!(p.claim(&c), Some(1), "a claim of 0 would be refused");
+        for key in ["a", "b"] {
+            p.remove(key).await;
+        }
+        let t = device("t");
+        p.confirm(1, &t, 1).await;
+        drop(p.frontier.hold_tombstones_for(&t));
+        assert_eq!(
+            p.claim(&t),
+            Some(1),
+            "a tracked device is waited for already"
+        );
+        p.close().await;
+    }
+
+    /// The lag limit goes by claims. A device beyond it that adds before a pass forgot it is
+    /// waited for from this add on, and its stale row does not take the place of the new pin.
+    #[tokio::test]
+    async fn a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add() {
+        let engine = mem();
+        let p = Process::start_with(&engine, 1, 3).await;
+        let (c, v, a) = (device("c"), device("v"), device("a"));
+        p.confirm(1, &c, 2).await;
+        drop(p.frontier.hold_tombstones_for(&v));
+        assert_eq!(p.claim(&v), Some(2), "fixture");
+        for n in 0..5 {
+            p.remove(&format!("k{n}")).await;
+        }
+        assert_eq!(p.frontier.current_epoch(), 6, "fixture: both are 4 behind");
+        drop(p.frontier.hold_tombstones_for(&c));
+        p.frontier.quiesce_persists().await;
+        assert_eq!((p.claim(&c), p.frontier.cursor(&c)), (Some(6), None));
+        assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(6)));
+
+        // Back before the pin's row is on disk: the old one is not taken for a cursor. Nothing
+        // was pruned yet, so it is not the boundary that refuses it.
+        p.put_row(&c, DeviceRow::Cursor(2)).await;
+        assert!(p.executed() <= 2, "fixture");
+        assert_eq!(p.reconnect(&c).await, None);
+        p.confirm(2, &a, 6).await;
+        p.prune().await;
+        p.frontier.quiesce_persists().await;
+        assert_eq!(p.claim(&c), Some(6), "the pass keeps the new pin");
+        assert_eq!(
+            (p.claim(&v), p.row(&v).await),
+            (None, None),
+            "and drops the old one"
+        );
+
+        p.remove("x").await;
+        p.confirm(2, &a, 7).await;
+        p.prune().await;
+        assert_eq!(p.claim(&c), Some(6), "the pin holds");
+        p.close().await;
+    }
+
+    /// The row of a pin survives a restart, gives way to a cursor and to a delete, and is no
+    /// cursor to anybody who looks for one.
+    #[tokio::test]
+    async fn the_row_of_a_pin() {
+        let engine = mem();
+        let c = device("c");
+        let p = Process::start(&engine).await;
+        for key in ["a", "b"] {
+            p.remove(key).await;
+        }
+        drop(p.frontier.hold_tombstones_for(&c));
+        p.frontier.quiesce_persists().await;
+        assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(3)));
+        assert_eq!(load_cursor(&*p.store, &c).await.expect("load"), None);
+        assert_eq!(p.stored(), None, "fixture: no cursor, so no boundary row");
+        p.close().await;
+
+        let p = Process::start(&engine).await;
+        assert_eq!(
+            (p.stored(), p.executed()),
+            (None, 0),
+            "a pin is no boundary"
+        );
+        assert_eq!((p.claim(&c), p.ceiling()), (Some(3), 3));
+        assert_eq!(p.reconnect(&c).await, None);
+        p.resync(1, &c).await;
+        assert_eq!(
+            p.row(&c).await,
+            Some(DeviceRow::Cursor(5)),
+            "a cursor replaces it"
+        );
+
+        // Beyond the lag limit the pin replaces the cursor, and a cursor lower than that one is
+        // stored after it.
+        p.frontier.set_forget_lag_epochs(1);
+        for key in ["d", "e", "f"] {
+            p.remove(key).await;
+        }
+        drop(p.frontier.hold_tombstones_for(&c));
+        p.frontier.quiesce_persists().await;
+        assert_eq!(p.row(&c).await, Some(DeviceRow::Pin(7)));
+        let lower = 4;
+        p.frontier.enqueue_advance_for_test(&c, lower);
+        p.frontier.quiesce_persists().await;
+        assert_eq!(p.row(&c).await, Some(DeviceRow::Cursor(lower)));
+
+        // Forgotten: the row goes with the claim.
+        p.frontier.forget_client(&c).await;
+        assert_eq!((p.claim(&c), p.row(&c).await), (None, None));
+        p.close().await;
+    }
+
+    async fn until(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+        for _ in 0..500 {
+            if holds().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    /// The worker keeps the latest row of a device the store refused, cursor or pin, and stores
+    /// it once there is room, without another word from the device.
+    #[tokio::test]
+    async fn a_refused_device_row_is_stored_once_there_is_room() {
+        // Refused by the store.
+        let engine = mem();
+        let p = Process::start(&engine).await;
+        let [left, came, gone] = ["left", "came", "gone"].map(device);
+        p.remove("a").await;
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        for client in [&left, &came, &gone] {
+            drop(p.frontier.hold_tombstones_for(client));
+        }
+        p.resync(1, &came).await;
+        p.frontier.forget_client(&gone).await;
+        engine.take_calls();
+        engine.refuse_records.store(false, Ordering::SeqCst);
+        until("both rows are stored", async || {
+            p.row(&left).await.is_some() && p.row(&came).await.is_some()
+        })
+        .await;
+        assert_eq!(p.row(&left).await, Some(DeviceRow::Pin(2)));
+        assert_eq!(p.row(&came).await, Some(DeviceRow::Cursor(2)), "the latest");
+        assert_eq!(p.row(&gone).await, None, "a forgotten device has no row");
+
+        // Not offered again once a later row is stored.
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        let late = device("late");
+        drop(p.frontier.hold_tombstones_for(&late));
+        p.frontier.quiesce_persists().await;
+        engine.refuse_records.store(false, Ordering::SeqCst);
+        engine.take_calls();
+        p.resync(2, &late).await;
+        tokio::time::sleep(ROW_RETRY_INTERVAL + Duration::from_millis(500)).await;
+        assert_eq!(engine.take_calls(), vec![Call::Records(vec![late.clone()])]);
+        assert_eq!(p.row(&late).await, Some(DeviceRow::Cursor(2)));
+        p.close().await;
+
+        // Refused at the key bound of the write buffer.
+        let engine = mem();
+        let inner: Arc<dyn MapDataStore> =
+            Arc::new(EngineMapDataStore::open(Arc::clone(&engine)).expect("open"));
+        let config = WriteBehindConfig {
+            capacity: 1,
+            flush_interval_ms: 10,
+            ..WriteBehindConfig::default()
+        };
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        let p = Process::over(WriteBehindDataStore::new(inner, config));
+        p.store_tombstone("a").await;
+        drop(p.frontier.hold_tombstones_for(&left));
+        p.frontier.quiesce_persists().await;
+        assert!(p.row(&left).await.is_none(), "fixture: the buffer is full");
+        engine.refuse_records.store(false, Ordering::SeqCst);
+        until("the pin is stored", async || {
+            p.row(&left).await == Some(DeviceRow::Pin(1))
+        })
+        .await;
+        p.close().await;
+    }
+
+    /// A cursor can wait for the boundary row, which is written past the write buffer and may be
+    /// refused where a pin is taken. So it must not keep the pins from the disk; and a round
+    /// offers no more than it takes to see that the store still refuses.
+    #[tokio::test]
+    async fn refused_pins_are_offered_before_refused_cursors() {
+        const DEVICES: u64 = 8;
+        let engine = mem();
+        let p = Process::start(&engine).await;
+        p.remove("a").await;
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        engine.refuse_boundary.store(true, Ordering::SeqCst);
+        let named = |kind: &str| -> Vec<ClientId> {
+            (0..DEVICES)
+                .map(|n| device(&format!("{kind}{n}")))
+                .collect()
+        };
+        let (pinned, confirmed) = (named("pinned"), named("confirmed"));
+        for (n, client) in (0..).zip(&confirmed) {
+            p.resync(n, client).await;
+        }
+        for client in &pinned {
+            drop(p.frontier.hold_tombstones_for(client));
+        }
+        p.frontier.quiesce_persists().await;
+        engine.refused.store(0, Ordering::SeqCst);
+        tokio::time::sleep(ROW_RETRY_INTERVAL * 5 / 2).await;
+        let refused = engine.refused.load(Ordering::SeqCst);
+        assert!(
+            (2..=6).contains(&refused),
+            "one pin and one cursor a round, at most three rounds: {refused}"
+        );
+
+        engine.refuse_records.store(false, Ordering::SeqCst);
+        until("every pin is stored", async || {
+            for client in &pinned {
+                if p.row(client).await.is_none() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        for client in &confirmed {
+            assert_eq!(p.row(client).await, None, "fixture: no boundary row yet");
+        }
+        engine.refuse_boundary.store(false, Ordering::SeqCst);
+        until("every cursor is stored", async || {
+            for client in &confirmed {
+                if p.row(client).await != Some(DeviceRow::Cursor(2)) {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        p.close().await;
+    }
+
+    /// A device whose row could not be read, and that was pinned since, has nothing left to read:
+    /// the refusal of its pin ends the round like any other.
+    #[tokio::test]
+    async fn a_refused_pin_ends_the_round_also_after_a_failed_read() {
+        const DEVICES: u64 = 8;
+        let engine = mem();
+        let p = Process::start_with(&engine, 1, 1).await;
+        p.remove("a").await;
+        engine.refuse_reads.store(true, Ordering::SeqCst);
+        let clients: Vec<ClientId> = (0..DEVICES).map(|n| device(&format!("d{n}"))).collect();
+        for (n, client) in (0..).zip(&clients) {
+            p.resync(n, client).await;
+        }
+        for tag in ["b", "c", "d"] {
+            p.frontier.stamp_tombstone(MAP, "other", tag);
+        }
+        engine.refuse_records.store(true, Ordering::SeqCst);
+        for client in &clients {
+            drop(p.frontier.hold_tombstones_for(client));
+            assert_eq!(p.frontier.cursor(client), None, "fixture: pinned");
+        }
+        p.frontier.quiesce_persists().await;
+        engine.refuse_reads.store(false, Ordering::SeqCst);
+        engine.refused.store(0, Ordering::SeqCst);
+        tokio::time::sleep(ROW_RETRY_INTERVAL * 5 / 2).await;
+        let refused = engine.refused.load(Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&refused),
+            "one pin a round, at most three rounds: {refused}"
+        );
+        p.close().await;
+    }
+
+    /// A start does not wait for a device whose row it cannot read, and says how many there are.
+    #[tokio::test]
+    async fn a_start_reports_rows_it_cannot_read() {
+        let engine = mem();
+        let p = Process::open(&engine);
+        p.store.raise_prune_boundary(1).expect("raise");
+        p.put_row(&device("good"), DeviceRow::Cursor(5)).await;
+        p.close().await;
+        for broken in 0..=2 {
+            let p = Process::open(&engine);
+            if broken > 0 {
+                let row = RecordValue::Lww {
+                    value: Value::Bytes(vec![7; 3]),
+                    timestamp: Timestamp {
+                        millis: 1,
+                        counter: 0,
+                        node_id: String::new(),
+                    },
+                    ttl_ms: None,
+                };
+                let name = device(&format!("broken{broken}"));
+                p.store.add(CURSOR_MAP, &name, &row, 0).await.expect("add");
+            }
+            p.close().await;
+            let (p, warned) = warnings_of(Process::start(&engine)).await;
+            assert_eq!(p.claim(&device("good")), Some(5));
+            if broken == 0 {
+                assert_eq!(warned, Vec::<String>::new());
+            } else {
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                assert!(warned[0].contains(&format!("rows={broken} ")), "{warned:?}");
+            }
+            p.close().await;
+        }
     }
 }
