@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
   cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
-  `topic.publish` and the values in a query's filter, also a query of `IndexedLWWMap` / `IndexedORMap`.
+  `topic.publish` and the values in a query's filter.
   - **A `Date` comes back as its ISO text, also on the device that wrote it.** Before, the writer read a
     `Date` and everybody else `{}`. Declare such fields as `string`; `new Date(x.createdAt)` works for
     old and new values alike. Dates now sort and filter by time, offline and on the server, and a
@@ -25,8 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     another `set`.
   - `ORMap.remove(key, value)` with an object that `get` returned removes that one. With your own
     object, or an equal one, it removes every equal value.
-  - In a query of `IndexedLWWMap` / `IndexedORMap`, `eq` with an object that `get` returned finds
-    nothing, and `regex` takes the pattern as text; a `RegExp` throws.
   - **These throw a `TypeError` that names the field** (`queryOnce` and `queryOncePaged` reject), and
     nothing is written: `Map` (use a plain object or an array), `Set` and typed arrays other than
     `Uint8Array` (use `Array.from(value)`), a larger `bigint` (use `String(value)`), an invalid `Date`
@@ -34,9 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that contains itself or has more than 200 levels, and a field named `__proto__`.
   - The 200 levels hold for a filter too, and each `and` / `or` inside another takes two. Write
     `Predicates.or(...list)` or `Predicates.isIn(field, values)`, not a long chain of `or(or(…), …)`.
-  - **Code that calls a `Date` method on a value it reads now throws,** as in `v.at.getTime()`. In an
-    index extractor or comparator the error comes out of `set` / `add`, with the record in the map but
-    not in the index. Use `new Date(v.at).getTime()`, and query such an index with a number.
+  - **Code that calls a `Date` method on a value it reads now throws,** as in `v.at.getTime()`.
+    Use `new Date(v.at).getTime()`.
   - **Dates written before this version.** The device that wrote one still holds it in IndexedDB,
     unless its storage is encrypted, and now reads it as text. The server and other devices hold `{}`,
     which nobody can tell from an empty object. To send the date again, run this on the device that wrote
@@ -49,6 +46,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that field first: `map.set(key, { ...old, tags: Object.fromEntries(old.tags) })`.
   - **Mixed versions:** a 2.x client goes on writing `{}` for a `Date`, over a good value too, and reads
     text where its code expects a `Date`. Update all clients of an app together.
+- **Removed (breaking, core): `IndexedLWWMap`, `IndexedORMap` and the query engine behind them.** Some
+  of their queries gave wrong answers without an error: `neq` on a field with a hash index returned the
+  equal rows; without a suitable index `in`, `between` and `has` returned nothing and `and` of two
+  ranges returned every row; a standing query never saw later writes. No other package of TopGun used
+  them, so `client.query`, `useQuery` and `client.search` are not affected.
+  - Gone with them: attributes (`simpleAttribute`, …), indexes (`HashIndex`, `NavigableIndex`,
+    `InvertedIndex`, `FallbackIndex`, `StandingQueryIndex`, `IndexRegistry`), result sets,
+    `TokenizationPipeline` with its tokenizers and filters, `QueryOptimizer` and the plan types,
+    `StandingQueryRegistry`, `LiveQueryManager` and `QueryCursor`.
+  - **Use instead:** `client.query` or `useQuery` with `Predicates` for live results (offline: over the
+    records on the device); `client.queryOnce` for one answer from the server; `client.search` for
+    ranked text search on the server; `FullTextIndex` from `@topgunbuild/core` for ranked text search
+    over records you hold on the device. If you used the maps without a client, use `LWWMap` / `ORMap`
+    and filter with `evaluatePredicate`.
+- **Removed (breaking, client and core): `executeOnKey` and `executeOnKeys`,** with `BuiltInProcessors`,
+  `EntryProcessorDef`, `EntryProcessorDefSchema`, `EntryProcessorFn`, `EntryProcessorResult`,
+  `validateProcessorCode`, `FORBIDDEN_PATTERNS`, `DEFAULT_PROCESSOR_RATE_LIMITS` and
+  `ProcessorRateLimitConfig`. The two methods of `TopGunClient` have thrown since 2.0.0, and the Rust
+  server has never run a processor. `SyncEngine.executeOnKey` / `executeOnKeys` go too: they sent the
+  request, and the server always answered "not implemented". For a counter use `client.getPNCounter`.
+  There is no direct replacement for other read-modify-write steps. The wire messages are unchanged.
 - **Fixed (client): values that were lost without an error.** A `Date`, a `Map` and other objects without
   plain fields reached the server and other devices as `{}`. A write of a reactive object (Vue
   `reactive`, MobX `observable`) was neither stored in IndexedDB nor sent; it is now stored like a plain

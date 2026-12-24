@@ -384,8 +384,7 @@ Leaf keys grouped under the given path.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
 - **`MergeRejection`** — event shape emitted when the built-in CRDT merge logic rejects a remote change. Observed via `useMergeRejections` (React) or `client.getConflictResolvers().onRejection()`.
 - **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.
-- **`IndexedLWWMap`** / **`IndexedORMap`** — indexed variants used by the server's query engine.
-- **Full-Text Search** — `Tokenizer`, `InvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
+- **Full-Text Search** — `FTSTokenizer`, `FTSInvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
 - **Deterministic Simulation Testing** — `VirtualClock`, `SeededRNG`, `VirtualNetwork`, `InvariantChecker`, `ScenarioRunner` for property-based distributed tests.
 
 The complete re-export list lives in `packages/core/src/index.ts`.

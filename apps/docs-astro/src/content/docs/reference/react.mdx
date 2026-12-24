@@ -274,7 +274,7 @@ function useMergeRejections(
 ): MergeRejection[]
 ```
 
-> Custom user-defined resolvers (`useConflictResolver`, `client.executeOnKey`, server-side entry processors) require a WASM sandbox on the v2.x roadmap. See [/docs/roadmap](/docs/roadmap). The SDK surface for those features was removed pre-launch to avoid runtime errors.
+> Custom user-defined resolvers (`useConflictResolver`) and server-side entry processors require a WASM sandbox on the server, which is planned. See [/docs/roadmap](/docs/roadmap). `useConflictResolver` was removed pre-launch to avoid runtime errors; `client.executeOnKey` was removed in 3.0.0 and returns with the sandbox.
 
 ## Search
 

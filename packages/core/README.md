@@ -20,7 +20,7 @@ npm install @topgunbuild/core
 - **`MerkleTree` / `ORMapMerkleTree`** — Efficient delta-sync hashing.
 - **`Predicates`** — Composable query filters used by `client.query(...)`.
 - **`PNCounterImpl`** — Distributed counter (positive/negative increment).
-- **Search internals** — `FullTextIndex`, `BM25Scorer`, `Tokenizer`, etc.
+- **Search internals** — `FullTextIndex`, `BM25Scorer`, `FTSTokenizer`, etc.
 - **Deterministic testing** — `VirtualClock`, `ScenarioRunner`, `InvariantChecker`.
 
 ## Quickstart

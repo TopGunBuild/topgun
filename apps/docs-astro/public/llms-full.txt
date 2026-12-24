@@ -885,7 +885,7 @@ The React hooks inherit the schema types when you pass a typed client to `TopGun
 - Declare a date as `string`. TopGun stores a `Date` as ISO text, so `get` returns text even if your type says `Date`.
 - Write `new Date().toISOString()`, and use `new Date(todo.createdAt)` when you need to calculate.
 - Or declare it as `number` and write `Date.now()`, as the examples on this page do.
-- Code that reads a stored date gets text too, also the function you give to an index of `IndexedLWWMap`. `event.at.getTime()` throws; write `new Date(event.at).getTime()`.
+- Code that reads a stored date gets text too. `event.at.getTime()` throws; write `new Date(event.at).getTime()`.
 
 If you registered a schema on the server and the field has the type `Timestamp` (`t.timestamp()`), write `Date.now()`, not a `Date`. The server accepts only a number there. It refuses the write, and only [`onWriteRejected`](/docs/reference/client) tells you.
 
@@ -2114,9 +2114,9 @@ likes.subscribe((value) => {
 });
 ```
 
-### Entry processors — planned (v2.x)
+### Entry processors — planned
 
-Server-side atomic read-modify-write via user-defined functions (`client.executeOnKey`, `client.executeOnKeys`, `BuiltInProcessors`) requires a WASM sandbox on the v2.x roadmap. The SDK surface throws an explanatory error pre-launch — see [/docs/roadmap](/docs/roadmap).
+Server-side atomic read-modify-write via user-defined functions requires a WASM sandbox on the server, which is planned. `client.executeOnKey`, `client.executeOnKeys` and `BuiltInProcessors` were removed in 3.0.0 and return with the sandbox — see [/docs/roadmap](/docs/roadmap).
 
 ### `close()`
 
@@ -2842,7 +2842,7 @@ function useMergeRejections(
 ): MergeRejection[]
 ```
 
-> Custom user-defined resolvers (`useConflictResolver`, `client.executeOnKey`, server-side entry processors) require a WASM sandbox on the v2.x roadmap. See [/docs/roadmap](/docs/roadmap). The SDK surface for those features was removed pre-launch to avoid runtime errors.
+> Custom user-defined resolvers (`useConflictResolver`) and server-side entry processors require a WASM sandbox on the server, which is planned. See [/docs/roadmap](/docs/roadmap). `useConflictResolver` was removed pre-launch to avoid runtime errors; `client.executeOnKey` was removed in 3.0.0 and returns with the sandbox.
 
 ## Search
 
@@ -3322,8 +3322,7 @@ Leaf keys grouped under the given path.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
 - **`MergeRejection`** — event shape emitted when the built-in CRDT merge logic rejects a remote change. Observed via `useMergeRejections` (React) or `client.getConflictResolvers().onRejection()`.
 - **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.
-- **`IndexedLWWMap`** / **`IndexedORMap`** — indexed variants used by the server's query engine.
-- **Full-Text Search** — `Tokenizer`, `InvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
+- **Full-Text Search** — `FTSTokenizer`, `FTSInvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
 - **Deterministic Simulation Testing** — `VirtualClock`, `SeededRNG`, `VirtualNetwork`, `InvariantChecker`, `ScenarioRunner` for property-based distributed tests.
 
 The complete re-export list lives in `packages/core/src/index.ts`.

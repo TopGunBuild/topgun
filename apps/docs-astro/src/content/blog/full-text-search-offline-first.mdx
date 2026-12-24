@@ -12,6 +12,8 @@ avatar: "/images/ivan-avatar.jpeg"
 
 *Editor's note (2026-10-14): the Postgres backend has been removed; see the changelog.*
 
+*Editor's note (2026-12-24): `IndexedORMap`, used in the first example, is not part of the packages from 3.0.0 on: some of its queries gave wrong answers. For ranked search use `client.search()`, which needs the server, or `FullTextIndex` from `@topgunbuild/core` over records you hold on the device. See the changelog.*
+
 Search is one of those features that seems simple until you try to build it. Type a query, get relevant results. Easy, right?
 
 Not when your users go offline.

@@ -7835,8 +7835,9 @@ weaker than a test.
 ### TG-VAL-001: The value that `set` and `add` return is the value every reader gets, or the write throws
 
 - **Scope:** the TypeScript client: `LWWMap.set`, `ORMap.add`, `TopicHandle.publish`, the filter of
-  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, every method of `IndexedLWWMap` and
-  `IndexedORMap` that takes a query, and `ORMap.remove` by value.
+  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, `ORMap.remove` by value, and every
+  method of `IndexedLWWMap` and `IndexedORMap` that takes a query; these two are in the repository
+  and not published.
 - **Statement:** a value an app writes is replaced, before its record is made, by what JSON would store
   of it, as a copy that shares no object, array or buffer with it (a `Date` becomes its ISO text, an
   instance a plain object; bytes, `NaN` and the infinities stay, unlike in JSON). Where that would lose
@@ -7853,8 +7854,8 @@ weaker than a test.
   `IDBAdapter` gives what an earlier version stored in the same form, and a record it cannot convert as
   it is; it writes nothing back.
 - **Not claimed:** `#private` fields of an instance are dropped without a word, for the writer too;
-  TypeScript does not warn an app whose type says `Date`; the arguments of `executeOnKey` and the
-  predicate of `hybridSearch` have only the serializer under them; a query given to the parts of an
+  TypeScript does not warn an app whose type says `Date`; the predicate of
+  `hybridSearch` has only the serializer under it; a query given to the parts of an
   indexed map (`getQueryOptimizer()`, `getLiveQueryManager()`, `getStandingQueryRegistry()`, an index)
   is used as it is; an object got from `get` and changed
   in place without a `set`; a `{}` that an earlier client made of a `Date`; a client of 2.x, which goes on

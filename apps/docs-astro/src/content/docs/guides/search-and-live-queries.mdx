@@ -1,6 +1,6 @@
 ---
 title: Search & live queries
-description: Subscribe to reactive predicate queries, filter text offline with a client-side index, and run server-side BM25 full-text search.
+description: Subscribe to reactive predicate queries, filter text offline, and run server-side BM25 full-text search.
 order: 14
 ---
 
@@ -24,10 +24,10 @@ Search and live queries: subscribe to filtered subsets of a map with `useQuery`;
 
 For text-heavy data there are two distinct tools, and they are not the same thing:
 
-- **Client-side `InvertedIndex`** — in-memory token matching (`contains` / AND / OR) over an `IndexedLWWMap`. Works fully offline, no server round-trip, but returns **unranked** matches (no relevance scoring).
+- **A filter over the rows of a live query** — plain JavaScript on the records the device holds. Works offline, no server round-trip, but the matches are **unranked**.
 - **Server-side `client.search()`** — true **BM25** relevance ranking via the server's tantivy index. Returns scored, sorted results, but requires a reachable server.
 
-Pick the client-side index for offline filtering of a known set; pick `client.search()` when you need relevance-ranked results across a server-held collection.
+Filter the rows when the records are on the device; pick `client.search()` when you need relevance-ranked results across a server-held collection.
 
 <div className="grid md:grid-cols-3 gap-6 mb-12 not-prose">
   <FeatureCard
@@ -46,7 +46,7 @@ Pick the client-side index for offline filtering of a known set; pick `client.se
     icon={Search}
     iconColor="text-orange-500"
     title="Full-text search"
-    description="Client-side InvertedIndex for offline token matching; server-side client.search() for BM25 relevance ranking."
+    description="Filter the rows of a query offline; use client.search() for BM25 relevance ranking on the server."
   />
 </div>
 
@@ -201,75 +201,48 @@ export function AffordableElectronics() {
 
 ---
 
-## Client-side token search with InvertedIndex
+## Filter text offline
 
-For offline text filtering, add an `InvertedIndex` to an `IndexedLWWMap`. The index maps tokens to document keys, enabling O(K) search (where K is the number of matching tokens) instead of a full scan. This runs entirely in-memory on the client, so it works offline.
+Subscribe with `useQuery` or `client.query`, then filter the rows in plain JavaScript. The subscription works on the records the device holds, so this works offline, and the list follows every change.
 
-<AlertBox
-  variant="info"
-  title="Token matching, not BM25"
-  text="queryValues({ type: 'contains' }) returns unranked matches — every document that contains the tokens, in no particular relevance order. There is no scoring here. For BM25 relevance ranking, use the server-side client.search() shown below."
-/>
+export const filterTextCode = `import { useMemo, useState } from 'react';
+import { Predicates } from '@topgunbuild/client';
+import { useQuery } from '@topgunbuild/react';
 
-export const invertedIndexCode = `import {
-  IndexedLWWMap,
-  simpleAttribute,
-  HLC,
-} from '@topgunbuild/core';
-
-interface Article {
-  title: string;
-  body: string;
-  author: string;
+interface Product {
+  name: string;
+  price: number;
+  inStock: boolean;
 }
 
-const hlc = new HLC('node-1');
-const articles = new IndexedLWWMap<string, Article>(hlc);
+export function ProductSearch() {
+  const [searchTerm, setSearchTerm] = useState('');
 
-// Add an inverted index on the 'title' field
-const titleAttr = simpleAttribute<Article, string>('title', a => a.title);
-articles.addInvertedIndex(titleAttr);
+  const { data: products } = useQuery<Product>('products', {
+    predicate: Predicates.and(
+      Predicates.equal('inStock', true),
+      Predicates.lessThanOrEqual('price', 500),
+    ),
+  });
 
-// Index a document
-articles.set('a1', {
-  title: 'Introduction to Machine Learning',
-  body: 'Machine learning is a subset of artificial intelligence.',
-  author: 'Alice',
-});
+  const filtered = useMemo(() => {
+    const term = searchTerm.toLowerCase();
+    return products.filter(p => p.name.toLowerCase().includes(term));
+  }, [products, searchTerm]);
 
-articles.set('a2', {
-  title: 'Deep Learning Tutorial',
-  body: 'Deep learning uses many-layer neural networks.',
-  author: 'Bob',
-});
-
-// Token search — O(K) lookup
-const results = articles.queryValues({
-  type: 'contains',
-  attribute: 'title',
-  value: 'learning',
-});
-// Returns both articles ('learning' appears in both titles)
-
-// AND semantics: all tokens must match
-const narrowed = articles.queryValues({
-  type: 'contains',
-  attribute: 'title',
-  value: 'machine learning',  // "machine" AND "learning"
-});
-// Returns only a1`;
+  return (
+    <div>
+      <input value={searchTerm} onChange={e => setSearchTerm(e.target.value)} placeholder="Search..." />
+      <ul>{filtered.map(p => <li key={p._key}>{p.name} — \${p.price}</li>)}</ul>
+    </div>
+  );
+}`;
 
 <div className="not-prose">
-  <CodeBlock title="src/lib/search.ts" language="typescript" code={invertedIndexCode} />
+  <CodeBlock title="components/ProductSearch.tsx" language="tsx" code={filterTextCode} />
 </div>
 
-### Query types
-
-| Query type | Semantics | Use case |
-|-----------|-----------|----------|
-| `contains` | All tokens must match (AND) | Search box with multiple words |
-| `containsAll` | All specified values present | Filter by required tags |
-| `containsAny` | Any token matches (OR) | Search with alternatives |
+If you need the results ranked by relevance, use `client.search()` below while the server is reachable. Offline, put the rows your app holds into a `FullTextIndex` from `@topgunbuild/core` (`buildFromEntries`) and call its `search`.
 
 ---
 
@@ -277,7 +250,7 @@ const narrowed = articles.queryValues({
 
 When you need **relevance-ranked** results — not just "does it contain these tokens" — use `client.search()`. This runs against the server's tantivy full-text index and returns results scored and sorted by BM25. The server indexes every map for full-text search by default, so there is no per-map flag to switch on first.
 
-Unlike the client-side `InvertedIndex`, `client.search()` requires a reachable server — it is not an offline path.
+`client.search()` requires a reachable server — it is not an offline path.
 
 export const bm25Code = `import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
@@ -306,87 +279,6 @@ for (const r of results) {
 </div>
 
 For a live, auto-updating ranked result set, use `client.searchSubscribe()` with the same options — see the [Client API reference](/docs/reference/client).
-
-### When to use which
-
-| | Client-side `InvertedIndex` | Server-side `client.search()` |
-|---|---|---|
-| Ranking | Unranked token match | BM25 relevance score |
-| Offline | ✅ in-memory, no server | ❌ requires server |
-| Scope | Records loaded on the client | The full server-held map |
-| Returns | Matching values | `{ key, value, score, matchedTerms }` |
-
----
-
-## Combining queries and search
-
-Use predicate queries for structured filtering (equality, range) and `InvertedIndex` for text search. Combine them by chaining `queryValues` on an `IndexedLWWMap` or by applying predicate queries to the results of a text search.
-
-export const combinedCode = `import {
-  IndexedLWWMap,
-  simpleAttribute,
-  HLC,
-} from '@topgunbuild/core';
-import { Predicates } from '@topgunbuild/client';
-import { useQuery } from '@topgunbuild/react';
-
-interface Product {
-  name: string;
-  category: string;
-  price: number;
-  inStock: boolean;
-}
-
-// Use IndexedLWWMap for text search + getMap for reactive queries
-// Approach: predicate query first (from useQuery), then apply text filter client-side
-// OR: use IndexedLWWMap directly for in-memory search without server round-trip
-
-const hlc = new HLC('node-search');
-const productIndex = new IndexedLWWMap<string, Product>(hlc);
-
-const nameAttr = simpleAttribute<Product, string>('name', p => p.name);
-productIndex.addInvertedIndex(nameAttr);
-
-function searchProducts(query: string, maxPrice: number) {
-  // Step 1: text search — returns products whose name contains the query tokens
-  const textMatches = productIndex.queryValues({
-    type: 'contains',
-    attribute: 'name',
-    value: query,
-  });
-
-  // Step 2: filter by price client-side (or use a predicate query on the server map)
-  return textMatches.filter(p => p.price <= maxPrice && p.inStock);
-}
-
-// In React: use useQuery for the reactive layer + run text search on the result set
-export function ProductSearch() {
-  const [searchTerm, setSearchTerm] = React.useState('');
-
-  const { data: products } = useQuery<Product>('products', {
-    predicate: Predicates.and(
-      Predicates.equal('inStock', true),
-      Predicates.lessThanOrEqual('price', 500),
-    ),
-  });
-
-  const filtered = React.useMemo(() => {
-    if (!searchTerm) return products;
-    const lower = searchTerm.toLowerCase();
-    return products.filter(p => p.name.toLowerCase().includes(lower));
-  }, [products, searchTerm]);
-
-  return (
-    <div>
-      <input value={searchTerm} onChange={e => setSearchTerm(e.target.value)} placeholder="Search..." />
-      <ul>{filtered.map(p => <li key={p._key}>{p.name} — \${p.price}</li>)}</ul>
-    </div>
-  );
-}`;
-
-<div className="not-prose">
-  <CodeBlock title="components/ProductSearch.tsx" language="tsx" code={combinedCode} />
-</div>
 
 ---
 
