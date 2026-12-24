@@ -127,6 +127,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.
   An empty value now counts as no password: the server starts, and every login is answered 500
   `admin password not configured`. On an earlier version, set a password or remove the variable.
+- **Security (server): the admin API checks `TOPGUN_JWT_ISSUER` and `TOPGUN_JWT_AUDIENCE`.** Only
+  client connections did. With `JWT_SECRET` = the key of a shared identity provider, a token issued
+  for another application with `admin` in `roles` opened the admin API. Now a token without the
+  configured claim, or with another value, gets 401, and the log says why. **After the upgrade:** if
+  one of the two is set, sign in to the dashboard again, and give the tokens your scripts use for
+  the admin API the configured claims. Tokens of the built-in login carry
+  `iss: "topgun-admin-login"`. If neither is set, nothing changes. **If the key is shared, set
+  both.**
+- **Security (server): a client could write forged lines into the server's log.** The reason of a
+  refused token was logged as it came, and it can repeat text from the token, line breaks included;
+  no valid token was needed. It is now escaped and cut to 200 characters.
 - **Fixed (client): values that were lost without an error.** A `Date`, a `Map` and other objects without
   plain fields reached the server and other devices as `{}`. A write of a reactive object (Vue
   `reactive`, MobX `observable`) was neither stored in IndexedDB nor sent; it is now stored like a plain
