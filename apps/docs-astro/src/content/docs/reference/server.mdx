@@ -105,7 +105,7 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 | `TOPGUN_ALLOW_NO_AUTH_PUBLIC_BIND` | truthy | unset | `bin/topgun_server.rs` | Serves them there all the same: anyone who reaches the port is an administrator. |
 | `INSECURE_FORWARD_AUTH_ERRORS` | truthy | unset | `bin/topgun_server.rs:470` | If set, forwards upstream auth errors verbatim in responses. Insecure; do not enable in production. |
 | `TOPGUN_ADMIN_USERNAME` | string | `"admin"` | `network/handlers/admin.rs:111` | Username for the admin dashboard login. |
-| `TOPGUN_ADMIN_PASSWORD` | string | none | `network/handlers/admin.rs` | Password for the admin dashboard login. Without it the server starts, and every login fails with status 500. |
+| `TOPGUN_ADMIN_PASSWORD` | string | none | `network/handlers/admin.rs` | Password for the admin dashboard login. Without it the server starts, and every login fails with status 500. Do not set it to an empty value: that counts as an empty password. |
 | `TOPGUN_ADMIN_SUBJECTS` | list | empty | `bin/topgun_server.rs` | Comma-separated token subjects (`sub`) that bypass map policies. See [RBAC](/docs/guides/rbac). |
 | `TOPGUN_ADMIN_DIR` | path | bundled SPA (npm) / `./admin-dashboard/dist` (monorepo) | `network/module.rs:478` | Static-file directory served at `/admin/*`. When unset, the `npx @topgunbuild/server` distribution auto-resolves the admin SPA bundled inside the package (the bin shim injects this path), and the monorepo falls back to `./admin-dashboard/dist`. Set an explicit path to override — the shim never overwrites an operator-provided value. |
 
