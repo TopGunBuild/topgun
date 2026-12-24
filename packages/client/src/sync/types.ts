@@ -22,14 +22,7 @@ import type { OwnWrite, QueryHandle, QueryFilter } from '../QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { StorageCalls } from '../utils/engineStorage';
 import type { TopicHandle } from '../TopicHandle';
-import type {
-  EntryProcessorDef,
-  EntryProcessorResult,
-  LWWRecord,
-  QueryRespPayload,
-  QueryUpdatePayload,
-  Timestamp,
-} from '@topgunbuild/core';
+import type { LWWRecord, QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbuild/core';
 
 /**
  * Interface for WebSocket connection management.
@@ -706,97 +699,6 @@ export interface CounterManagerConfig {
    * Callback to check if authenticated.
    */
   isAuthenticated: () => boolean;
-}
-
-// ============================================
-// EntryProcessorClient Types
-// ============================================
-
-/**
- * Interface for entry processor operations.
- * Handles executing entry processors on single keys and batches.
- */
-export interface IEntryProcessorClient {
-  /**
-   * Execute an entry processor on a single key atomically.
-   * @param mapName - Name of the map
-   * @param key - Key to process
-   * @param processor - Processor definition
-   * @returns Promise resolving to the processor result
-   */
-  executeOnKey<V, R = V>(
-    mapName: string,
-    key: string,
-    processor: EntryProcessorDef<V, R>,
-  ): Promise<EntryProcessorResult<R>>;
-
-  /**
-   * Execute an entry processor on multiple keys.
-   * @param mapName - Name of the map
-   * @param keys - Keys to process
-   * @param processor - Processor definition
-   * @returns Promise resolving to a map of key -> result
-   */
-  executeOnKeys<V, R = V>(
-    mapName: string,
-    keys: string[],
-    processor: EntryProcessorDef<V, R>,
-  ): Promise<Map<string, EntryProcessorResult<R>>>;
-
-  /**
-   * Handle entry processor response from server.
-   * @param message - Response message
-   */
-  handleEntryProcessResponse(message: {
-    requestId: string;
-    success: boolean;
-    result?: unknown;
-    newValue?: unknown;
-    error?: string;
-  }): void;
-
-  /**
-   * Handle entry processor batch response from server.
-   * @param message - Batch response message
-   */
-  handleEntryProcessBatchResponse(message: {
-    requestId: string;
-    results: Record<
-      string,
-      { success: boolean; result?: unknown; newValue?: unknown; error?: string }
-    >;
-  }): void;
-
-  /**
-   * Clean up resources (cancel pending requests).
-   * @param error - Error to reject pending promises with
-   */
-  close(error?: Error): void;
-}
-
-/**
- * Configuration for EntryProcessorClient.
- */
-export interface EntryProcessorClientConfig {
-  /**
-   * Callback to send messages via SyncEngine/WebSocketManager.
-   * @param message - Message to send
-   * @param key - Optional key for routing
-   * @returns true if sent successfully
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- msgpack-decoded WebSocket messages have no fixed TS type at the send boundary; structure is validated per message type at the handler layer
-  sendMessage: (message: any, key?: string) => boolean;
-
-  /**
-   * Callback to check if authenticated.
-   */
-  isAuthenticated: () => boolean;
-
-  /**
-   * Timeout for entry processor requests in milliseconds.
-   * Default: 30000 (30 seconds)
-   */
-  timeoutMs?: number;
 }
 
 // ============================================

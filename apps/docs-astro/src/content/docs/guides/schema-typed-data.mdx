@@ -150,8 +150,9 @@ function TodoList() {
     // TS ERROR if you omit a required field or pass the wrong type
   };
 
-  const toggle = (key: string, current: boolean) => {
-    update(key, { completed: !current });
+  // update() replaces the whole value under the key, so write the full record back
+  const toggle = ({ _key, ...todo }: (typeof todos)[number]) => {
+    update(_key, { ...todo, completed: !todo.completed });
   };
 
   if (loading) return <p>Loading...</p>;
@@ -161,7 +162,7 @@ function TodoList() {
       <button onClick={addTodo}>Add</button>
       <ul>
         {todos.map(item => (
-          <li key={item._key} onClick={() => toggle(item._key, item.completed)}>
+          <li key={item._key} onClick={() => toggle(item)}>
             {item.text}
           </li>
         ))}
@@ -181,7 +182,7 @@ function TodoList() {
 - Declare a date as `string`. TopGun stores a `Date` as ISO text, so `get` returns text even if your type says `Date`.
 - Write `new Date().toISOString()`, and use `new Date(todo.createdAt)` when you need to calculate.
 - Or declare it as `number` and write `Date.now()`, as the examples on this page do.
-- Code that reads a stored date gets text too, also the function you give to an index of `IndexedLWWMap`. `event.at.getTime()` throws; write `new Date(event.at).getTime()`.
+- Code that reads a stored date gets text too. `event.at.getTime()` throws; write `new Date(event.at).getTime()`.
 
 If you registered a schema on the server and the field has the type `Timestamp` (`t.timestamp()`), write `Date.now()`, not a `Date`. The server accepts only a number there. It refuses the write, and only [`onWriteRejected`](/docs/reference/client) tells you.
 

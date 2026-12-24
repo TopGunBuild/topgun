@@ -150,8 +150,8 @@ The features below are **not implemented** in the current Rust server. The guide
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Entry Processor</td>
-        <td className="py-3 px-4 text-red-600 dark:text-red-400">Planned (v2.x)</td>
-        <td className="py-3 px-4">Server-side atomic read-modify-write via user-defined functions; requires WASM sandbox. SDK surface (<code>client.executeOnKey/executeOnKeys</code>) throws with a roadmap pointer pre-launch.</td>
+        <td className="py-3 px-4 text-red-600 dark:text-red-400">Planned</td>
+        <td className="py-3 px-4">Server-side atomic read-modify-write via user-defined functions; requires WASM sandbox. The SDK methods (<code>client.executeOnKey/executeOnKeys</code>) were removed in 3.0.0 and return with the sandbox.</td>
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Hash/Navigable indexes</td>

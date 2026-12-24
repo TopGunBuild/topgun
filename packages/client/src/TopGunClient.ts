@@ -1,10 +1,5 @@
 import { HLC, LWWMap, ORMap } from '@topgunbuild/core';
-import type {
-  LWWRecord,
-  EntryProcessorDef,
-  EntryProcessorResult,
-  SearchOptions,
-} from '@topgunbuild/core';
+import type { LWWRecord, SearchOptions } from '@topgunbuild/core';
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
 import { MAX_TIMER_MS, SyncEngine } from './SyncEngine';
 import type { BackoffConfig, SqlQueryResult } from './SyncEngine';
@@ -1464,101 +1459,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    */
   public hybridQuery<T>(mapName: string, filter: HybridQueryFilter = {}): HybridQueryHandle<T> {
     return new HybridQueryHandle<T>(this.syncEngine, mapName, filter);
-  }
-
-  // ============================================
-  // Entry Processor API
-  // ============================================
-
-  /**
-   * Execute an entry processor on a single key atomically.
-   *
-   * Entry processors solve the read-modify-write race condition by executing
-   * user-defined logic atomically on the server where the data lives.
-   *
-   * @param mapName Name of the map
-   * @param key Key to process
-   * @param processor Processor definition with name, code, and optional args
-   * @returns Promise resolving to the processor result
-   *
-   * @example
-   * ```typescript
-   * // Increment a counter atomically
-   * const result = await client.executeOnKey('stats', 'pageViews', {
-   *   name: 'increment',
-   *   code: `
-   *     const current = value ?? 0;
-   *     return { value: current + 1, result: current + 1 };
-   *   `,
-   * });
-   *
-   * // Using built-in processor
-   * import { BuiltInProcessors } from '@topgunbuild/core';
-   * const result = await client.executeOnKey(
-   *   'stats',
-   *   'pageViews',
-   *   BuiltInProcessors.INCREMENT(1)
-   * );
-   * ```
-   */
-  /**
-   * @deprecated Entry processors require a server-side WASM sandbox that is on
-   * the v2.x roadmap. Calling this method throws immediately. See
-   * https://topgun.build/docs/roadmap for status.
-   */
-  public async executeOnKey<V, R = V>(
-    _mapName: string,
-    _key: string,
-    _processor: EntryProcessorDef<V, R>,
-  ): Promise<EntryProcessorResult<R>> {
-    throw new Error(
-      'Entry processors require server-side WASM sandbox execution, which is on the v2.x roadmap. ' +
-        'See https://topgun.build/docs/roadmap. The SDK surface will return when the sandbox lands.',
-    );
-  }
-
-  /**
-   * Execute an entry processor on multiple keys.
-   *
-   * Each key is processed atomically. The operation returns when all keys
-   * have been processed.
-   *
-   * @param mapName Name of the map
-   * @param keys Keys to process
-   * @param processor Processor definition
-   * @returns Promise resolving to a map of key -> result
-   *
-   * @example
-   * ```typescript
-   * // Reset multiple counters
-   * const results = await client.executeOnKeys(
-   *   'stats',
-   *   ['pageViews', 'uniqueVisitors', 'bounceRate'],
-   *   {
-   *     name: 'reset',
-   *     code: `return { value: 0, result: value };`, // Returns old value
-   *   }
-   * );
-   *
-   * for (const [key, result] of results) {
-   *   console.log(`${key}: was ${result.result}, now 0`);
-   * }
-   * ```
-   */
-  /**
-   * @deprecated Entry processors require a server-side WASM sandbox that is on
-   * the v2.x roadmap. Calling this method throws immediately. See
-   * https://topgun.build/docs/roadmap for status.
-   */
-  public async executeOnKeys<V, R = V>(
-    _mapName: string,
-    _keys: string[],
-    _processor: EntryProcessorDef<V, R>,
-  ): Promise<Map<string, EntryProcessorResult<R>>> {
-    throw new Error(
-      'Entry processors require server-side WASM sandbox execution, which is on the v2.x roadmap. ' +
-        'See https://topgun.build/docs/roadmap. The SDK surface will return when the sandbox lands.',
-    );
   }
 
   // ============================================

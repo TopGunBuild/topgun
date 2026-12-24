@@ -14,6 +14,13 @@
  * - Lazy filtering for tombstones
  * - Adaptive indexing with query pattern tracking
  *
+ * Not published: `src/index.ts` does not export this class, because some of its
+ * queries answer wrongly and without an error. `neq` on a field with a hash or a
+ * navigable index returns the equal rows. Without a suitable index `in`,
+ * `between` and `has` return nothing, and `and` of two ranges returns every row.
+ * Before it is exported again, a test has to compare every operator on every
+ * kind of index with a full scan.
+ *
  * @module IndexedORMap
  */
 

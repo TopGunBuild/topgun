@@ -1,5 +1,5 @@
 import { HLC, LWWMap, ORMap, deserialize } from '@topgunbuild/core';
-import type { EntryProcessorDef, EntryProcessorResult, SearchOptions } from '@topgunbuild/core';
+import type { SearchOptions } from '@topgunbuild/core';
 import type { LWWRecord, ORMapRecord, Timestamp, WriteRejection } from '@topgunbuild/core';
 import type {
   AuthFailMessage,
@@ -63,7 +63,6 @@ import {
   LockManager,
   WriteConcernManager,
   CounterManager,
-  EntryProcessorClient,
   SearchClient,
   SqlClient,
   VectorSearchClient,
@@ -274,9 +273,6 @@ export class SyncEngine {
 
   // CounterManager handles PN counter operations
   private readonly counterManager: CounterManager;
-
-  // EntryProcessorClient handles entry processor operations
-  private readonly entryProcessorClient: EntryProcessorClient;
 
   // SearchClient handles full-text search operations
   private readonly searchClient: SearchClient;
@@ -721,13 +717,6 @@ export class SyncEngine {
       isAuthenticated: () => this.isAuthenticated(),
     });
 
-    // Initialize EntryProcessorClient for server-side entry processing
-    this.entryProcessorClient = new EntryProcessorClient({
-      sendMessage: (msg, key) =>
-        key !== undefined ? this.sendMessage(msg, key) : this.sendMessage(msg),
-      isAuthenticated: () => this.isAuthenticated(),
-    });
-
     // Initialize SearchClient for full-text search operations
     this.searchClient = new SearchClient({
       sendMessage: (msg) => this.sendMessage(msg),
@@ -839,7 +828,6 @@ export class SyncEngine {
         topicManager: this.topicManager,
         lockManager: this.lockManager,
         counterManager: this.counterManager,
-        entryProcessorClient: this.entryProcessorClient,
         conflictResolverClient: this.conflictResolverClient,
         searchClient: this.searchClient,
         sqlClient: this.sqlClient,
@@ -3731,9 +3719,6 @@ export class SyncEngine {
     // Clean up CounterManager
     this.counterManager.close();
 
-    // Clean up EntryProcessorClient
-    this.entryProcessorClient.close(new Error('SyncEngine closed'));
-
     // Clean up SearchClient
     this.searchClient.close(new Error('SyncEngine closed'));
 
@@ -4141,44 +4126,6 @@ export class SyncEngine {
     state: { positive: Map<string, number>; negative: Map<string, number> },
   ): void {
     this.counterManager.syncCounter(name, state);
-  }
-
-  // ============================================
-  // Entry Processor Methods - Delegates to EntryProcessorClient
-  // ============================================
-
-  /**
-   * Execute an entry processor on a single key atomically.
-   * Delegates to EntryProcessorClient.
-   *
-   * @param mapName Name of the map
-   * @param key Key to process
-   * @param processor Processor definition
-   * @returns Promise resolving to the processor result
-   */
-  public async executeOnKey<V, R = V>(
-    mapName: string,
-    key: string,
-    processor: EntryProcessorDef<V, R>,
-  ): Promise<EntryProcessorResult<R>> {
-    return this.entryProcessorClient.executeOnKey(mapName, key, processor);
-  }
-
-  /**
-   * Execute an entry processor on multiple keys.
-   * Delegates to EntryProcessorClient.
-   *
-   * @param mapName Name of the map
-   * @param keys Keys to process
-   * @param processor Processor definition
-   * @returns Promise resolving to a map of key -> result
-   */
-  public async executeOnKeys<V, R = V>(
-    mapName: string,
-    keys: string[],
-    processor: EntryProcessorDef<V, R>,
-  ): Promise<Map<string, EntryProcessorResult<R>>> {
-    return this.entryProcessorClient.executeOnKeys(mapName, keys, processor);
   }
 
   // ============================================

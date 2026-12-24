@@ -462,9 +462,9 @@ likes.subscribe((value) => {
 });
 ```
 
-### Entry processors — planned (v2.x)
+### Entry processors — planned
 
-Server-side atomic read-modify-write via user-defined functions (`client.executeOnKey`, `client.executeOnKeys`, `BuiltInProcessors`) requires a WASM sandbox on the v2.x roadmap. The SDK surface throws an explanatory error pre-launch — see [/docs/roadmap](/docs/roadmap).
+Server-side atomic read-modify-write via user-defined functions requires a WASM sandbox on the server, which is planned. `client.executeOnKey`, `client.executeOnKeys` and `BuiltInProcessors` were removed in 3.0.0 and return with the sandbox — see [/docs/roadmap](/docs/roadmap).
 
 ### `close()`
 

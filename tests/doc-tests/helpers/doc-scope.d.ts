@@ -23,7 +23,7 @@
 
 import type { TopGunClient } from '@topgunbuild/client';
 import type { Predicates } from '@topgunbuild/client';
-import type { HLC, LWWMap, ORMap, IndexedORMap, IndexedLWWMap } from '@topgunbuild/core';
+import type { HLC, LWWMap, ORMap } from '@topgunbuild/core';
 
 declare global {
   /** The canonical instantiated client the docs reference ambiently. */
@@ -36,8 +36,6 @@ declare global {
   const HLC: typeof import('@topgunbuild/core').HLC;
   const LWWMap: typeof import('@topgunbuild/core').LWWMap;
   const ORMap: typeof import('@topgunbuild/core').ORMap;
-  const IndexedORMap: typeof import('@topgunbuild/core').IndexedORMap;
-  const IndexedLWWMap: typeof import('@topgunbuild/core').IndexedLWWMap;
 
   // Silence references to these unavoidable globals in run-tier snippets without
   // weakening API checks (they are environment, not TopGun API).
@@ -47,4 +45,4 @@ declare global {
 
 // Reference the imported types so they are not elided, keeping the module form
 // required for `declare global` to take effect.
-export type _DocScopeTypes = TopGunClient | Predicates | HLC | LWWMap | ORMap | IndexedORMap | IndexedLWWMap;
+export type _DocScopeTypes = TopGunClient | Predicates | HLC | LWWMap | ORMap;

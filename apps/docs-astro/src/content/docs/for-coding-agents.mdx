@@ -48,7 +48,8 @@ import { type Todo } from './schema';
 const { create, update, remove } = useMutation<Todo>('todos');
 
 create(crypto.randomUUID(), { title: 'Buy milk', done: false });
-update(existingKey, { done: true });
+// update() replaces the whole value: write every field, or the others are lost
+update(existingKey, { title: 'Buy milk', done: true });
 remove(existingKey);
 ```
 
