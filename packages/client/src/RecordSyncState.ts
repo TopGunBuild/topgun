@@ -41,15 +41,16 @@ export interface TrackedOpLogEntry {
  *   - `synced`     — server OP_ACK received (or no local write outstanding)
  *   - `pending`    — local write in opLog, transmission in flight (connection up)
  *   - `local-only` — local write in opLog, awaiting reconnect (connection down)
- *   - `conflicted` — the server **permanently refused** the write (permission
- *                    denied, schema violation, oversized value)
+ *   - `conflicted` — the latest write of the key was **permanently refused**: by
+ *                    the server (permission denied, schema violation, oversized
+ *                    value) or, above about 2 MB, by the client before it is sent
  *
  * Ask `client.onWriteRejected(cb)` / `useWriteRejections()` when the application
  * needs the cause, the refused value, or the human-readable reason.
  *
- * A refusal is session-scoped: it is observed on the wire, never re-read from
- * storage, so after a page reload a refused record projects `'synced'` again
- * while holding a value the server rejected. `'synced'` therefore does not by
+ * A refusal is session-scoped: it is kept in memory only, so after a page reload
+ * a refused record projects `'synced'` again while holding a value that was
+ * refused. `'synced'` therefore does not by
  * itself guarantee the server accepted the write. The durable refused-writes
  * store that would close this gap is tracked as TODO-667.
  */
@@ -208,8 +209,7 @@ export class RecordSyncStateTracker {
    * whether the late-arrival case (rejection older than latest local write)
    * suppresses the conflicted state.
    *
-   * Fed by the terminal refusal path in SyncEngine: the server permanently
-   * refused the write.
+   * Fed by the terminal refusal path in SyncEngine.
    */
   onRejection(rejection: RejectedWrite): void {
     if (this.disposed) return;

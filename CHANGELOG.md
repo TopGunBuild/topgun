@@ -63,16 +63,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Removed (breaking, client and core): `executeOnKey` and `executeOnKeys`,** with `BuiltInProcessors`,
   `EntryProcessorDef`, `EntryProcessorDefSchema`, `EntryProcessorFn`, `EntryProcessorResult`,
   `validateProcessorCode`, `FORBIDDEN_PATTERNS`, `DEFAULT_PROCESSOR_RATE_LIMITS` and
-  `ProcessorRateLimitConfig`. The two methods of `TopGunClient` have thrown since 2.0.0, and the Rust
+  `ProcessorRateLimitConfig`. The two methods of `TopGunClient` have thrown since 2.0.1, and the Rust
   server has never run a processor. `SyncEngine.executeOnKey` / `executeOnKeys` go too: they sent the
   request, and the server always answered "not implemented". For a counter use `client.getPNCounter`.
   There is no direct replacement for other read-modify-write steps. The wire messages are unchanged.
 - **Removed (breaking, client, react and core): `client.getConflictResolvers()` and
   `useMergeRejections`.** They did nothing: `register`, `unregister` and `list` have thrown since
-  2.0.0, and the Rust server has never sent the event that `onRejection` and `useMergeRejections`
+  2.0.1, and the Rust server has never sent the event that `onRejection` and `useMergeRejections`
   wait for.
   - **Use instead:** `client.onWriteRejected` or `useWriteRejections`, which report a write the
-    server refused, with the cause. `useSyncState` shows such a record as `conflicted`, as before.
+    server refused (or, above about 2 MB, the client itself before sending it), with the cause.
+    `useSyncState` shows such a record as `conflicted`, as before, unless the key has a later write.
     Nothing reports a write that was accepted and later replaced by another one.
   - Gone from `@topgunbuild/client`: `ConflictResolverClient`, `ResolverInfo`, `RegisterResult` and
     `SyncEngine.getConflictResolverClient`. From `@topgunbuild/react`: `UseMergeRejectionsOptions`

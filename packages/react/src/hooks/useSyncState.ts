@@ -13,8 +13,9 @@ import { useExternalStore } from './internal/useExternalStore';
  * filters internally to the requested key — irrelevant key changes for
  * other rows in the same map do NOT cause this hook to re-render.
  *
- * `'conflicted'` means the server **permanently refused** the write (permission
- * denied, schema violation, oversized value). Use `useWriteRejections()` when
+ * `'conflicted'` means the latest write of the key was **permanently refused**:
+ * by the server (permission denied, schema violation, oversized value) or, above
+ * about 2 MB, by the client before it is sent. Use `useWriteRejections()` when
  * you need the cause, the refused value, or the reason to show the user.
  *
  * **Refusals are session-scoped and do not survive a page reload.** After a

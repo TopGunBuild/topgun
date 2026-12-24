@@ -35,13 +35,15 @@ export interface UseWriteRejectionsResult {
 
 /**
  * React hook for writes the server **permanently refused** — a permission
- * denial, a schema violation, an oversized value.
+ * denial, a schema violation, an oversized value (above about 2 MB the client
+ * refuses it itself, before it is sent).
  *
- * A refused write is not rolled back: the map keeps the value you wrote, unless
- * the server sent another value of the key while the write was pending; that
- * value then takes its place. This hook is how the UI learns the server will not
- * accept the write. Retrying cannot help, so the useful responses are to tell the
- * user, or to write a different value.
+ * A refused write is not rolled back: the map keeps the value you wrote, unless,
+ * while the write was pending, the server sent another value of the key or
+ * accepted an earlier write of yours to it; the map may then go back to that
+ * value. This hook is how the UI learns the write will not be accepted. Retrying
+ * cannot help, so the useful responses are to tell the user, or to write a
+ * different value.
  *
  * **These events are session-scoped and do NOT survive a page reload.** After a
  * reload the list starts empty and the refused record reads as `'synced'` again,
@@ -50,7 +52,7 @@ export interface UseWriteRejectionsResult {
  * as TODO-667.
  *
  * `useSyncState` shows the same records as `'conflicted'` without any further
- * integration.
+ * integration, unless the key has a later write.
  *
  * Bounded on purpose: history is capped at `maxHistory` and refusals are
  * deduplicated by event id, so a reconnect that refuses a whole offline queue

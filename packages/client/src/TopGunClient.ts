@@ -109,8 +109,10 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  *   did not take the write in time. The write stays queued and may still be accepted.
  * - `'rejected'` — **the server refused this write and retrying cannot help.**
  *   Terminal, and a decision made by the server. It is not rolled back: the map
- *   keeps the value written, unless the server sent another value of the key
- *   while the write was pending. The application must present the refusal.
+ *   keeps the value written, unless, while the write was pending, the server
+ *   sent another value of the key or accepted an earlier write of yours to it;
+ *   the map may then go back to that value. The application must present the
+ *   refusal.
  * - `'failed'` — a **local** outcome, not a server decision: there was no
  *   recordable write to confirm (no tracked op for that map and key, or the
  *   local write itself failed). The write never reached the wire, so the fix is
@@ -1069,9 +1071,10 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    *   storage did not take the write in that time, connected or not.
    * - `'rejected'` — the server refused this write and **retrying cannot help**.
    *   A server decision and terminal, so it is never a `'timeout'` in disguise.
-   *   It is not rolled back: the map keeps the value written, unless the server
-   *   sent another value of the key while the write was pending. Present the
-   *   refusal to the user.
+   *   It is not rolled back: the map keeps the value written, unless, while the
+   *   write was pending, the server sent another value of the key or accepted an
+   *   earlier write of yours to it; the map may then go back to that value.
+   *   Present the refusal to the user.
    * - `'failed'` — a **local** outcome, not a server decision: there was no
    *   recordable write to confirm (no tracked op, or the local op could not be
    *   committed), so the write never reached the wire. Fix the caller; do not
@@ -1516,10 +1519,11 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * denial, a schema violation, an oversized value.
    *
    * A refused write is not rolled back: the map keeps the value you wrote,
-   * unless the server sent another value of the key while the write was
-   * pending; that value then takes its place. This event is how the application
-   * learns the server will not accept the write. Retrying it cannot help, so
-   * the useful responses are to tell the user, or to write a different value.
+   * unless, while the write was pending, the server sent another value of the
+   * key or accepted an earlier write of yours to it; the map may then go back to
+   * that value. This event is how the application learns the server will not
+   * accept the write. Retrying it cannot help, so the useful responses are to
+   * tell the user, or to write a different value.
    *
    * **These events are session-scoped and do NOT survive a page reload.** After
    * a reload the refused record reads as `'synced'` again, and a `'synced'`
