@@ -136,9 +136,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server had lost used to come back with its whole TTL.
   The repair is likely, not guaranteed. A device that the server answers with a full resync takes over
   the server's state instead, and while the server keeps records of removed values that includes every
-  device that was reloaded. One record the server's policy refuses holds back the other records of
-  the same message. If the store was restored from before a value was added and removed, a device that
+  device that was reloaded. If the store was restored from before a value was added and removed, a device that
   never heard of the remove brings the value back.
+- **Fixed (server): a refused entry of an OR-Map push no longer holds back the rest of the push
+  (`TG-AUTHZ-004`, `TG-MRK-001`, `TG-WB-012`).** With this message a syncing device gives back what the
+  server lacks. One entry the policy denied, or whose tag is inadmissible, had the whole message
+  refused, at every sync; one over the per-record limit stopped the entries behind it. Now only that
+  entry is left out. The client is not told, as before: the refused record stays on its device and is
+  offered again at every sync, so it is stored once the policy allows its key, and a refused remove
+  takes effect then.
+  - New counter `topgun_or_push_entries_refused_total{reason="policy"|"tag"|"record_limit"}`, one for
+    each refused entry, present at zero from the start, and one `WARN` line per reason at most every
+    60 s.
+  - A push that loses only some entries counts as `ok` in `topgun_operations_total` and no longer in
+    `topgun_operation_errors_total{error="forbidden"}`; one that loses all of them still does.
+  - A push sends an `OR_ADD` event only for a record it newly stored, no longer for a value the server
+    already had.
+  - The start-up `WARN` about a legacy tombstone corpus no longer advises to recreate the datastore,
+    which would lose the data. It says to leave the corpus in place.
 - **Fixed (client): a device that holds an OR-Map the server has nothing of gets back to normal after a
   full resync.** It waited for an answer the server never gives and never confirmed that it was up to
   date, so every later connection was a full resync of all its OR-Maps, and what its syncs pushed was
@@ -809,7 +824,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `record too large: …` error, counted in
   `topgun_write_behind_capacity_refusals_total{bound="record"}`; so is an OR remove of a tag the
   key does not hold, which adds a tombstone. A write that does not grow the slot is always
-  admitted, so a key at the limit shrinks as its entries are removed.
+  admitted, so a key at the limit shrinks as its entries are removed. A push diff loses only the
+  entry of that key, which also counts in
+  `topgun_or_push_entries_refused_total{reason="record_limit"}`.
 - **Changed (server): a buffered value that cannot be encoded stops the node (`TG-WB-010`).** The
   flush logs the broken-store line with `cause="inconsistent"` and `site="encode"`, and the node
   exits 72, instead of retrying the value for ever; at the next start recovery keeps that write's
@@ -1920,8 +1937,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks an id without creating a clock and throws the same error as the constructor.
 - **Breaking (server, OR-Map):** the server refuses an OR-Map tag that is empty or
   contains `|` or `#`. A write carrying such a tag is rejected as a schema-validation
-  refusal, and a pushed OR-Map difference carrying one is not merged and is not
-  answered. The SDK builds its tags from the node id, so with a valid node id it
+  refusal, and an entry of a pushed OR-Map difference that carries one is left out,
+  without an answer, while the other entries are merged. The SDK builds its tags from the node id, so with a valid node id it
   never sends such a tag; this concerns code that speaks the wire protocol with tags
   of its own. A tag the server already stores can still be removed.
 - fix(client): creating a client with a refused node id no longer leaves `online` /
