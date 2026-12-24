@@ -23,7 +23,7 @@ use parking_lot::RwLock;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use crate::network::connection::ConnectionId;
-use crate::service::domain::predicate::{as_f64, find_field_in_map, resolve_dot_path};
+use crate::service::domain::predicate::{as_f64, resolve_dot_path};
 use crate::service::domain::query::QuerySubscription;
 
 /// The longest `In` constant that is indexed: it occupies one bucket per element.
@@ -51,24 +51,6 @@ pub(crate) struct Subscribers {
 // ---------------------------------------------------------------------------
 // Fields, constants and the conjuncts of a filter
 // ---------------------------------------------------------------------------
-
-/// The field a conjunct reads, resolved by the evaluator's own functions.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Field {
-    /// A predicate attribute: a dot path inside the record.
-    Path(String),
-    /// A `where` entry: a top-level field by its literal name.
-    Literal(String),
-}
-
-impl Field {
-    fn resolve<'v>(&self, value: &'v rmpv::Value) -> Option<&'v rmpv::Value> {
-        match self {
-            Self::Path(path) => resolve_dot_path(value, path),
-            Self::Literal(name) => find_field_in_map(value.as_map()?, name),
-        }
-    }
-}
 
 /// A value as the evaluator compares it: values it holds equal are one
 /// `NormValue`, and its order inside a kind is the evaluator's.
@@ -126,7 +108,8 @@ enum Kind {
 struct Conjunct {
     /// Which conjunct is preferred: `Eq`, then `In`, then a range.
     rank: u8,
-    field: Field,
+    /// A dot path inside the record, resolved by the evaluator's own function.
+    field: String,
     kind: Kind,
     values: Vec<NormValue<'static>>,
 }
@@ -134,7 +117,7 @@ struct Conjunct {
 /// A list of the index: the subscriptions placed at one value of one field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Slot<'a> {
-    field: &'a Field,
+    field: &'a str,
     kind: Kind,
     value: &'a NormValue<'static>,
 }
@@ -146,9 +129,16 @@ impl Conjunct {
         if leaf.value_ref.is_some() {
             return None;
         }
-        let attribute = leaf.attribute.as_ref()?;
-        let value = leaf.value.as_ref()?;
-        let (rank, kind, values) = match leaf.op {
+        Self::of(&leaf.op, leaf.attribute.as_ref()?, leaf.value.as_ref()?)
+    }
+
+    /// The conjunct of a comparison, if it is indexable.
+    fn of(op: &PredicateOp, attribute: &str, value: &rmpv::Value) -> Option<Self> {
+        // The record's key, which a write's value does not hold.
+        if attribute == "_key" {
+            return None;
+        }
+        let (rank, kind, values) = match op {
             PredicateOp::Eq => (0, Kind::Eq, vec![NormValue::constant(value)?]),
             PredicateOp::In => {
                 let elements = value
@@ -174,7 +164,7 @@ impl Conjunct {
         };
         Some(Self {
             rank,
-            field: Field::Path(attribute.clone()),
+            field: attribute.to_string(),
             kind,
             values,
         })
@@ -190,31 +180,18 @@ impl Conjunct {
     }
 }
 
-/// The indexable conjuncts of `query`'s filter; none for a match-all or a
-/// residual filter.
+/// The indexable conjuncts of `query`'s filter, of its `where` and of its
+/// predicate; none for a match-all or a residual filter.
 fn conjuncts(query: &Query) -> Vec<Conjunct> {
-    if let Some(predicate) = &query.predicate {
-        let leaves = match predicate.op {
-            PredicateOp::And => predicate.children.as_deref().unwrap_or(&[]),
-            _ => std::slice::from_ref(predicate),
-        };
-        leaves.iter().filter_map(Conjunct::of_leaf).collect()
-    } else if let Some(entries) = &query.r#where {
-        entries
-            .iter()
-            .filter_map(|(name, value)| {
-                let value = NormValue::constant(value)?;
-                Some(Conjunct {
-                    rank: 0,
-                    field: Field::Literal(name.clone()),
-                    kind: Kind::Eq,
-                    values: vec![value],
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    }
+    let leaves = match &query.predicate {
+        Some(node) if node.op == PredicateOp::And => node.children.as_deref().unwrap_or(&[]),
+        node => node.as_slice(),
+    };
+    let entries = query.r#where.iter().flatten();
+    entries
+        .filter_map(|(name, value)| Conjunct::of(&PredicateOp::Eq, name, value))
+        .chain(leaves.iter().filter_map(Conjunct::of_leaf))
+        .collect()
 }
 
 /// Where a subscription is listed, chosen before it is registered and kept, so
@@ -230,15 +207,15 @@ impl Placement {
     pub(crate) fn choose(query: &Query, index: Option<&MapIndex>) -> Self {
         let mut conjuncts = conjuncts(query);
         // A two-sided range is listed at its lower bound.
-        let lower: AHashSet<&Field> = conjuncts
+        let lower: AHashSet<&str> = conjuncts
             .iter()
             .filter(|conjunct| conjunct.kind == Kind::Lower)
-            .map(|conjunct| &conjunct.field)
+            .map(|conjunct| conjunct.field.as_str())
             .collect();
         let chosen = conjuncts
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.kind != Kind::Upper || !lower.contains(&c.field))
+            .filter(|(_, c)| c.kind != Kind::Upper || !lower.contains(c.field.as_str()))
             .min_by_key(|(_, c)| (c.rank, index.map_or(0, |index| index.listed(c))))
             .map(|(at, _)| at);
         Self(chosen.map(|at| conjuncts.swap_remove(at)))
@@ -340,7 +317,7 @@ fn id_of(sub: &QuerySubscription) -> SubId {
 #[derive(Default)]
 struct Structure {
     by_id: AHashMap<SubId, Registered>,
-    fields: AHashMap<Field, FieldIndex>,
+    fields: AHashMap<String, FieldIndex>,
     always: List,
     /// The subscriptions whose snapshot buffer is active.
     capturing: List,
@@ -372,7 +349,7 @@ impl Structure {
     /// and drops the lists, and the field, that it empties.
     fn edit_lists<'v>(
         &mut self,
-        field: &Field,
+        field: &str,
         lists: impl IntoIterator<Item = (Kind, &'v NormValue<'static>)>,
         edit: impl Fn(&mut List),
     ) {
@@ -658,7 +635,7 @@ impl MapIndex {
             Arc::make_mut(list).retain(|sub| sub.connection_id != conn_id);
         };
         // Each field hashed once per subscription, each list edited once.
-        let mut fields: AHashMap<&Field, AHashSet<(Kind, &NormValue<'static>)>> = AHashMap::new();
+        let mut fields: AHashMap<&str, AHashSet<(Kind, &NormValue<'static>)>> = AHashMap::new();
         for c in placements
             .iter()
             .filter_map(|placement| placement.0.as_ref())
@@ -757,7 +734,7 @@ impl MapIndex {
             let mut hits = Vec::new();
             if let Some(value) = value {
                 for (field, index) in &s.fields {
-                    if let Some(value) = field.resolve(value).and_then(NormValue::of) {
+                    if let Some(value) = resolve_dot_path(value, field).and_then(NormValue::of) {
                         index.hits(&value, &mut hits);
                     }
                 }
@@ -861,9 +838,6 @@ mod probe {
         /// The bytes of text the index keeps to place its subscriptions: their
         /// conjuncts' fields and values, and the keys of the fields and the lists.
         pub(crate) fn placement_text(&self) -> usize {
-            let field = |field: &Field| match field {
-                Field::Path(text) | Field::Literal(text) => text.len(),
-            };
             let value = |value: &NormValue<'static>| match value {
                 NormValue::Text(text) => text.len(),
                 _ => 0,
@@ -871,10 +845,10 @@ mod probe {
             let s = self.structure.read();
             let conjuncts = s.by_id.values().filter_map(|reg| reg.placement.0.as_ref());
             let placed =
-                conjuncts.map(|c| field(&c.field) + c.values.iter().map(value).sum::<usize>());
+                conjuncts.map(|c| c.field.len() + c.values.iter().map(value).sum::<usize>());
             let keys = s.fields.iter().map(|(name, index)| {
                 let ranges = index.lower.keys().chain(index.upper.keys());
-                field(name) + index.eq.keys().chain(ranges).map(value).sum::<usize>()
+                name.len() + index.eq.keys().chain(ranges).map(value).sum::<usize>()
             });
             placed.chain(keys).sum()
         }
@@ -955,7 +929,7 @@ mod tests {
     use super::*;
     use crate::query::delta_buffer::DeltaBuffer;
     use crate::query::window::LiveWindow;
-    use crate::service::domain::query::matches_query;
+    use crate::service::domain::predicate::matches_query;
 
     fn subscription(n: usize, query: Query) -> Arc<QuerySubscription> {
         Arc::new(QuerySubscription {
@@ -1026,15 +1000,22 @@ mod tests {
         proptest::collection::vec(scalar(), len).prop_map(rmpv::Value::Array)
     }
 
+    /// A key of a write, which the scalars collide with, as a filter on `_key`
+    /// names it.
+    fn key_of(n: u8) -> &'static str {
+        ["a", "b"][usize::from(n)]
+    }
+
     /// A stored value: a map whose fields collide with the paths the filters
-    /// name, read both as a path and as a literal name, some of them twice; or
-    /// no map at all.
+    /// name, as a path and as a name with a dot, some of them twice; or no map
+    /// at all.
     fn stored() -> impl Strategy<Value = rmpv::Value> {
         let nested = proptest::collection::vec((prop_oneof![Just("b"), Just("a")], scalar()), 0..3)
             .prop_map(|entries| record(&entries));
         let field = prop_oneof![6 => scalar(), 2 => nested, 1 => array(0..3)];
         let name = prop_oneof![
             4 => Just("a"), 2 => Just("b"), 2 => Just("a.b"), 1 => Just("auth"), 1 => Just(""),
+            1 => Just("_key"),
         ];
         prop_oneof![
             12 => proptest::collection::vec((name, field), 0..5)
@@ -1062,6 +1043,7 @@ mod tests {
         ];
         let attribute = prop_oneof![
             5 => Just("a"), 3 => Just("b"), 3 => Just("a.b"), 1 => Just("auth.b"), 1 => Just(""),
+            2 => Just("_key"), 1 => Just("_key.a"),
         ];
         let long = proptest::collection::vec(scalar(), MAX_IN_ELEMENTS..MAX_IN_ELEMENTS + 2)
             .prop_map(rmpv::Value::Array);
@@ -1138,7 +1120,9 @@ mod tests {
     }
 
     fn any_query() -> impl Strategy<Value = Query> {
-        let name = prop_oneof![3 => Just("a"), 2 => Just("b"), 2 => Just("a.b")];
+        let name = prop_oneof![
+            3 => Just("a"), 2 => Just("b"), 2 => Just("a.b"), 1 => Just("_key"),
+        ];
         let wheres =
             proptest::collection::vec((name, prop_oneof![8 => scalar(), 1 => array(0..2)]), 0..3)
                 .prop_map(|entries| {
@@ -1189,7 +1173,7 @@ mod tests {
                 // A key held before the registration and one held after it.
                 let hold = |key: u8| {
                     let _ = sub.live_window.apply_mutation(
-                        &format!("k{key}"), Some(&rmpv::Value::Nil), true);
+                        key_of(key), Some(&rmpv::Value::Nil), true);
                 };
                 if held == Some(0) { hold(0); }
                 registered.retain(|(old, _)| id_of(old) != id_of(&sub));
@@ -1199,14 +1183,14 @@ mod tests {
             }
             index.assert_consistent();
             for (key, value) in &writes {
-                let key = format!("k{key}");
-                let candidates = index.candidates(&key, value.as_ref(), None);
+                let key = key_of(*key);
+                let candidates = index.candidates(key, value.as_ref(), None);
                 let candidates = pointers(candidates.iter());
                 let set: AHashSet<SubPtr> = candidates.iter().copied().collect();
                 prop_assert_eq!(set.len(), candidates.len(), "a candidate came up twice");
                 for (sub, capturing) in &registered {
-                    let accepts = value.as_ref().is_some_and(|v| matches_query(&sub.query, v));
-                    let holds = sub.live_window.ranks().contains_key(&key);
+                    let accepts = value.as_ref().is_some_and(|v| matches_query(&sub.query, Some(key), v));
+                    let holds = sub.live_window.ranks().contains_key(key);
                     if accepts || holds || *capturing {
                         prop_assert!(
                             set.contains(&ptr(sub)),
@@ -1242,7 +1226,7 @@ mod tests {
     #[test]
     fn a_write_a_conjunct_excludes_has_no_candidate() {
         use PredicateOp as Op;
-        let excluding: [(Query, rmpv::Value); 8] = [
+        let excluding: [(Query, rmpv::Value); 9] = [
             (filter(leaf(Op::Eq, "a", 1.into())), 2.into()),
             (filter(leaf(Op::Eq, "a", "x".into())), "y".into()),
             (filter(leaf(Op::Eq, "a", true.into())), false.into()),
@@ -1271,13 +1255,21 @@ mod tests {
                 },
                 2.into(),
             ),
+            // Listed by its `where`, whatever the predicate beside it.
+            (
+                Query {
+                    r#where: Some(HashMap::from([("a".to_string(), 1.into())])),
+                    ..filter(leaf(Op::Neq, "a", 3.into()))
+                },
+                2.into(),
+            ),
         ];
         for (n, (query, value)) in excluding.into_iter().enumerate() {
             let index = MapIndex::default();
             let sub = subscription(n, query);
             register(&index, &sub, false).detach();
             let value = record(&[("a", value)]);
-            assert!(!matches_query(&sub.query, &value));
+            assert!(!matches_query(&sub.query, Some("k"), &value));
             let candidates = index.candidates("k", Some(&value), None);
             assert_eq!(candidates.iter().count(), 0, "{:?}", sub.query);
         }
@@ -1318,12 +1310,11 @@ mod tests {
                 .iter()
                 .flat_map(Conjunct::slots);
             slots
-                .map(|slot| (slot.field.clone(), slot.kind))
+                .map(|slot| (slot.field, slot.kind))
                 .collect::<Vec<_>>()
         };
-        let path = |p: &str| Field::Path(p.to_string());
-        assert_eq!(slots(&both), [(path("user"), Kind::Eq)]);
-        assert_eq!(slots(&range), [(path("t"), Kind::Lower)]);
+        assert_eq!(slots(&both), [("user", Kind::Eq)]);
+        assert_eq!(slots(&range), [("t", Kind::Lower)]);
     }
 
     /// Choosing the placement of a filter of many conjuncts is linear in them: one

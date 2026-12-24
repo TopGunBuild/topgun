@@ -1,10 +1,11 @@
 //! `PredicateEngine` module providing pure-function predicate evaluation.
 //!
-//! Evaluates `PredicateNode` trees and legacy `where` clause filters against
+//! Evaluates `PredicateNode` trees and `where` filters against
 //! `rmpv::Value` record data. Used by `QueryService` for initial query evaluation
 //! and by live-query delivery (`QueryRegistry::deliver_mutation`) for standing
 //! query re-evaluation.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -76,7 +77,17 @@ impl<'a> EvalContext<'a> {
 /// the search for a literal pattern as text.
 #[must_use]
 pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
-    evaluate_scoped(predicate, ctx, None)
+    evaluate_scoped(predicate, ctx, None, None)
+}
+
+/// [`evaluate_predicate`] on the record stored under `key`, which the attribute
+/// `_key` then names, whatever the record holds under that name (`TG-PRED-001`).
+pub(crate) fn evaluate_keyed(
+    predicate: &PredicateNode,
+    key: Option<&str>,
+    data: &rmpv::Value,
+) -> bool {
+    evaluate_scoped(predicate, &EvalContext::data_only(data), None, key)
 }
 
 /// Evaluates a permission-policy condition (`TG-AUTHZ-002`) with no resource:
@@ -112,6 +123,7 @@ pub fn evaluate_policy_condition(
             unknown,
             resource: None,
         }),
+        None,
     )
 }
 
@@ -140,6 +152,7 @@ pub fn evaluate_policy_condition_on(
             unknown,
             resource: Some(resource),
         }),
+        None,
     )
 }
 
@@ -151,10 +164,12 @@ struct PolicyScope<'a> {
     resource: Option<&'a rmpv::Value>,
 }
 
+/// `key` is the record's, in a query that knows it.
 fn evaluate_scoped(
     predicate: &PredicateNode,
     ctx: &EvalContext,
     scope: Option<PolicyScope>,
+    key: Option<&str>,
 ) -> bool {
     match predicate.op {
         // L2 combinators
@@ -162,13 +177,13 @@ fn evaluate_scoped(
             let children = predicate.children.as_deref().unwrap_or(&[]);
             children
                 .iter()
-                .all(|child| evaluate_scoped(child, ctx, scope))
+                .all(|child| evaluate_scoped(child, ctx, scope, key))
         }
         PredicateOp::Or => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
             children
                 .iter()
-                .any(|child| evaluate_scoped(child, ctx, scope))
+                .any(|child| evaluate_scoped(child, ctx, scope, key))
         }
         PredicateOp::Not => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
@@ -183,58 +198,58 @@ fn evaluate_scoped(
                     unknown: !s.unknown,
                     ..s
                 });
-                !evaluate_scoped(&children[0], ctx, flipped)
+                !evaluate_scoped(&children[0], ctx, flipped, key)
             }
         }
         // Null-check operators (don't require a value field)
-        PredicateOp::IsNull | PredicateOp::IsNotNull => evaluate_null_check(predicate, ctx, scope),
+        PredicateOp::IsNull | PredicateOp::IsNotNull => {
+            evaluate_null_check(predicate, ctx, scope, key)
+        }
         // L1 leaf operators (require attribute + value)
-        _ => evaluate_leaf(predicate, ctx, scope),
+        _ => evaluate_leaf(predicate, ctx, scope, key),
     }
 }
 
-/// Evaluates a legacy `where` clause against a record's value map.
-///
-/// Each entry is treated as an exact equality check. All entries must match
-/// (implicit AND). A null value matches nothing: the client sends one for a
-/// value its caller does not have. Returns `false` if `data` is not a Map.
+/// Evaluates `where` against a record: each entry as the `Eq` leaf of its name
+/// and value, a path included, and all of them must hold (`TG-PRED-001`). A null
+/// value matches nothing: the client sends one for a value its caller does not
+/// have. With no entry every record matches.
 #[must_use]
 pub fn evaluate_where<S: BuildHasher>(
     where_clause: &HashMap<String, rmpv::Value, S>,
     data: &rmpv::Value,
 ) -> bool {
-    let Some(map) = data.as_map() else {
-        return false;
-    };
+    where_holds(where_clause, data, None)
+}
 
-    for (field, expected) in where_clause {
-        if !find_field_in_map(map, field).is_some_and(|val| query_equal(val, expected)) {
-            return false;
-        }
-    }
+fn where_holds<S: BuildHasher>(
+    where_clause: &HashMap<String, rmpv::Value, S>,
+    data: &rmpv::Value,
+    key: Option<&str>,
+) -> bool {
+    where_clause.iter().all(|(name, expected)| {
+        record_field(data, key, name).is_some_and(|actual| query_equal(&actual, expected))
+    })
+}
 
-    true
+/// Whether a record matches both the query's `where` and its predicate, where it
+/// has them. With the record's `key` given, `_key` names it (`TG-PRED-001`).
+pub(crate) fn matches_query(query: &Query, key: Option<&str>, data: &rmpv::Value) -> bool {
+    let (entries, predicate) = (query.r#where.as_ref(), query.predicate.as_ref());
+    entries.is_none_or(|entries| where_holds(entries, data, key))
+        && predicate.is_none_or(|predicate| evaluate_keyed(predicate, key, data))
 }
 
 /// Evaluates a complete `Query` against a set of key-value entries.
 ///
-/// Returns filtered, sorted, limited results.
-/// Evaluation priority: predicate > where > match-all.
+/// Returns filtered, sorted, limited results. `_key` is a field of the record
+/// here: HTTP `/sync` asks through this what it asked `evaluate_where` before.
 #[must_use]
 pub fn execute_query(entries: Vec<(String, rmpv::Value)>, query: &Query) -> Vec<QueryResultEntry> {
     // 1. Filter
     let filtered: Vec<(String, rmpv::Value)> = entries
         .into_iter()
-        .filter(|(_, data)| {
-            if let Some(pred) = &query.predicate {
-                evaluate_predicate(pred, &EvalContext::data_only(data))
-            } else if let Some(wh) = &query.r#where {
-                evaluate_where(wh, data)
-            } else {
-                // No filter: match all
-                true
-            }
-        })
+        .filter(|(_, data)| matches_query(query, None, data))
         .collect();
 
     // 2. Sort
@@ -289,7 +304,12 @@ pub fn execute_query(entries: Vec<(String, rmpv::Value)>, query: &Query) -> Vec<
 /// resource; a reference that is unknown there (see
 /// `evaluate_policy_condition_on`) yields the scope's unknown value before the
 /// record side is read.
-fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<PolicyScope>) -> bool {
+fn evaluate_leaf(
+    predicate: &PredicateNode,
+    ctx: &EvalContext,
+    scope: Option<PolicyScope>,
+    key: Option<&str>,
+) -> bool {
     if let Some(scope) = scope {
         let unresolved = |path: &str| {
             is_auth_ref(path) && resolve_auth(ctx, path).is_none()
@@ -311,13 +331,13 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
     };
 
     let resolved = if let (Some(scope), Some(field)) = (scope, resource_field(attribute)) {
-        resolve_resource(scope.resource, field)
+        resolve_resource(scope.resource, field).map(Cow::Borrowed)
     } else if scope.is_some() && is_auth_ref(attribute) {
-        resolve_auth(ctx, attribute)
+        resolve_auth(ctx, attribute).map(Cow::Borrowed)
     } else {
-        resolve_dot_path(ctx.data, attribute)
+        record_field(ctx.data, key, attribute)
     };
-    let Some(actual) = resolved else {
+    let Some(actual) = resolved.as_deref() else {
         return false;
     };
 
@@ -396,6 +416,7 @@ fn evaluate_null_check(
     predicate: &PredicateNode,
     ctx: &EvalContext,
     scope: Option<PolicyScope>,
+    key: Option<&str>,
 ) -> bool {
     let Some(attribute) = &predicate.attribute else {
         return false;
@@ -416,11 +437,11 @@ fn evaluate_null_check(
 
     // `resolve_auth` is `None` without a principal, so every field of it is null.
     let field = if scope.is_some() && is_auth_ref(attribute) {
-        resolve_auth(ctx, attribute)
+        resolve_auth(ctx, attribute).map(Cow::Borrowed)
     } else {
-        resolve_dot_path(ctx.data, attribute)
+        record_field(ctx.data, key, attribute)
     };
-    let is_null = field.is_none_or(rmpv::Value::is_nil);
+    let is_null = field.is_none_or(|value| value.is_nil());
 
     match predicate.op {
         PredicateOp::IsNull => is_null,
@@ -621,6 +642,20 @@ pub(crate) fn resolve_dot_path<'a>(root: &'a rmpv::Value, path: &str) -> Option<
     path.split('.').try_fold(root, |current, segment| {
         find_field_in_map(current.as_map()?, segment)
     })
+}
+
+/// The field of a record a filter names. Where the record's key is given, `_key`
+/// is that key, and there is nothing below it.
+fn record_field<'a>(
+    data: &'a rmpv::Value,
+    key: Option<&str>,
+    path: &str,
+) -> Option<Cow<'a, rmpv::Value>> {
+    match key {
+        Some(key) if path == "_key" => Some(Cow::Owned(key.into())),
+        Some(_) if path.starts_with("_key.") => None,
+        _ => resolve_dot_path(data, path).map(Cow::Borrowed),
+    }
 }
 
 /// Whether a reference names the principal: `auth`, the whole of it, or
@@ -1730,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_query_predicate_takes_priority_over_where() {
+    fn execute_query_where_and_predicate_must_both_hold() {
         let entries = vec![
             (
                 "a".to_string(),
@@ -1746,12 +1781,17 @@ mod tests {
                     ("status", rmpv::Value::String("active".into())),
                 ]),
             ),
+            (
+                "c".to_string(),
+                make_map(vec![
+                    ("age", rmpv::Value::Integer(30.into())),
+                    ("status", rmpv::Value::String("active".into())),
+                ]),
+            ),
         ];
         let mut wh = HashMap::new();
         wh.insert("status".to_string(), rmpv::Value::String("active".into()));
 
-        // Predicate filters by age >= 20; where would filter by status = active.
-        // Predicate takes priority.
         let query = Query {
             predicate: Some(leaf(
                 PredicateOp::Gte,
@@ -1767,7 +1807,7 @@ mod tests {
         };
         let results = execute_query(entries, &query);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].key, "a");
+        assert_eq!(results[0].key, "c");
     }
 
     #[test]

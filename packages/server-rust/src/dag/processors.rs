@@ -23,7 +23,7 @@ use topgun_core::messages::base::{AggFunc, Aggregation, PredicateNode, SortDirec
 use crate::dag::types::{Inbox, Outbox, Processor, ProcessorContext, ProcessorSupplier};
 use crate::query::full_scan_pager::FullScanPager;
 use crate::query::sort_key::SortKey;
-use crate::service::domain::predicate::{evaluate_predicate, EvalContext};
+use crate::service::domain::predicate::evaluate_keyed;
 use crate::storage::expiry::lww_is_live;
 use crate::storage::factory::RecordStoreFactory;
 use crate::storage::record::RecordValue;
@@ -225,7 +225,7 @@ pub(crate) fn inject_key(key: &str, rmpv_val: rmpv::Value) -> rmpv::Value {
     }
 }
 
-/// The record key and the record value of a DAG row, to sort and page it by.
+/// The record key and the record value of a DAG row, to filter, sort and page it by.
 ///
 /// The key is the last `_key` entry ([`inject_key`] appends it after the record's own
 /// fields), else an aggregate row's `__key`. A map keeps its injected key in the value: the
@@ -584,7 +584,9 @@ impl ProcessorSupplier for ScanProcessorSupplier {
 
 /// Drains inbox items and emits those matching the predicate.
 ///
-/// Uses `evaluate_predicate` from `crate::service::domain::predicate`.
+/// The predicate is asked of the record itself, as the live path asks it, and
+/// not of the row that carries it: `_key` is the key, whatever the record holds
+/// under that name, and a record that is not a map has no fields (`TG-PRED-001`).
 pub struct FilterProcessor {
     predicate: PredicateNode,
 }
@@ -610,7 +612,8 @@ impl Processor for FilterProcessor {
         // beyond the batch limit (drain() would remove ALL items permanently).
         for _ in 0..BATCH_SIZE {
             let Some(item) = inbox.poll() else { break };
-            if evaluate_predicate(&self.predicate, &EvalContext::data_only(&item)) {
+            let (key, record) = dag_row(&item);
+            if evaluate_keyed(&self.predicate, Some(key), record) {
                 outbox.offer(0, item);
             }
         }

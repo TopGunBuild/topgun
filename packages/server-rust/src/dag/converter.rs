@@ -20,31 +20,28 @@ use crate::query::cursor::cursor_query_hashes;
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Converts a `r#where` `HashMap` (key=field, value=equality target) into a
-/// `PredicateNode` compatible with `FilterProcessorSupplier`.
-///
-/// Each entry becomes an `Eq` leaf. Multiple entries are wrapped in an `And` node.
-/// A single entry is returned directly to avoid unnecessary nesting.
-fn where_to_predicate(map: &HashMap<String, rmpv::Value>) -> PredicateNode {
-    let eq_nodes: Vec<PredicateNode> = map
-        .iter()
-        .map(|(k, v)| PredicateNode {
+/// The predicate of the `Filter` vertex: what a query's `where` and its predicate
+/// ask, both of which must hold (`TG-PRED-001`). Each entry of `where` is an `Eq`
+/// leaf. `None` for a query with no filter.
+fn filter_predicate(query: &Query) -> Option<PredicateNode> {
+    let entries = query.r#where.iter().flatten();
+    let mut nodes: Vec<PredicateNode> = entries
+        .map(|(name, value)| PredicateNode {
             op: PredicateOp::Eq,
-            attribute: Some(k.clone()),
-            value: Some(v.clone()),
+            attribute: Some(name.clone()),
+            value: Some(value.clone()),
             ..Default::default()
         })
+        .chain(query.predicate.clone())
         .collect();
-
-    if eq_nodes.len() == 1 {
-        eq_nodes.into_iter().next().unwrap()
-    } else {
-        PredicateNode {
-            op: PredicateOp::And,
-            children: Some(eq_nodes),
-            ..Default::default()
-        }
+    if nodes.len() < 2 {
+        return nodes.pop();
     }
+    Some(PredicateNode {
+        op: PredicateOp::And,
+        children: Some(nodes),
+        ..Default::default()
+    })
 }
 
 /// Serializes a `PredicateNode` into `rmpv::Value` for storage in `VertexDescriptor::config`.
@@ -146,7 +143,8 @@ impl QueryToDagConverter {
         // every record (the headline bound for a top-N page over a >RAM map). With a
         // filter/cursor/aggregation in the path, pre-limiting the scan would drop rows
         // that survive the later stage, so the scan stays unbounded there.
-        let scan_has_filter = query.r#where.is_some() || query.predicate.is_some();
+        let filter_predicate = filter_predicate(query);
+        let scan_has_filter = filter_predicate.is_some();
         let scan_has_group_by = query.group_by.as_ref().is_some_and(|v| !v.is_empty());
         let scan_bounded_limit = match query.limit {
             Some(limit) if !scan_has_filter && !scan_has_group_by && query.cursor.is_none() => {
@@ -198,12 +196,6 @@ impl QueryToDagConverter {
         let mut last_vertex = "scan".to_string();
 
         // --- Step 2: Filter vertex (from r#where or predicate) ---
-        let filter_predicate: Option<PredicateNode> = if let Some(ref where_map) = query.r#where {
-            Some(where_to_predicate(where_map))
-        } else {
-            query.predicate.clone()
-        };
-
         if let Some(predicate) = filter_predicate {
             let config = predicate_to_config(&predicate)?;
 
@@ -724,23 +716,43 @@ mod tests {
         }
     }
 
-    // --- where_to_predicate helper ---
+    // --- filter_predicate helper ---
 
     #[test]
-    fn where_to_predicate_single_entry_returns_eq_node() {
+    fn a_single_where_entry_is_an_eq_node() {
         let mut map = HashMap::new();
         map.insert("key".to_string(), rmpv::Value::String("val".into()));
-        let pred = where_to_predicate(&map);
+        let pred = filter_of(map, None).expect("a filter");
         assert_eq!(pred.op, PredicateOp::Eq);
         assert_eq!(pred.attribute, Some("key".to_string()));
     }
 
+    fn filter_of(
+        map: HashMap<String, rmpv::Value>,
+        predicate: Option<PredicateNode>,
+    ) -> Option<PredicateNode> {
+        filter_predicate(&Query {
+            r#where: Some(map),
+            predicate,
+            ..Default::default()
+        })
+    }
+
+    /// An empty `where` asks nothing, so the limit may still go into the scan.
     #[test]
-    fn where_to_predicate_multiple_entries_returns_and_node() {
+    fn an_empty_where_is_no_filter() {
+        assert!(filter_of(HashMap::new(), None).is_none());
+        let predicate = PredicateNode::default();
+        let filter = filter_of(HashMap::new(), Some(predicate.clone()));
+        assert_eq!(filter, Some(predicate));
+    }
+
+    #[test]
+    fn several_where_entries_are_an_and_node() {
         let mut map = HashMap::new();
         map.insert("a".to_string(), rmpv::Value::Integer(1.into()));
         map.insert("b".to_string(), rmpv::Value::Integer(2.into()));
-        let pred = where_to_predicate(&map);
+        let pred = filter_of(map, None).expect("a filter");
         assert_eq!(pred.op, PredicateOp::And);
         assert!(pred.children.is_some());
         let children = pred.children.unwrap();

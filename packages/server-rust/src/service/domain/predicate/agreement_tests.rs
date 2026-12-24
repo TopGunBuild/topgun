@@ -3,14 +3,23 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use rmpv::Value as V;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
-    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, is_bad_pattern, patterns_of,
-    EvalContext,
+    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, execute_query,
+    is_bad_pattern, matches_query, patterns_of, EvalContext,
 };
+use crate::dag::converter::QueryToDagConverter;
+use crate::dag::coordinator::make_supplier_from_descriptor;
+use crate::dag::executor::{VecDequeInbox, VecDequeOutbox};
+use crate::dag::processors::inject_key;
+use crate::dag::types::ProcessorType;
+use crate::storage::datastores::NullDataStore;
+use crate::storage::factory::RecordStoreFactory;
+use crate::storage::impls::StorageConfig;
 
 fn text(s: &str) -> V {
     V::from(s)
@@ -668,16 +677,41 @@ impl Vector {
     }
 
     /// `None` for a filter this server cannot decode.
-    fn predicate(&self) -> Option<PredicateNode> {
-        rmp_serde::from_slice::<Query>(&bytes_of(&self.filter_hex))
-            .ok()
-            .map(|query| query.predicate.expect("a predicate"))
+    fn query(&self) -> Option<Query> {
+        rmp_serde::from_slice(&bytes_of(&self.filter_hex)).ok()
     }
 }
 
 /// Whether the server refuses the query for one of its patterns.
 fn has_bad_pattern(predicate: &PredicateNode) -> bool {
     patterns_of(predicate).into_iter().any(is_bad_pattern)
+}
+
+/// The key of every record of the vectors.
+const KEY: &str = "k";
+
+/// Whether the first answer of a query has the record: its plan is made, and the
+/// record sent through the filter of it, as the scan emits it.
+fn planned(query: &Query, record: &V) -> bool {
+    let plan = QueryToDagConverter::convert_query(query, "m", &HashMap::new()).expect("a plan");
+    let Some(vertex) = (plan.vertices.iter()).find(|v| v.processor_type == ProcessorType::Filter)
+    else {
+        return true;
+    };
+    let factory = RecordStoreFactory::new(
+        StorageConfig::default(),
+        Arc::new(NullDataStore),
+        Vec::new(),
+    );
+    let mut filter = make_supplier_from_descriptor(vertex, Arc::new(factory))
+        .expect("a filter")
+        .get(1)
+        .remove(0);
+    let (mut inbox, mut outbox) = (VecDequeInbox::new(1), VecDequeOutbox::new(1, 1));
+    inbox.push(inject_key(KEY, record.clone()));
+    filter.process(0, &mut inbox, &mut outbox).expect("filters");
+    let passed = outbox.drain_bucket(0).count();
+    passed == 1
 }
 
 fn answer(predicate: &PredicateNode, data: &V) -> bool {
@@ -740,18 +774,24 @@ fn compiled(mut predicate: PredicateNode) -> PredicateNode {
 #[test]
 fn the_vectors_hold() {
     let Vectors { cases, differences } = vectors();
-    assert_eq!((cases.len(), differences.len()), (223, 32));
+    assert_eq!((cases.len(), differences.len()), (272, 32));
     assert_eq!(cases.iter().filter(|case| case.literal).count(), 21);
 
     let mut wrong = Vec::new();
     let mut seen = BTreeSet::new();
     for case in &cases {
-        let predicate = case.predicate().expect("the filter decodes");
-        operators_of(&predicate, &mut seen);
+        let query = case.query().expect("the filter decodes");
         let (record, expected) = (case.record(), case.expect.expect("an answer"));
-        if answer(&predicate, &record) != expected {
-            wrong.push(case.name.clone());
+        if matches_query(&query, Some(KEY), &record) != expected {
+            wrong.push(format!("{}: live", case.name));
         }
+        if planned(&query, &record) != expected {
+            wrong.push(format!("{}: first answer", case.name));
+        }
+        let Some(predicate) = query.predicate else {
+            continue;
+        };
+        operators_of(&predicate, &mut seen);
         if has_bad_pattern(&predicate) {
             wrong.push(format!("{}: refused", case.name));
         }
@@ -760,9 +800,9 @@ fn the_vectors_hold() {
         }
     }
     for case in &differences {
-        let actual = match case.predicate() {
-            Some(predicate) if !has_bad_pattern(&predicate) => {
-                answer(&predicate, &case.record()).into()
+        let actual = match case.query() {
+            Some(query) if !query.predicate.as_ref().is_some_and(has_bad_pattern) => {
+                matches_query(&query, Some(KEY), &case.record()).into()
             }
             _ => serde_json::Value::from("refused"),
         };
@@ -801,6 +841,31 @@ fn a_null_value_in_where_matches_nothing() {
     }
     assert!(!evaluate_where(&wanted(V::Nil), &object(&[])));
     assert!(evaluate_where(&wanted(yx()), &object(&[("o", xy())])));
+}
+
+/// TG-PRED-001: without a key, as in a filter over HTTP `/sync` and in vector and
+/// hybrid search, `_key` is a field like any other. HTTP `/sync` asks twice, by
+/// `evaluate_where` and by `execute_query`, which have to agree.
+#[test]
+fn without_a_key_the_name_is_a_field() {
+    let data = object(&[("_key", text("own")), ("a", object(&[("b", V::from(1))]))]);
+    let own = leaf(PredicateOp::Eq, "_key", Some(text("own")));
+    assert!(answer(&own, &data));
+    for (name, value, expected) in [
+        ("_key", text("own"), true),
+        ("_key", text(KEY), false),
+        ("a.b", V::from(1), true),
+        ("a.b", V::from(2), false),
+    ] {
+        let wanted = HashMap::from([(name.to_string(), value)]);
+        assert_eq!(evaluate_where(&wanted, &data), expected, "{wanted:?}");
+        let query = Query {
+            r#where: Some(wanted),
+            ..Query::default()
+        };
+        let found = execute_query(vec![(KEY.to_string(), data.clone())], &query);
+        assert_eq!(found.len(), usize::from(expected), "{query:?}");
+    }
 }
 
 /// TG-PRED-001: the client rewrites these escapes, because its engine knows
