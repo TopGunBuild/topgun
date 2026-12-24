@@ -61,8 +61,8 @@ use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
-    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, value_to_rmpv,
-    EvalContext,
+    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, has_bad_pattern,
+    value_to_rmpv, EvalContext,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -107,6 +107,8 @@ const SCAN_PERMITS_MAX: usize = 16;
 const SUBSCRIBE_TASKS: &str = "topgun_query_subscribe_tasks";
 /// Counter of the error answers sent to a `QUERY_SUB`, by error kind.
 const QUERY_SUB_FAILURES_TOTAL: &str = "topgun_query_sub_failures_total";
+/// The `kind` of a `QUERY_SUB` this server could not read.
+const UNREADABLE_QUERY: &str = "unreadable_query";
 /// Gauge of the scans waiting for a scan permit.
 const SCAN_WAITERS: &str = "topgun_query_scan_waiters";
 /// Gauge of how long the oldest waiting scan has waited, in seconds.
@@ -169,7 +171,8 @@ fn register_query_sub_metrics() {
     metrics::gauge!(SUBSCRIBE_SLOT_OLDEST_WAIT_SECONDS).set(0.0);
     metrics::gauge!(SUBSCRIBE_TASK_WAITERS).set(0.0);
     metrics::gauge!(SUBSCRIBE_TASK_OLDEST_WAIT_SECONDS).set(0.0);
-    for kind in ALL_ERROR_KINDS {
+    // `UNREADABLE_QUERY` is no error an operation ends with, so it is not among them.
+    for kind in ALL_ERROR_KINDS.into_iter().chain([UNREADABLE_QUERY]) {
         metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => kind).increment(0);
     }
 }
@@ -180,17 +183,45 @@ fn register_query_sub_metrics() {
 /// (TG-LIVE-006). The transport and the subscribe task both build it here.
 #[must_use]
 pub(crate) fn query_sub_failed_frame(query_id: &str, error: &OperationError) -> Message {
+    query_failed_frame(
+        query_id,
+        format!("the query could not be served: {}", error.error_kind()),
+    )
+}
+
+/// `QUERY_FAILED` for `query_id`; `error` is a text of the server's own.
+fn query_failed_frame(query_id: &str, error: String) -> Message {
     Message::QueryResp(QueryRespMessage {
         payload: QueryRespPayload {
             query_id: query_id.to_string(),
-            error: Some(format!(
-                "the query could not be served: {}",
-                error.error_kind()
-            )),
+            error: Some(error),
             code: Some(QUERY_FAILED.to_string()),
             ..Default::default()
         },
     })
+}
+
+/// Why a `QUERY_SUB` cannot be read by this server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadableQuery {
+    /// It does not decode, such as one with an operator the server does not know.
+    Frame,
+    /// A regular expression in it does not compile.
+    Pattern,
+}
+
+/// The answer to a `QUERY_SUB` this server cannot read, counted under a kind of
+/// its own. The text says which of the two it is and holds nothing of the
+/// request (TG-LIVE-006).
+pub(crate) fn unreadable_query_frame(query_id: &str, why: UnreadableQuery) -> Message {
+    metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => UNREADABLE_QUERY).increment(1);
+    let error = match why {
+        UnreadableQuery::Frame => "the query could not be read by this server",
+        UnreadableQuery::Pattern => {
+            "a regular expression of the query does not compile on this server"
+        }
+    };
+    query_failed_frame(query_id, error.to_string())
 }
 
 /// Counts one error answer sent to a `QUERY_SUB`.
@@ -2163,9 +2194,9 @@ impl QueryService {
     /// inside the operation's future (TG-LIVE-006). It awaits nothing.
     ///
     /// A live request (no `snapshot_only`) that groups or aggregates is refused
-    /// first with `QUERY_LIVE_AGGREGATE_UNSUPPORTED`; a cursor that does not
-    /// decode is refused; a connection with no handle is answered `Empty`. Then
-    /// it takes a subscribe-task permit (none free: `Overloaded`) and, for a
+    /// first with `QUERY_LIVE_AGGREGATE_UNSUPPORTED`; a regular expression that
+    /// does not compile and a cursor that does not decode are refused; a
+    /// connection with no handle is answered `Empty`. Then it takes a subscribe-task permit (none free: `Overloaded`) and, for a
     /// live request, builds the window and the inactive buffer and reserves the
     /// query id, so a later `QUERY_UNSUB` of the id, which runs on the same
     /// worker after it, finds the reservation. Nothing captures for a
@@ -2205,6 +2236,13 @@ impl QueryService {
                         ..Default::default()
                     },
                 })),
+            )));
+        }
+
+        // Evaluated, such a pattern would match nothing without a word.
+        if query.predicate.as_ref().is_some_and(has_bad_pattern) {
+            return Ok(SubscribeStart::Answered(OperationResponse::Message(
+                Box::new(unreadable_query_frame(&query_id, UnreadableQuery::Pattern)),
             )));
         }
 
@@ -3046,6 +3084,10 @@ impl QueryService {
                     false,
                 );
             }
+            // Tests only. The indexes do not answer as the evaluator does: a
+            // `like` pattern is looked up as one word, for one. Before a
+            // production path uses them, the vectors of TG-PRED-001 have to pass
+            // through them.
             let entries = if let (Some(factory), Some(predicate)) = (
                 self.index_observer_factory.as_ref(),
                 query.predicate.as_ref(),

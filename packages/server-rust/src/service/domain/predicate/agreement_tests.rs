@@ -1,10 +1,15 @@
 //! Filters mean the same on the server and on the client, and permission
 //! policies keep the meaning they have (TG-PRED-001, TG-AUTHZ-002).
 
-use rmpv::Value as V;
-use topgun_core::messages::base::{PredicateNode, PredicateOp};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 
-use super::{evaluate_policy_condition_on, EvalContext};
+use rmpv::Value as V;
+use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
+
+use super::{
+    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, has_bad_pattern, EvalContext,
+};
 
 fn text(s: &str) -> V {
     V::from(s)
@@ -377,15 +382,19 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
 /// matching admits what it forbade: whatever changes in queries, a stored
 /// condition answers as it did (TG-PRED-001, TG-AUTHZ-002).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the table of conditions is its length"
+)]
 fn policy_conditions_keep_their_answers() {
+    type Case<'a> = (&'a str, PredicateNode, Option<&'a V>, (bool, bool));
     use PredicateOp as Op;
 
     for (op, rows) in POLICY_ANSWERS {
-        let expected: String = rows.iter().map(|row| format!("{row}\n")).collect();
         let actual = policy_matrix(&op);
         assert!(
-            actual == expected,
-            "{op:?} answers\n{actual}not\n{expected}"
+            actual.lines().eq(rows),
+            "{op:?} answers\n{actual}not\n{rows:#?}"
         );
     }
 
@@ -413,7 +422,7 @@ fn policy_conditions_keep_their_answers() {
     let (yes, no) = ((true, true), (false, false));
     let unknown = (false, true);
 
-    let table: Vec<(&str, PredicateNode, Option<&V>, (bool, bool))> = vec![
+    let table: Vec<Case> = vec![
         // Objects are compared with the order of their names.
         ("eq, one order", given(Op::Eq, "o", xy()), None, yes),
         ("eq, another order", given(Op::Eq, "o", yx()), None, no),
@@ -609,4 +618,196 @@ fn policy_conditions_keep_their_answers() {
     for (name, condition, auth, expected) in table {
         assert_eq!(policy_answers(&condition, auth, &data), expected, "{name}");
     }
+}
+
+// ---- Queries ----
+
+thread_local! {
+    /// How often two names of objects were compared on this thread.
+    pub(super) static NAME_COMPARISONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A vector as this file reads it: the wire form alone.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Vector {
+    name: String,
+    #[serde(default)]
+    literal: bool,
+    expect: Option<bool>,
+    /// Of a difference: a boolean, or `"refused"`.
+    server: Option<serde_json::Value>,
+    record_hex: String,
+    filter_hex: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Vectors {
+    cases: Vec<Vector>,
+    differences: Vec<Vector>,
+}
+
+fn vectors() -> Vectors {
+    serde_json::from_str(include_str!(
+        "../../../../../core-rust/tests/fixtures/predicate_vectors.json"
+    ))
+    .expect("the vectors parse")
+}
+
+fn bytes_of(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+impl Vector {
+    fn record(&self) -> V {
+        rmp_serde::from_slice(&bytes_of(&self.record_hex)).expect("the record decodes")
+    }
+
+    /// `None` for a filter this server cannot decode.
+    fn predicate(&self) -> Option<PredicateNode> {
+        rmp_serde::from_slice::<Query>(&bytes_of(&self.filter_hex))
+            .ok()
+            .map(|query| query.predicate.expect("a predicate"))
+    }
+}
+
+fn answer(predicate: &PredicateNode, data: &V) -> bool {
+    evaluate_predicate(predicate, &EvalContext::data_only(data))
+}
+
+/// The name of an operator. An operator added to the enum does not compile here
+/// without one, and `the_vectors_hold` then asks for a case of it.
+fn name_of(op: &PredicateOp) -> &'static str {
+    match op {
+        PredicateOp::Eq => "eq",
+        PredicateOp::Neq => "neq",
+        PredicateOp::Gt => "gt",
+        PredicateOp::Gte => "gte",
+        PredicateOp::Lt => "lt",
+        PredicateOp::Lte => "lte",
+        PredicateOp::Like => "like",
+        PredicateOp::Regex => "regex",
+        PredicateOp::And => "and",
+        PredicateOp::Or => "or",
+        PredicateOp::Not => "not",
+        PredicateOp::In => "in",
+        PredicateOp::Between => "between",
+        PredicateOp::IsNull => "isNull",
+        PredicateOp::IsNotNull => "isNotNull",
+        PredicateOp::ContainsAll => "containsAll",
+        PredicateOp::ContainsAny => "containsAny",
+        PredicateOp::StartsWith => "startsWith",
+        PredicateOp::EndsWith => "endsWith",
+    }
+}
+
+const OPERATORS: usize = 19;
+
+fn operators_of(predicate: &PredicateNode, seen: &mut BTreeSet<&'static str>) {
+    seen.insert(name_of(&predicate.op));
+    for child in predicate.children.iter().flatten() {
+        operators_of(child, seen);
+    }
+}
+
+/// The same predicate with patterns that are no longer the escaped form of a
+/// text, so they are compiled.
+fn compiled(mut predicate: PredicateNode) -> PredicateNode {
+    if predicate.op == PredicateOp::Regex {
+        let pattern = predicate
+            .value
+            .as_ref()
+            .and_then(V::as_str)
+            .expect("a pattern");
+        predicate.value = Some(text(&format!("(?:{pattern})")));
+    }
+    predicate.children = predicate
+        .children
+        .map(|children| children.into_iter().map(compiled).collect());
+    predicate
+}
+
+/// TG-PRED-001: the vectors the client is tested against too.
+#[test]
+fn the_vectors_hold() {
+    let Vectors { cases, differences } = vectors();
+    assert_eq!((cases.len(), differences.len()), (211, 16));
+    assert_eq!(cases.iter().filter(|case| case.literal).count(), 21);
+
+    let mut wrong = Vec::new();
+    let mut seen = BTreeSet::new();
+    for case in &cases {
+        let predicate = case.predicate().expect("the filter decodes");
+        operators_of(&predicate, &mut seen);
+        let (record, expected) = (case.record(), case.expect.expect("an answer"));
+        if answer(&predicate, &record) != expected {
+            wrong.push(case.name.clone());
+        }
+        if has_bad_pattern(&predicate) {
+            wrong.push(format!("{}: refused", case.name));
+        }
+        if case.literal && answer(&compiled(predicate), &record) != expected {
+            wrong.push(format!("{}: compiled", case.name));
+        }
+    }
+    for case in &differences {
+        let actual = match case.predicate() {
+            Some(predicate) if !has_bad_pattern(&predicate) => {
+                answer(&predicate, &case.record()).into()
+            }
+            _ => serde_json::Value::from("refused"),
+        };
+        if Some(&actual) != case.server.as_ref() {
+            wrong.push(format!("{}: {actual}", case.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of them: {wrong:#?}", wrong.len());
+    assert_eq!(seen.len(), OPERATORS, "an operator has no case: {seen:?}");
+}
+
+/// TG-PRED-001: a client sends null for a value its caller does not have, so a
+/// null in `where` selects no row: not one whose field is null either.
+#[test]
+fn a_null_value_in_where_matches_nothing() {
+    let wanted = |value| HashMap::from([("o".to_string(), value)]);
+    for o in [V::Nil, text("bob")] {
+        assert!(!evaluate_where(&wanted(V::Nil), &object(&[("o", o)])));
+    }
+    assert!(!evaluate_where(&wanted(V::Nil), &object(&[])));
+    assert!(evaluate_where(&wanted(yx()), &object(&[("o", xy())])));
+}
+
+/// TG-PRED-001: what `contains` sends for a long text, and what comes near it.
+#[test]
+fn a_long_literal_pattern_is_searched_as_text() {
+    let long = "ab.*".repeat(500_000 / 4);
+    let pattern = r"ab\.\*".repeat(500_000 / 4);
+    assert!(regex::Regex::new(&pattern).is_err(), "it does not compile");
+    let data = object(&[("a", text(&format!("x{long}y")))]);
+    for (pattern, expected) in [(pattern.clone(), true), (pattern + "z", false)] {
+        let predicate = leaf(PredicateOp::Regex, "a", Some(text(&pattern)));
+        assert!(!has_bad_pattern(&predicate));
+        assert_eq!(answer(&predicate, &data), expected);
+    }
+}
+
+/// TG-PRED-001: two objects of 100 000 names fit in two frames; searched name by
+/// name they would cost 5 000 000 000 comparisons for every row.
+#[test]
+fn equal_objects_of_many_names_are_compared_without_a_nested_search() {
+    let fields: Vec<_> = (0..100_000)
+        .map(|n| (V::from(format!("n{n:06}")), V::from(n)))
+        .collect();
+    let reversed = fields.iter().rev().cloned().collect();
+    let data = object(&[("a", V::Map(fields))]);
+    let predicate = leaf(PredicateOp::Eq, "a", Some(V::Map(reversed)));
+
+    NAME_COMPARISONS.set(0);
+    assert!(answer(&predicate, &data));
+    let comparisons = NAME_COMPARISONS.get();
+    assert!(comparisons > 0, "the names are counted");
+    assert!(comparisons < 10_000_000, "{comparisons} comparisons");
 }

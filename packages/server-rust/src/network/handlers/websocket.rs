@@ -62,7 +62,7 @@ use crate::service::classify::OperationService;
 use crate::service::dispatch::PartitionDispatcher;
 use crate::service::domain::query::{
     acquire_subscribe_slot, count_query_sub_failure, query_sub_failed_frame,
-    SUBSCRIBE_SLOTS_PER_CONNECTION,
+    unreadable_query_frame, UnreadableQuery, SUBSCRIBE_SLOTS_PER_CONNECTION,
 };
 use crate::service::operation::{
     CallerOrigin, ClassifyError, ErrorDisposition, OpOutcome, OpVerdict, Operation, OperationError,
@@ -539,11 +539,14 @@ async fn handle_socket(
         };
         match next {
             Some(Ok(Message::Binary(data))) => {
-                let tg_msg = match decode::decode_depth_checked::<TopGunMessage>(&data) {
-                    Ok(msg) => msg,
-                    Err(e) => {
+                let decoded = match decode_message(&data) {
+                    Ok(msg) => Ok(msg),
+                    Err((e, query_id)) => {
                         debug!("failed to deserialize message from {:?}: {}", conn_id, e);
-                        continue;
+                        match query_id {
+                            Some(query_id) => Err(query_id),
+                            None => continue,
+                        }
                     }
                 };
 
@@ -557,7 +560,7 @@ async fn handle_socket(
                 // data-plane dispatch. The identity namespace follows the connection's
                 // authenticated principal (Some in the unlikely JWT-in-Phase-2 case, None
                 // → sentinel in NO_AUTH).
-                if let TopGunMessage::DeviceHello(ref hello) = tg_msg {
+                if let Ok(TopGunMessage::DeviceHello(ref hello)) = decoded {
                     // One-shot binding (explicit Phase-2 guard): once an identity is bound,
                     // drop any further DEVICE_HELLO so in-flight identity-scoped state is
                     // never silently re-attributed. This also makes the handler a safe
@@ -605,11 +608,12 @@ async fn handle_socket(
                 // the unpacked value is what the dispatch task is handed: the
                 // cost is computed from the very messages that will be
                 // dispatched, so the two cannot come to disagree (TG-RATE-001).
-                let frame = match tg_msg {
-                    TopGunMessage::Batch(batch) => {
+                let frame = match decoded {
+                    Ok(TopGunMessage::Batch(batch)) => {
                         InboundFrame::Envelope(UnpackedEnvelope::unpack(&batch.data))
                     }
-                    other => InboundFrame::Message(other),
+                    Ok(other) => InboundFrame::Message(other),
+                    Err(query_id) => InboundFrame::UnreadableQuery(query_id),
                 };
                 let op_cost = frame.cost();
                 if let Charge::Refused { .. } = budget.charge(op_cost) {
@@ -1120,6 +1124,38 @@ fn count_batch_items(data: &[u8]) -> usize {
     count
 }
 
+/// What a `QUERY_SUB` that does not decode still says.
+#[derive(serde::Deserialize)]
+struct UnreadableFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    payload: UnreadablePayload,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnreadablePayload {
+    query_id: String,
+}
+
+/// Decodes one message. With the error comes the query id of a `QUERY_SUB` that
+/// is well formed but holds something this server does not know, such as an
+/// operator: dropped without an answer, its caller would wait for ever
+/// (TG-LIVE-006). A frame refused for its depth or as malformed is not read again.
+fn decode_message(data: &[u8]) -> Result<TopGunMessage, (decode::DecodeError, Option<String>)> {
+    decode::decode_depth_checked(data).map_err(|e| {
+        let query_id = match e {
+            decode::DecodeError::Decode(_) => {
+                decode::decode_depth_checked::<UnreadableFrame>(data).ok()
+            }
+            decode::DecodeError::TooDeep | decode::DecodeError::Malformed => None,
+        }
+        .filter(|frame| frame.kind == "QUERY_SUB")
+        .map(|frame| frame.payload.query_id);
+        (e, query_id)
+    })
+}
+
 /// Cost, in op-rate-limiter tokens, of one message.
 ///
 /// An `OpBatch` costs the number of operations plus the number of decoded
@@ -1162,9 +1198,10 @@ enum UnpackedEnvelope {
     },
     /// The envelope's inner items, decoded.
     Unpacked {
-        /// Every inner item that decoded, in envelope order.
-        messages: Vec<TopGunMessage>,
-        /// Framed items that did not decode. They are skipped by dispatch and
+        /// Every inner item that decoded, in envelope order, and among them the
+        /// query id of each `QUERY_SUB` that did not, which dispatch answers.
+        messages: Vec<Result<TopGunMessage, String>>,
+        /// Framed items that did not decode and get no answer. They are skipped by dispatch and
         /// still paid for, so garbage is never cheaper than a message.
         undecodable: usize,
     },
@@ -1226,11 +1263,14 @@ impl UnpackedEnvelope {
             // of a deeply-nested inner frame; the pinned rmp_serde also caps
             // recursion at 1024, but that is an unstable codec internal we do
             // not rely on.
-            match decode::decode_depth_checked::<TopGunMessage>(msg_bytes) {
-                Ok(msg) => messages.push(msg),
-                Err(e) => {
+            match decode_message(msg_bytes) {
+                Ok(msg) => messages.push(Ok(msg)),
+                Err((e, query_id)) => {
                     debug!("failed to deserialize batch inner message: {}", e);
-                    undecodable += 1;
+                    match query_id {
+                        Some(query_id) => messages.push(Err(query_id)),
+                        None => undecodable += 1,
+                    }
                 }
             }
         }
@@ -1256,7 +1296,7 @@ impl UnpackedEnvelope {
                 undecodable,
             } => messages
                 .iter()
-                .map(message_cost)
+                .map(|item| item.as_ref().map_or(1, message_cost))
                 .fold(u32::try_from(*undecodable).unwrap_or(u32::MAX), |sum, c| {
                     sum.saturating_add(c)
                 })
@@ -1276,6 +1316,8 @@ impl UnpackedEnvelope {
 enum InboundFrame {
     Envelope(UnpackedEnvelope),
     Message(TopGunMessage),
+    /// The query id of a `QUERY_SUB` this server cannot read, to be answered.
+    UnreadableQuery(String),
 }
 
 impl InboundFrame {
@@ -1285,6 +1327,7 @@ impl InboundFrame {
         match self {
             Self::Envelope(envelope) => envelope.cost(),
             Self::Message(msg) => message_cost(msg),
+            Self::UnreadableQuery(_) => 1,
         }
     }
 
@@ -1296,9 +1339,10 @@ impl InboundFrame {
         match self {
             Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => messages
                 .iter()
+                .flatten()
                 .filter(|msg| is_counted_query_message(msg))
                 .count(),
-            Self::Envelope(UnpackedEnvelope::OverCap { .. }) => 0,
+            Self::Envelope(UnpackedEnvelope::OverCap { .. }) | Self::UnreadableQuery(_) => 0,
             Self::Message(msg) => usize::from(is_counted_query_message(msg)),
         }
     }
@@ -1380,6 +1424,10 @@ async fn dispatch_message(
                 subscribes.as_mut(),
             )
             .await;
+        }
+        InboundFrame::UnreadableQuery(query_id) => {
+            let answer = unreadable_query_frame(&query_id, UnreadableQuery::Frame);
+            send_frame(&answer, &tx).await;
         }
         InboundFrame::Message(tg_msg) => {
             dispatch_one_message(
@@ -2387,7 +2435,15 @@ async fn dispatch_envelope(
         UnpackedEnvelope::Unpacked { messages, .. } => messages,
     };
 
-    for inner_msg in messages {
+    for item in messages {
+        let inner_msg = match item {
+            Ok(msg) => msg,
+            Err(query_id) => {
+                let answer = unreadable_query_frame(&query_id, UnreadableQuery::Frame);
+                send_frame(&answer, tx).await;
+                continue;
+            }
+        };
         // One inner message at a time, awaited: that is what keeps the answers
         // in envelope order. Handing it to the entry a top-level message takes
         // is what makes the answer the same on both paths (TG-DISP-001).
@@ -3513,6 +3569,8 @@ mod tests {
 
     use crate::network::config::ConnectionConfig;
     use crate::network::connection::ConnectionRegistry;
+    use crate::network::rate_limit::SubjectBudgets;
+    use crate::network::NetworkConfig;
     use crate::service::config::ServerConfig;
     use crate::service::dispatch::{
         DispatchConfig, DispatchRequest, EnqueueKind, EnqueueRecord, EnqueueTarget,
@@ -6982,15 +7040,17 @@ mod tests {
         tune: impl FnOnce(QueryService) -> QueryService,
         test: impl FnOnce(SocketServer) -> F,
     ) -> T {
-        on_socket_server_with(tune, false, test)
+        let budgets = AppState::op_budgets_for(&NetworkConfig::default());
+        on_socket_server_with(tune, false, budgets, test)
     }
 
-    /// [`on_socket_server`], with the global worker parked when
-    /// `park_global`: nothing drains the global inbox, whose receiver the
-    /// test gets in `parked_global`.
+    /// [`on_socket_server`], with these budgets, and with the global worker
+    /// parked when `park_global`: nothing drains the global inbox, whose
+    /// receiver the test gets in `parked_global`.
     fn on_socket_server_with<T, F: std::future::Future<Output = T>>(
         tune: impl FnOnce(QueryService) -> QueryService,
         park_global: bool,
+        op_budgets: Arc<SubjectBudgets>,
         test: impl FnOnce(SocketServer) -> F,
     ) -> T {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -7048,6 +7108,7 @@ mod tests {
                             Arc::clone(&server_config),
                         ))),
                         dispatcher: Some(Arc::clone(&dispatcher)),
+                        op_budgets,
                         ..AppState::for_test()
                     };
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7206,6 +7267,263 @@ mod tests {
         SLOT_GAUGE_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // -----------------------------------------------------------------------
+    // A QUERY_SUB the server cannot read (TG-LIVE-006)
+    // -----------------------------------------------------------------------
+
+    const UNREADABLE: &str = "topgun_query_sub_failures_total{kind=\"unreadable_query\"}";
+    const NOT_READ: &str = "the query could not be read by this server";
+    const NOT_COMPILED: &str = "a regular expression of the query does not compile on this server";
+    const TOKENS: u32 = 100;
+
+    fn object(fields: &[(&str, rmpv::Value)]) -> rmpv::Value {
+        rmpv::Value::Map(
+            fields
+                .iter()
+                .map(|(name, value)| (rmpv::Value::from(*name), value.clone()))
+                .collect(),
+        )
+    }
+
+    /// The bytes of a message of type `kind` whose query has `predicate`.
+    fn raw_query(
+        kind: &str,
+        query_id: &str,
+        snapshot_only: bool,
+        predicate: rmpv::Value,
+    ) -> Vec<u8> {
+        let payload = object(&[
+            ("queryId", query_id.into()),
+            ("mapName", "m".into()),
+            ("query", object(&[("predicate", predicate)])),
+            ("snapshotOnly", snapshot_only.into()),
+        ]);
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut bytes,
+            &object(&[("type", kind.into()), ("payload", payload)]),
+        )
+        .expect("encodes");
+        bytes
+    }
+
+    fn predicate(op: &str, value: &str) -> rmpv::Value {
+        object(&[
+            ("op", op.into()),
+            ("attribute", "a".into()),
+            ("value", value.into()),
+        ])
+    }
+
+    /// A `BATCH` of messages already encoded.
+    fn batch_of(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for item in items {
+            data.extend_from_slice(&u32::try_from(item.len()).expect("fits").to_be_bytes());
+            data.extend_from_slice(item);
+        }
+        let count = u32::try_from(items.len()).expect("fits");
+        rmp_serde::to_vec_named(&TopGunMessage::Batch(BatchMessage { count, data }))
+            .expect("encodes")
+    }
+
+    async fn send_bytes<S>(sink: &mut S, frame: Vec<u8>)
+    where
+        S: Sink<Message> + Unpin,
+        S::Error: std::fmt::Debug,
+    {
+        sink.send(Message::Binary(frame.into()))
+            .await
+            .expect("send");
+    }
+
+    /// Nothing arrives for 200 ms.
+    async fn stays_quiet(rx: &mut mpsc::UnboundedReceiver<TopGunMessage>) {
+        let more = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        assert!(more.is_err(), "no further frame: {more:?}");
+    }
+
+    /// TG-LIVE-006, TG-DISP-001, TG-RATE-001: a `QUERY_SUB` with an operator
+    /// the server does not know, and one whose pattern does not compile, live
+    /// and one-shot, each get one `QUERY_FAILED` that holds nothing of the
+    /// request, top-level and inside a `BATCH`, where the query beside them is
+    /// served. Nothing is registered, each costs one operation, and all are
+    /// counted under one kind, which renders before the first.
+    #[test]
+    fn a_query_sub_the_server_cannot_read_is_answered_once_and_charged_once() {
+        // Refilled by one a second, so what the frames cost can be read back.
+        let budgets = Arc::new(SubjectBudgets::new(1, TOKENS));
+        on_socket_server_with(
+            |svc| svc,
+            false,
+            Arc::clone(&budgets),
+            |server| async move {
+                let SocketServer {
+                    query_registry,
+                    client,
+                    render,
+                    ..
+                } = server;
+                assert_eq!(rendered(&render, UNREADABLE), Some(0.0));
+                let (mut sink, mut rx) = read_frames(client);
+                let mut expected = std::collections::BTreeMap::new();
+                let mut unreadable = |place: &str| -> Vec<Vec<u8>> {
+                    let mut frames = Vec::new();
+                    for (op, value, error) in [
+                        ("contains", "secret", NOT_READ),
+                        ("regex", "secret(?=x)", NOT_COMPILED),
+                    ] {
+                        for snapshot_only in [true, false] {
+                            let id = format!("{place}-{op}-{snapshot_only}");
+                            let predicate = predicate(op, value);
+                            frames.push(raw_query("QUERY_SUB", &id, snapshot_only, predicate));
+                            expected.insert(id, Some(error));
+                        }
+                    }
+                    frames
+                };
+                let mut frames: Vec<_> = (0..5)
+                    .flat_map(|n| unreadable(&format!("top{n}")))
+                    .collect();
+                let mut inner = unreadable("inner");
+                inner.push(raw_query(
+                    "QUERY_SUB",
+                    "good",
+                    true,
+                    predicate("regex", r"\d"),
+                ));
+                frames.push(batch_of(&inner));
+                expected.insert("good".to_string(), None);
+                for frame in frames {
+                    send_bytes(&mut sink, frame).await;
+                }
+
+                let mut seen = Vec::new();
+                collect_until(&mut rx, &mut seen, Duration::from_secs(5), |seen| {
+                    seen.len() == expected.len()
+                })
+                .await;
+                let mut answered = std::collections::BTreeMap::new();
+                for frame in &seen {
+                    let TopGunMessage::QueryResp(resp) = frame else {
+                        panic!("a QUERY_RESP: {frame:?}");
+                    };
+                    let failed = resp.payload.code.as_deref() == Some(QUERY_FAILED);
+                    let error = resp.payload.error.as_deref();
+                    assert_eq!(failed, error.is_some(), "{resp:?}");
+                    let id = resp.payload.query_id.clone();
+                    assert!(answered.insert(id, error).is_none(), "twice: {resp:?}");
+                }
+                assert_eq!(answered, expected);
+                stays_quiet(&mut rx).await;
+
+                assert_eq!(query_registry.subscription_count(), 0);
+                assert_eq!(rendered(&render, UNREADABLE), Some(24.0));
+                // 25 operations. Free, the 20 top-level ones would leave 95;
+                // charged twice, the four inner ones would leave 71.
+                let budget = budgets.handle(&CallerKeys::for_caller(None, None));
+                assert!(matches!(budget.charge(TOKENS - 15), Charge::Refused { .. }));
+                assert!(matches!(budget.charge(TOKENS - 25), Charge::Allowed));
+            },
+        );
+    }
+
+    /// TG-LIVE-006: a frame that is too deep or malformed is not read a second
+    /// time, and one of another type, or without a query id, names no query:
+    /// none gets a frame, top-level or inside a `BATCH`.
+    #[test]
+    fn what_names_no_query_gets_no_frame() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let (mut sink, mut rx) = read_frames(server.client);
+                let mut deep = predicate("contains", "x");
+                for _ in 0..300 {
+                    deep = object(&[
+                        ("op", "not".into()),
+                        ("children", rmpv::Value::Array(vec![deep])),
+                    ]);
+                }
+                let mut cut = raw_query("QUERY_SUB", "cut", true, predicate("contains", "x"));
+                cut.truncate(cut.len() - 3);
+                let mut nameless = Vec::new();
+                rmpv::encode::write_value(
+                    &mut nameless,
+                    &object(&[("type", "QUERY_SUB".into()), ("payload", object(&[]))]),
+                )
+                .expect("encodes");
+                let frames = [
+                    raw_query("QUERY_SUB", "deep", true, deep),
+                    cut,
+                    raw_query("NO_SUCH_TYPE", "other", true, predicate("contains", "x")),
+                    raw_query("SEARCH_SUB", "search", true, predicate("contains", "x")),
+                    nameless,
+                ];
+                for frame in &frames {
+                    send_bytes(&mut sink, frame.clone()).await;
+                }
+                send_bytes(&mut sink, batch_of(&frames)).await;
+                send_frame(&mut sink, &ping()).await;
+                let first = rx.recv().await;
+                assert!(matches!(first, Some(TopGunMessage::Pong(_))), "{first:?}");
+                stays_quiet(&mut rx).await;
+                assert_eq!(rendered(&server.render, UNREADABLE), Some(0.0));
+            },
+        );
+    }
+
+    /// TG-RATE-001: over its budget, a `QUERY_SUB` the server cannot read is
+    /// answered with the 429 alone, top-level and inside a `BATCH`.
+    #[test]
+    fn an_unreadable_query_sub_over_the_budget_gets_the_back_off_alone() {
+        for op in ["contains", "regex"] {
+            let frame = raw_query("QUERY_SUB", "q", true, predicate(op, "a(?=b)"));
+            for frame in [batch_of(std::slice::from_ref(&frame)), frame] {
+                let budgets = Arc::new(SubjectBudgets::new(1, TOKENS));
+                let budget = budgets.handle(&CallerKeys::for_caller(None, None));
+                on_socket_server_with(
+                    |svc| svc,
+                    false,
+                    budgets,
+                    |server| async move {
+                        let (mut sink, mut rx) = read_frames(server.client);
+                        assert!(matches!(budget.charge(TOKENS), Charge::Allowed));
+                        send_bytes(&mut sink, frame).await;
+                        let first = rx.recv().await;
+                        assert!(
+                            matches!(&first, Some(TopGunMessage::Error { payload })
+                                if payload.code == 429),
+                            "{first:?}"
+                        );
+                        stays_quiet(&mut rx).await;
+                    },
+                );
+            }
+        }
+    }
+
+    /// TG-PRED-001: a pattern that only stands for a text is served whatever its
+    /// length; compiled, this one is over the engine's size limit.
+    #[test]
+    fn a_long_literal_pattern_is_served() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let (mut sink, mut rx) = read_frames(server.client);
+                let long = r"ab\.\*".repeat(500_000 / 6);
+                assert!(regex::Regex::new(&long).is_err(), "it does not compile");
+                let frame = raw_query("QUERY_SUB", "long", true, predicate("regex", &long));
+                send_bytes(&mut sink, frame).await;
+                let first = rx.recv().await;
+                assert!(
+                    matches!(&first, Some(TopGunMessage::QueryResp(resp))
+                        if resp.payload.query_id == "long" && resp.payload.code.is_none()),
+                    "{first:?}"
+                );
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -7397,6 +7715,7 @@ mod tests {
         on_socket_server_with(
             |svc| svc,
             true,
+            AppState::op_budgets_for(&NetworkConfig::default()),
             |server| async move {
                 let SocketServer {
                     client,
@@ -8351,10 +8670,12 @@ mod tests {
     }
 
     /// The messages an unpacked envelope holds; none for an over-cap one.
-    fn held_messages(envelope: &UnpackedEnvelope) -> &[TopGunMessage] {
+    fn held_messages(envelope: &UnpackedEnvelope) -> Vec<TopGunMessage> {
         match envelope {
-            UnpackedEnvelope::OverCap { .. } => &[],
-            UnpackedEnvelope::Unpacked { messages, .. } => messages,
+            UnpackedEnvelope::OverCap { .. } => Vec::new(),
+            UnpackedEnvelope::Unpacked { messages, .. } => {
+                messages.iter().flatten().cloned().collect()
+            }
         }
     }
 

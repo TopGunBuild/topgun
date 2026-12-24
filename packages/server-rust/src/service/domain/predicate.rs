@@ -70,7 +70,10 @@ impl<'a> EvalContext<'a> {
 /// predicate contains a `value_ref` pointing to the `auth` namespace.
 ///
 /// Query scope: an attribute `auth.…` is a record path, because the client
-/// evaluates the same predicate locally against the record.
+/// evaluates the same predicate locally against the record. Three more answers
+/// are a query's alone, so that a stored policy keeps the ones it has
+/// (`TG-PRED-001`): equality by content, a null value that matches nothing, and
+/// the search for a literal pattern as text.
 #[must_use]
 pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
     evaluate_scoped(predicate, ctx, None)
@@ -193,7 +196,8 @@ fn evaluate_scoped(
 /// Evaluates a legacy `where` clause against a record's value map.
 ///
 /// Each entry is treated as an exact equality check. All entries must match
-/// (implicit AND). Returns `false` if `data` is not a Map.
+/// (implicit AND). A null value matches nothing: the client sends one for a
+/// value its caller does not have. Returns `false` if `data` is not a Map.
 #[must_use]
 pub fn evaluate_where<S: BuildHasher>(
     where_clause: &HashMap<String, rmpv::Value, S>,
@@ -204,13 +208,8 @@ pub fn evaluate_where<S: BuildHasher>(
     };
 
     for (field, expected) in where_clause {
-        match find_field_in_map(map, field) {
-            Some(val) => {
-                if !values_equal(val, expected) {
-                    return false;
-                }
-            }
-            None => return false,
+        if !find_field_in_map(map, field).is_some_and(|val| query_equal(val, expected)) {
+            return false;
         }
     }
 
@@ -349,9 +348,17 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
         return false;
     };
 
+    // A stored policy is evaluated as it always was: an allow that begins to
+    // match admits what it refused.
+    let equal: Equal = if scope.is_some() {
+        values_equal
+    } else {
+        query_equal
+    };
+
     match predicate.op {
-        PredicateOp::Eq => values_equal(actual, expected),
-        PredicateOp::Neq => !values_equal(actual, expected),
+        PredicateOp::Eq => equal(actual, expected),
+        PredicateOp::Neq => !equal(actual, expected),
         PredicateOp::Gt => compare_ordered(actual, expected) == Some(std::cmp::Ordering::Greater),
         PredicateOp::Gte => matches!(
             compare_ordered(actual, expected),
@@ -363,11 +370,11 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
         PredicateOp::Like => evaluate_like(actual, expected),
-        PredicateOp::Regex => evaluate_regex(actual, expected),
-        PredicateOp::In => evaluate_in(actual, expected),
+        PredicateOp::Regex => evaluate_regex(actual, expected, scope.is_none()),
+        PredicateOp::In => evaluate_in(actual, expected, equal),
         PredicateOp::Between => evaluate_between(actual, expected),
-        PredicateOp::ContainsAll => evaluate_contains_all(actual, expected),
-        PredicateOp::ContainsAny => evaluate_contains_any(actual, expected),
+        PredicateOp::ContainsAll => evaluate_contains_all(actual, expected, equal),
+        PredicateOp::ContainsAny => evaluate_contains_any(actual, expected, equal),
         PredicateOp::StartsWith => evaluate_starts_with(actual, expected),
         PredicateOp::EndsWith => evaluate_ends_with(actual, expected),
         _ => false,
@@ -377,8 +384,9 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, scope: Option<Pol
 /// Evaluates `IsNull` / `IsNotNull` operators (field presence check, no `value` required).
 ///
 /// Attribute lookup uses dot-path traversal to support nested fields (e.g., `"address.city"`).
-/// The `auth` namespace is resolved against `ctx.auth`: bare `"auth"` checks whether auth
-/// context itself is absent; `"auth.X"` checks whether a field in the auth map is absent.
+/// In policy scope the `auth` namespace is resolved against `ctx.auth`: bare `"auth"` checks
+/// whether auth context itself is absent; `"auth.X"` checks whether a field in the auth map is
+/// absent. In a query both are fields of the record, as in every other leaf.
 /// In policy scope `resource.map` / `resource.key` are checked in the resource (an absent
 /// key is null), and any other `resource` reference is unknown.
 fn evaluate_null_check(
@@ -403,33 +411,12 @@ fn evaluate_null_check(
         };
     }
 
-    if attribute == "auth" {
-        // Bare "auth" — check whether the auth context itself is absent.
-        let is_null = ctx.auth.is_none();
-        return match predicate.op {
-            PredicateOp::IsNull => is_null,
-            PredicateOp::IsNotNull => !is_null,
-            _ => false,
-        };
-    } else if let Some(rest) = attribute.strip_prefix("auth.") {
-        // auth.X — resolve within the auth map.
-        return match ctx.auth {
-            Some(auth_val) => {
-                let field = resolve_dot_path(auth_val, rest);
-                let is_null = field.is_none_or(rmpv::Value::is_nil);
-                match predicate.op {
-                    PredicateOp::IsNull => is_null,
-                    PredicateOp::IsNotNull => !is_null,
-                    _ => false,
-                }
-            }
-            // No auth context at all — any auth field is effectively null.
-            None => matches!(predicate.op, PredicateOp::IsNull),
-        };
-    }
-
-    // Data namespace (existing behavior).
-    let field = resolve_dot_path(ctx.data, attribute);
+    // `resolve_auth` is `None` without a principal, so every field of it is null.
+    let field = if scope.is_some() && is_auth_ref(attribute) {
+        resolve_auth(ctx, attribute)
+    } else {
+        resolve_dot_path(ctx.data, attribute)
+    };
     let is_null = field.is_none_or(rmpv::Value::is_nil);
 
     match predicate.op {
@@ -461,12 +448,59 @@ fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
 ///
 /// Users may embed `(?i)` in the pattern for case-insensitive matching.
 /// Compilation failures return `false` rather than panicking.
-fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
+///
+/// With `literal_as_text`, a pattern that only stands for a text is searched as
+/// that text (see [`literal_text`]).
+fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value, literal_as_text: bool) -> bool {
     let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
         return false;
     };
 
+    if literal_as_text {
+        if let Some(literal) = literal_text(pattern) {
+            return text.contains(&literal);
+        }
+    }
+
     Regex::new(pattern).is_ok_and(|re| re.is_match(text))
+}
+
+/// The signs a pattern gives a meaning to, which the client's `contains`
+/// escapes in the text it looks for.
+const PATTERN_SIGNS: &str = r"\^$.*+?()[]{}|";
+
+/// The text `pattern` stands for when it is exactly the escaped form of one:
+/// every sign of [`PATTERN_SIGNS`] has its own `\`, and every `\` stands before
+/// one of them. `None` for any other pattern.
+///
+/// A client sends the text a user looks for this way. Compiled, a long one is
+/// slow for every row, and above the size limit it would match nothing.
+fn literal_text(pattern: &str) -> Option<String> {
+    let mut text = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(mut c) = chars.next() {
+        if c == '\\' {
+            c = chars.next().filter(|sign| PATTERN_SIGNS.contains(*sign))?;
+        } else if PATTERN_SIGNS.contains(c) {
+            return None;
+        }
+        text.push(c);
+    }
+    Some(text)
+}
+
+/// Whether a query's predicate holds a regular expression that does not
+/// compile here. It would match nothing without a word, so the query is refused
+/// instead (`TG-LIVE-006`). Stops at the first one.
+pub(crate) fn has_bad_pattern(predicate: &PredicateNode) -> bool {
+    let bad = |pattern: &str| literal_text(pattern).is_none() && Regex::new(pattern).is_err();
+    predicate.op == PredicateOp::Regex
+        && predicate
+            .value
+            .as_ref()
+            .and_then(rmpv::Value::as_str)
+            .is_some_and(bad)
+        || predicate.children.iter().flatten().any(has_bad_pattern)
 }
 
 /// Evaluates IN operator with bidirectional array membership.
@@ -477,10 +511,10 @@ fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
 ///
 /// The second case supports the `contains` parser keyword, which emits a `PredicateOp::In` node
 /// with swapped attribute/value positions so `data.tags contains 'vip'` works without a new op variant.
-fn evaluate_in(actual: &rmpv::Value, allowed_val: &rmpv::Value) -> bool {
+fn evaluate_in(actual: &rmpv::Value, allowed_val: &rmpv::Value, equal: Equal) -> bool {
     match (allowed_val, actual) {
-        (rmpv::Value::Array(arr), _) => arr.iter().any(|item| values_equal(actual, item)),
-        (_, rmpv::Value::Array(arr)) => arr.iter().any(|item| values_equal(item, allowed_val)),
+        (rmpv::Value::Array(arr), _) => arr.iter().any(|item| equal(actual, item)),
+        (_, rmpv::Value::Array(arr)) => arr.iter().any(|item| equal(item, allowed_val)),
         _ => false,
     }
 }
@@ -514,7 +548,7 @@ fn evaluate_between(actual: &rmpv::Value, range_val: &rmpv::Value) -> bool {
 ///
 /// `actual` must be an array; returns `false` if not. `expected` may be an array or scalar;
 /// a scalar is treated as a single-element array (vacuous truth: empty expected returns `true`).
-fn evaluate_contains_all(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
+fn evaluate_contains_all(actual: &rmpv::Value, expected: &rmpv::Value, equal: Equal) -> bool {
     let rmpv::Value::Array(actual_arr) = actual else {
         return false;
     };
@@ -527,14 +561,14 @@ fn evaluate_contains_all(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
     // Vacuous truth: every element of an empty set is trivially contained.
     expected_items
         .iter()
-        .all(|item| actual_arr.iter().any(|a| values_equal(a, item)))
+        .all(|item| actual_arr.iter().any(|a| equal(a, item)))
 }
 
 /// Evaluates `containsAny`: checks that `actual` array contains at least one element of `expected`.
 ///
 /// `actual` must be an array; returns `false` if not. `expected` may be an array or scalar;
 /// a scalar is treated as a single-element array (empty expected returns `false`).
-fn evaluate_contains_any(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
+fn evaluate_contains_any(actual: &rmpv::Value, expected: &rmpv::Value, equal: Equal) -> bool {
     let rmpv::Value::Array(actual_arr) = actual else {
         return false;
     };
@@ -546,7 +580,7 @@ fn evaluate_contains_any(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
 
     expected_items
         .iter()
-        .any(|item| actual_arr.iter().any(|a| values_equal(a, item)))
+        .any(|item| actual_arr.iter().any(|a| equal(a, item)))
 }
 
 /// Evaluates `startsWith`: checks that `actual` string starts with `prefix` string.
@@ -692,6 +726,48 @@ pub(crate) fn as_f64(v: &rmpv::Value) -> Option<f64> {
     }
 }
 
+/// How a leaf compares a value of the record with a given one, in this order.
+type Equal = fn(&rmpv::Value, &rmpv::Value) -> bool;
+
+/// Equality in a query: by content, and a given null equals nothing.
+fn query_equal(actual: &rmpv::Value, given: &rmpv::Value) -> bool {
+    !given.is_nil() && same_content(actual, given)
+}
+
+/// Whether two values hold the same data, whatever the order of the names in
+/// their objects: the store sorts them, and a filter has the ones its caller
+/// wrote.
+fn same_content(a: &rmpv::Value, b: &rmpv::Value) -> bool {
+    match (a, b) {
+        (rmpv::Value::Array(x), rmpv::Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_content(a, b))
+        }
+        // Sorted, not searched name by name: each of two objects of 100 000
+        // names fits in one frame.
+        (rmpv::Value::Map(x), rmpv::Value::Map(y)) => {
+            x.len() == y.len()
+                && sorted_by_name(x)
+                    .into_iter()
+                    .zip(sorted_by_name(y))
+                    .all(|((a, x), (b, y))| a == b && same_content(x, y))
+        }
+        _ => values_equal(a, b),
+    }
+}
+
+/// The fields of an object, sorted by name.
+fn sorted_by_name(fields: &[(rmpv::Value, rmpv::Value)]) -> Vec<&(rmpv::Value, rmpv::Value)> {
+    let mut sorted: Vec<_> = fields.iter().collect();
+    sorted.sort_by(|(a, _), (b, _)| compare_names(a, b));
+    sorted
+}
+
+fn compare_names(a: &rmpv::Value, b: &rmpv::Value) -> std::cmp::Ordering {
+    #[cfg(test)]
+    agreement_tests::NAME_COMPARISONS.with(|n| n.set(n.get() + 1));
+    a.as_str().cmp(&b.as_str())
+}
+
 /// Checks equality between two `rmpv::Value` instances with numeric coercion.
 ///
 /// Exact float comparison is intentional here: matching TS/JS semantics where
@@ -791,6 +867,16 @@ mod tests {
             children: Some(children),
             ..Default::default()
         }
+    }
+
+    /// As a query asks for it.
+    fn evaluate_contains_all(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
+        super::evaluate_contains_all(actual, expected, query_equal)
+    }
+
+    /// As a query asks for it.
+    fn evaluate_contains_any(actual: &rmpv::Value, expected: &rmpv::Value) -> bool {
+        super::evaluate_contains_any(actual, expected, query_equal)
     }
 
     // ---- value_to_rmpv tests ----
@@ -2099,7 +2185,7 @@ mod tests {
             auth: None,
             data: &data,
         };
-        assert!(evaluate_predicate(&pred, &ctx));
+        assert!(evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// AC12: IsNull on bare "auth" returns false when ctx.auth is Some.
@@ -2112,7 +2198,7 @@ mod tests {
             auth: Some(&auth),
             data: &data,
         };
-        assert!(!evaluate_predicate(&pred, &ctx));
+        assert!(!evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// IsNotNull on bare "auth" returns false when ctx.auth is None.
@@ -2124,7 +2210,7 @@ mod tests {
             auth: None,
             data: &data,
         };
-        assert!(!evaluate_predicate(&pred, &ctx));
+        assert!(!evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// IsNotNull on bare "auth" returns true when ctx.auth is Some.
@@ -2137,7 +2223,7 @@ mod tests {
             auth: Some(&auth),
             data: &data,
         };
-        assert!(evaluate_predicate(&pred, &ctx));
+        assert!(evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// IsNull on "auth.id" returns false when auth has a non-nil "id" field.
@@ -2150,7 +2236,7 @@ mod tests {
             auth: Some(&auth),
             data: &data,
         };
-        assert!(!evaluate_predicate(&pred, &ctx));
+        assert!(!evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// IsNull on "auth.id" returns true when auth is missing the "id" field.
@@ -2163,7 +2249,7 @@ mod tests {
             auth: Some(&auth),
             data: &data,
         };
-        assert!(evaluate_predicate(&pred, &ctx));
+        assert!(evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// IsNull on "auth.X" returns true when ctx.auth is None (no auth context at all).
@@ -2175,7 +2261,7 @@ mod tests {
             auth: None,
             data: &data,
         };
-        assert!(evaluate_predicate(&pred, &ctx));
+        assert!(evaluate_policy_condition(&pred, &ctx, false));
     }
 
     /// Round-trip: parse "data.public == true && auth == null" and evaluate with no auth.
