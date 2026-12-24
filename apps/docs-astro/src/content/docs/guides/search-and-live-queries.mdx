@@ -188,6 +188,11 @@ export function AffordableElectronics() {
 | `lessThan(attr, value)` | Less than | `Predicates.lessThan('age', 18)` |
 | `lessThanOrEqual(attr, value)` | Less or equal | `Predicates.lessThanOrEqual('priority', 5)` |
 | `like(attr, pattern)` | SQL-like pattern (`%` = any, `_` = single char) | `Predicates.like('name', '%john%')` |
+| `contains(attr, value)` | A part of a text, or an element of a list | `Predicates.contains('name', 'john')` |
+| `startsWith(attr, text)` | Text begins with | `Predicates.startsWith('sku', 'AB-')` |
+| `endsWith(attr, text)` | Text ends with | `Predicates.endsWith('file', '.pdf')` |
+| `containsAll(attr, values)` | List has every value | `Predicates.containsAll('tags', ['new', 'sale'])` |
+| `containsAny(attr, values)` | List has at least one of the values | `Predicates.containsAny('tags', ['new', 'sale'])` |
 | `regex(attr, pattern)` | Regular expression | `Predicates.regex('email', '^.*@gmail\\.com$')` |
 | `between(attr, from, to)` | Range (inclusive) | `Predicates.between('price', 10, 100)` |
 | `isIn(attr, values)` | Match any value in list | `Predicates.isIn('status', ['active', 'pending'])` |
@@ -202,6 +207,29 @@ export function AffordableElectronics() {
   title="isIn not in"
   text="The list-membership predicate is Predicates.isIn() (not Predicates.in()) because `in` is a reserved JavaScript keyword."
 />
+
+### Nested fields
+
+Name a field inside an object with dots. It works in every predicate, online and offline:
+
+```ts
+import { Predicates } from '@topgunbuild/client';
+
+const inKyiv = Predicates.equal('address.city', 'Kyiv');
+```
+
+- If a step is missing, the field counts as missing: `isNull('address.city')` matches a user without an address.
+- Steps go into objects only, not into lists: `tags.0` names nothing. Use `contains('tags', 'urgent')`, `containsAny` or `containsAll`.
+- A dot always means a step. A field whose own name contains a dot cannot be used in a predicate.
+- `where`, `sort`, `fields`, `groupBy` and aggregations take top-level fields only. For a nested field use a predicate.
+
+### Null, text and patterns
+
+- Only `isNull` and `isNotNull` match a field that is null or missing. `notEqual('status', 'done')` does not return rows without a `status`; add `or(isNull('status'), …)` if you want them. A condition whose value is `undefined` or `null` matches nothing, in `where` too. **Inside `not` that turns into every row**: `not(equal('owner', undefined))` returns them all. Use `notEqual`, which returns none.
+- Numbers compare with numbers and text with text: `'10'` is not greater than `5`.
+- `contains`, `startsWith` and `endsWith` look for exactly the text you give, upper and lower case included. **Use them for text a user typed.** `contains` also finds an element of a list; a number finds elements only, never digits in a text. An empty text is contained in every text.
+- `like` is a pattern: `%` is any text on one line, `_` one character, case is ignored, and there is no way to escape the two.
+- `regex`: write classes out (`[0-9]`, `[A-Za-z]`). `\d`, `\w` and `\b` treat letters outside ASCII differently on the device and on the server. Lookahead and backreferences work on the device only; the server answers such a query with an error.
 
 ---
 
