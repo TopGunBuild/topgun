@@ -95,8 +95,12 @@ let server: SpawnedServer | null = null;
 let devices: Device[] = [];
 let dir = '';
 
-async function until(what: string, holds: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + WAIT_MS;
+async function until(
+  what: string,
+  holds: () => boolean | Promise<boolean>,
+  waitMs = WAIT_MS,
+): Promise<void> {
+  const deadline = Date.now() + waitMs;
   while (!(await holds())) {
     if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await sleep(50);
@@ -220,6 +224,11 @@ afterEach(async () => {
 /** More removes than the server lets a device lag behind before it forgets it. */
 const PAST_THE_LAG_LIMIT = 1_100;
 const REMOVES_PER_ROUND = 250;
+/**
+ * That takes five rounds of three to six seconds each. The pass that forgets the device starts in the
+ * last of them and drops a thousand tombstones in no fixed order, so X's may need one round more.
+ */
+const PRUNE_WAIT_MS = 90_000;
 
 /** How often the server skipped an op because its mark shows it applied. */
 async function skippedByMark(): Promise<number> {
@@ -274,16 +283,20 @@ test.each([{ restarted: false }, { restarted: true }])(
     // Alice confirms after every round: past the lag limit she would be forgotten
     // too, and with nobody left to confirm nothing is pruned.
     let removes = 0;
-    await until("Carol is past the lag limit and X's tombstone is pruned", async () => {
-      for (let i = 0; i < REMOVES_PER_ROUND; i++) {
-        removes += 1;
-        alice.map.add(FILLER, `f${removes}`);
-        alice.map.remove(FILLER, `f${removes}`);
-      }
-      await acknowledged(alice);
-      await reconnect(alice);
-      return removes >= PAST_THE_LAG_LIMIT && (await slot(KEY)).tombstones.length === 0;
-    });
+    await until(
+      "Carol is past the lag limit and X's tombstone is pruned",
+      async () => {
+        for (let i = 0; i < REMOVES_PER_ROUND; i++) {
+          removes += 1;
+          alice.map.add(FILLER, `f${removes}`);
+          alice.map.remove(FILLER, `f${removes}`);
+        }
+        await acknowledged(alice);
+        await reconnect(alice);
+        return removes >= PAST_THE_LAG_LIMIT && (await slot(KEY)).tombstones.length === 0;
+      },
+      PRUNE_WAIT_MS,
+    );
     expect(await stored(KEY)).toEqual(['Y']);
     // From here on nobody but the server can tell Carol that X was removed.
     alice.link.cut();
