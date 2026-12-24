@@ -757,6 +757,9 @@ fn compare_rmpv_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> std:
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod agreement_tests;
+
+#[cfg(test)]
 #[allow(clippy::doc_markdown)]
 mod tests {
     use super::*;
