@@ -5899,15 +5899,18 @@ weaker than a test.
 - **Statement:**
   (a) **Prefix.** On the global worker, inside the future the query service returns (never in its
   `call` before the future), a `QUERY_SUB` runs only its prefix, which awaits nothing: the checks
-  (live aggregate, regular expressions, cursor), the lookup of its connection (none: answered `Empty`,
-  nothing reserved or spawned), the admission (below), and, for a live subscribe, the **reservation** of its
+  (live aggregate, cursor), the lookup of its connection (none: answered `Empty`, nothing reserved
+  or spawned), the admission (below), and, for a live subscribe, the **reservation** of its
   `(map, connection, query id)`. A reservation captures nothing, stages nothing and no fan-out sees
   it; it replaces a registration or a reservation of the same id on the map, and `QUERY_UNSUB` and
   the connection's removal remove it as they remove a registration. A `QUERY_SUB` that the
   authorization layer refuses, or that the operation timeout ends while the policy gate is pending,
   runs no part of the prefix.
   (b) **Task.** The rest runs in a subscribe task, bounded by its connection's lifetime and by no
-  operation timeout: a live subscribe first takes a slot on its connection's outbound queue,
+  operation timeout. It first compiles the query's regular expressions one at a time and yields after
+  each, so a frame full of costly ones holds neither the global worker nor a runtime thread for longer
+  than one of them takes; one that does not compile ends the task as (d) says. Then a live subscribe
+  takes a slot on its connection's outbound queue,
   which its snapshot is later sent through (`TG-LIVE-001`(c)); when none is free it gives its
   node permit (c) back, waits for a slot with no timeout, and then waits for a node permit again,
   so an admitted subscribe is never refused afterwards; that wait is metered by depth
@@ -5958,7 +5961,8 @@ weaker than a test.
   one-shot, top-level or inside a `BATCH`: one that does not decode (`TopGunMessage`) but whose type and
   query id do, and one with a regular expression that does not compile and is not a literal
   (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
-  registered, and it costs one operation (`TG-RATE-001`). A frame refused for its depth or as
+  registered — for the second a live subscribe's reservation is removed first, and if that was no longer
+  its own (a `QUERY_UNSUB`, a newer subscribe of the id) nothing is sent — and it costs one operation (`TG-RATE-001`). A frame refused for its depth or as
   malformed, one before authentication and one of another type get no frame. A panic in the task is
   counted in `topgun_operation_panics_total` and logged once at
   `ERROR` without the query id (`TG-DISP-002`).
@@ -5973,6 +5977,10 @@ weaker than a test.
   is fixed and carries no map name, tenant or text of the error. It tells the caller only that its
   own request was refused.
 - **Not claimed:**
+  - That regular expressions are cheap once a query is admitted. They are compiled again for every row:
+    in the scan, on a runtime thread in batches of up to 1024 rows without a yield, so the scan's own
+    limit of 30 s fires only between batches, and for every write of the map on the map's fan-out lane,
+    which nothing cuts. The operation timeout reaches neither.
   - A frame of a subscription already in flight when the client sends `QUERY_UNSUB` and a
     `QUERY_SUB` reusing the id is routed to the new subscription: a wire race every frame of a
     reused id shares (the TypeScript client uses a fresh id per send).
@@ -6043,6 +6051,7 @@ weaker than a test.
   `a_query_sub_the_server_cannot_read_is_answered_once_and_charged_once`,
   `what_names_no_query_gets_no_frame`,
   `an_unreadable_query_sub_over_the_budget_gets_the_back_off_alone`,
+  `a_query_is_served_while_the_patterns_of_another_are_compiled`,
   `a_parked_subscribe_whose_node_permits_close_is_answered_query_failed`,
   `a_policy_refused_subscribe_registers_nothing_and_is_answered`,
   `one_connection_burst_past_the_task_bound_gets_every_snapshot`,
@@ -6056,6 +6065,7 @@ weaker than a test.
   (`websocket.rs`);
   `a_cancelled_connection_ends_its_subscribe_task`,
   `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
+  `a_refused_pattern_releases_what_the_subscribe_held`,
   `an_unsubscribe_while_waiting_for_a_permit_leaves_nothing`,
   `a_failure_after_an_unsubscribe_or_a_replacement_sends_nothing`,
   `subscribe_tasks_past_the_bound_are_refused_before_registering`,

@@ -489,18 +489,25 @@ fn literal_text(pattern: &str) -> Option<String> {
     Some(text)
 }
 
-/// Whether a query's predicate holds a regular expression that does not
-/// compile here. It would match nothing without a word, so the query is refused
-/// instead (`TG-LIVE-006`). Stops at the first one.
-pub(crate) fn has_bad_pattern(predicate: &PredicateNode) -> bool {
-    let bad = |pattern: &str| literal_text(pattern).is_none() && Regex::new(pattern).is_err();
-    predicate.op == PredicateOp::Regex
-        && predicate
-            .value
-            .as_ref()
-            .and_then(rmpv::Value::as_str)
-            .is_some_and(bad)
-        || predicate.children.iter().flatten().any(has_bad_pattern)
+/// The regular expressions of a query's predicate, in no particular order.
+/// Compiles none: that is for the caller, one at a time ([`is_bad_pattern`]).
+pub(crate) fn patterns_of(predicate: &PredicateNode) -> Vec<&str> {
+    let mut patterns = Vec::new();
+    let mut nodes = vec![predicate];
+    while let Some(node) = nodes.pop() {
+        if node.op == PredicateOp::Regex {
+            patterns.extend(node.value.as_ref().and_then(rmpv::Value::as_str));
+        }
+        nodes.extend(node.children.iter().flatten());
+    }
+    patterns
+}
+
+/// Whether a regular expression of a query does not compile here. It would
+/// match nothing without a word, so the query is refused instead
+/// (`TG-LIVE-006`).
+pub(crate) fn is_bad_pattern(pattern: &str) -> bool {
+    literal_text(pattern).is_none() && Regex::new(pattern).is_err()
 }
 
 /// Evaluates IN operator with bidirectional array membership.

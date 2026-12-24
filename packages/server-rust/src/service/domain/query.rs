@@ -61,8 +61,8 @@ use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
-    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, has_bad_pattern,
-    value_to_rmpv, EvalContext,
+    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, is_bad_pattern,
+    patterns_of, value_to_rmpv, EvalContext,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -1869,6 +1869,9 @@ pub struct QueryService {
     #[cfg(test)]
     resnapshots_running: parking_lot::Mutex<(HashMap<ConnectionId, usize>, usize)>,
     #[cfg(test)]
+    /// The hold a test may arm between two patterns of a subscribe's check.
+    pattern_hold: DrainHold,
+    #[cfg(test)]
     /// The hold a test may arm right after a live subscribe registers, before
     /// its scan.
     register_hold: DrainHold,
@@ -2041,6 +2044,8 @@ impl QueryService {
             #[cfg(test)]
             resnapshots_running: parking_lot::Mutex::default(),
             #[cfg(test)]
+            pattern_hold: DrainHold::default(),
+            #[cfg(test)]
             register_hold: DrainHold::default(),
             #[cfg(test)]
             scan_hold: DrainHold::default(),
@@ -2194,9 +2199,9 @@ impl QueryService {
     /// inside the operation's future (TG-LIVE-006). It awaits nothing.
     ///
     /// A live request (no `snapshot_only`) that groups or aggregates is refused
-    /// first with `QUERY_LIVE_AGGREGATE_UNSUPPORTED`; a regular expression that
-    /// does not compile and a cursor that does not decode are refused; a
-    /// connection with no handle is answered `Empty`. Then it takes a subscribe-task permit (none free: `Overloaded`) and, for a
+    /// first with `QUERY_LIVE_AGGREGATE_UNSUPPORTED`; a cursor that does not
+    /// decode is refused; a connection with no handle is answered `Empty`. Then
+    /// it takes a subscribe-task permit (none free: `Overloaded`) and, for a
     /// live request, builds the window and the inactive buffer and reserves the
     /// query id, so a later `QUERY_UNSUB` of the id, which runs on the same
     /// worker after it, finds the reservation. Nothing captures for a
@@ -2236,13 +2241,6 @@ impl QueryService {
                         ..Default::default()
                     },
                 })),
-            )));
-        }
-
-        // Evaluated, such a pattern would match nothing without a word.
-        if query.predicate.as_ref().is_some_and(has_bad_pattern) {
-            return Ok(SubscribeStart::Answered(OperationResponse::Message(
-                Box::new(unreadable_query_frame(&query_id, UnreadableQuery::Pattern)),
             )));
         }
 
@@ -2473,7 +2471,10 @@ impl QueryService {
     }
 
     /// The tail of an admitted subscribe, in its own task (TG-LIVE-001,
-    /// TG-LIVE-006):
+    /// TG-LIVE-006). Before the steps it compiles the query's regular
+    /// expressions, one at a time; one that does not compile ends it, with
+    /// `QUERY_FAILED` for a one-shot and for a live subscribe whose reservation
+    /// is still its own. Then:
     /// 1. For a live subscribe, waits for a slot on its connection's outbound
     ///    queue, holding no node permit while it waits, then, for every
     ///    subscribe, for a scan permit. The node permit is dropped with the
@@ -2513,6 +2514,36 @@ impl QueryService {
             input_cursor,
             live,
         } = tail;
+
+        // Evaluated, a bad pattern would match nothing without a word. One frame
+        // can hold thousands of patterns that take long to compile, so this is
+        // not the prefix's: the global worker would run nobody's subscribe
+        // meanwhile. The yield lets this thread's other tasks run, and the
+        // connection's end stop this one, after every pattern.
+        for pattern in query.predicate.iter().flat_map(patterns_of) {
+            if is_bad_pattern(pattern) {
+                if let Some(LiveReservation {
+                    reservation,
+                    mut guard,
+                    ..
+                }) = live
+                {
+                    guard.armed = false;
+                    if !self
+                        .query_registry
+                        .release_reservation(&guard.key, &reservation)
+                    {
+                        return TailOutcome::ReservationLost;
+                    }
+                }
+                return TailOutcome::Done(Ok(OperationResponse::Message(Box::new(
+                    unreadable_query_frame(&query_id, UnreadableQuery::Pattern),
+                ))));
+            }
+            #[cfg(test)]
+            self.pattern_hold.pass(&query_id).await;
+            tokio::task::yield_now().await;
+        }
 
         // A live subscribe waits for its snapshot's frame slot, with no
         // timeout, as a re-snapshot does: a slow reader's queue drains, so a
@@ -3777,6 +3808,12 @@ impl QueryService {
     /// rows fixed and the window still empty.
     pub(crate) fn test_hold_after_scan(&self, query_id: &str) -> DrainHoldHandle {
         self.scan_hold.arm(query_id)
+    }
+
+    /// Arms the hold for the next subscribe of `query_id` on this service: it
+    /// stops after the first regular expression it has compiled.
+    pub(crate) fn test_hold_in_pattern_check(&self, query_id: &str) -> DrainHoldHandle {
+        self.pattern_hold.arm(query_id)
     }
 
     /// Arms the hold for the next live subscribe of `query_id` on this service:
@@ -11792,6 +11829,73 @@ mod tests {
             1,
             "the permit is back"
         );
+    }
+
+    /// A query with one good and then one bad regular expression.
+    fn with_a_bad_pattern() -> Query {
+        let regex = |pattern: &str| PredicateNode {
+            op: PredicateOp::Regex,
+            attribute: Some("a".to_string()),
+            value: Some(pattern.into()),
+            ..PredicateNode::default()
+        };
+        Query {
+            predicate: Some(PredicateNode {
+                op: PredicateOp::Or,
+                // Compiled from the last to the first.
+                children: Some(vec![regex("a(?=b)"), regex("^a")]),
+                ..PredicateNode::default()
+            }),
+            ..Query::default()
+        }
+    }
+
+    /// TG-LIVE-006: while a live subscribe's regular expressions are compiled,
+    /// an unsubscribe removes its reservation: the subscribe then sends nothing
+    /// and counts nothing, though a pattern is bad. Left alone, it is answered
+    /// once. Either way its reservation and its node permit are gone.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_refused_pattern_releases_what_the_subscribe_held() {
+        with_recorder(|render| async move {
+            let refused = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_sub_failures_total{kind=\"unreadable_query\"}",
+                )
+            };
+            let mut fx = live_bounded(1, 1);
+            for unsubscribe in [true, false] {
+                let mut hold = fx.svc.test_hold_in_pattern_check(LIVE_ID);
+                let end = fx.svc.test_tail_end(fx.s, LIVE_ID);
+                let op = fx.subscribe_from(fx.s, LIVE_ID, LIVE_MAP, with_a_bad_pattern());
+                let answered = fx.prefix(op).await;
+                assert!(matches!(answered, Ok(OperationResponse::Empty)));
+                hold.wait_reached().await;
+                assert!(fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                if unsubscribe {
+                    Arc::clone(&fx.svc)
+                        .oneshot(query_unsubscribe(fx.s, LIVE_ID))
+                        .await
+                        .expect("unsubscribe");
+                    assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                }
+                hold.release();
+                let ended = end.ended().await;
+                assert_eq!(
+                    matches!(ended, TailEnd::ReservationLost),
+                    unsubscribe,
+                    "{ended:?}"
+                );
+                let frames = query_frames(&mut fx.s_rx, LIVE_ID);
+                assert_eq!(frames.len(), usize::from(!unsubscribe), "{frames:?}");
+                assert_eq!(refused(), Some(f64::from(u8::from(!unsubscribe))));
+                assert!(!fx.registry.is_reserved(LIVE_MAP, fx.s, LIVE_ID));
+                assert_eq!(fx.registry.subscription_count(), 0);
+                assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1);
+                assert_eq!(fx.svc.scan_permits.available_permits(), 1);
+            }
+        });
     }
 
     /// TG-LIVE-006: a live subscribe that fails after the client unsubscribed

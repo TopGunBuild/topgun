@@ -7526,6 +7526,39 @@ mod tests {
         );
     }
 
+    /// TG-LIVE-006: a query sent after one with thousands of regular
+    /// expressions is answered before those are all compiled, whatever a
+    /// compilation costs: they are the subscribe task's work, which lets others
+    /// run after each, and not the global worker's. The last one is bad, so in
+    /// the worker the refusal would go out before the other query is read.
+    #[test]
+    fn a_query_is_served_while_the_patterns_of_another_are_compiled() {
+        on_socket_server(
+            |svc| svc,
+            |server| async move {
+                let (mut sink, mut rx) = read_frames(server.client);
+                let mut children = vec![predicate("regex", "a(?=b)")];
+                children.resize(5_000, predicate("regex", "^a"));
+                let many = object(&[("op", "or".into()), ("children", children.into())]);
+                send_bytes(&mut sink, raw_query("QUERY_SUB", "many", false, many)).await;
+                send_frame(&mut sink, &query_sub("other", "m", true, None)).await;
+
+                let mut seen = Vec::new();
+                collect_until(&mut rx, &mut seen, Duration::from_secs(60), |seen| {
+                    seen.len() == 2
+                })
+                .await;
+                assert_eq!(answers(&seen, "other", None), 1, "{seen:?}");
+                assert_eq!(answers(&seen, "many", Some(QUERY_FAILED)), 1, "{seen:?}");
+                assert_eq!(
+                    answers(&seen[..1], "other", None),
+                    1,
+                    "the other query is served first: {seen:?}"
+                );
+            },
+        );
+    }
+
     // -----------------------------------------------------------------------
     // A connection's QUERY_SUB and QUERY_UNSUB reach the global worker in the
     // order sent (TG-LIVE-006)

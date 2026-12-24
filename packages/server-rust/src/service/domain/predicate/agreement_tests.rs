@@ -8,7 +8,8 @@ use rmpv::Value as V;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
-    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, has_bad_pattern, EvalContext,
+    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, is_bad_pattern, patterns_of,
+    EvalContext,
 };
 
 fn text(s: &str) -> V {
@@ -672,6 +673,11 @@ impl Vector {
             .ok()
             .map(|query| query.predicate.expect("a predicate"))
     }
+}
+
+/// Whether the server refuses the query for one of its patterns.
+fn has_bad_pattern(predicate: &PredicateNode) -> bool {
+    patterns_of(predicate).into_iter().any(is_bad_pattern)
 }
 
 fn answer(predicate: &PredicateNode, data: &V) -> bool {
