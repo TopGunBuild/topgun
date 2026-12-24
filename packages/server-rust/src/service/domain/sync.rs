@@ -1931,7 +1931,8 @@ impl SyncService {
             // Send OR_ADD only for the records this entry newly stored. A record
             // whose tag is tombstoned (remove-wins) was suppressed from stored
             // state, so emitting an OR_ADD for it would tell subscribers to
-            // resurrect a removed entry. This runs while `key_guard` is still held (see above).
+            // resurrect a removed entry. This runs while `key_guard` is still
+            // held (see above).
             for record in broadcast {
                 let event_payload = ServerEventPayload {
                     map_name: map_name.to_string(),

@@ -866,9 +866,10 @@ impl PolicyEvaluator {
     /// The rules that decide `action` on `map_name` for `principal`, read once.
     ///
     /// For a write of many keys: every key is still decided on its own, but the
-    /// store is asked and the principal's `auth` value built once and not once
-    /// per key, which for the entries of one full message is the larger cost.
-    pub async fn rules_for<'a>(
+    /// store is asked, the map patterns are matched and the principal's `auth`
+    /// value is built once and not once per key, which for the entries of one
+    /// full message is most of the cost.
+    pub(crate) async fn rules_for<'a>(
         &self,
         principal: Option<&'a topgun_core::Principal>,
         action: PermissionAction,
@@ -897,7 +898,10 @@ impl PolicyEvaluator {
         let Ok(mut policies) = self.store.get_policies(map_name).await else {
             return rules(Some(PolicyDecision::Deny), Vec::new());
         };
-        policies.retain(|p| p.action == action || p.action == PermissionAction::All);
+        policies.retain(|p| {
+            (p.action == action || p.action == PermissionAction::All)
+                && map_applies(p, principal, map_name)
+        });
 
         // A field the principal does not carry is absent, so a condition on it
         // is unknown (TG-AUTHZ-002).
@@ -937,12 +941,13 @@ impl PolicyEvaluator {
 }
 
 /// What [`PolicyEvaluator::rules_for`] read for one principal, action and map.
-pub struct MapRules<'a> {
+pub(crate) struct MapRules<'a> {
     principal: Option<&'a topgun_core::Principal>,
     map_name: &'a str,
     /// The answer for every key when no rule has to be looked at: the admin
     /// bypass, or a policy read that failed.
     verdict: Option<PolicyDecision>,
+    /// The policies on the action whose map pattern matches.
     policies: Vec<PermissionPolicy>,
     auth: Option<rmpv::Value>,
 }
@@ -951,7 +956,7 @@ impl MapRules<'_> {
     /// The decision for one `key`, `None` for an operation that names none, and
     /// the record `data`; see [`PolicyEvaluator::evaluate_key`].
     #[must_use]
-    pub fn decide(&self, key: Option<&str>, data: &rmpv::Value) -> PolicyDecision {
+    pub(crate) fn decide(&self, key: Option<&str>, data: &rmpv::Value) -> PolicyDecision {
         use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
 
         if let Some(verdict) = self.verdict {
@@ -972,7 +977,7 @@ impl MapRules<'_> {
         // Evaluate conditions and collect policies that pass.
         let mut effective: Vec<&PermissionPolicy> = Vec::new();
         for policy in &self.policies {
-            if !applies_to(policy, self.principal, self.map_name, key) {
+            if !key_applies(policy, self.principal, key) {
                 continue;
             }
             if let Some(ref condition) = policy.condition {
@@ -1004,31 +1009,49 @@ impl MapRules<'_> {
     }
 }
 
-/// Whether `policy`'s patterns match `map_name` and `key` for `principal`
-/// (`TG-AUTHZ-003`, `TG-AUTHZ-004`). A placeholder the principal cannot
-/// fill never widens an allow and never narrows a deny: an allow does not
-/// match, a deny's map segment matches as one `*`, and a deny's
-/// `keyPattern` matches every key, as it does on an operation with no key.
-fn applies_to(
+/// Whether `policy`'s map pattern matches `map_name` for `principal`
+/// (`TG-AUTHZ-003`). A placeholder the principal cannot fill never widens an
+/// allow and never narrows a deny: an allow does not match, and a deny's
+/// segment matches as one `*`.
+fn map_applies(
     policy: &PermissionPolicy,
     principal: Option<&topgun_core::Principal>,
     map_name: &str,
-    key: Option<&str>,
 ) -> bool {
     let deny = policy.effect == PolicyEffect::Deny;
     let mut unfilled = None;
     let fits = resolve_pattern(&policy.map_pattern, '.', principal, deny, &mut unfilled)
-        .is_some_and(|resolved| segments_match(&policy.map_pattern, &resolved, map_name, '.'))
-        && match (&policy.key_pattern, key) {
-            (None, _) => true,
-            (Some(_), None) => deny,
-            (Some(key_pattern), Some(key)) => {
-                match resolve_pattern(key_pattern, ':', principal, false, &mut unfilled) {
-                    Some(resolved) => segments_match(key_pattern, &resolved, key, ':'),
-                    None => deny,
-                }
-            }
-        };
+        .is_some_and(|resolved| segments_match(&policy.map_pattern, &resolved, map_name, '.'));
+    log_unfilled(policy, unfilled);
+    fits
+}
+
+/// Whether `policy`'s `keyPattern`, if it has one, covers `key` for `principal`
+/// (`TG-AUTHZ-004`). On an operation with no key, and for a placeholder the
+/// principal cannot fill, an allow does not match and a deny does.
+fn key_applies(
+    policy: &PermissionPolicy,
+    principal: Option<&topgun_core::Principal>,
+    key: Option<&str>,
+) -> bool {
+    let Some(key_pattern) = &policy.key_pattern else {
+        return true;
+    };
+    let deny = policy.effect == PolicyEffect::Deny;
+    let Some(key) = key else {
+        return deny;
+    };
+    let mut unfilled = None;
+    let fits = resolve_pattern(key_pattern, ':', principal, false, &mut unfilled)
+        .map_or(deny, |resolved| {
+            segments_match(key_pattern, &resolved, key, ':')
+        });
+    log_unfilled(policy, unfilled);
+    fits
+}
+
+/// Says once per policy and process that a placeholder of it was not filled.
+fn log_unfilled(policy: &PermissionPolicy, unfilled: Option<Placeholder>) {
     if let Some(placeholder) = unfilled {
         if UNFILLED_LOGGED.insert(policy.id.clone(), ()).is_none() {
             tracing::warn!(
@@ -1039,7 +1062,6 @@ fn applies_to(
             );
         }
     }
-    fits
 }
 
 // ---------------------------------------------------------------------------
@@ -1921,15 +1943,25 @@ mod tests {
         let dispatch = tracing::Dispatch::new(subscriber);
         let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 
-        // The id is used by no other test: the logged set is process-wide.
-        let store = make_store_with(vec![rule(
-            "log-once",
-            "t.conv.{auth.id}",
-            None,
-            PermissionAction::Read,
-            PolicyEffect::Allow,
-            None,
-        )]);
+        // The ids are used by no other test: the logged set is process-wide.
+        let store = make_store_with(vec![
+            rule(
+                "log-once",
+                "t.conv.{auth.id}",
+                None,
+                PermissionAction::Read,
+                PolicyEffect::Allow,
+                None,
+            ),
+            rule(
+                "log-once-key",
+                "t.cart",
+                Some("{auth.id}"),
+                PermissionAction::Write,
+                PolicyEffect::Allow,
+                None,
+            ),
+        ]);
         store
             .configured
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1939,10 +1971,15 @@ mod tests {
             PolicyEvaluator::new(store),
         ];
         let colon = tenanted("a.b", None);
+        let keyed = tenanted("a:b", None);
         tracing::dispatcher::with_default(&dispatch, || {
             for eval in &evaluators {
                 for _ in 0..2 {
                     let decision = read(eval, Some(&colon), "t.conv.a")
+                        .now_or_never()
+                        .expect("an in-memory store answers at once");
+                    assert_eq!(decision, Denied);
+                    let decision = write_key(eval, Some(&keyed), "t.cart", Some("a:b"))
                         .now_or_never()
                         .expect("an in-memory store answers at once");
                     assert_eq!(decision, Denied);
@@ -1956,11 +1993,11 @@ mod tests {
                 .clone(),
         )
         .expect("utf-8 log");
-        let warnings: Vec<&str> = log
-            .lines()
-            .filter(|l| l.contains("policy log-once: {auth.id} has no single-segment value"))
-            .collect();
-        assert_eq!(warnings.len(), 1, "{log}");
+        for id in ["log-once", "log-once-key"] {
+            let text = format!("policy {id}: {{auth.id}} has no single-segment value");
+            let warnings = log.lines().filter(|l| l.contains(&text)).count();
+            assert_eq!(warnings, 1, "{id}: {log}");
+        }
     }
 
     #[tokio::test]
@@ -2212,6 +2249,60 @@ mod tests {
                 expected,
                 "write {map}"
             );
+        }
+    }
+
+    /// One read of the rules decides each of many keys on its own, with a
+    /// template in the map pattern as in the `keyPattern`, and for a principal
+    /// that lacks the field either names.
+    #[tokio::test]
+    async fn rules_read_once_decide_every_key_on_its_own() {
+        const KEYS: [Option<&str>; 4] = [Some("v1:a"), Some("v2:a"), Some("v1:b"), None];
+
+        let templated = |effect| {
+            rule(
+                "own-notes",
+                "{auth.tenant}.notes",
+                Some("{auth.id}:*"),
+                PermissionAction::Write,
+                effect,
+                None,
+            )
+        };
+        let allow = configured(vec![templated(PolicyEffect::Allow)]);
+        let deny = configured(vec![allow_all(), templated(PolicyEffect::Deny)]);
+        let own = tenanted("v1", Some("acme"));
+        let no_tenant = tenanted("v1", None);
+        let unfit_id = tenanted("v:1", Some("acme"));
+        for (who, map, allowed, spared) in [
+            (
+                Some(&own),
+                "acme.notes",
+                [Allowed, Denied, Allowed, Denied],
+                [Denied, Allowed, Denied, Denied],
+            ),
+            // Another tenant's map: neither rule is about it.
+            (Some(&own), "globex.notes", [Denied; 4], [Allowed; 4]),
+            // No tenant: the allow is about no map, the deny about every one.
+            (
+                Some(&no_tenant),
+                "acme.notes",
+                [Denied; 4],
+                [Denied, Allowed, Denied, Denied],
+            ),
+            (Some(&no_tenant), "acme.other", [Denied; 4], [Allowed; 4]),
+            // An id no key segment can hold: the deny covers every key.
+            (Some(&unfit_id), "acme.notes", [Denied; 4], [Denied; 4]),
+            (None, "acme.notes", [Denied; 4], [Denied; 4]),
+        ] {
+            for (eval, expected) in [(&allow, allowed), (&deny, spared)] {
+                let rules = eval.rules_for(who, PermissionAction::Write, map).await;
+                assert_eq!(
+                    KEYS.map(|key| rules.decide(key, &rmpv::Value::Nil)),
+                    expected,
+                    "{who:?} on {map}"
+                );
+            }
         }
     }
 

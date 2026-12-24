@@ -3428,6 +3428,7 @@ mod tests {
             AtOnce,
             AfterAWait,
             GateFails,
+            ReadFails,
         }
 
         struct Store {
@@ -3447,6 +3448,9 @@ mod tests {
         impl PolicyStore for Store {
             async fn get_policies(&self, map: &str) -> Result<Vec<PermissionPolicy>, PolicyError> {
                 self.wait().await;
+                if self.answers == Answers::ReadFails {
+                    return Err(PolicyError::Internal("injected".to_string()));
+                }
                 self.inner.get_policies(map).await
             }
             async fn list_policies(&self) -> Result<Vec<PermissionPolicy>, PolicyError> {
@@ -3598,13 +3602,17 @@ mod tests {
             assert!(call(&mut svc, push(MAP, &keys)).await.is_ok());
             assert_eq!(reached.entries(), Some(entries(&keys)), "no policy at all");
 
-            let (mut svc, reached) = layered(true, Answers::GateFails, false).await;
-            let result = call(&mut svc, push(MAP, &["ok:1", "ok:2"])).await;
-            assert!(
-                matches!(&result, Err(OperationError::Forbidden { map_name }) if map_name == MAP),
-                "the gate fails: {result:?}"
-            );
-            assert_eq!(reached.entries(), None, "the gate fails: not called");
+            // The rules are read once for the push, so a read that fails denies
+            // all of it.
+            for answers in [Answers::GateFails, Answers::ReadFails] {
+                let (mut svc, reached) = layered(true, answers, false).await;
+                let result = call(&mut svc, push(MAP, &["ok:1", "ok:2"])).await;
+                assert!(
+                    matches!(&result, Err(OperationError::Forbidden { map_name }) if map_name == MAP),
+                    "{answers:?}: {result:?}"
+                );
+                assert_eq!(reached.entries(), None, "{answers:?}: not called");
+            }
 
             // What the map's name decides refuses the push whole.
             let (mut svc, reached) = layered(true, Answers::AtOnce, true).await;

@@ -4272,7 +4272,7 @@ weaker than a test.
   principal without a tenant. A record field named
   `resource` cannot be referenced from a `conditionExpr`. Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
-  `glob_matches`, `validate_policy`, `PolicyEvaluator::applies_to`, `StoredPolicy` and its
+  `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
   conversions, `condition_meaning_change`; `service/domain/predicate.rs`
   `evaluate_policy_condition_on`, `evaluate_leaf`, `evaluate_null_check`, `resource_field`;
   `network/handlers/admin.rs` `create_policy`.
@@ -4324,9 +4324,11 @@ weaker than a test.
   and no `remove` rule may carry one (TODO-1043).
 - **Maintaining code:** `service/middleware/authorization.rs` `extract_targets`,
   `evaluate_and_dispatch`, `admit_push`; `service/policy/mod.rs` `PolicyEvaluator::evaluate_key`,
-  `PolicyEvaluator::rules_for`, `MapRules::decide`, `applies_to`, `validate_policy`.
+  `PolicyEvaluator::rules_for`, `MapRules::decide`, `map_applies`, `key_applies`, `validate_policy`.
 - **Enforcing test:** `key_pattern_is_checked_against_every_key_an_operation_writes` and
-  `a_push_reaches_the_service_without_its_denied_entries` (`authorization.rs`), `unfilled_key_pattern_in_a_deny_denies_every_key` (`mod.rs`),
+  `a_push_reaches_the_service_without_its_denied_entries` (`authorization.rs`),
+  `unfilled_key_pattern_in_a_deny_denies_every_key` and
+  `rules_read_once_decide_every_key_on_its_own` (`mod.rs`),
   `policy_list_returns_key_pattern` (`admin.rs`); at the wire the forged-`ownerId` case of
   `tests/integration-rust/policy-templating.test.ts` and, for a push,
   `a record the policy refuses does not hold back the others` and
