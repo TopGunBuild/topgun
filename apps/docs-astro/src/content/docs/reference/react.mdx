@@ -185,7 +185,7 @@ Companion: `useORMapWithSyncState`.
 
 ### `useSyncState`
 
-Returns the current `RecordSyncState` for a `(mapName, key)` pair. The state is one of `synced`, `pending`, `conflict`, or `offline`. Re-renders only when *that* key's state changes. See [Offline-first apps](/docs/guides/offline-first) for the canonical reconnect-and-merge pattern.
+Returns the current `RecordSyncState` for a `(mapName, key)` pair. The state is one of `synced`, `pending`, `local-only`, or `conflicted`. Re-renders only when *that* key's state changes. See [Offline-first apps](/docs/guides/offline-first) for the canonical reconnect-and-merge pattern.
 
 ```tsx
 import { useSyncState } from '@topgunbuild/react';
@@ -262,17 +262,43 @@ function useEventJournal(
 ): { events: JournalEvent[]; loading: boolean; error: Error | null }
 ```
 
-## Conflict Resolvers
+## Refused Writes
 
-### `useMergeRejections`
+### `useWriteRejections`
 
-Surface merge rejections (the built-in CRDT merge logic rejected a remote change). Useful for telling the user "your edit conflicted".
+Collects the writes the server refused for good: a missing permission, a value that does not fit the schema, a value that is too large, an invalid map name. Useful for telling the user "your edit was not saved".
 
 ```typescript
-function useMergeRejections(
-  options?: { mapName?: string; key?: string }
-): MergeRejection[]
+function useWriteRejections(
+  options?: { mapName?: string; maxHistory?: number }
+): { rejections: WriteRejection[]; lastRejection: WriteRejection | null; clear: () => void }
 ```
+
+`rejections` holds the latest `maxHistory` refusals (default 100), oldest first. `clear` empties the list.
+
+```tsx
+import { useWriteRejections } from '@topgunbuild/react';
+
+function RefusedEdit() {
+  const { lastRejection, clear } = useWriteRejections({ mapName: 'todos' });
+  if (!lastRejection) return null;
+
+  return (
+    <p>
+      {lastRejection.cause === 'forbidden'
+        ? 'You cannot edit this todo.'
+        : `Not saved: ${lastRejection.reason}`}
+      <button onClick={clear}>OK</button>
+    </p>
+  );
+}
+```
+
+- The map keeps the value you wrote, unless the server sent another value of the key while the write was pending; that value then takes its place.
+- Live queries drop the refused write and go back to the server's row.
+- The event is not stored. After a reload the list is empty, and `useSyncState` reads `synced` for the record.
+
+`useMergeRejections` was removed in 3.0.0; the Rust server never sent the event it waited for.
 
 > Custom user-defined resolvers (`useConflictResolver`) and server-side entry processors require a WASM sandbox on the server, which is planned. See [/docs/roadmap](/docs/roadmap). `useConflictResolver` was removed pre-launch to avoid runtime errors; `client.executeOnKey` was removed in 3.0.0 and returns with the sandbox.
 

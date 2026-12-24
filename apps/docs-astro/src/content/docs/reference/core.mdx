@@ -382,7 +382,7 @@ Leaf keys grouped under the given path.
 
 - **`Predicates`** — composable filter builders (`equal`, `gt`, `lt`, `contains`, `and`, `or`, `not`, `match`, `matchPhrase`, `matchPrefix`). Used by `client.query`, `client.hybridQuery`, and the React hooks.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
-- **`MergeRejection`** — event shape emitted when the built-in CRDT merge logic rejects a remote change. Observed via `useMergeRejections` (React) or `client.getConflictResolvers().onRejection()`.
+- **`WriteRejection`** — event shape for a write the server refused, with its `cause` and `reason`. Observed via `useWriteRejections` (React) or `client.onWriteRejected()`.
 - **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.
 - **Full-Text Search** — `FTSTokenizer`, `FTSInvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
 - **Deterministic Simulation Testing** — `VirtualClock`, `SeededRNG`, `VirtualNetwork`, `InvariantChecker`, `ScenarioRunner` for property-based distributed tests.
