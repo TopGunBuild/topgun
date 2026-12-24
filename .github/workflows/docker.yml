@@ -8,6 +8,11 @@ on:
       - 'deploy/Dockerfile.server'
       - 'packages/core-rust/**'
       - 'packages/server-rust/**'
+      # Reference documents: no build or test reads them. Other .md files stay in on purpose:
+      # check-redb-vendor.sh compares the vendored tree, and soak evidence holds test fixtures.
+      - '!packages/server-rust/docs/**/*.md'
+      - '!packages/server-rust/README.md'
+      - '!packages/server-rust/benches/*/README.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -19,6 +24,11 @@ on:
       - 'deploy/Dockerfile.server'
       - 'packages/core-rust/**'
       - 'packages/server-rust/**'
+      # Reference documents: no build or test reads them. Other .md files stay in on purpose:
+      # check-redb-vendor.sh compares the vendored tree, and soak evidence holds test fixtures.
+      - '!packages/server-rust/docs/**/*.md'
+      - '!packages/server-rust/README.md'
+      - '!packages/server-rust/benches/*/README.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'

@@ -3,8 +3,24 @@ name: Benchmarks
 on:
   push:
     branches: [main, develop]
+    # The benchmarks measure packages/core only.
+    paths:
+      - 'packages/core/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'tsconfig.json'
+      - '.github/workflows/benchmark.yml'
   pull_request:
     branches: [main, develop]
+    # The benchmarks measure packages/core only.
+    paths:
+      - 'packages/core/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'tsconfig.json'
+      - '.github/workflows/benchmark.yml'
   schedule:
     # Run full benchmarks every night at 3 AM UTC
     - cron: '0 3 * * *'
