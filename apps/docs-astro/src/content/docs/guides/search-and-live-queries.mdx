@@ -255,6 +255,11 @@ When you need **relevance-ranked** results — not just "does it contain these t
 export const bm25Code = `import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
+interface Article {
+  title: string;
+  body: string;
+}
+
 const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
