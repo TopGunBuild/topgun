@@ -858,7 +858,29 @@ impl PolicyEvaluator {
         key: Option<&str>,
         data: &rmpv::Value,
     ) -> PolicyDecision {
-        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
+        self.rules_for(principal, action, map_name)
+            .await
+            .decide(key, data)
+    }
+
+    /// The rules that decide `action` on `map_name` for `principal`, read once.
+    ///
+    /// For a write of many keys: every key is still decided on its own, but the
+    /// store is asked and the principal's `auth` value built once and not once
+    /// per key, which for the entries of one full message is the larger cost.
+    pub async fn rules_for<'a>(
+        &self,
+        principal: Option<&'a topgun_core::Principal>,
+        action: PermissionAction,
+        map_name: &'a str,
+    ) -> MapRules<'a> {
+        let rules = |verdict, policies| MapRules {
+            principal,
+            map_name,
+            verdict,
+            policies,
+            auth: None,
+        };
 
         // Admin bypass is server-anchored: only subjects on the configured
         // allow-list bypass policy checks. A `roles: ["admin"]` JWT claim is
@@ -868,25 +890,18 @@ impl PolicyEvaluator {
         // token, so it may collide with an admin subject (TG-AUTHZ-005).
         if let Some(p) = principal {
             if p.kind == PrincipalKind::User && self.admin_subjects.contains(&p.id) {
-                return PolicyDecision::Allow;
+                return rules(Some(PolicyDecision::Allow), Vec::new());
             }
         }
 
-        let Ok(policies) = self.store.get_policies(map_name).await else {
-            return PolicyDecision::Deny;
+        let Ok(mut policies) = self.store.get_policies(map_name).await else {
+            return rules(Some(PolicyDecision::Deny), Vec::new());
         };
+        policies.retain(|p| p.action == action || p.action == PermissionAction::All);
 
-        // Filter to policies that apply to this action and this resource.
-        let action_matches: Vec<&PermissionPolicy> = policies
-            .iter()
-            .filter(|p| p.action == action || p.action == PermissionAction::All)
-            .filter(|p| applies_to(p, principal, map_name, key))
-            .collect();
-
-        // Build the auth rmpv::Value once, outside the per-policy loop. A
-        // field the principal does not carry is absent, so a condition on it
+        // A field the principal does not carry is absent, so a condition on it
         // is unknown (TG-AUTHZ-002).
-        let auth_value = principal.map(|p| {
+        let auth = principal.map(|p| {
             let mut fields = vec![
                 (
                     rmpv::Value::String("id".into()),
@@ -914,9 +929,37 @@ impl PolicyEvaluator {
             }
             rmpv::Value::Map(fields)
         });
+        MapRules {
+            auth,
+            ..rules(None, policies)
+        }
+    }
+}
+
+/// What [`PolicyEvaluator::rules_for`] read for one principal, action and map.
+pub struct MapRules<'a> {
+    principal: Option<&'a topgun_core::Principal>,
+    map_name: &'a str,
+    /// The answer for every key when no rule has to be looked at: the admin
+    /// bypass, or a policy read that failed.
+    verdict: Option<PolicyDecision>,
+    policies: Vec<PermissionPolicy>,
+    auth: Option<rmpv::Value>,
+}
+
+impl MapRules<'_> {
+    /// The decision for one `key`, `None` for an operation that names none, and
+    /// the record `data`; see [`PolicyEvaluator::evaluate_key`].
+    #[must_use]
+    pub fn decide(&self, key: Option<&str>, data: &rmpv::Value) -> PolicyDecision {
+        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
+
+        if let Some(verdict) = self.verdict {
+            return verdict;
+        }
         let mut resource_value = vec![(
             rmpv::Value::String("map".into()),
-            rmpv::Value::String(map_name.into()),
+            rmpv::Value::String(self.map_name.into()),
         )];
         if let Some(key) = key {
             resource_value.push((
@@ -928,10 +971,13 @@ impl PolicyEvaluator {
 
         // Evaluate conditions and collect policies that pass.
         let mut effective: Vec<&PermissionPolicy> = Vec::new();
-        for policy in action_matches {
+        for policy in &self.policies {
+            if !applies_to(policy, self.principal, self.map_name, key) {
+                continue;
+            }
             if let Some(ref condition) = policy.condition {
                 let ctx = EvalContext {
-                    auth: auth_value.as_ref(),
+                    auth: self.auth.as_ref(),
                     data,
                 };
                 // An unknown reference must neither make an allow match nor

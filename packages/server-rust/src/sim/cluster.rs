@@ -3187,6 +3187,9 @@ mod tests {
     /// The OR-Map Merkle leaf joins a key's tags with `|` and splits live tags
     /// from tombstones with `#` (TG-MRK-001), so a leaf identifies one slot state
     /// only while every stored tag is non-empty and carries neither character.
+    /// A pushed entry with an inadmissible tag is left out alone: the clean
+    /// entry of the same push is stored on its side and reaches the other one
+    /// after the heal.
     /// This drives the rule through each node's operation pipeline while the
     /// cluster is split, so neither side can lean on the other to refuse for it,
     /// and then through the node-to-node copy after the heal.
@@ -3214,6 +3217,8 @@ mod tests {
         /// Target of the refused push.
         const KEY_PUSH: &str = "k-push";
         const KEYS: [&str; 3] = [KEY, KEY_REMOVE, KEY_PUSH];
+        /// The clean entry of a push whose other entry is left out.
+        const KEY_CLEAN: &str = "k-clean";
         /// The shape a node whose id carried a separator wrote before the rule.
         const LEGACY: &str = "1:0:n#1";
         const PIPE_TAG: &str = "a|b";
@@ -3314,24 +3319,28 @@ mod tests {
             Service::call(&mut node.operation_router, op).await
         }
 
-        /// Pushes a one-entry OR-Map difference carrying one live record.
-        async fn push_record(node: &mut SimNode, key: &str, tag: &str) -> Verdict {
+        /// Pushes an OR-Map difference: each entry is a key and its live tags.
+        async fn push_records(node: &mut SimNode, entries: &[(&str, &[&str])]) -> Verdict {
             let ctx = OperationContext::new(0, service_names::SYNC, zero_ts(node), 5000);
+            let entry = |(key, tags): &(&str, &[&str])| ORMapEntry {
+                key: (*key).to_string(),
+                records: tags
+                    .iter()
+                    .map(|tag| ORMapRecord {
+                        value: rmpv::Value::from(1),
+                        timestamp: zero_ts(node),
+                        tag: (*tag).to_string(),
+                        ttl_ms: None,
+                    })
+                    .collect(),
+                tombstones: Vec::new(),
+            };
             let op = Operation::ORMapPushDiff {
                 ctx,
                 payload: ORMapPushDiff {
                     payload: ORMapPushDiffPayload {
                         map_name: MAP.to_string(),
-                        entries: vec![ORMapEntry {
-                            key: key.to_string(),
-                            records: vec![ORMapRecord {
-                                value: rmpv::Value::from(1),
-                                timestamp: zero_ts(node),
-                                tag: tag.to_string(),
-                                ttl_ms: None,
-                            }],
-                            tombstones: Vec::new(),
-                        }],
+                        entries: entries.iter().map(entry).collect(),
                     },
                 },
             };
@@ -3427,6 +3436,8 @@ mod tests {
         const BASE: u32 = 2;
         const KEPT: u32 = 3;
         const DROPPED: u32 = 4;
+        const CLEAN: u32 = 5;
+        const BESIDE: u32 = 6;
 
         let mut report = Report {
             checked: 0,
@@ -3510,11 +3521,36 @@ mod tests {
             );
 
             let before = slot(node, KEY_PUSH).await;
-            let verdict = push_record(node, KEY_PUSH, HASH_TAG).await;
+            let verdict = push_records(node, &[(KEY_PUSH, &[HASH_TAG])]).await;
             let mut problems = refusal_problems(&verdict, KEY_PUSH, HASH_TAG);
             problems.extend(unchanged_problems(&before, &slot(node, KEY_PUSH).await));
             report.case(
                 &format!("(2) partitioned, node {idx}: push-diff with record tag {HASH_TAG:?}"),
+                &problems,
+            );
+
+            let before = slot(node, KEY_PUSH).await;
+            let (clean, beside) = (tag(CLEAN, idx), tag(BESIDE, idx));
+            let verdict = push_records(
+                node,
+                &[
+                    (KEY_CLEAN, &[clean.as_str()]),
+                    (KEY_PUSH, &[beside.as_str(), HASH_TAG]),
+                ],
+            )
+            .await;
+            let mut problems = unchanged_problems(&before, &slot(node, KEY_PUSH).await);
+            if !matches!(verdict, Ok(OperationResponse::Empty)) {
+                problems.push(format!("{verdict:?}, want Ok(Empty)"));
+            }
+            let stored = slot(node, KEY_CLEAN).await;
+            if stored != (vec![clean], Vec::new()) {
+                problems.push(format!("the clean entry is {}", show(&stored)));
+            }
+            report.case(
+                &format!(
+                    "(2) partitioned, node {idx}: a push of a clean entry and one with record tag {HASH_TAG:?}"
+                ),
                 &problems,
             );
 
@@ -3603,6 +3639,10 @@ mod tests {
             .sync_all(MAP, KEY)
             .await
             .expect("sync after the heal");
+        cluster
+            .sync_all(MAP, KEY_CLEAN)
+            .await
+            .expect("sync the pushed key after the heal");
 
         let mut want_live: Vec<String> = (0..NODES)
             .flat_map(|idx| [tag(BASE, idx), tag(KEPT, idx)])
@@ -3634,6 +3674,18 @@ mod tests {
         report.case(
             "(3) guard, healed: every node holds the same admissible live tags and tombstones for the shared key",
             &converged,
+        );
+        let mut pushed = Vec::new();
+        let want: Vec<String> = (0..NODES).map(|idx| tag(CLEAN, idx)).collect();
+        for (idx, node) in cluster.nodes.iter().enumerate() {
+            let held = slot(node, KEY_CLEAN).await;
+            if held != (want.clone(), Vec::new()) {
+                pushed.push(format!("node {idx} holds {}", show(&held)));
+            }
+        }
+        report.case(
+            "(3) healed: every node holds the clean records pushed on both sides of the split",
+            &pushed,
         );
         let healed = slot(&cluster.nodes[0], KEY).await;
         report.case(

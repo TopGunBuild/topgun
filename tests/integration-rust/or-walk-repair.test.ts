@@ -7,6 +7,9 @@
  * crash: it copies the data directory of a stopped server, lets the device write on the
  * original, and then starts the server on the copy. Which walk response shows the loss
  * depends on what else the server holds, down to nothing at all, where there is no walk.
+ *
+ * A record the server refuses stays with its device and is pushed at every sync. It must
+ * not hold back the records pushed beside it, and the device is not told (TG-MRK-002).
  */
 
 import * as fs from 'fs';
@@ -19,7 +22,14 @@ import { hashString } from '@topgunbuild/core';
 import type { ORMap } from '@topgunbuild/core';
 
 import { ORMapSyncHandler } from '../../packages/client/src/sync/ORMapSyncHandler';
-import { createTestToken, MemoryStorageAdapter, spawnRustServer, SpawnedServer } from './helpers';
+import {
+  createRustTestClient,
+  createTestToken,
+  MemoryStorageAdapter,
+  spawnRustServer,
+  SpawnedServer,
+  TestClient,
+} from './helpers';
 import { merkleLeaves, sleep } from './helpers/two-binary';
 
 const WAIT_MS = 20_000;
@@ -242,13 +252,13 @@ const losses: Array<{
  * and holds only what `kept` wrote.
  */
 async function deviceOfAServerThatLost(
-  kept: (map: Device['map']) => void,
-  lost: (map: Device['map']) => void,
+  kept: (map: Device['map'], device: Device) => unknown,
+  lost: (map: Device['map'], device: Device) => unknown,
 ): Promise<Device> {
   const original = newDir();
   await startServer(original);
   const device = await newDevice('alice');
-  kept(device.map);
+  await kept(device.map, device);
   await acknowledged(device);
   await stopServer();
   const copy = newDir();
@@ -256,7 +266,7 @@ async function deviceOfAServerThatLost(
 
   await startServer(original);
   await until('Alice is back', () => connected(device));
-  lost(device.map);
+  await lost(device.map, device);
   await acknowledged(device);
   device.relay.cut();
   await stopServer();
@@ -373,5 +383,180 @@ test('a device is back to normal after one full resync although the server holds
   await reconnect(carol);
   for (const name of [MAP, EMPTY]) {
     expect((await rootOf(carol, name, first)).fullResync).toBeFalsy();
+  }
+}, 60_000);
+
+async function createPolicy(policy: Record<string, string>): Promise<void> {
+  const answer = await fetch(`http://127.0.0.1:${server!.port}/api/admin/policies`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${createTestToken('admin-setup', ['admin'])}`,
+    },
+    body: JSON.stringify({ effect: 'allow', ...policy }),
+  });
+  if (answer.status !== 201) throw new Error(`policy ${policy.id}: HTTP ${answer.status}`);
+}
+
+/** Everyone reads; writes of MAP are held to `keyPattern`. */
+async function allowWritesOf(keyPattern: string): Promise<void> {
+  await createPolicy({ id: 'read-all', mapPattern: '*', action: 'read' });
+  await createPolicy({ id: 'write-some', mapPattern: MAP, action: 'write', keyPattern });
+}
+
+describe('a record the policy refuses does not hold back the others', () => {
+  test('one refused key among twenty, and a wider policy later', async () => {
+    const allowed = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`ok:${i}`, [`V${i}`]] as const),
+    );
+    const alice = await deviceOfAServerThatLost(
+      async (map, device) => {
+        map.add('held', 'H');
+        await acknowledged(device);
+        await allowWritesOf('ok:*');
+      },
+      (map) => {
+        for (const [key, [value]] of Object.entries(allowed)) map.add(key, value);
+        map.add('refused', 'R');
+        map.remove('held', 'H');
+      },
+    );
+    expect(await stored()).toEqual({ held: ['H'] });
+    const bob = await onlineSubscriber();
+
+    alice.sent.length = 0;
+    await reconnect(alice);
+    await until('the online device shows what came back', () =>
+      Object.keys(allowed).every((key) => bob.map.get(key).length === 1),
+    );
+    expect(shown(bob)).toEqual({ ...allowed, held: ['H'] });
+    expect(await stored()).toEqual({ ...allowed, held: ['H'] });
+    // The two refused keys went out beside the others, in the one push of the one sync.
+    const pushes = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].payload.entries).toHaveLength(22);
+    expect(alice.map.get('refused')).toEqual(['R']);
+    expect(alice.map.get('held')).toEqual([]);
+
+    await createPolicy({ id: 'write-all', mapPattern: MAP, action: 'write' });
+    await reconnect(alice);
+    await until('the server took the refused record', async () => 'refused' in (await stored()));
+    const whole = { ...allowed, refused: ['R'] };
+    expect(await stored()).toEqual({ ...whole, held: [] });
+    await reconnect(bob);
+    await until('the second device dropped the value', () => bob.map.get('held').length === 0);
+    for (const [key, values] of Object.entries(whole)) expect(bob.map.get(key)).toEqual(values);
+  }, 120_000);
+
+  test('a device that may write only its own key', async () => {
+    let bob!: Device;
+    const alice = await deviceOfAServerThatLost(
+      () => allowWritesOf('{auth.id}'),
+      async (map, device) => {
+        device.client.query(MAP, {}).subscribe(() => undefined);
+        await device.client.queryOnce('unrelated', {});
+        map.add('alice', 'A');
+        bob = await newDevice('bob');
+        bob.map.add('bob', 'B');
+        await acknowledged(bob);
+        await until("Alice holds Bob's record", () => map.get('bob').length === 1);
+        bob.relay.cut();
+      },
+    );
+    expect(await stored()).toEqual({});
+
+    alice.sent.length = 0;
+    await reconnect(alice);
+    await until("Alice's own record is back", async () => 'alice' in (await stored()));
+    expect(await stored()).toEqual({ alice: ['A'] });
+    const pushed = framesOf(alice, 'ORMAP_PUSH_DIFF', MAP).flatMap(
+      (frame) => frame.payload.entries,
+    );
+    expect(pushed.map((entry) => entry.key).sort()).toEqual(['alice', 'bob']);
+    expect(alice.map.get('bob')).toEqual(['B']);
+
+    await reconnect(bob);
+    await until("Bob's own record is back", async () => 'bob' in (await stored()));
+    expect(await stored()).toEqual({ alice: ['A'], bob: ['B'] });
+  }, 120_000);
+});
+
+test('a push is answered with nothing, whatever becomes of its entries', async () => {
+  await startServer(newDir());
+  const open: TestClient[] = [];
+  const connect = async (user: string) => {
+    const client = await createRustTestClient(server!.port, { userId: user });
+    open.push(client);
+    await client.waitForMessage('AUTH_ACK');
+    // Every frame seen from here on answers something the test sent.
+    client.stopHeartbeat();
+    return client;
+  };
+  const entry = (key: string, tag: string) => ({
+    key,
+    records: [{ value: key, timestamp: { millis: 1, counter: 0, nodeId: 'raw' }, tag }],
+    tombstones: [],
+  });
+  const push = (client: TestClient, ...entries: Array<ReturnType<typeof entry>>) =>
+    client.send({ type: 'ORMAP_PUSH_DIFF', payload: { mapName: MAP, entries } });
+  try {
+    const writer = await connect('writer');
+    push(writer, entry('ok:held', '1:0:raw'), entry('no:held', '1:0:raw'));
+    await until('the keys exist', async () => Object.keys(await stored()).length === 2);
+    await createPolicy({
+      id: 'others-read',
+      mapPattern: '*',
+      action: 'read',
+      conditionExpr: "auth.id != 'writer'",
+    });
+    await createPolicy({ id: 'write-ok', mapPattern: MAP, action: 'write', keyPattern: 'ok:*' });
+    const reader = await connect('reader');
+    reader.send({ type: 'QUERY_SUB', payload: { queryId: 'q', mapName: MAP, query: {} } });
+    await until('the reader is subscribed', () =>
+      reader.messages.some((m) => m.type === 'QUERY_RESP'),
+    );
+    const announced = () =>
+      reader.messages
+        .filter((m) => m.type === 'SERVER_EVENT' && m.payload.eventType === 'OR_ADD')
+        .map((m) => `${m.payload.key} ${m.payload.orTag}`)
+        .sort();
+
+    const answersToTheWriter = async () => {
+      writer.send({ type: 'PING', timestamp: Date.now() });
+      await until('the ping is answered', () => writer.messages.some((m) => m.type === 'PONG'));
+      // A connection's messages are worked on side by side, so an answer to a push may follow.
+      await sleep(500);
+      return writer.messages.splice(0).map((m) => m.type);
+    };
+
+    writer.messages.length = 0;
+    const single = [
+      entry('ok:held', '2:0:raw'),
+      entry('ok:new', '2:0:raw'),
+      entry('no:held', '2:0:raw'),
+      entry('no:new', '2:0:raw'),
+      entry('ok:bad', 'a|b'),
+    ];
+    for (const one of single) push(writer, one);
+    await until('the new record is announced', () => announced().includes('ok:new 2:0:raw'));
+    expect(await answersToTheWriter()).toEqual(['PONG']);
+
+    push(writer, entry('ok:first', '2:0:raw'), ...single, entry('ok:last', '2:0:raw'));
+    await until('the last allowed record is announced', () =>
+      announced().includes('ok:last 2:0:raw'),
+    );
+    expect(await answersToTheWriter()).toEqual(['PONG']);
+    expect(announced()).toEqual(
+      ['ok:first', 'ok:held', 'ok:last', 'ok:new'].map((key) => `${key} 2:0:raw`),
+    );
+    expect(Object.keys(await stored()).sort()).toEqual([
+      'no:held',
+      'ok:first',
+      'ok:held',
+      'ok:last',
+      'ok:new',
+    ]);
+  } finally {
+    for (const client of open) client.close();
   }
 }, 60_000);

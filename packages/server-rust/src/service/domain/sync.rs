@@ -167,6 +167,9 @@ pub struct SyncService {
     /// the SAME `Arc` it mints from (`with_hlc`): two clocks with one node id
     /// could mint the same timestamp for two different writes.
     hlc: Arc<parking_lot::Mutex<HLC>>,
+    /// Limits the operator line for refused entries of a push. The process-wide
+    /// [`REFUSED_PUSH_LOG`]; a test puts one of its own here.
+    refused_log: &'static RefusedPushLog,
 }
 
 /// Per-`(map_name, connection_id)` cache of materialised Merkle sync sessions.
@@ -288,6 +291,11 @@ impl SyncService {
             connection_registry
                 .on_disconnect(Arc::new(move |id| registry.release_on_disconnect(id)));
         }
+        // Every series is present from the first scrape, so a zero means that
+        // nothing was refused and not that nothing was measured.
+        for reason in PushRefusal::ALL {
+            reason.count(0);
+        }
         Self {
             merkle_manager,
             record_store_factory,
@@ -302,6 +310,7 @@ impl SyncService {
                 "sync-service".to_string(),
                 Box::new(SystemClock),
             ))),
+            refused_log: &REFUSED_PUSH_LOG,
         }
     }
 
@@ -1588,41 +1597,38 @@ impl SyncService {
     /// Handles `ORMapPushDiff` — merges incoming OR-Map entries and sends the
     /// surviving adds to the map's subscribers.
     ///
-    /// Every entry is merged under the key's shared writer through the in-place
-    /// seam, with the forgotten-client gate evaluated per entry under that writer
-    /// (TG-OR-007).
+    /// An entry refused for good — an inadmissible tag here, the per-record limit
+    /// in the merge — is left out and the others are merged: keys of an OR-Map
+    /// are independent, and the refusal would come out the same at every sync, so
+    /// a neighbour would wait for ever. The sender is not told. A transient error
+    /// still ends the push.
     ///
     /// `ORMapPushDiff` is a WRAPPED message: `map_name` and `entries` live in a
     /// nested `.payload` field.
-    #[allow(clippy::too_many_lines)] // per-entry writer + gate + merge + broadcast + prune site in one coherent handler
     async fn handle_ormap_push_diff(
         &self,
         ctx: &crate::service::operation::OperationContext,
         payload: messages::ORMapPushDiff,
     ) -> Result<OperationResponse, OperationError> {
-        use std::collections::HashSet;
-        use topgun_core::messages::{ServerEventPayload, ServerEventType};
-
-        use crate::service::domain::crdt::{
-            admit_or_tags, broadcast_server_event, normalize_to_or_map,
-        };
-        use crate::storage::MutateOutcome;
+        use crate::service::domain::crdt::admit_or_tags;
 
         let map_name = payload.payload.map_name;
-        let entries = payload.payload.entries;
 
         // ---- Tag admission, for every entry, ahead of everything else ----
         //
         // A push stores each record tag and each tombstone tag verbatim, and the
         // OR-Map Merkle leaf tells two slot states apart only while every stored
-        // tag is admissible (TG-MRK-001). The whole push is checked before the
-        // first key writer is taken and before the forgotten-client gate, so a
-        // refused push merges and broadcasts nothing, not even the clean entries
-        // ahead of the offending one, and the refusal is the same whoever sends
-        // it. The store is the one the merge of that entry resolves below, handed
-        // over as a resolver: a push of admissible tags resolves no store and
-        // reads no slot here.
-        for entry in &entries {
+        // tag is admissible (TG-MRK-001). Every entry is judged before the first
+        // key writer is taken and before the forgotten-client gate, so a slot
+        // that cannot be read ends the push with nothing of it merged, and the
+        // verdict is the same whoever sends it. An entry is left out whole: its
+        // admissible tags would not make the leaf equal either. The store is the
+        // one the merge of that entry resolves below, handed over as a resolver:
+        // a push of admissible tags resolves no store and reads no slot here.
+        let mut entries = Vec::with_capacity(payload.payload.entries.len());
+        let mut refused = 0;
+        let mut first_refusal = None;
+        for entry in payload.payload.entries {
             // Record tags, then tombstone tags, with no allocation. Written as
             // one argument-less closure because the iterator lives across the
             // admission's await: an adapter that maps over borrowed records is
@@ -1642,26 +1648,74 @@ impl SyncService {
                 tags,
             )
             .await;
-            if let Err(refusal) = admitted {
-                // A refused push is answered with no frame, so this line is the
-                // only place the refusal names its map and key. The tag itself is
-                // caller-chosen text and is never logged.
-                if let Some((reason, suppressed)) =
-                    REFUSED_PUSH_LOG.line_due(&refusal, std::time::Instant::now())
-                {
-                    tracing::warn!(
-                        map = %map_name,
-                        key = %entry.key,
-                        connection_id = ctx.connection_id.map(|id| id.0),
-                        reason,
-                        suppressed,
-                        "refused a pushed OR-Map difference that carries an inadmissible tag; \
-                         nothing of the push was merged"
-                    );
+            match admitted {
+                Ok(()) => entries.push(entry),
+                Err(refusal @ OperationError::SchemaInvalid { .. }) => {
+                    refused += 1;
+                    first_refusal.get_or_insert(refusal);
                 }
+                Err(transient) => return Err(transient),
+            }
+        }
+        if let Some(refusal) = first_refusal {
+            PushRefusal::Tag.count(refused);
+            // The refusal's text names the key and never the tag, which is
+            // caller-chosen.
+            let first = match &refusal {
+                OperationError::SchemaInvalid { errors, .. } => errors.first(),
+                _ => None,
+            };
+            self.refused_log.report(
+                PushRefusal::Tag,
+                &map_name,
+                ctx.connection_id,
+                refused,
+                first.map(String::as_str),
+                std::time::Instant::now(),
+            );
+            if entries.is_empty() {
                 return Err(refusal);
             }
         }
+
+        let mut over_limit = 0;
+        let merged = self
+            .merge_pushed_entries(ctx, &map_name, &entries, &mut over_limit)
+            .await;
+        if over_limit > 0 {
+            self.refused_log.report(
+                PushRefusal::RecordLimit,
+                &map_name,
+                ctx.connection_id,
+                over_limit,
+                None,
+                std::time::Instant::now(),
+            );
+        }
+        merged
+    }
+
+    /// Merges the admitted entries of a push one after another and announces
+    /// what each newly stored, raising `over_limit` by one for every entry the
+    /// store refuses for its size.
+    ///
+    /// Every entry is merged under the key's shared writer through the in-place
+    /// seam, with the forgotten-client gate evaluated per entry under that writer
+    /// (TG-OR-007).
+    #[allow(clippy::too_many_lines)] // per-entry writer + gate + merge + broadcast + prune site in one coherent loop
+    async fn merge_pushed_entries(
+        &self,
+        ctx: &crate::service::operation::OperationContext,
+        map_name: &str,
+        entries: &[ORMapEntry],
+        over_limit: &mut u64,
+    ) -> Result<OperationResponse, OperationError> {
+        use std::collections::HashSet;
+        use topgun_core::messages::{ServerEventPayload, ServerEventType};
+
+        use crate::service::domain::crdt::{broadcast_server_event, normalize_to_or_map};
+        use crate::storage::map_data_store::RecordTooLarge;
+        use crate::storage::MutateOutcome;
 
         // ---- Forgotten-client pre-apply gate, evaluated per entry ----
         //
@@ -1685,12 +1739,12 @@ impl SyncService {
         // finds the gate active and cached for the rest of the batch.
         let mut admitted_client: Option<ClientId> = None;
 
-        for entry in &entries {
+        for entry in entries {
             // Each entry's key determines its storage partition.
             let key_partition = hash_to_partition(&entry.key);
             let store = self
                 .record_store_factory
-                .get_or_create(&map_name, key_partition);
+                .get_or_create(map_name, key_partition);
 
             // The shared per-key writer is held for EVERY entry, gated or not
             // (TG-OR-007): every writer of a key must hold it across load -> mutate ->
@@ -1702,7 +1756,7 @@ impl SyncService {
             // broadcast out of this scope: subscribers would then be able to observe
             // this key's events out of order with a concurrent writer's. Only one
             // key's writer is held at a time, so no multi-key lock ordering exists.
-            let key_guard = self.key_writer.acquire(&map_name, &entry.key).await;
+            let key_guard = self.key_writer.acquire(map_name, &entry.key).await;
 
             if let Some(frontier) = self.frontier.as_ref() {
                 if !gate_seen_active {
@@ -1796,48 +1850,47 @@ impl SyncService {
                     // Apply inbound records (add-wins): keep a record unless its tag
                     // is tombstoned. De-duplicate by tag so repeated pushes are
                     // idempotent; on a same-tag conflict the stored record is kept.
-                    // Each surviving inbound record is broadcast as the entry stored
-                    // for its tag.
+                    // Only a newly stored record is broadcast, as the entry stored for
+                    // its tag: the leaf beside a refused entry never becomes equal, so
+                    // its keys are pushed at every sync, and a value the server had
+                    // would be announced each time.
                     for r in &entry.records {
                         if known.contains(r.tag.as_str()) {
                             continue;
                         }
-                        let stored = if let Some(i) =
-                            records.iter().position(|existing| existing.tag == r.tag)
-                        {
-                            i
-                        } else {
-                            crate::storage::record::add_live_census(1, r.tag.len() as u64);
-                            // A known tag keeps its stored TTL, as it keeps its
-                            // timestamp; only a newly accepted tag takes the pushed one.
-                            // The bump precedes the store write: a bump for a write that
-                            // then fails only stops the expiry sweep from skipping the
-                            // map; a missed bump hides it (TG-TTL-001).
-                            let stored_ttl = crate::service::domain::crdt::stored_ttl_ms(r.ttl_ms);
-                            if stored_ttl.is_some() {
-                                self.record_store_factory.note_ttl_write(&map_name);
-                            }
-                            records.push(crate::storage::record::OrMapEntry {
-                                value: crate::service::domain::crdt::rmpv_to_value(&r.value),
-                                // The tag stays verbatim: it is the OR identity, and
-                                // re-stamping it would break fleet tag identity and
-                                // CRDT convergence. The timestamp is minted by the
-                                // server clock under this key's writer instead of
-                                // taken from the client: it is the entry's expiry
-                                // anchor and orders entries within this OR slot, so
-                                // both stay server-authoritative (TG-TTL-001).
-                                tag: r.tag.clone(),
-                                timestamp: self.hlc.lock().now(),
-                                ttl_ms: stored_ttl,
-                            });
-                            records.len() - 1
+                        if records.iter().any(|existing| existing.tag == r.tag) {
+                            continue;
+                        }
+                        crate::storage::record::add_live_census(1, r.tag.len() as u64);
+                        // A known tag keeps its stored TTL, as it keeps its
+                        // timestamp; only a newly accepted tag takes the pushed one.
+                        // The bump precedes the store write: a bump for a write that
+                        // then fails only stops the expiry sweep from skipping the
+                        // map; a missed bump hides it (TG-TTL-001).
+                        let stored_ttl = crate::service::domain::crdt::stored_ttl_ms(r.ttl_ms);
+                        if stored_ttl.is_some() {
+                            self.record_store_factory.note_ttl_write(map_name);
+                        }
+                        let stored = crate::storage::record::OrMapEntry {
+                            value: crate::service::domain::crdt::rmpv_to_value(&r.value),
+                            // The tag stays verbatim: it is the OR identity, and
+                            // re-stamping it would break fleet tag identity and
+                            // CRDT convergence. The timestamp is minted by the
+                            // server clock under this key's writer instead of
+                            // taken from the client: it is the entry's expiry
+                            // anchor and orders entries within this OR slot, so
+                            // both stay server-authoritative (TG-TTL-001).
+                            tag: r.tag.clone(),
+                            timestamp: self.hlc.lock().now(),
+                            ttl_ms: stored_ttl,
                         };
                         broadcast.push(ORMapRecord {
-                            value: value_to_rmpv(&records[stored].value),
-                            timestamp: records[stored].timestamp.clone(),
-                            tag: r.tag.clone(),
-                            ttl_ms: records[stored].ttl_ms,
+                            value: value_to_rmpv(&stored.value),
+                            timestamp: stored.timestamp.clone(),
+                            tag: stored.tag.clone(),
+                            ttl_ms: stored.ttl_ms,
                         });
+                        records.push(stored);
                     }
                     tombstones.extend(new_tags);
                 }
@@ -1850,7 +1903,7 @@ impl SyncService {
                     witness: None,
                 }
             };
-            store
+            let merged = store
                 .update_in_place(
                     &key_guard,
                     &entry.key,
@@ -1861,17 +1914,27 @@ impl SyncService {
                     CallerProvenance::CrdtMerge,
                     &mut merge,
                 )
-                .await
-                .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
+                .await;
+            if let Err(e) = merged {
+                // The slot is full for good and was put back as it was, so only
+                // this entry is lost, and its broadcast list with it. Every other
+                // store error is transient: going on would change slots whose
+                // writes the store refuses (TG-WB-012).
+                if e.downcast_ref::<RecordTooLarge>().is_some() {
+                    *over_limit += 1;
+                    PushRefusal::RecordLimit.count(1);
+                    continue;
+                }
+                return Err(OperationError::Internal(anyhow::anyhow!("{e}")));
+            }
 
-            // Send OR_ADD only for inbound records that actually survived the
-            // merge, each carrying the entry as stored for its tag. A record whose
-            // tag is tombstoned (remove-wins) was suppressed from stored state, so
-            // emitting an OR_ADD for it would tell subscribers to resurrect a
-            // removed entry. This runs while `key_guard` is still held (see above).
+            // Send OR_ADD only for the records this entry newly stored. A record
+            // whose tag is tombstoned (remove-wins) was suppressed from stored
+            // state, so emitting an OR_ADD for it would tell subscribers to
+            // resurrect a removed entry. This runs while `key_guard` is still held (see above).
             for record in broadcast {
                 let event_payload = ServerEventPayload {
-                    map_name: map_name.clone(),
+                    map_name: map_name.to_string(),
                     key: entry.key.clone(),
                     event_type: ServerEventType::OR_ADD,
                     record: None,
@@ -1980,68 +2043,112 @@ impl Service<Operation> for Arc<SyncService> {
 }
 
 // ---------------------------------------------------------------------------
-// Operator line for a refused push
+// Refused entries of a push: the counter and the operator line
 // ---------------------------------------------------------------------------
 
-/// Decides when a refused push writes its operator line.
+/// Why an entry of a pushed OR-Map difference was refused for good while the
+/// rest of the push went on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushRefusal {
+    /// The caller may not write the key.
+    Policy,
+    /// A tag the slot does not hold and may not take (TG-MRK-001).
+    Tag,
+    /// The slot would grow past the per-record limit (TG-WB-012).
+    RecordLimit,
+}
+
+impl PushRefusal {
+    const ALL: [Self; 3] = [Self::Policy, Self::Tag, Self::RecordLimit];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Tag => "tag",
+            Self::RecordLimit => "record_limit",
+        }
+    }
+
+    /// Counts `entries` refused entries: the sender gets no answer, so this and
+    /// the operator line are all that shows a refusal.
+    pub(crate) fn count(self, entries: u64) {
+        metrics::counter!("topgun_or_push_entries_refused_total", "reason" => self.label())
+            .increment(entries);
+    }
+}
+
+/// Decides when a push with refused entries writes its operator line, and
+/// writes it.
 ///
-/// A device that holds an inadmissible tag repeats the refused push on every
-/// sync, and a raw peer can send refused pushes as fast as it likes, so the
-/// line is limited to one per [`RefusedPushLog::WINDOW`] for the whole process;
-/// the refusals that wrote none are counted and reported by the next line.
-/// This decides logging only: the push is refused either way, and every
-/// refusal is still counted as an operation error.
-struct RefusedPushLog {
-    /// When the last line was written, and the refusals that have written none
-    /// since then.
-    state: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+/// A device that holds a refused record pushes it at every sync, and a raw peer
+/// can push as fast as it likes, so each reason writes at most one line per
+/// [`RefusedPushLog::WINDOW`] for the whole process. The windows are apart
+/// because a policy refusal can be ordinary traffic, which must not hide the
+/// line that shows a device with an inadmissible tag. This decides logging
+/// only: every refused entry is counted.
+pub(crate) struct RefusedPushLog {
+    /// For each reason, when its last line was written, and its reports that
+    /// have written none since then.
+    windows: [std::sync::Mutex<(Option<std::time::Instant>, u64)>; PushRefusal::ALL.len()],
 }
 
 impl RefusedPushLog {
     const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
-            state: std::sync::Mutex::new((None, 0)),
+            windows: [const { std::sync::Mutex::new((None, 0)) }; PushRefusal::ALL.len()],
         }
     }
 
-    /// `Some((reason, suppressed))` when the push that failed its tag admission
-    /// with `outcome` at `now` should write the line: `reason` is the text the
-    /// refusal itself carries, `suppressed` the refusals that wrote no line
-    /// since the previous one.
-    ///
-    /// Only the permanent tag refusal counts. A slot that could not be read is
-    /// a transient failure the caller retries, not a refusal: it writes no
-    /// line, takes no window and is not added to the suppressed count.
+    /// `Some(suppressed)` when a report of `reason` at `now` should write the
+    /// line: the reports of this reason that wrote none since the previous one.
     ///
     /// The time is an argument so the decision can be driven without waiting.
-    fn line_due<'e>(
-        &self,
-        outcome: &'e OperationError,
-        now: std::time::Instant,
-    ) -> Option<(&'e str, u64)> {
-        let OperationError::SchemaInvalid { errors, .. } = outcome else {
-            return None;
-        };
-        let mut state = self
-            .state
+    fn line_due(&self, reason: PushRefusal, now: std::time::Instant) -> Option<u64> {
+        let mut window = self.windows[reason as usize]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (last_line, suppressed) = &mut *state;
+        let (last_line, suppressed) = &mut *window;
         if last_line.is_some_and(|last| now.saturating_duration_since(last) < Self::WINDOW) {
             *suppressed += 1;
             return None;
         }
         *last_line = Some(now);
-        let reason = errors.first().map_or("", String::as_str);
-        Some((reason, std::mem::take(suppressed)))
+        Some(std::mem::take(suppressed))
+    }
+
+    /// One push's report of the `refused` entries it lost for `reason`.
+    ///
+    /// `first` describes the first of them and is for the tag only: a key the
+    /// caller may not write, or one that is merely full, is ordinary data and is
+    /// not named.
+    pub(crate) fn report(
+        &self,
+        reason: PushRefusal,
+        map_name: &str,
+        connection: Option<ConnectionId>,
+        refused: u64,
+        first: Option<&str>,
+        now: std::time::Instant,
+    ) {
+        if let Some(suppressed) = self.line_due(reason, now) {
+            tracing::warn!(
+                map = map_name,
+                connection_id = connection.map(|id| id.0),
+                reason = reason.label(),
+                refused,
+                first,
+                suppressed,
+                "refused entries of a pushed OR-Map difference; the sender is not told"
+            );
+        }
     }
 }
 
-/// The one limiter of the process: a flood of refused pushes from any number
-/// of connections writes one line per window.
-static REFUSED_PUSH_LOG: RefusedPushLog = RefusedPushLog::new();
+/// The one limiter of the process: a flood of refused entries from any number
+/// of connections writes one line per reason and window.
+pub(crate) static REFUSED_PUSH_LOG: RefusedPushLog = RefusedPushLog::new();
 
 // ---------------------------------------------------------------------------
 // Tests (AC1, AC2, AC3, AC14)
@@ -2055,7 +2162,7 @@ static REFUSED_PUSH_LOG: RefusedPushLog = RefusedPushLog::new();
     clippy::items_after_statements,
     clippy::default_trait_access
 )]
-mod tests {
+pub(crate) mod tests {
     use crate::storage::key_writer::KeyWriteToken;
     use std::sync::Arc;
 
@@ -3300,8 +3407,8 @@ mod tests {
     }
 
     /// A tag the slot already holds keeps its stored timestamp and value, and so
-    /// does a tag repeated within one entry; neither mints, and each inbound
-    /// record is broadcast as the entry stored for its tag.
+    /// does a tag repeated within one entry; neither mints, and only the record
+    /// that was newly stored is broadcast, once.
     #[tokio::test]
     async fn push_diff_keeps_the_stored_entry_of_a_known_tag() {
         const MAP: &str = "known";
@@ -3357,12 +3464,8 @@ mod tests {
         };
         assert_eq!(
             rig.or_adds(),
-            vec![
-                as_sent(&stored[0]),
-                as_sent(&stored[1]),
-                as_sent(&stored[1]),
-            ],
-            "one OR_ADD per inbound record, each the stored entry of its tag"
+            vec![as_sent(&stored[1])],
+            "one OR_ADD, for the one record the push newly stored"
         );
     }
 
@@ -5971,12 +6074,13 @@ mod tests {
         }
     }
 
-    /// A push carrying one inadmissible tag is refused as a whole, before any
-    /// entry merges and ahead of the forgotten-client gate, while a tag the slot
-    /// already holds can still be re-pushed and tombstoned (TG-MRK-001).
+    /// A pushed entry with an inadmissible tag is left out as a whole and the
+    /// entries around it are merged, all of them judged before the first merge
+    /// and ahead of the forgotten-client gate, while a tag the slot already
+    /// holds can still be re-pushed and tombstoned (TG-MRK-001).
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // five push shapes against three slot states, asserted once
-    async fn push_diff_with_an_inadmissible_tag_merges_nothing() {
+    #[allow(clippy::too_many_lines)] // every push shape against its slot state, asserted once
+    async fn a_push_loses_only_the_entry_with_an_inadmissible_tag() {
         use crate::network::connection::OutboundMessage;
         use crate::storage::record::OrMapEntry as StoreOrMapEntry;
         use topgun_core::messages::ServerEventType;
@@ -6009,13 +6113,13 @@ mod tests {
         let mut failures: Vec<String> = Vec::new();
         let mut checked = 0_usize;
 
-        // (A)-(D) run with the gate dark: the push is merged unless refused.
+        // (A)-(D) run with the gate dark: an entry is merged unless refused.
         let (svc, factory, _frontier, registry) = make_gated_service();
         let (_listener, mut listener_rx) =
             register_client(&registry, &svc.query_registry, Some(MAP));
 
-        // (A)-(C) The clean entry comes FIRST, so an implementation that refuses
-        // only when it reaches the offending entry has already merged it.
+        // (A)-(C) A clean entry on both sides of the offending one, which also
+        // carries an admissible record and tombstone: it is left out whole.
         for (label, tag, tag_is_a_record) in [
             ("(A) a record tag \"a|b\"", "a|b", true),
             ("(B) a tombstone tag \"a#b\"", "a#b", false),
@@ -6023,11 +6127,12 @@ mod tests {
         ] {
             checked += 1;
             let id = &label[1..2];
-            let (clean_key, bad_key) = (format!("{id}-clean"), format!("{id}-bad"));
+            let bad_key = format!("{id}-bad");
+            let clean_keys = [format!("{id}-before"), format!("{id}-after")];
             let bad_entry = if tag_is_a_record {
-                pushed_entry(&bad_key, &[tag], &[])
+                pushed_entry(&bad_key, &["2:0:n-1", tag], &["3:0:n-1"])
             } else {
-                pushed_entry(&bad_key, &[], &[tag])
+                pushed_entry(&bad_key, &["2:0:n-1"], &["3:0:n-1", tag])
             };
             drain_or_adds(&mut listener_rx);
 
@@ -6035,30 +6140,64 @@ mod tests {
                 .oneshot(push_entries(
                     make_ctx(service_names::SYNC),
                     MAP,
-                    vec![pushed_entry(&clean_key, &["1:0:n-1"], &[]), bad_entry],
+                    vec![
+                        pushed_entry(&clean_keys[0], &["1:0:n-1"], &[]),
+                        bad_entry,
+                        pushed_entry(&clean_keys[1], &["1:0:n-1"], &[]),
+                    ],
                 ))
                 .await;
 
             let mut problems: Vec<String> = Vec::new();
-            if let Err(problem) = inadmissible_tag_refusal(&result, MAP, &bad_key, tag) {
-                problems.push(problem);
+            if !matches!(result, Ok(OperationResponse::Empty)) {
+                problems.push(format!("{result:?}, want Ok(Empty)"));
             }
-            let clean_slot = slot_image(&factory, MAP, &clean_key).await;
-            if clean_slot != "absent" {
-                problems.push(format!("the FIRST entry was merged: {clean_slot}"));
+            for key in &clean_keys {
+                let slot = slot_image(&factory, MAP, key).await;
+                if slot != "live [\"1:0:n-1\"] / tombstones []" {
+                    problems.push(format!("the clean entry {key:?} is {slot}"));
+                }
             }
             let bad_slot = slot_image(&factory, MAP, &bad_key).await;
             if bad_slot != "absent" {
                 problems.push(format!("the offending entry was merged: {bad_slot}"));
             }
             let broadcast = drain_or_adds(&mut listener_rx);
-            if !broadcast.is_empty() {
-                problems.push(format!("OR_ADD was broadcast for {broadcast:?}"));
+            if broadcast != clean_keys {
+                problems.push(format!(
+                    "OR_ADD was broadcast for {broadcast:?}, want {clean_keys:?}"
+                ));
             }
             if !problems.is_empty() {
                 failures.push(format!(
-                    "{label} in the second of two entries: {}",
+                    "{label} in the second of three entries: {}",
                     problems.join("; ")
+                ));
+            }
+        }
+
+        // A clean entry, then an offending one whose slot cannot be read: the
+        // read decides nothing about the entry, so the whole push ends there.
+        checked += 1;
+        {
+            let probed = probed_push_service();
+            probed.loads.set_unreadable(Some("unreadable"));
+            let result = Arc::clone(&probed.svc)
+                .oneshot(push_entries(
+                    make_ctx(service_names::SYNC),
+                    MAP,
+                    vec![
+                        pushed_entry("readable", &["1:0:n-1"], &[]),
+                        pushed_entry("unreadable", &["1:0:n-1", "a|b"], &[]),
+                    ],
+                ))
+                .await;
+            probed.loads.set_unreadable(None);
+            let clean = slot_image(&probed.factory, MAP, "readable").await;
+            if !matches!(result, Err(OperationError::Internal(_))) || clean != "absent" {
+                failures.push(format!(
+                    "an unreadable slot behind a clean entry: {result:?}, want Err(Internal), and \
+                     the clean entry is {clean}, want absent"
                 ));
             }
         }
@@ -6083,20 +6222,16 @@ mod tests {
             )
             .await
             .expect("seed the legacy slot through the store");
-        for (label, entry, want_slot, want_broadcasts) in [
+        for (label, entry, want_slot) in [
             (
                 "a re-push of the stored record",
                 pushed_entry("D-legacy", &[LEGACY], &[]),
                 format!("live {:?} / tombstones []", [LEGACY]),
-                // The re-pushed record is not tombstoned, so its OR_ADD is still
-                // sent: this is also what proves the listener sees broadcasts.
-                1_usize,
             ),
             (
                 "the stored tag pushed as a tombstone",
                 pushed_entry("D-legacy", &[], &[LEGACY]),
                 format!("live [] / tombstones {:?}", [LEGACY]),
-                0_usize,
             ),
         ] {
             checked += 1;
@@ -6118,11 +6253,10 @@ mod tests {
                 problems.push(format!("the slot is {slot}, want {want_slot}"));
             }
             let broadcast = drain_or_adds(&mut listener_rx);
-            if broadcast.len() != want_broadcasts {
-                problems.push(format!(
-                    "{} OR_ADD broadcasts, want {want_broadcasts}",
-                    broadcast.len()
-                ));
+            // Neither stores a record; that the listener hears one is shown by
+            // (A) to (C).
+            if !broadcast.is_empty() {
+                problems.push(format!("OR_ADD was broadcast for {broadcast:?}"));
             }
             if !problems.is_empty() {
                 failures.push(format!(
@@ -6163,6 +6297,31 @@ mod tests {
                 failures.push(format!(
                     "(E) gate active, forgotten client, a record tag \"a|b\": {}",
                     problems.join("; ")
+                ));
+            }
+        }
+
+        // What the tag check leaves of a mixed push still meets the gate.
+        checked += 1;
+        {
+            let result = Arc::clone(&svc)
+                .oneshot(push_entries(
+                    forgotten_ctx(),
+                    MAP,
+                    vec![
+                        pushed_entry("E-bad", &["a|b"], &[]),
+                        pushed_entry("E-clean", &["R1"], &[]),
+                    ],
+                ))
+                .await;
+            let slots = [
+                slot_image(&factory, MAP, "E-bad").await,
+                slot_image(&factory, MAP, "E-clean").await,
+            ];
+            if !matches!(result, Ok(OperationResponse::Empty)) || slots != ["absent", "absent"] {
+                failures.push(format!(
+                    "(E) the forgotten client's push of a bad and a clean entry: {result:?}, \
+                     slots {slots:?}, want Ok(Empty) and nothing merged"
                 ));
             }
         }
@@ -6392,49 +6551,48 @@ mod tests {
         );
     }
 
-    /// The operator line for a refused push is written at most once per
-    /// window, and the line that follows a quiet stretch reports how many
-    /// refusals wrote none.
+    /// The operator line for refused entries is written at most once per reason
+    /// and window, and the line that follows a quiet stretch reports how many
+    /// reports of its reason wrote none.
     #[test]
     fn refused_push_warn_is_rate_limited() {
         use std::time::{Duration, Instant};
 
-        let reason = "key 'k': OR tag is empty";
-        let refusal = OperationError::SchemaInvalid {
-            map_name: "m".to_string(),
-            errors: vec![reason.to_string()],
-        };
         // A LOCAL limiter with injected times: the process-wide one is shared
-        // with every other test that has a push refused.
+        // with every other test that has an entry refused.
         let log = RefusedPushLog::new();
         let start = Instant::now();
         let at = |millis: u64| start + Duration::from_millis(millis);
 
-        assert_eq!(
-            log.line_due(&refusal, at(0)),
-            Some((reason, 0)),
-            "the first refusal writes the line, with nothing suppressed before it"
-        );
-        for millis in [0, 1, 1_000, 30_000, 59_999] {
+        for reason in PushRefusal::ALL {
+            let due = |millis| log.line_due(reason, at(millis));
             assert_eq!(
-                log.line_due(&refusal, at(millis)),
-                None,
-                "a refusal {millis} ms after the line is inside the window"
+                due(0),
+                Some(0),
+                "{reason:?}: the first report writes the line, whatever the other reasons wrote"
             );
+            for millis in [0, 1, 1_000, 30_000, 59_999] {
+                assert_eq!(
+                    due(millis),
+                    None,
+                    "{reason:?}: a report {millis} ms after the line is inside the window"
+                );
+            }
+            assert_eq!(
+                due(60_000),
+                Some(5),
+                "{reason:?}: the first report after the window writes the line and says five were \
+                 suppressed"
+            );
+            // The window restarts at the line just written, and the count with it.
+            assert_eq!(due(60_001), None);
+            assert_eq!(due(119_999), None);
+            assert_eq!(due(120_000), Some(2));
+            // A report long after the last line has nothing suppressed to say.
+            assert_eq!(due(600_000), Some(0));
+            // A clock reading older than the last line counts as inside the window.
+            assert_eq!(due(0), None);
         }
-        assert_eq!(
-            log.line_due(&refusal, at(60_000)),
-            Some((reason, 5)),
-            "the first refusal after the window writes the line and reports the five suppressed"
-        );
-        // The window restarts at the line just written, and the count with it.
-        assert_eq!(log.line_due(&refusal, at(60_001)), None);
-        assert_eq!(log.line_due(&refusal, at(119_999)), None);
-        assert_eq!(log.line_due(&refusal, at(120_000)), Some((reason, 2)));
-        // A refusal long after the last line has nothing to report.
-        assert_eq!(log.line_due(&refusal, at(600_000)), Some((reason, 0)));
-        // A clock reading older than the last line counts as inside the window.
-        assert_eq!(log.line_due(&refusal, at(0)), None);
     }
 
     // -----------------------------------------------------------------------
@@ -6886,13 +7044,11 @@ mod tests {
 
     /// When the pre-scan cannot read a slot the push fails closed: it gets the
     /// transient error, never an acceptance and never the permanent refusal,
-    /// nothing of any entry is merged or broadcast, and the failure is not
-    /// counted as a refused push (TG-MRK-001).
+    /// nothing of any entry is merged or broadcast, and the failure takes no
+    /// window of the operator line (TG-MRK-001).
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // two tag positions, their controls and the limiter, asserted once
+    #[allow(clippy::too_many_lines)] // two tag positions and their controls, asserted once
     async fn push_whose_tag_lookup_cannot_read_the_slot_fails_closed() {
-        use std::time::{Duration, Instant};
-
         const MAP: &str = "push-unreadable";
         const CLEAN: &str = "clean-first";
         const BAD: &str = "unreadable";
@@ -6964,13 +7120,19 @@ mod tests {
             }
 
             // Control for the injected failure: the same push with a readable
-            // slot is the PERMANENT refusal, so `Internal` above is the read's
-            // doing and nothing else's.
+            // slot loses the offending entry and stores the clean one, so
+            // `Internal` above is the read's doing and nothing else's.
             let probed = probed_push_service();
             let result = Arc::clone(&probed.svc).oneshot(push()).await;
-            if let Err(problem) = inadmissible_tag_refusal(&result, MAP, BAD, "a#b") {
+            let clean = slot_image(&probed.factory, MAP, CLEAN).await;
+            let bad = slot_image(&probed.factory, MAP, BAD).await;
+            if !matches!(result, Ok(OperationResponse::Empty))
+                || clean != "live [\"1:0:n-1\"] / tombstones []"
+                || bad != "absent"
+            {
                 failures.push(format!(
-                    "control, {label} \"a#b\" on a readable slot: {problem}"
+                    "control, {label} \"a#b\" on a readable slot: {result:?}, the clean entry is \
+                     {clean}, the offending one {bad}"
                 ));
             }
         }
@@ -6997,63 +7159,6 @@ mod tests {
                     "control, an accepted push: want Ok and 1 broadcast, got {result:?} and \
                      {broadcasts}"
                 ));
-            }
-        }
-
-        // The handler hands whatever error ended the pre-scan to the limiter,
-        // and the limiter is where "is this a refused push" is decided. The
-        // process-wide limiter is shared with every other test that has a push
-        // refused, so the decision is proven on a local one: a failed read
-        // writes no line, takes no window and adds nothing to the suppressed
-        // count.
-        {
-            let unreadable = OperationError::Internal(anyhow::anyhow!("injected load failure"));
-            let reason = "key 'k': refused";
-            let refusal = OperationError::SchemaInvalid {
-                map_name: MAP.to_string(),
-                errors: vec![reason.to_string()],
-            };
-            let log = RefusedPushLog::new();
-            let start = Instant::now();
-            let at = |secs: u64| start + Duration::from_secs(secs);
-
-            let mut steps: Vec<String> = Vec::new();
-            if log.line_due(&unreadable, at(0)).is_some() {
-                steps.push("a failed read wrote the line".to_string());
-            }
-            // Had the failed read taken the window, this refusal would be
-            // suppressed.
-            let first = log.line_due(&refusal, at(0));
-            if first != Some((reason, 0)) {
-                steps.push(format!(
-                    "the first refusal after a failed read: {first:?}, want the line with 0 \
-                     suppressed"
-                ));
-            }
-            for secs in [1, 2, 3] {
-                if log.line_due(&unreadable, at(secs)).is_some() {
-                    steps.push("a failed read inside the window wrote the line".to_string());
-                }
-            }
-            let suppressed_one = log.line_due(&refusal, at(4));
-            if suppressed_one.is_some() {
-                steps.push(format!(
-                    "a refusal inside the window: {suppressed_one:?}, want no line"
-                ));
-            }
-            if log.line_due(&unreadable, at(61)).is_some() {
-                steps.push("a failed read after the window wrote the line".to_string());
-            }
-            // One refusal was suppressed; the four failed reads were not.
-            let next = log.line_due(&refusal, at(61));
-            if next != Some((reason, 1)) {
-                steps.push(format!(
-                    "the first refusal after the window: {next:?}, want the line with 1 \
-                     suppressed"
-                ));
-            }
-            if !steps.is_empty() {
-                failures.push(format!("limiter: {}", steps.join("; ")));
             }
         }
 
@@ -7143,10 +7248,10 @@ mod tests {
         }
 
         // Control for (A): the probes DO see a pre-scan lookup. The same push
-        // with one inadmissible tag in its last entry is refused before the
-        // merge loop starts, so everything counted is the pre-scan's: exactly
-        // the refused key's read and the refused key's store, and nothing for
-        // the three admissible entries ahead of it.
+        // with one inadmissible tag in its last entry loses that entry and is
+        // turned away at its first: the pre-scan adds exactly the refused key's
+        // read and the refused key's store, ahead of the merge loop's one store,
+        // and nothing for the three admissible entries.
         {
             let (probed, ctx) = gated_out().await;
             let mut entries = clean_entries();
@@ -7155,14 +7260,17 @@ mod tests {
                 .oneshot(push_entries(ctx, MAP, entries))
                 .await;
             let (loaded, created) = (probed.loads.loaded(), probed.stores.created());
-            let refusal = inadmissible_tag_refusal(&result, MAP, &keys[3], "a|b");
-            if refusal.is_err() || loaded != [keys[3].clone()] || created != [store_of(&keys[3])] {
+            if !matches!(result, Ok(OperationResponse::Empty))
+                || loaded != [keys[3].clone()]
+                || created != [store_of(&keys[3]), store_of(&keys[0])]
+            {
                 failures.push(format!(
-                    "(A) control, an inadmissible tag in the last entry: want the refusal, loads \
-                     [{:?}] and the one store {:?}, got {refusal:?}, loads {loaded:?}, stores \
-                     {created:?}",
+                    "(A) control, an inadmissible tag in the last entry: want Ok(Empty), loads \
+                     [{:?}] and the stores {:?} and {:?}, got {result:?}, loads {loaded:?}, \
+                     stores {created:?}",
                     keys[3],
-                    store_of(&keys[3])
+                    store_of(&keys[3]),
+                    store_of(&keys[0])
                 ));
             }
         }
@@ -7235,6 +7343,486 @@ mod tests {
             failures.len(),
             failures.join("\n  ")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Refused entries of a push: the store's per-record limit, what the
+    // neighbours cost, and how refusals are counted and said (TG-WB-012,
+    // TG-OR-009)
+    // -----------------------------------------------------------------------
+
+    /// A WAL that only counts its frames.
+    #[derive(Default)]
+    struct FrameCount(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl crate::storage::wal::Wal for FrameCount {
+        async fn append(
+            &self,
+            _partition: u32,
+            _entry: &crate::storage::wal::WalEntry,
+        ) -> anyhow::Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn mark_applied(&self, _partition: u32, _sequence: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn unapplied(
+            &self,
+            _partition: u32,
+        ) -> anyhow::Result<Vec<crate::storage::wal::WalEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn durable_applied(&self, _partition: u32) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// A sync service over a write-behind store that never flushes on its own,
+    /// with a subscriber of `map`.
+    struct BufferedRig {
+        svc: Arc<SyncService>,
+        factory: Arc<RecordStoreFactory>,
+        wal: Arc<FrameCount>,
+        subscriber_rx: tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>,
+    }
+
+    impl BufferedRig {
+        fn new(map: &str, capacity: u64, max_record_charge: u64) -> Self {
+            use crate::storage::datastores::{
+                WalBootstrap, WriteBehindConfig, WriteBehindDataStore,
+            };
+
+            let wal = Arc::new(FrameCount::default());
+            let store = WriteBehindDataStore::new_with_wal(
+                Arc::new(NullDataStore) as Arc<dyn MapDataStore>,
+                WriteBehindConfig {
+                    flush_interval_ms: 600_000,
+                    capacity,
+                    max_record_charge,
+                    ..WriteBehindConfig::default()
+                },
+                Some(WalBootstrap {
+                    wal: Arc::clone(&wal) as Arc<dyn crate::storage::wal::Wal>,
+                    sequence_start: 1,
+                }),
+            );
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                store as Arc<dyn MapDataStore>,
+                Vec::new(),
+            ));
+            let connections = Arc::new(ConnectionRegistry::new());
+            let queries = Arc::new(QueryRegistry::new());
+            let svc = Arc::new(SyncService::new(
+                Arc::new(MerkleSyncManager::default()),
+                Arc::clone(&factory),
+                Arc::clone(&connections),
+                Arc::clone(&queries),
+            ));
+            let (_, subscriber_rx) = register_client(&connections, &queries, Some(map));
+            Self {
+                svc,
+                factory,
+                wal,
+                subscriber_rx,
+            }
+        }
+
+        async fn push(
+            &self,
+            map: &str,
+            entries: Vec<ORMapEntry>,
+        ) -> Result<OperationResponse, OperationError> {
+            Arc::clone(&self.svc)
+                .oneshot(push_entries(make_ctx(service_names::SYNC), map, entries))
+                .await
+        }
+
+        async fn slot(&self, map: &str, key: &str) -> Option<RecordValue> {
+            self.factory
+                .get_or_create(map, hash_to_partition(key))
+                .get(key, false)
+                .await
+                .expect("read the slot")
+                .map(|record| record.value)
+        }
+
+        /// Keys of the `OR_ADD` events since the last call.
+        fn announced(&mut self) -> Vec<String> {
+            received_events(&mut self.subscriber_rx)
+                .into_iter()
+                .map(|event| event.key)
+                .collect()
+        }
+
+        fn frames(&self) -> usize {
+            self.wal.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A pushed entry of one record whose value is `len` bytes long.
+    fn sized_entry(key: &str, tag: &str, len: usize) -> ORMapEntry {
+        let mut entry = pushed_entry(key, &[tag], &[]);
+        entry.records[0].value = rmpv::Value::String("v".repeat(len).into());
+        entry
+    }
+
+    /// An entry that would grow its slot past the per-record limit is refused
+    /// alone: it changes nothing, announces nothing, and the entry behind it is
+    /// merged. At the key bound, which refuses for now and not for good, the
+    /// push still stops (TG-WB-012).
+    #[tokio::test]
+    async fn an_entry_over_the_record_limit_does_not_stop_the_push() {
+        use crate::storage::record::{live_census, tombstone_bytes};
+        use crate::storage::tombstone_gauge::{with_gauge_sink, IsolatedGauge};
+
+        const MAP: &str = "full-slot";
+        const CAP: u64 = 4_000;
+
+        with_gauge_sink(Arc::new(IsolatedGauge::new()), async {
+            let mut rig = BufferedRig::new(MAP, 10_000, CAP);
+            rig.push(MAP, vec![sized_entry("full", "s1", 2_500)])
+                .await
+                .expect("seed the slot above half the limit");
+            assert_eq!(rig.announced(), ["full"]);
+            let seeded = rig.slot(MAP, "full").await;
+            assert!(seeded.is_some());
+            let live = live_census();
+
+            let mut over = sized_entry("full", "x1", 1_500);
+            over.tombstones.push("gone".to_string());
+            let result = rig
+                .push(
+                    MAP,
+                    vec![
+                        sized_entry("ahead", "a1", 10),
+                        over,
+                        sized_entry("behind", "b1", 10),
+                    ],
+                )
+                .await;
+            assert!(
+                matches!(result, Ok(OperationResponse::Empty)),
+                "got {result:?}"
+            );
+            for key in ["ahead", "behind"] {
+                assert_eq!(
+                    stored_record_count(&rig.factory, MAP, key).await,
+                    1,
+                    "{key:?} is stored"
+                );
+            }
+            assert_eq!(rig.slot(MAP, "full").await, seeded, "the full slot");
+            assert_eq!(
+                (live_census().entries, live_census().tag_bytes),
+                (live.entries + 2, live.tag_bytes + 4),
+                "the census counts the two stored records only"
+            );
+            assert_eq!(tombstone_bytes(), 0);
+            assert_eq!(rig.announced(), ["ahead", "behind"]);
+        })
+        .await;
+
+        // The key bound at two keys: "held" is buffered already, so its write
+        // would be admitted if the push went on past the refused key.
+        let mut rig = BufferedRig::new(MAP, 2, CAP);
+        rig.push(MAP, vec![sized_entry("held", "h1", 10)])
+            .await
+            .expect("seed the buffered key");
+        let held = rig.slot(MAP, "held").await;
+        let _ = rig.announced();
+        let result = rig
+            .push(
+                MAP,
+                vec![
+                    sized_entry("fits", "f1", 10),
+                    sized_entry("refused", "r1", 10),
+                    sized_entry("held", "h2", 10),
+                ],
+            )
+            .await;
+        assert!(
+            matches!(result, Err(OperationError::Internal(_))),
+            "a transient refusal ends the push, got {result:?}"
+        );
+        assert_eq!(stored_record_count(&rig.factory, MAP, "fits").await, 1);
+        assert_eq!(rig.slot(MAP, "refused").await, None);
+        assert_eq!(rig.slot(MAP, "held").await, held, "not reached");
+        assert_eq!(rig.announced(), ["fits"]);
+    }
+
+    /// The neighbours of a refused entry come back at every sync: each is
+    /// written once more, which re-persists a slot whose earlier write failed,
+    /// and none is announced again.
+    #[tokio::test]
+    async fn neighbours_of_a_refused_entry_are_written_and_not_announced() {
+        use crate::storage::record::{live_census, tombstone_bytes};
+        use crate::storage::tombstone_gauge::{with_gauge_sink, IsolatedGauge};
+
+        const MAP: &str = "neighbours";
+        const K: usize = 5;
+
+        with_gauge_sink(Arc::new(IsolatedGauge::new()), async {
+            let mut rig = BufferedRig::new(MAP, 10_000, u64::MAX);
+            let keys: Vec<String> = (0..K).map(|i| format!("known-{i}")).collect();
+            let known = || {
+                keys.iter()
+                    .map(|key| pushed_entry(key, &["1:0:n-1"], &["0:0:n-1"]))
+                    .collect::<Vec<_>>()
+            };
+            rig.push(MAP, known()).await.expect("seed the keys");
+            assert_eq!(rig.announced(), keys, "fixture: the listener hears");
+            assert_eq!(rig.frames(), K, "fixture: one frame for each key");
+
+            let mut seeded = Vec::new();
+            for key in &keys {
+                seeded.push(rig.slot(MAP, key).await);
+            }
+            let census = (live_census(), tombstone_bytes());
+
+            for round in 1..=2 {
+                let mut entries = vec![pushed_entry("refused", &["a|b"], &[])];
+                entries.extend(known());
+                let result = rig.push(MAP, entries).await;
+                assert!(
+                    matches!(result, Ok(OperationResponse::Empty)),
+                    "round {round}: {result:?}"
+                );
+                assert_eq!(
+                    rig.frames(),
+                    K + round * K,
+                    "round {round}: one frame for each neighbour"
+                );
+                assert_eq!(rig.announced(), Vec::<String>::new(), "round {round}");
+                for (key, before) in keys.iter().zip(&seeded) {
+                    assert_eq!(&rig.slot(MAP, key).await, before, "round {round}, {key}");
+                }
+                assert_eq!((live_census(), tombstone_bytes()), census, "round {round}");
+            }
+        })
+        .await;
+    }
+
+    /// Runs `body` on a runtime of its own with `recorder` as its thread's
+    /// metrics recorder: the binding is per thread and takes a plain closure.
+    fn block_on_under(
+        recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+        body: impl Future<Output = ()>,
+    ) {
+        metrics::with_local_recorder(recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(body);
+        });
+    }
+
+    /// The refused-entries series of a rendering: policy, tag, record limit;
+    /// `None` for a series that is absent.
+    fn refused_series(rendered: &str) -> [Option<u64>; 3] {
+        ["policy", "tag", "record_limit"].map(|reason| {
+            let series = format!("topgun_or_push_entries_refused_total{{reason=\"{reason}\"}} ");
+            rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(&series))
+                .and_then(|value| value.parse().ok())
+        })
+    }
+
+    /// Every refused entry is counted once under its reason, by the layer that
+    /// refused it, whatever becomes of the push afterwards.
+    #[test]
+    fn refused_entries_are_counted_and_said_by_reason() {
+        use tower::Layer;
+
+        use crate::service::middleware::authorization::AuthorizationLayer;
+        use crate::service::operation::CallerOrigin;
+        use crate::service::policy::{
+            InMemoryPolicyStore, PermissionAction, PermissionPolicy, PolicyEffect, PolicyEvaluator,
+            PolicyStore,
+        };
+
+        const MAP: &str = "counted";
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        block_on_under(&recorder, async {
+            let probed = probed_push_service();
+            assert_eq!(
+                refused_series(&handle.render()),
+                [Some(0); 3],
+                "every series is there before the first push"
+            );
+            let policies = Arc::new(InMemoryPolicyStore::new());
+            policies
+                .upsert_policy(PermissionPolicy {
+                    id: "ok-keys".to_string(),
+                    map_pattern: MAP.to_string(),
+                    key_pattern: Some("ok:*".to_string()),
+                    action: PermissionAction::Write,
+                    effect: PolicyEffect::Allow,
+                    condition: None,
+                })
+                .await
+                .expect("store the policy");
+            let mut pipeline = AuthorizationLayer::new(Arc::new(PolicyEvaluator::new(policies)))
+                .layer(Arc::clone(&probed.svc));
+            let mut push = |entries| {
+                let mut ctx = make_ctx(service_names::SYNC);
+                ctx.caller_origin = CallerOrigin::Client;
+                pipeline.call(push_entries(ctx, MAP, entries))
+            };
+            let clean = |key: &str| pushed_entry(key, &["1:0:n-1"], &[]);
+
+            let result = push(vec![
+                clean("no:1"),
+                clean("ok:1"),
+                pushed_entry("ok:bad", &["a|b"], &[]),
+                clean("no:2"),
+                clean("ok:2"),
+            ])
+            .await;
+            assert!(
+                matches!(result, Ok(OperationResponse::Empty)),
+                "got {result:?}"
+            );
+            assert_eq!(
+                refused_series(&handle.render()),
+                [Some(2), Some(1), Some(0)]
+            );
+
+            let result = push(vec![clean("no:1"), clean("no:2"), clean("no:3")]).await;
+            assert!(
+                matches!(result, Err(OperationError::Forbidden { .. })),
+                "got {result:?}"
+            );
+            assert_eq!(
+                refused_series(&handle.render()),
+                [Some(5), Some(1), Some(0)]
+            );
+
+            // The tag refusal ahead of the unreadable slot was never decided
+            // for the push, so it is not counted; the policy's was.
+            probed.loads.set_unreadable(Some("ok:unreadable"));
+            let result = push(vec![
+                clean("no:1"),
+                pushed_entry("ok:bad", &["a|b"], &[]),
+                pushed_entry("ok:unreadable", &["a|b"], &[]),
+                clean("no:2"),
+            ])
+            .await;
+            assert!(
+                matches!(result, Err(OperationError::Internal(_))),
+                "got {result:?}"
+            );
+            assert_eq!(
+                refused_series(&handle.render()),
+                [Some(7), Some(1), Some(0)]
+            );
+        });
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        block_on_under(&recorder, async {
+            let rig = BufferedRig::new(MAP, 10_000, 4_000);
+            for (tag, refused) in [("s1", 0), ("x1", 1)] {
+                rig.push(MAP, vec![sized_entry("full", tag, 2_500)])
+                    .await
+                    .expect("a full slot does not fail the push");
+                assert_eq!(
+                    refused_series(&handle.render()),
+                    [Some(0), Some(0), Some(refused)]
+                );
+            }
+        });
+    }
+
+    /// Runs `body` on a runtime of its own and returns the lines it logged at
+    /// `WARN` and above.
+    pub(crate) fn warnings_of(body: impl Future<Output = ()>) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        crate::storage::wal::with_thread_subscriber(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(body);
+        });
+        let bytes = log.0.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).expect("utf-8 log");
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// A push writes one line for each reason, with how many entries it lost for
+    /// it: the tag's names the key of the first, the record limit's names none,
+    /// and neither a tag nor a value.
+    #[test]
+    fn a_push_says_once_per_reason_how_many_entries_it_lost() {
+        const MAP: &str = "said";
+        let lines = warnings_of(async {
+            let mut rig = BufferedRig::new(MAP, 10_000, 4_000);
+            Arc::get_mut(&mut rig.svc)
+                .expect("the rig holds the one reference")
+                .refused_log = Box::leak(Box::new(RefusedPushLog::new()));
+            let seeds = ["full-1", "full-2"].map(|key| sized_entry(key, "s1", 2_500));
+            rig.push(MAP, seeds.to_vec()).await.expect("seed");
+            let push = || {
+                vec![
+                    pushed_entry("bad-1", &["x|y"], &[]),
+                    sized_entry("full-1", "o1", 2_500),
+                    pushed_entry("bad-2", &["x|y"], &[]),
+                    sized_entry("full-2", "o1", 2_500),
+                    pushed_entry("bad-3", &["x|y"], &[]),
+                ]
+            };
+            for _ in 0..2 {
+                rig.push(MAP, push()).await.expect("the push goes on");
+            }
+        });
+        let [tag, limit] = lines.as_slice() else {
+            panic!("want one line for each reason, got {lines:#?}");
+        };
+        for (line, wanted) in [
+            (
+                tag,
+                ["reason=\"tag\"", "refused=3", "suppressed=0", "bad-1"],
+            ),
+            (
+                limit,
+                ["reason=\"record_limit\"", "refused=2", "suppressed=0", MAP],
+            ),
+        ] {
+            assert!(line.contains("WARN"), "{line}");
+            for part in wanted {
+                assert!(line.contains(part), "{part} is missing: {line}");
+            }
+            for hidden in ["x|y", "vvv", "full-", "bad-2"] {
+                assert!(!line.contains(hidden), "{hidden} is shown: {line}");
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -8226,9 +8814,9 @@ mod tests {
     }
 
     /// A known tag re-pushed with another `ttlMs` keeps its stored TTL, bumps
-    /// nothing, and is broadcast with the TTL it keeps.
+    /// nothing, and is not broadcast again.
     #[tokio::test]
-    async fn push_diff_known_tag_broadcasts_its_stored_ttl() {
+    async fn push_diff_known_tag_keeps_its_stored_ttl() {
         const MAP: &str = "ttl-push-known";
         let mut rig = stamp_rig(MAP);
         let first = client_record("first", SERVER_MS, "1:0:c");
@@ -8252,12 +8840,7 @@ mod tests {
                 Some(60_000),
                 "{other_ttl:?}: stored TTL kept"
             );
-            let sent: Vec<_> = rig.or_adds().iter().map(|r| r.ttl_ms).collect();
-            assert_eq!(
-                sent,
-                vec![Some(60_000)],
-                "{other_ttl:?}: broadcast as stored"
-            );
+            assert_eq!(rig.or_adds(), vec![], "{other_ttl:?}: nothing new to say");
         }
         assert_eq!(
             rig.factory.ttl_write_generation(MAP),

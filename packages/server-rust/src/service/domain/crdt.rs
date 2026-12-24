@@ -2167,9 +2167,11 @@ fn slot_holds_or_tag(value: Option<&RecordValue>, tag: &str) -> bool {
 /// - `tags` must yield every tag the request would store verbatim under `key`
 ///   (for a pushed entry: its record tags, then its tombstone tags), and no tag
 ///   the server will replace with one it generates.
-/// - Return the error as the request's result. Neither error may be turned
-///   into a success, and the two must not be confused: one is permanent, the
-///   other is retried.
+/// - Refuse what the tags belong to. An op, or a batch of ops, ends with the
+///   error as its result. A push leaves out the one entry `SchemaInvalid` was
+///   returned for and merges the others, and only `Internal` ends it. The two
+///   must not be confused: one is permanent, the other is retried, so an
+///   entry whose slot could not be read is never left out as refused.
 ///
 /// The verdict describes the slot at the time of the read. A writer that drops
 /// the tag between this call and the apply can let the request re-add a tag
