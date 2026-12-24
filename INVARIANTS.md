@@ -2084,7 +2084,7 @@ weaker than a test.
   holds the new value, dirty, reads return it and subscribers, the Merkle tree and the indexes were
   given it; it has no WAL frame, so a restart before a later write of the key stores it loses
   it.
-- **A client's push diff** is merged up to the first refused entry; the rest waits for the
+- **A client's push diff** is merged up to the first entry refused at a bound; the rest waits for the
   client's next connection, which runs its Merkle walk again — nothing is lost, the client keeps
   its records. A mid-connection re-push is TODO-981.
 - **Live gauges during a blocked commit.** `topgun_write_behind_buffered_entries`,
@@ -2209,8 +2209,9 @@ weaker than a test.
   `write_ops` after the cache fill), `drop_tenant`; `rocks_engine.rs` — the size check of `write`.
 - **Enforcing test:** `write_behind.rs::a_store_refused_map_name_is_refused_before_the_wal_append`,
   `engine_store_tests.rs::concurrent_admissions_never_promise_more_ids_than_are_left`,
-  `default_record_store.rs::an_or_write_that_would_grow_a_slot_past_the_cap_is_refused_before_it_changes_anything`
-  `sync.rs::an_entry_over_the_record_limit_does_not_stop_the_push` and
+  `default_record_store.rs::an_or_write_that_would_grow_a_slot_past_the_cap_is_refused_before_it_changes_anything`,
+  `sync.rs::an_entry_over_the_record_limit_does_not_stop_the_push`,
+  `sync.rs::a_push_is_cut_among_entries_over_the_record_limit` and
   `rocks_engine.rs::an_entry_above_the_engine_limit_refuses_the_whole_batch`. All run in CI
   (`cargo test`). The table below lists the others.
 - **Violation consequence:** an acknowledged write the store refuses for ever — retried for the
@@ -2248,6 +2249,11 @@ weaker than a test.
   72, `cause="inconsistent"`, instead of losing the write.
 - **A slot written past the cap before this check** stays readable and can shrink; it refuses
   every growing write until it is below the cap again.
+- **A push of many entries over the cap** may end before its last entry. Each refusal clones and walks
+  its slot, so after each the push gives its task back and the operation's time limit (5 s by default)
+  can cut it. What it merged, announced and counted before stays; the entries behind the cut wait for
+  the client's next connection (TODO-981), no prune pass is asked for, and the operator line for this
+  reason, written when the merge ends, is not written. One refusal itself is not cut.
 - **To the client both refusals are temporary** (the transient `internal`): it keeps resending a
   doomed op. A permanent error kind is out of scope.
 - **Early exhaustion.** A promise whose write is refused after admission (a WAL append failure, a
@@ -3121,7 +3127,7 @@ weaker than a test.
   device replica that held such a tag before the rule is outside this note (tracker TODO-737).
 - **Maintaining code:** the sort and the empty-slot early return in `merkle_leaf_hash`; the
   code-point sort in `hashORMapLeaf`, and the presence rule in `ORMapMerkleTree.update`.
-- **Enforcing test:** Rust arm `or_leaf_hash_matches_oracle_and_ignores_input_order` and `empty_or_slot_yields_no_leaf` (`map_data_store.rs`); tag-admissibility arms `or_op_with_an_inadmissible_tag_is_refused_before_the_batch_applies` and `a_stored_inadmissible_tag_stays_removable` (`service/domain/crdt.rs`), `a_push_loses_only_the_entry_with_an_inadmissible_tag` and `both_or_ingest_paths_refuse_the_same_tags` (`service/domain/sync.rs`); TS arm `hashORMapLeaf is independent of tag and tombstone input order` (`packages/core/src/__tests__/merkle-vectors.test.ts`).
+- **Enforcing test:** Rust arm `or_leaf_hash_matches_oracle_and_ignores_input_order` and `empty_or_slot_yields_no_leaf` (`map_data_store.rs`); tag-admissibility arms `or_op_with_an_inadmissible_tag_is_refused_before_the_batch_applies` and `a_stored_inadmissible_tag_stays_removable` (`service/domain/crdt.rs`), `a_push_loses_only_the_entry_with_an_inadmissible_tag`, `a_push_is_cut_while_its_tags_are_judged` and `both_or_ingest_paths_refuse_the_same_tags` (`service/domain/sync.rs`); TS arm `hashORMapLeaf is independent of tag and tombstone input order` (`packages/core/src/__tests__/merkle-vectors.test.ts`).
   The proptest shuffles the input order of `records` and of `tombstones` and asserts an equal hash,
   and pins the streamed hash to the joined-string formula it replaced. Both languages are pinned to
   one golden vector file (`packages/core-rust/tests/fixtures/merkle_vectors.json`) by
@@ -3250,8 +3256,10 @@ weaker than a test.
   leaf confirms no epoch, and such a record can be the only difference: the device then holds the
   prune back until it is more than 1000 epochs behind, inside the bound of `TG-OR-010`, is answered
   with a full resync and drops the record (TODO-1193). A
-  very large map may take several syncs: the server gives a message a bounded time, and what it did
-  not store in it waits for the next connection (TODO-981).
+  very large map may take several syncs: the server gives a message a bounded time (5 s by default),
+  and what it did not store in it waits for the next connection (TODO-981). A push cut while its tags
+  are judged has merged nothing, and counts and logs none of the tags refused until then. It can be
+  cut there after each entry whose slot had to be read, that is one with an inadmissible tag.
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
   map and kind inside `MerkleSession`, `map_data_store.rs`); the on-demand flat fold of the
   in-memory fallback (`MerkleSyncManager::aggregate_lww_root_hash` / `aggregate_ormap_root_hash` /
@@ -4321,12 +4329,15 @@ weaker than a test.
   `ORMapPushDiff` or `EntryProcessBatch` with no entries) is evaluated with none: an allow with a
   `keyPattern` does not match it and a deny with one applies.
 - **Stated limits:** removes are evaluated as writes, so a write rule's `keyPattern` governs them
-  and no `remove` rule may carry one (TODO-1043).
+  and no `remove` rule may carry one (TODO-1043). The judging of a push waits only where the policy
+  store does, and the stores of the server do not: the time limit does not cut it. Past it, a push
+  the limit cuts loses its other entries until the next connection (TG-MRK-002, TG-WB-012, TODO-981).
 - **Maintaining code:** `service/middleware/authorization.rs` `extract_targets`,
   `evaluate_and_dispatch`, `admit_push`; `service/policy/mod.rs` `PolicyEvaluator::evaluate_key`,
   `PolicyEvaluator::rules_for`, `MapRules::decide`, `map_applies`, `key_applies`, `validate_policy`.
-- **Enforcing test:** `key_pattern_is_checked_against_every_key_an_operation_writes` and
-  `a_push_reaches_the_service_without_its_denied_entries` (`authorization.rs`),
+- **Enforcing test:** `key_pattern_is_checked_against_every_key_an_operation_writes`,
+  `a_push_reaches_the_service_without_its_denied_entries` and
+  `a_late_call_that_panics_or_is_cut_blocks_no_later_operation` (`authorization.rs`),
   `unfilled_key_pattern_in_a_deny_denies_every_key` and
   `rules_read_once_decide_every_key_on_its_own` (`mod.rs`),
   `policy_list_returns_key_pattern` (`admin.rs`); at the wire the forged-`ownerId` case of

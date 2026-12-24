@@ -149,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     each refused entry, present at zero from the start, and one `WARN` line per reason at most every
     60 s.
   - A push that loses only some entries counts as `ok` in `topgun_operations_total` and no longer in
-    `topgun_operation_errors_total{error="forbidden"}`; one that loses all of them still does.
+    `topgun_operation_errors_total{error="forbidden"}`; one whose entries the policy all denied still
+    does.
   - A push sends an `OR_ADD` event only for a record it newly stored, no longer for a value the server
     already had.
   - The start-up `WARN` about a legacy tombstone corpus no longer advises to recreate the datastore,
