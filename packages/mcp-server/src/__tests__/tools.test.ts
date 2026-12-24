@@ -820,6 +820,23 @@ describe('MCP Tools', () => {
       expect(result.content[0].text).toContain('Selectivity: 50');
     });
 
+    it('counts what the query would find', async () => {
+      const ctx = createTestContext();
+      const map = (ctx.client as unknown as MockTopGunClient).getMap('people');
+      map.set('a', { address: { city: 'Kyiv' }, tags: ['x'] });
+      map.set('b', { address: { city: 'Lviv' }, tags: ['x'], left: null });
+
+      for (const [filter, count] of [
+        [{ 'address.city': 'Kyiv' }, 1],
+        [{ tags: ['x'] }, 2],
+        [{ left: null }, 0],
+        [{ _key: 'b' }, 1],
+      ] as const) {
+        const result = await handleExplain({ map: 'people', filter }, ctx);
+        expect(result.content[0].text).toContain(`Estimated Results: ${count}`);
+      }
+    });
+
     it('should provide recommendations for large datasets', async () => {
       const ctx = createTestContext();
       const map = (ctx.client as unknown as MockTopGunClient).getMap('tasks');

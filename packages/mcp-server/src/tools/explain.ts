@@ -2,6 +2,7 @@
  * topgun_explain - Explain how a query would be executed
  */
 
+import { evaluatePredicate, Predicates } from '@topgunbuild/core';
 import type { MCPTool, MCPToolResult, ToolContext } from '../types';
 import { ExplainArgsSchema, toolSchemas, type ExplainArgs } from '../schemas';
 import { fetchServerRecords, ServerReadUnsettledError } from './serverRead';
@@ -68,23 +69,15 @@ export async function handleExplain(rawArgs: unknown, ctx: ToolContext): Promise
     let totalRecords = 0;
     let matchingRecords = 0;
 
-    for (const { value } of records) {
+    for (const { key, value } of records) {
       if (value !== null && typeof value === 'object') {
         totalRecords++;
 
-        // Check if matches filter
-        if (filter) {
-          let matches = true;
-          for (const [filterKey, filterValue] of Object.entries(filter)) {
-            if ((value as Record<string, unknown>)[filterKey] !== filterValue) {
-              matches = false;
-              break;
-            }
-          }
-          if (matches) matchingRecords++;
-        } else {
-          matchingRecords++;
-        }
+        // Counted as `topgun_query` would find them.
+        const matches = Object.entries(filter ?? {}).every((entry) =>
+          evaluatePredicate(Predicates.equal(...entry), value, key),
+        );
+        if (matches) matchingRecords++;
       }
     }
 
