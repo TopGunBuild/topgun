@@ -339,7 +339,42 @@ describe('dates in a query', () => {
     expect(live.getFilter()).toStrictEqual(filter);
   });
 
-  it('undefined in a list finds what has no such field, and not a null', async () => {
+  it.each([undefined, null])('`where` with %s finds no row on the device', async (owner) => {
+    const { client } = await start();
+    const map = client.getMap<string, Row>(MAP);
+    const write = () => {
+      map.set('none', {});
+      map.set('null', { owner: null });
+      map.set('ada', { owner: 'ada' });
+    };
+    write();
+    await settle();
+    const live = client.query(MAP, { where: { owner } });
+    const hybrid = client.hybridQuery(MAP, { where: { owner } });
+    live.subscribe(() => undefined);
+    hybrid.subscribe(() => undefined);
+    await settle();
+    write();
+    await settle();
+    expect([live.getSnapshot(), hybrid.getSnapshot()]).toEqual([[], []]);
+  });
+
+  it('a predicate finds a row whose whole value is 0, an empty text or false', async () => {
+    const { client } = await start();
+    const map = client.getMap<string, unknown>(MAP);
+    for (const [key, value] of Object.entries({ zero: 0, empty: '', no: false })) {
+      map.set(key, value);
+    }
+    map.set('gone', 1);
+    map.remove('gone');
+    await settle();
+    const live = client.query(MAP, { predicate: Predicates.isNull('owner') });
+    live.subscribe(() => undefined);
+    await settle();
+    expect(keysOf(live.getSnapshot() as never)).toEqual(['empty', 'no', 'zero']);
+  });
+
+  it('undefined in a list finds nothing, neither a missing field nor a null', async () => {
     const { client } = await start();
     client.getMap<string, Row>(MAP).set('none', {});
     client.getMap<string, Row>(MAP).set('null', { owner: null });
@@ -347,6 +382,6 @@ describe('dates in a query', () => {
     const live = client.query(MAP, { predicate: Predicates.isIn('owner', [undefined]) });
     live.subscribe(() => undefined);
     await settle();
-    expect(keysOf(live.getSnapshot())).toEqual(['none']);
+    expect(keysOf(live.getSnapshot())).toEqual([]);
   });
 });

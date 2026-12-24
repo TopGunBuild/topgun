@@ -1,4 +1,4 @@
-import { SortedMap, evaluatePredicate, toStorable } from '@topgunbuild/core';
+import { SortedMap, compareCodePoints, evaluatePredicate, toStorable } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import type { ChangeEvent } from './ChangeTracker';
 import { deepEqual } from './utils/deepEqual';
@@ -41,7 +41,8 @@ export interface QueryFilter {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record values are untyped here; the filter names their fields at run time
 export function matchesFilter(filter: QueryFilter, value: any): boolean {
   for (const [field, expected] of Object.entries(filter.where ?? {})) {
-    if (value[field] !== expected) return false;
+    // A value the caller does not have selects nothing, as in a predicate.
+    if (expected === undefined || expected === null || value[field] !== expected) return false;
   }
   return !filter.predicate || evaluatePredicate(filter.predicate, value);
 }
@@ -134,28 +135,6 @@ function sortRank(value: unknown): number {
     default:
       return 3;
   }
-}
-
-/**
- * Code-point order, the byte order of UTF-8 the server compares strings in.
- * UTF-16 code-unit order differs from it only where a surrogate meets a code
- * unit in U+E000..U+FFFF, so those are remapped before comparing.
- */
-function compareCodePoints(a: string, b: string): number {
-  if (a === b) return 0;
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    let x = a.charCodeAt(i);
-    let y = b.charCodeAt(i);
-    if (x !== y) {
-      if (x >= 0xd800 && y >= 0xd800) {
-        x = x <= 0xdfff ? x + 0x2000 : x - 0x800;
-        y = y <= 0xdfff ? y + 0x2000 : y - 0x800;
-      }
-      return x < y ? -1 : 1;
-    }
-  }
-  return a.length < b.length ? -1 : 1;
 }
 
 function compareSortValues(a: unknown, b: unknown): number {
