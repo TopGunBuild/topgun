@@ -2252,8 +2252,9 @@ weaker than a test.
 - **A push of many entries over the cap** may end before its last entry. Each refusal clones and walks
   its slot, so after each the push gives its task back and the operation's time limit (5 s by default)
   can cut it. What it merged, announced and counted before stays; the entries behind the cut wait for
-  the client's next connection (TODO-981), no prune pass is asked for, and the operator line for this
-  reason, written when the merge ends, is not written. One refusal itself is not cut.
+  the client's next connection (TODO-981), and if the refused entries before them use up the limit
+  there too, the push is cut at the same place again. No prune pass is asked for, and the operator line
+  for this reason, written when the merge ends, is not written. One refusal itself is not cut.
 - **To the client both refusals are temporary** (the transient `internal`): it keeps resending a
   doomed op. A permanent error kind is out of scope.
 - **Early exhaustion.** A promise whose write is refused after admission (a WAL append failure, a
@@ -3257,7 +3258,8 @@ weaker than a test.
   prune back until it is more than 1000 epochs behind, inside the bound of `TG-OR-010`, is answered
   with a full resync and drops the record (TODO-1193). A
   very large map may take several syncs: the server gives a message a bounded time (5 s by default),
-  and what it did not store in it waits for the next connection (TODO-981). A push cut while its tags
+  and what it did not store in it waits for the next connection (TODO-981); entries refused each time
+  can use up that time before the same place again. A push cut while its tags
   are judged has merged nothing, and counts and logs none of the tags refused until then. It can be
   cut there after each entry whose slot had to be read, that is one with an inadmissible tag.
 - **Maintaining code:** the flat session build in `durable_merkle.rs` (`build_session`, one trie per
