@@ -1,10 +1,9 @@
 import { SyncStatus } from './components/SyncStatus';
 import { TodoList } from './components/TodoList';
-import { ConflictLog } from './components/ConflictLog';
 
 /**
- * Root layout: header, SyncStatus banner (primary differentiator moment),
- * todo list, and ConflictLog panel (secondary detail for curious visitors).
+ * Root layout: header, SyncStatus banner (primary differentiator moment) and
+ * todo list.
  *
  * The SyncStatus banner is the headline: a visitor going offline, editing a
  * todo, then going back online will see it transition through
@@ -27,9 +26,6 @@ export default function App() {
         <div className="bg-white rounded-xl border border-gray-200 p-4">
           <TodoList />
         </div>
-
-        {/* Secondary panel: only visible after a conflict resolver fires */}
-        <ConflictLog />
       </main>
     </div>
   );

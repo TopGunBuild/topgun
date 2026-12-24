@@ -32,28 +32,8 @@ export type {
   JournalEventListener,
 };
 
-// Conflict Resolver exports
-export {
-  ConflictResolverDefSchema,
-  validateResolverCode,
-  BuiltInResolvers,
-  RESOLVER_FORBIDDEN_PATTERNS,
-  DEFAULT_RESOLVER_RATE_LIMITS,
-  compareHLCTimestamps,
-  deepMerge,
-} from './ConflictResolver';
-export type {
-  MergeContext,
-  MergeResult,
-  ConflictResolverFn,
-  ConflictResolverDef,
-  ResolverRateLimitConfig,
-  MergeRejection,
-} from './ConflictResolver';
-
 // Write rejection exports -- a write the server refused, presented rather than
-// rolled back. Sited beside MergeRejection: both the client and the React
-// bindings import it.
+// rolled back. Both the client and the React bindings import it.
 export type { WriteRejection, WriteRejectionCause } from './WriteRejection';
 
 export * from './utils/hash';

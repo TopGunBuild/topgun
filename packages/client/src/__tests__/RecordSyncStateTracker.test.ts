@@ -1,7 +1,7 @@
 import { RecordSyncStateTracker } from '../RecordSyncState';
 import type { OpLogObserver, TrackedOpLogEntry } from '../RecordSyncState';
 import { SyncState } from '../SyncState';
-import type { MergeRejection, Timestamp } from '@topgunbuild/core';
+import type { Timestamp } from '@topgunbuild/core';
 
 // --- Helpers ---------------------------------------------------------------
 
@@ -18,20 +18,8 @@ function makeOp(
   return { mapName, key, timestamp, synced };
 }
 
-function makeRejection(
-  mapName: string,
-  key: string,
-  timestamp: Timestamp,
-  reason = 'rejected by resolver',
-): MergeRejection {
-  return {
-    mapName,
-    key,
-    attemptedValue: { foo: 'bar' },
-    reason,
-    timestamp,
-    nodeId: timestamp.nodeId,
-  };
+function makeRejection(mapName: string, key: string, timestamp: Timestamp) {
+  return { mapName, key, timestamp };
 }
 
 // --- Tests -----------------------------------------------------------------
@@ -104,7 +92,7 @@ describe('RecordSyncStateTracker', () => {
     });
   });
 
-  describe('projection rule 1 (conflicted — MergeRejection >= latest opLog timestamp)', () => {
+  describe('projection rule 1 (conflicted — rejection >= latest opLog timestamp)', () => {
     it("flips to 'conflicted' when rejection timestamp > latest opLog timestamp", () => {
       const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);
       tracker.onAppend(makeOp('todos', 'k', ts(100)));

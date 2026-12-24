@@ -15,12 +15,8 @@ export type { QueryResultItem } from '@topgunbuild/client';
 export * from './hooks/usePNCounter';
 export * from './hooks/useEventJournal';
 
-// Merge rejection observer (built-in CRDT merge collisions, NOT custom
-// resolvers — that surface is on the v2.x WASM-sandbox roadmap).
-export * from './hooks/useMergeRejections';
-
 // Permanent server refusals (permission denied, schema violation, oversized
-// value) — the write the server will never accept, not a merge outcome.
+// value) — the write the server will never accept.
 export * from './hooks/useWriteRejections';
 
 // Full-Text Search hooks

@@ -1507,63 +1507,18 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   }
 
   // ============================================
-  // Conflict Resolver API
+  // Refused Writes and Sync State
   // ============================================
-
-  /**
-   * Get the conflict resolver client for registering custom merge resolvers.
-   *
-   * Conflict resolvers allow you to customize how merge conflicts are handled
-   * on the server. You can implement business logic like:
-   * - First-write-wins for booking systems
-   * - Numeric constraints (non-negative, min/max)
-   * - Owner-only modifications
-   * - Custom merge strategies
-   *
-   * @returns ConflictResolverClient instance
-   *
-   * @example
-   * ```typescript
-   * const resolvers = client.getConflictResolvers();
-   *
-   * // Register a first-write-wins resolver
-   * await resolvers.register('bookings', {
-   *   name: 'first-write-wins',
-   *   code: `
-   *     if (context.localValue !== undefined) {
-   *       return { action: 'reject', reason: 'Slot already booked' };
-   *     }
-   *     return { action: 'accept', value: context.remoteValue };
-   *   `,
-   *   priority: 100,
-   * });
-   *
-   * // Subscribe to merge rejections
-   * resolvers.onRejection((rejection) => {
-   *   console.log(`Merge rejected: ${rejection.reason}`);
-   *   // Optionally refresh local state
-   * });
-   *
-   * // List registered resolvers
-   * const registered = await resolvers.list('bookings');
-   * console.log('Active resolvers:', registered);
-   *
-   * // Unregister when done
-   * await resolvers.unregister('bookings', 'first-write-wins');
-   * ```
-   */
-  public getConflictResolvers() {
-    return this.syncEngine.getConflictResolverClient();
-  }
 
   /**
    * Subscribe to writes the server **permanently refused** — a permission
    * denial, a schema violation, an oversized value.
    *
-   * A refused write is never rolled back: the local value stays, and this event
-   * is how the application learns the server will not accept it. Retrying it
-   * cannot help, so the useful responses are to tell the user, or to write a
-   * different value.
+   * A refused write is not rolled back: the map keeps the value you wrote,
+   * unless the server sent another value of the key while the write was
+   * pending; that value then takes its place. This event is how the application
+   * learns the server will not accept the write. Retrying it cannot help, so
+   * the useful responses are to tell the user, or to write a different value.
    *
    * **These events are session-scoped and do NOT survive a page reload.** After
    * a reload the refused record reads as `'synced'` again, and a `'synced'`
@@ -1595,7 +1550,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
 
   /**
    * Get the per-record sync-state tracker — projects opLog mutations,
-   * connection state, and merge rejections into a four-state tag per
+   * connection state, and refused writes into a four-state tag per
    * (mapName, key). Used by React hooks (`useSyncState`, the
    * `*WithSyncState` companions) and by advanced consumers reading
    * sync state outside a query context.

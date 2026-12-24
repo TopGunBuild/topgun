@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
-# QA orchestrator for examples/templates/{todo,chat} acceptance criteria 5-9.
+# QA orchestrator for examples/templates/{todo,chat} acceptance criteria 5, 6, 8 and 9.
 # Drives gsd-browser through each scenario and stores before/after screenshots.
-#
-# AC #7 disposition (SPEC-225 G1 investigation):
-#   The todosConflictResolver targets mapName='todos' (ORMap). ORMap.add(id, tag)
-#   with unique tags never produces a merge rejection — each tag is distinct so
-#   concurrent adds both survive. For a genuine LWW conflict the resolver would
-#   need to target per-todo LWWMaps (dynamic keys: todo/{id}), which the current
-#   register(mapName, def) API cannot address with a static name. Decision:
-#   DOWNGRADE — AC #7 is an INFO verdict. No template code was changed.
-#   Follow-up tracked as TODO for a dedicated LWW-conflict smoke-test.
 #
 # Prerequisites (start in three terminals before running):
 #   TOPGUN_NO_AUTH=1 pnpm start:server               # ws://localhost:8080/ws
@@ -17,7 +8,7 @@
 #   pnpm --filter @topgun-examples/chat dev           # http://localhost:5175
 #
 # Usage:
-#   ./run-qa.sh                  # run all 5 scenarios
+#   ./run-qa.sh                  # run all 4 scenarios
 #   ./run-qa.sh ac5              # run a single scenario
 #   ./run-qa.sh ac5 ac8          # run two specific scenarios
 #
@@ -189,7 +180,6 @@ emit_verification_summary() {
   # appendix can link to it with a stable path: results/<timestamp>/verification-summary.md
   local -n _passed_ref=$1
   local -n _failed_ref=$2
-  local -n _info_ref=$3
   local git_sha
   git_sha="$(/usr/bin/git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 
@@ -205,14 +195,10 @@ emit_verification_summary() {
     for s in "${_passed_ref[@]:-}"; do
       [[ -n "$s" ]] && printf "| %s | PASS | \`%s/%s/\` |\n" "$s" "$RESULTS" "$s-*"
     done
-    for s in "${_info_ref[@]:-}"; do
-      [[ -n "$s" ]] && printf "| %s | INFO | \`%s/%s/\` |\n" "$s" "$RESULTS" "$s-*"
-    done
     for s in "${_failed_ref[@]:-}"; do
       [[ -n "$s" ]] && printf "| %s | FAIL | \`%s/%s/\` |\n" "$s" "$RESULTS" "$s-*"
     done
     printf "\n## Notes\n\n"
-    printf "- **AC #7 disposition:** INFO (DOWNGRADE). The \`todosConflictResolver\` targets the \`todos\` ORMap; ORMap.add with unique tags never produces a merge rejection. See \`run-qa.sh\` header comment for full rationale.\n"
     printf "- **Screenshot directory:** \`%s/\`\n" "$RESULTS"
     printf "- **SPEC-223 archive:** \`.specflow/archive/SPEC-223.md\` — see \`## Verification Result\` appendix.\n"
   } > "$summary_file"
@@ -346,29 +332,6 @@ scenario_ac6() {
   fi
 }
 
-# AC #7 — ConflictLog / conflict resolver investigation
-# INFO verdict — the todosConflictResolver targets the ORMap (mapName='todos')
-# which uses unique-tag add semantics; concurrent adds never produce a rejection.
-# See run-qa.sh header comment for full SPEC-225 G1 investigation rationale.
-scenario_ac7() {
-  local out="$RESULTS/ac7-conflict"
-  /bin/mkdir -p "$out"
-  blue "AC #7 — ConflictLog / conflict resolver (INFO — see header comment)"
-  yellow "  ℹ AC #7 disposition: INFO (DOWNGRADE). The resolver targets the ORMap"
-  yellow "    todos map; ORMap unique-tag add semantics prevent LWW conflicts."
-  yellow "    No MERGE_REJECTED event is expected. This verdict is informational."
-
-  # Still capture a screenshot to document the ConflictLog panel's presence in the UI.
-  g "$SESSION_A" navigate "$TODO_URL" >/dev/null
-  wait_text_visible "$SESSION_A" "Connected" 8000 || true
-  shot "$SESSION_A" "$out/01-conflict-log-panel-presence"
-
-  yellow "  ⚠ AC #7 INFO — ConflictLog panel exists in UI but resolver does not"
-  yellow "    fire for ORMap operations. Follow-up TODO tracks a dedicated"
-  yellow "    LWW-conflict smoke-test (two tabs editing same todo/id LWWMap)."
-  return 0
-}
-
 # AC #8 — HLC-ordered chat across two tabs (same room, two guests)
 scenario_ac8() {
   local out="$RESULTS/ac8-chat-order"
@@ -473,7 +436,7 @@ scenario_ac9() {
 # ──────────────────────────────────────────────────────────────────────────────
 
 usage() {
-  printf "Usage: %s [scenario...]\n\nScenarios:  ac5  ac6  ac7  ac8  ac9   (default: all)\n\nEnv overrides: TODO_URL, CHAT_URL, SERVER_PORT, GSD_BROWSER\n\nResults: %s/results/<timestamp>/\n" "$0" "$SCRIPT_DIR"
+  printf "Usage: %s [scenario...]\n\nScenarios:  ac5  ac6  ac8  ac9   (default: all)\n\nEnv overrides: TODO_URL, CHAT_URL, SERVER_PORT, GSD_BROWSER\n\nResults: %s/results/<timestamp>/\n" "$0" "$SCRIPT_DIR"
 }
 
 main() {
@@ -493,18 +456,16 @@ main() {
 
   local scenarios=("$@")
   if [[ ${#scenarios[@]} -eq 0 ]]; then
-    scenarios=(ac5 ac6 ac7 ac8 ac9)
+    scenarios=(ac5 ac6 ac8 ac9)
   fi
 
   declare -a passed=()
   declare -a failed=()
-  declare -a info_verdicts=()
 
   for s in "${scenarios[@]}"; do
     case "$s" in
       ac5) scenario_ac5 ;;
       ac6) scenario_ac6 ;;
-      ac7) scenario_ac7; info_verdicts+=("$s"); blue ""; continue ;;
       ac8) scenario_ac8 ;;
       ac9) scenario_ac9 ;;
       *)   red "Unknown scenario: $s"; usage; exit 1 ;;
@@ -521,12 +482,11 @@ main() {
   blue "Summary"
   blue "──────────────────────────────────────────"
   [[ ${#passed[@]} -gt 0 ]] && green "  PASS: ${passed[*]}"
-  [[ ${#info_verdicts[@]} -gt 0 ]] && yellow "  INFO: ${info_verdicts[*]}"
   [[ ${#failed[@]} -gt 0 ]] && red   "  FAIL: ${failed[*]}"
   blue "  Screenshots: $RESULTS"
   blue ""
 
-  emit_verification_summary passed failed info_verdicts
+  emit_verification_summary passed failed
 
   [[ ${#failed[@]} -eq 0 ]] || exit 1
 }

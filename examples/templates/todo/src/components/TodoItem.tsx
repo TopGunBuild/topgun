@@ -9,8 +9,7 @@ interface TodoItemProps {
 /**
  * Renders a single todo item backed by a per-todo LWWMap so that concurrent
  * edits from two tabs converge via HLC — the highest timestamp wins (LWW).
- * The server-side conflict resolver in conflictResolver.ts surfaces the losing
- * write via MERGE_REJECTED, which ConflictLog picks up via useMergeRejections.
+ * Nothing reports the edit that lost.
  */
 export function TodoItem({ todoId, onRemove }: TodoItemProps) {
   // One LWWMap per todo; keyed on todo ID so each item's fields resolve

@@ -28,12 +28,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        conflictResolverClient: {
-          handleRegisterResponse: jest.fn(),
-          handleUnregisterResponse: jest.fn(),
-          handleListResponse: jest.fn(),
-          handleMergeRejected: jest.fn(),
-        },
         searchClient: { handleSearchResponse: jest.fn() },
         sqlClient: { handleSqlQueryResponse: jest.fn() },
         vectorSearchClient: { handleResponse: jest.fn() },
@@ -88,12 +82,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        conflictResolverClient: {
-          handleRegisterResponse: jest.fn(),
-          handleUnregisterResponse: jest.fn(),
-          handleListResponse: jest.fn(),
-          handleMergeRejected: jest.fn(),
-        },
         searchClient: { handleSearchResponse: jest.fn() },
         sqlClient: { handleSqlQueryResponse: jest.fn() },
         vectorSearchClient: { handleResponse: jest.fn() },
@@ -143,12 +131,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        conflictResolverClient: {
-          handleRegisterResponse: jest.fn(),
-          handleUnregisterResponse: jest.fn(),
-          handleListResponse: jest.fn(),
-          handleMergeRejected: jest.fn(),
-        },
         searchClient: { handleSearchResponse: jest.fn() },
         sqlClient: { handleSqlQueryResponse: jest.fn() },
         vectorSearchClient: { handleResponse: jest.fn() },
@@ -197,12 +179,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        conflictResolverClient: {
-          handleRegisterResponse: jest.fn(),
-          handleUnregisterResponse: jest.fn(),
-          handleListResponse: jest.fn(),
-          handleMergeRejected: jest.fn(),
-        },
         searchClient: { handleSearchResponse: jest.fn() },
         sqlClient: { handleSqlQueryResponse: jest.fn() },
         vectorSearchClient: { handleResponse: jest.fn() },
@@ -239,8 +215,8 @@ describe('ClientMessageHandlers', () => {
   });
 
   describe('CLIENT_MESSAGE_TYPES', () => {
-    it('should contain 36 message types', () => {
-      expect(CLIENT_MESSAGE_TYPES.length).toBe(36);
+    it('should contain 32 message types', () => {
+      expect(CLIENT_MESSAGE_TYPES.length).toBe(32);
     });
 
     it('should include DEVICE_ACK', () => {

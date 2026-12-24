@@ -44,19 +44,11 @@ The client stores writes in IndexedDB (`topgun-template-todo`) while offline and
 
 `TodoList` uses `useORMap('todos')` — an Observed-Remove Map. When two tabs both click "Add" at the same moment (even while one is offline), both todos appear after sync. Standard LWW would silently drop one. OR-Set semantics prevent that.
 
-### Field-level conflict resolution: `useMap` + server-side resolver
+### Field-level conflict resolution: `useMap`
 
-Each todo stores its fields (`title`, `completed`) in a per-todo `useMap('todo/<id>')`. Keep this in mind before copying the pattern into a large app: one map per todo means the server keeps one table per todo on the embedded backend, so the number of tables grows with every todo ever created. For more than a demo's worth of items, store the fields as entries of one shared map instead. The app registers a server-side `ConflictResolverDef` at startup (in `src/lib/conflictResolver.ts`, called once from `src/main.tsx` before React mounts to avoid React 18 strict-mode double-registration):
+Each todo stores its fields (`title`, `completed`) in a per-todo `useMap('todo/<id>')`. Keep this in mind before copying the pattern into a large app: one map per todo means the server keeps one table per todo on the embedded backend, so the number of tables grows with every todo ever created. For more than a demo's worth of items, store the fields as entries of one shared map instead.
 
-```ts
-client.getConflictResolvers().register('todos', {
-  name: 'reject-stale',
-  priority: 100,
-  code: `/* server-evaluated JS: return { action: 'reject', reason: 'lower HLC' } */`,
-});
-```
-
-The `code` string is evaluated server-side in a sandbox. When the losing write is rejected, the server emits a `MERGE_REJECTED` event. The `<ConflictLog>` panel subscribes via `useMergeRejections({ mapName: 'todos', maxHistory: 20 })` and shows the rejected write's key and reason.
+The last write wins per field: an edit of `title` and an edit of `completed` both survive, and of two edits of `title` the later one does. Nothing reports the edit that lost.
 
 **Acceptance criteria verified without a live backend (offline checks):**
 - AC #1: `pnpm install` at repo root succeeds with both templates as workspace packages.
@@ -64,4 +56,4 @@ The `code` string is evaluated server-side in a sandbox. When the losing write i
 - AC #4: `pnpm --filter @topgun-examples/chat build` succeeds.
 
 **Acceptance criteria requiring a live backend (deferred to human verification):**
-- AC #5–#9: require `docker-compose up` per TODO-194. Verify with a running backend using the Validation Checklist in SPEC-223.md.
+- AC #5, #6, #8, #9: require `docker-compose up` per TODO-194. Verify with a running backend using the Validation Checklist in SPEC-223.md.
