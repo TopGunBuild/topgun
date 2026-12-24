@@ -10,9 +10,10 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-import { deserialize, Predicates } from '@topgunbuild/core';
+import { deserialize, Predicates, serialize } from '@topgunbuild/core';
 import type { PredicateNode } from '@topgunbuild/core';
 import { QueryError, SyncState, TopGunClient } from '@topgunbuild/client';
+import type { QueryFilter } from '@topgunbuild/client';
 
 import {
   createLWWRecord,
@@ -43,7 +44,7 @@ const { cases, differences } = JSON.parse(
 };
 
 type Answer = boolean | 'refused' | 'silent';
-type Filter = { predicate: PredicateNode };
+type Filter = { where?: Record<string, unknown>; predicate?: PredicateNode };
 
 const ANSWER_MS = 10_000;
 const all: VectorCase[] = [...cases, ...differences];
@@ -57,6 +58,7 @@ describe('Integration: a filter means the same on the client and the server', ()
   const raw: TestClient[] = [];
   const opened: TopGunClient[] = [];
   let sent = 0;
+  let rowsWritten = false;
 
   beforeAll(async () => {
     server = await spawnRustServer();
@@ -177,6 +179,123 @@ describe('Integration: a filter means the same on the client and the server', ()
       // A query whose evaluation throws has no rows.
       named([...cases.map((c) => c.expect), ...differences.map((c) => c.client === true)]),
     );
+  });
+
+  // A row that is written again and still matches stays where it is.
+  test.each<[string, Filter]>([
+    ['a nested `where`', { where: { 'address.city': 'Kyiv' } }],
+    ['`_key`', { predicate: Predicates.equal('_key', 'k') }],
+    ['`_key` in `where`', { where: { _key: 'k' } }],
+    [
+      '`where` with a predicate',
+      { where: { 'address.city': 'Kyiv' }, predicate: Predicates.greaterThan('n', 0) },
+    ],
+  ])('a listed row of %s that still matches is updated', async (name, query) => {
+    const mapName = `again-${name.replace(/\W+/g, '-')}`;
+    const value = { address: { city: 'Kyiv' }, n: 1 };
+    await put([{ mapName, key: 'k', value }]);
+    reader.send({ type: 'QUERY_SUB', payload: { queryId: mapName, mapName, query } });
+    expect(await answers([mapName])).toEqual([true]);
+
+    const updates = () =>
+      reader.messages
+        .filter((m) => m.type === 'QUERY_UPDATE' && m.payload.queryId === mapName)
+        .map((m) => m.payload.changeType);
+    await put([{ mapName, key: 'k', value: { ...value, n: 2 } }]);
+    await waitUntil(() => updates().length > 0, ANSWER_MS, 10);
+    expect(updates()).toEqual(['UPDATE']);
+  });
+
+  // Mixed types, missing fields and values that are no objects, in more than one tie.
+  const ROWS: Record<string, unknown> = {
+    a: { v: 10, w: 1 },
+    b: { v: 9, w: 1 },
+    c: { v: '10', w: 1 },
+    d: { v: 'z' },
+    e: { v: true },
+    f: { v: false, w: 2 },
+    g: { v: null },
+    h: {},
+    i: { v: [1] },
+    j: { v: 9, w: 0 },
+    k: { v: '\u{1F600}' },
+    l: { v: '\uFF01' },
+    m: 0,
+    n: '',
+    o: false,
+    p: { v: { x: 1 }, w: 3 },
+    B: { v: 9, w: 1 },
+  };
+
+  test.each<QueryFilter>([
+    { sort: { v: 'asc' } },
+    { sort: { v: 'desc' } },
+    { sort: { v: 'asc' }, limit: 5 },
+    { sort: { v: 'desc' }, limit: 8 },
+    { sort: { v: 'asc', w: 'desc' }, limit: 6 },
+    { sort: { w: 'asc', _key: 'desc' }, limit: 9 },
+    { sort: { _key: 'desc' }, limit: 3 },
+    { limit: 4 },
+    { limit: 0 },
+    { sort: { v: 'asc' }, limit: 4, where: { w: 1 } },
+  ])('without a server, the rows and the order of the server: %j', async (filter) => {
+    if (!rowsWritten) {
+      await put(Object.entries(ROWS).map(([key, value]) => ({ mapName: 'order', key, value })));
+      rowsWritten = true;
+    }
+    const online = await (await connect()).queryOnce('order', filter);
+
+    const client = new TopGunClient({ storage: new MemoryStorageAdapter() });
+    opened.push(client);
+    await client.start();
+    // In an order of its own, so that the order of the writes is not the answer.
+    for (const key of Object.keys(ROWS).reverse()) {
+      client.getMap<string, unknown>('order').set(key, ROWS[key]);
+    }
+    await waitForSync(50);
+    const failure = await client
+      .queryOnce('order', filter, { allowLocal: true, timeoutMs: 500 })
+      .catch((error) => error);
+    const keysOf = (rows: { _key: string }[]) => rows.map((row) => row._key);
+    expect(keysOf(failure.localData)).toEqual(keysOf(online));
+
+    const hybrid: string[][] = [];
+    const stop = client.hybridQuery('order', filter).subscribe((rows) => hybrid.push(keysOf(rows)));
+    await waitUntil(() => hybrid.length > 0, ANSWER_MS, 5);
+    stop();
+    // Without a sort the hybrid query keeps the order it was given, and that is the server's.
+    expect(hybrid.at(-1)).toEqual(keysOf(online));
+  });
+
+  test('over HTTP `/sync` `_key` is a field of the record', async () => {
+    const mapName = 'http-key';
+    await put([
+      { mapName, key: 'k', value: { n: 1, _key: 'own', a: { b: 1 } } },
+      { mapName, key: 'own', value: { n: 2, a: { b: 2 } } },
+    ]);
+    const found = async (filter: Record<string, unknown>) => {
+      const response = await fetch(`http://localhost:${server.port}/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/msgpack',
+          Authorization: `Bearer ${createTestToken('admin-1', ['ADMIN'])}`,
+        },
+        body: Buffer.from(
+          serialize({
+            clientId: 'http-reader',
+            clientHlc: { millis: Date.now(), counter: 0, nodeId: 'http-reader' },
+            queries: [{ queryId: 'q', mapName, filter }],
+          }),
+        ),
+      });
+      const answer = deserialize<{ queryResults: { results: { n: number }[] }[] }>(
+        new Uint8Array(await response.arrayBuffer()),
+      );
+      return answer.queryResults[0].results.map((row) => row.n);
+    };
+    expect(await found({ _key: 'own' })).toEqual([1]);
+    expect(await found({ _key: 'k' })).toEqual([]);
+    expect(await found({ 'a.b': 2 })).toEqual([2]);
   });
 
   test('contains, startsWith and endsWith, as an app writes them', async () => {
