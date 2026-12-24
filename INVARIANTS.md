@@ -2950,6 +2950,9 @@ weaker than a test.
      it gets one at the current epoch, a *pin*. It holds the prune and nothing else: the device stays
      unknown to the gate. The device's first accepted ACK puts the claim at its cursor, also where the
      claim was higher; a refused one leaves it. A stored cursor below the claim is not taken back.
+     A new pin asks for a prune pass, as every OR remove and the sync paths do, because no other
+     trigger may follow the first claim of a process; but only once the adds it came with are
+     applied, since the tombstone such a pass takes may be what tells one of them from a new add.
   7. *The row.* Cursor and pin are one row per device in the cursor map, the later replacing the
      other; a pin's value is not 8 bytes long, so a reader of cursors sees none in it. The worker
      keeps the latest row the store refused and offers it again about once a second until it is stored
@@ -2982,8 +2985,11 @@ weaker than a test.
     identity; one whose latest row, pin or cursor, was not on disk when the process ended (milliseconds
     before a `kill -9`, the fsync window of a power loss, the time the store refused rows; a clean stop
     does not wait for the row worker either, TODO-1195); one whose add first arrived by a push, or
-    before this version. Its resend can bring its removed value back (`TG-OR-009`). An add the server
-    never saw is applied from every one of them.
+    before this version. Its resend can bring its removed value back (`TG-OR-009`): the server is still
+    likely to hold the tombstone, but another device's remove or ACK can ask for the pass that takes it
+    at any time, and so can the first part of the device's own batch, which is split over partitions,
+    while another part is still being applied. An add the server never saw is applied from every one of
+    them.
   - Exact protection beyond the lag limit or at a start above the bound: it needs a durable epoch per
     tombstone (TODO-669).
   - A start that raises `P` resyncs every device at about the same time. After a power loss under the
@@ -3038,6 +3044,7 @@ weaker than a test.
   `rows_come_back_as_claims_and_nothing_else`,
   `a_start_waits_for_the_rows_at_or_above_the_boundary`,
   `the_tombstones_stay_bounded_whatever_the_restarts`,
+  `an_add_after_the_last_remove_keeps_the_bound_over_restarts`,
   `a_margin_does_not_shorten_the_wait_for_an_absent_device`, `a_start_reports_rows_it_cannot_read`,
   `a_start_above_the_limit_gives_the_absent_devices_up`, `a_device_that_adds_is_waited_for`,
   `a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add`, `the_row_of_a_pin`,
@@ -3045,7 +3052,8 @@ weaker than a test.
   `refused_pins_are_offered_before_refused_cursors`,
   `a_refused_pin_ends_the_round_also_after_a_failed_read`; and
   `a_pass_that_takes_nothing_refuses_no_claim`. `claims_are_counted_without_a_fold`
-  (`reclamation_registry.rs`); `a_device_that_adds_is_waited_for` (`crdt.rs`);
+  (`reclamation_registry.rs`); `a_device_that_adds_is_waited_for` and
+  `a_new_pin_wakes_the_prune_after_its_add_is_applied` (`crdt.rs`);
   `a_push_stops_where_its_connection_loses_the_device` (`sync.rs`).
   `sim/tombstone_gc_proof.rs::prune_boundary` —
   `a_refused_device_is_readmitted_by_its_full_resync`,
@@ -3076,11 +3084,12 @@ weaker than a test.
   start, the old limit without the two epochs, the limit without the epoch width or the margin, the
   claims left out without raising the boundary, the counter without the margin where a start raised the
   boundary or with it at every start, no word about rows that do not decode; a pin that admits, that a
-  later add moves, that is set after the ops, that survives the ACK, or that gives way to an old
-  cursor; a pin stored like a cursor, dropped when refused, or hidden behind an older cursor; the
-  refused cursors offered before the pins, or all refused rows each time, or all refused pins of
-  devices whose row could not be read before; a fold per new claimant or per raise of a claim that is not the minimum, or
-  none where it is; the ownership asked once per push; the highest number taken as a boundary.
+  later add moves, that is set after the ops, that asks for no pass or asks before its add is
+  applied, that survives the ACK, or that gives way to an old cursor; a pin stored like a cursor,
+  dropped when refused, or hidden behind an older cursor; the refused cursors offered before the
+  pins, or all refused rows each time, or all refused pins of devices whose row could not be read
+  before; a fold per new claimant or per raise of a claim that is not the minimum, or none where it
+  is; the ownership asked once per push; the highest number taken as a boundary.
 - **Violation consequence:** a device that was away while a value was removed and its tombstone
   pruned brings the value back for everyone, after a restart or without one; or a refused device never
   comes back; or tombstones grow without bound.
