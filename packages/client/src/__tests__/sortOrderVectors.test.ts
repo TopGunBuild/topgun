@@ -37,7 +37,7 @@ const engine = {
 
 describe('sort order vectors', () => {
   test('every case is read', () => {
-    expect(cases).toHaveLength(26);
+    expect(cases).toHaveLength(27);
   });
 
   test.each(cases)('$name', ({ sort, rows, order }) => {

@@ -58,6 +58,10 @@ export function matchesFilter(filter: QueryFilter, key: string, value: any): boo
   );
 }
 
+/** Whether a value has fields on the server; an array and bytes have none. */
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Object.prototype.toString.call(value) === '[object Object]';
+
 /**
  * The value as the server projects it to `fields`: an object keeps only the named
  * fields it has, any other value is unchanged.
@@ -65,7 +69,7 @@ export function matchesFilter(filter: QueryFilter, key: string, value: any): boo
  * @internal
  */
 export function projectFields<T>(fields: string[] | undefined, value: T): T {
-  if (!fields || Object.prototype.toString.call(value) !== '[object Object]') return value;
+  if (!fields || !isRecord(value)) return value;
   return Object.fromEntries(
     Object.entries(value as object).filter(([field]) => fields.includes(field)),
   ) as T;
@@ -185,8 +189,7 @@ function sortKeyOf(
   value: unknown,
   score?: number,
 ): SortKey {
-  const record =
-    value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+  const record = isRecord(value) ? value : undefined;
   const valueOf = ([field]: [string, unknown]) =>
     field === '_key' ? key : field === '_score' && score !== undefined ? score : record?.[field];
   return { values: fields.map(valueOf), key };
