@@ -740,7 +740,7 @@ fn compiled(mut predicate: PredicateNode) -> PredicateNode {
 #[test]
 fn the_vectors_hold() {
     let Vectors { cases, differences } = vectors();
-    assert_eq!((cases.len(), differences.len()), (221, 23));
+    assert_eq!((cases.len(), differences.len()), (223, 32));
     assert_eq!(cases.iter().filter(|case| case.literal).count(), 21);
 
     let mut wrong = Vec::new();

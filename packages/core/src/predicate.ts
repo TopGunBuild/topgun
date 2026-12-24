@@ -290,15 +290,20 @@ function matchesPattern(value: string, pattern: string): boolean {
   const text = pattern.replace(/\\([\\^$.*+?()[\]{}|])/g, '$1');
   if (escapeText(text) === pattern) return value.includes(text);
   let regex: RegExp;
+  let byProperty = false;
   try {
     // By characters and with `\p{…}`, as the server reads a pattern. The flag forbids the
     // escape of a sign that needs none, which is that sign on the server: by its number it is
     // legal. `\\` is taken as a pair, so a sign after it stays; `\<` and `\>` mean something there.
-    const signs = pattern.replace(/\\([^])/g, (escape, sign: string) =>
-      /[ !"#%&',\-:;=@_`~]/.test(sign) ? `\\x${sign.charCodeAt(0).toString(16)}` : escape,
-    );
+    const signs = pattern.replace(/\\([^])/g, (escape, sign: string) => {
+      byProperty ||= sign === 'p' || sign === 'P';
+      return /[ !"#%&',\-:;=@_`~]/.test(sign) ? `\\x${sign.charCodeAt(0).toString(16)}` : escape;
+    });
     regex = new RegExp(signs, 'u');
-  } catch {
+  } catch (error) {
+    // Without the flag `\p` is the letter p: a pattern read as another one would find other rows
+    // without a word. `\p{Cyrillic}` is the server's; `\p{Script=Cyrillic}` is legal on both.
+    if (byProperty) throw error;
     // Such as `a{`, which no server compiles.
     regex = new RegExp(pattern);
   }

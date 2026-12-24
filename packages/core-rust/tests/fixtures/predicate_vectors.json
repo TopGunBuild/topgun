@@ -1688,6 +1688,22 @@
       "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ac5e5c707b4c7d5c5c2d5c4024"
     },
     {
+      "name": "regex: a script by its property",
+      "record": {"a":"\u0436\u0443\u043a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{Script=Cyrillic}+$"}},
+      "expect": true,
+      "recordHex": "de0001a161a6d0b6d183d0ba",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565b65e5c707b5363726970743d437972696c6c69637d2b24"
+    },
+    {
+      "name": "regex: a p after an escaped backslash, beside a ] that closes nothing",
+      "record": {"a":"\\p]"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\\\p]$"}},
+      "expect": true,
+      "recordHex": "de0001a161a35c705d",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a65e5c5c705d24"
+    },
+    {
       "name": "regex: a value that is not a text",
       "record": {"a":"5"},
       "filter": {"predicate":{"op":"regex","attribute":"a","value":5}},
@@ -1866,7 +1882,7 @@
       "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5b612626625d24"
     },
     {
-      "name": "regex: a possessive quantifier",
+      "name": "regex: a repeated quantifier",
       "record": {"a":"aa"},
       "filter": {"predicate":{"op":"regex","attribute":"a","value":"a++"}},
       "client": "throws",
@@ -1887,10 +1903,91 @@
       "name": "regex: \\p{L} beside a ] that closes nothing",
       "record": {"a":"\u00e9]"},
       "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}]$"}},
-      "client": false,
+      "client": "throws",
       "server": true,
       "recordHex": "de0001a161a3c3a95d",
       "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5c707b4c7d5d24"
+    },
+    {
+      "name": "regex: a script without its property",
+      "record": {"a":"\u0436\u0443\u043a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{Cyrillic}+$"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a6d0b6d183d0ba",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565af5e5c707b437972696c6c69637d2b24"
+    },
+    {
+      "name": "regex: another script without its property",
+      "record": {"a":"\u03b1"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{Greek}$"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a2ceb1",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ab5e5c707b477265656b7d24"
+    },
+    {
+      "name": "regex: \\pL without braces",
+      "record": {"a":"\u00e9"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\pL$"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a2c3a9",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a55e5c704c24"
+    },
+    {
+      "name": "regex: \\p{letter} in lower case",
+      "record": {"a":"\u00e9"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{letter}$"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a2c3a9",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ac5e5c707b6c65747465727d24"
+    },
+    {
+      "name": "regex: -- in a class",
+      "record": {"a":","},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[+--]$"}},
+      "client": true,
+      "server": false,
+      "recordHex": "de0001a161a12c",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a75e5b2b2d2d5d24"
+    },
+    {
+      "name": "regex: ~~ in a class",
+      "record": {"a":"~"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[a~~b]$"}},
+      "client": true,
+      "server": false,
+      "recordHex": "de0001a161a17e",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5b617e7e625d24"
+    },
+    {
+      "name": "regex: a class in a class",
+      "record": {"a":"b"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[a[bc]]$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a95e5b615b62635d5d24"
+    },
+    {
+      "name": "regex: \\A",
+      "record": {"a":"a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\Aa"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35c4161"
+    },
+    {
+      "name": "regex: \\x with braces",
+      "record": {"a":"A"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\x{41}$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a141",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e5c787b34317d24"
     },
     {
       "name": "regex: a lookahead",

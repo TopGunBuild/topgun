@@ -71,9 +71,9 @@ const compiled = (node: PredicateNode): PredicateNode => ({
 
 describe('predicate vectors', () => {
   test('every case is read', () => {
-    expect(cases).toHaveLength(221);
+    expect(cases).toHaveLength(223);
     expect(cases.filter((c) => c.literal)).toHaveLength(21);
-    expect(differences).toHaveLength(23);
+    expect(differences).toHaveLength(32);
   });
 
   test('every operator has a case', () => {
