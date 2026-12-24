@@ -2818,8 +2818,9 @@ weaker than a test.
   - (e) for a tag whose tombstone is pruned and whose mark is lost (a restart, an eviction, another
     node, a caller without a scope: `TG-SYNC-005`), which is only from a device the prune did not
     wait for (Not claimed of `TG-OR-010`): the resend is applied as a new add, and the removed value
-    is back for everyone. A device that confirmed the tombstone keeps it in its stored set, whatever the server prunes, and is not affected. A tag that is removed and pruned
-    after the look and before the sender's next walk. An HTTP `/sync` client, which is told nothing:
+    is back for everyone. A device that confirmed the tombstone keeps it in its stored set, whatever
+    the server prunes, and is not affected. A tag that is removed and pruned after the look and before
+    the sender's next walk. An HTTP `/sync` client, which is told nothing:
     it shows the value until its next WebSocket start.
   - (e) and (f) for a second tab that still holds the row of an op the first tab got the ack for
     (TODO-1096), once the tombstone is pruned.
@@ -3041,7 +3042,8 @@ weaker than a test.
   `a_start_above_the_limit_gives_the_absent_devices_up`, `a_device_that_adds_is_waited_for`,
   `a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add`, `the_row_of_a_pin`,
   `a_refused_device_row_is_stored_once_there_is_room`,
-  `refused_pins_are_offered_before_refused_cursors`; and
+  `refused_pins_are_offered_before_refused_cursors`,
+  `a_refused_pin_ends_the_round_also_after_a_failed_read`; and
   `a_pass_that_takes_nothing_refuses_no_claim`. `claims_are_counted_without_a_fold`
   (`reclamation_registry.rs`); `a_device_that_adds_is_waited_for` (`crdt.rs`);
   `a_push_stops_where_its_connection_loses_the_device` (`sync.rs`).
@@ -3074,9 +3076,10 @@ weaker than a test.
   start, the old limit without the two epochs, the limit without the epoch width or the margin, the
   claims left out without raising the boundary, the counter without the margin where a start raised the
   boundary or with it at every start, no word about rows that do not decode; a pin that admits, that a
-  later add moves, that is set after the ops, that survives the ACK, or that gives way to an old cursor; a pin stored like a cursor, dropped when
-  refused, or hidden behind an older cursor; the refused cursors offered before the pins, or all
-  refused rows each time; a fold per new claimant or per raise of a claim that is not the minimum, or
+  later add moves, that is set after the ops, that survives the ACK, or that gives way to an old
+  cursor; a pin stored like a cursor, dropped when refused, or hidden behind an older cursor; the
+  refused cursors offered before the pins, or all refused rows each time, or all refused pins of
+  devices whose row could not be read before; a fold per new claimant or per raise of a claim that is not the minimum, or
   none where it is; the ownership asked once per push; the highest number taken as a boundary.
 - **Violation consequence:** a device that was away while a value was removed and its tombstone
   pruned brings the value back for everyone, after a restart or without one; or a refused device never
