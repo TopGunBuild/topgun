@@ -320,28 +320,33 @@ function order(a: unknown, b: unknown): number {
 /**
  * Whether a record matches, as the server answers it (TG-PRED-001). The two must agree: rows
  * shown from the device would vanish, or be missing, when the server's answer arrives.
+ *
+ * @param key - The record's key, which the attribute `_key` then names, as it does in a query.
+ *   Without it `_key` is a field like any other.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- data is a raw record object from LWWMap; shape is unknown until the predicate's attribute is accessed
-export function evaluatePredicate(predicate: PredicateNode, data: any): boolean {
+export function evaluatePredicate(predicate: PredicateNode, data: any, key?: string): boolean {
   if (data === null || data === undefined) return false;
 
   switch (predicate.op) {
     case 'and':
-      return (predicate.children || []).every((p) => evaluatePredicate(p, data));
+      return (predicate.children || []).every((p) => evaluatePredicate(p, data, key));
     case 'or':
-      return (predicate.children || []).some((p) => evaluatePredicate(p, data));
+      return (predicate.children || []).some((p) => evaluatePredicate(p, data, key));
     case 'not': {
       const child = (predicate.children || [])[0];
       if (!child) return true; // NOT of nothing is true (vacuous)
-      return !evaluatePredicate(child, data);
+      return !evaluatePredicate(child, data, key);
     }
   }
 
   // Leaf nodes require an attribute; the empty text is a name like any other.
   if (typeof predicate.attribute !== 'string') return false;
 
-  // A dot is always a step into an object.
-  const value = predicate.attribute.split('.').reduce<unknown>(ownField, data);
+  // A dot is always a step into an object, and there is none into the key.
+  const path = predicate.attribute.split('.');
+  const root: unknown = key !== undefined && path[0] === '_key' ? { _key: key } : data;
+  const value = path.reduce(ownField, root);
   const target = predicate.value;
   const missing = value === null || value === undefined;
 

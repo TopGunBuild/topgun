@@ -11,7 +11,7 @@ import type { QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbui
 import { logger } from '../utils/logger';
 import { QueryError } from '../errors/QueryError';
 import type { QueryErrorCode } from '../errors/QueryError';
-import { matchesFilter, projectFields } from '../QueryHandle';
+import { matchesFilter, projectFields, sortedRows } from '../QueryHandle';
 import type { OwnWrite, OwnWriteCover, QueryFilter, QueryHandle } from '../QueryHandle';
 import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { IQueryManager, LiveSearchSubscription, QueryManagerConfig } from './types';
@@ -589,7 +589,7 @@ export class QueryManager implements IQueryManager {
         // Extract actual key from "mapName:key"
         const actualKey = fullKey.slice(mapName.length + 1);
 
-        if (matchesFilter(filter, record.value)) {
+        if (matchesFilter(filter, actualKey, record.value)) {
           results.push({ key: actualKey, value: record.value });
         }
       }
@@ -597,14 +597,12 @@ export class QueryManager implements IQueryManager {
 
     // Apply the same ordering + windowing the server would, so an offline
     // `query`/`queryOnce({ allowLocal: true })` returns results shaped like the
-    // online answer instead of an unsorted, unlimited set.
-    if (filter.sort) {
-      const sort = filter.sort;
-      results.sort((a, b) => this.compareBySort(a, b, sort));
-    }
-    const windowed = filter.limit ? results.slice(0, filter.limit) : results;
-    // Last, as on the server: a sort field need not be among `fields`.
-    return windowed.map(({ key, value }) => ({ key, value: projectFields(filter.fields, value) }));
+    // online answer instead of an unsorted, unlimited set. The projection is last, as on
+    // the server: a sort field need not be among `fields`.
+    return sortedRows(results, filter).map(({ key, value }) => ({
+      key,
+      value: projectFields(filter.fields, value),
+    }));
   }
 
   /**
@@ -625,39 +623,6 @@ export class QueryManager implements IQueryManager {
           'remove them for offline use.',
       );
     }
-  }
-
-  /**
-   * Sort comparator shared by the offline standard and hybrid local query
-   * engines so the two cannot diverge. Honors the `_score` and `_key`
-   * pseudo-fields (score defaults to 0 for the non-hybrid path).
-   */
-  private compareBySort<R extends { key: string; value: unknown; score?: number }>(
-    a: R,
-    b: R,
-    sort: Record<string, 'asc' | 'desc'>,
-  ): number {
-    for (const [field, direction] of Object.entries(sort)) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access by runtime sort field name
-      let valA: any;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access by runtime sort field name
-      let valB: any;
-      if (field === '_score') {
-        valA = a.score ?? 0;
-        valB = b.score ?? 0;
-      } else if (field === '_key') {
-        valA = a.key;
-        valB = b.key;
-      } else {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access on typed value
-        valA = (a.value as any)[field];
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access on typed value
-        valB = (b.value as any)[field];
-      }
-      if (valA < valB) return direction === 'asc' ? -1 : 1;
-      if (valA > valB) return direction === 'asc' ? 1 : -1;
-    }
-    return 0;
   }
 
   /**
@@ -691,7 +656,7 @@ export class QueryManager implements IQueryManager {
       if (record.value === null || record.value === undefined) continue;
 
       const value = record.value as T;
-      if (!matchesFilter(filter, value)) continue;
+      if (!matchesFilter(filter, key, value)) continue;
 
       results.push({
         key,
@@ -701,19 +666,8 @@ export class QueryManager implements IQueryManager {
       });
     }
 
-    // Sort results (shared comparator with the standard offline path)
-    if (filter.sort) {
-      const sort = filter.sort;
-      results.sort((a, b) => this.compareBySort(a, b, sort));
-    }
-
-    // Apply limit (cursor filtering is done server-side)
-    let sliced = results;
-    if (filter.limit) {
-      sliced = sliced.slice(0, filter.limit);
-    }
-
-    return sliced;
+    // The cursor is the server's to apply.
+    return sortedRows(results, filter);
   }
 
   // ============================================

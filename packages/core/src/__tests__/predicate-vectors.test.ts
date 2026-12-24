@@ -13,7 +13,7 @@ import type { PredicateNode, PredicateOp } from '../index';
 interface VectorCase {
   name: string;
   record: unknown;
-  filter: { predicate: PredicateNode };
+  filter: { where?: Record<string, unknown>; predicate?: PredicateNode };
   /** The escaped form of a text is its only kind of `regex` pattern. */
   literal?: true;
   recordHex: string;
@@ -45,13 +45,20 @@ function given(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, given(item)]));
 }
 
-const predicateOf = ({ filter }: VectorCase) =>
-  (given(filter) as { predicate: PredicateNode }).predicate;
+/** The key of every record of the vectors. */
+const KEY = 'k';
+
+/** The whole filter: each entry of `where` is an `equal`, and `predicate` must hold too. */
+const predicateOf = (c: VectorCase): PredicateNode => {
+  const { where = {}, predicate } = given(c.filter) as VectorCase['filter'];
+  const entries = Object.entries(where).map(([name, value]) => Predicates.equal(name, value));
+  return predicate ? Predicates.and(...entries, predicate) : Predicates.and(...entries);
+};
 
 /** The answer, or `throws`. */
 const answer = (predicate: PredicateNode, record: unknown): boolean | 'throws' => {
   try {
-    return evaluatePredicate(predicate, record);
+    return evaluatePredicate(predicate, record, KEY);
   } catch {
     return 'throws';
   }
@@ -71,7 +78,7 @@ const compiled = (node: PredicateNode): PredicateNode => ({
 
 describe('predicate vectors', () => {
   test('every case is read', () => {
-    expect(cases).toHaveLength(223);
+    expect(cases).toHaveLength(272);
     expect(cases.filter((c) => c.literal)).toHaveLength(21);
     expect(differences).toHaveLength(32);
   });
@@ -103,7 +110,9 @@ describe('predicate vectors', () => {
       matchPrefix: true,
     };
     const seen = new Set(
-      [...cases, ...differences].flatMap((c) => operatorsOf(c.filter.predicate)),
+      [...cases, ...differences].flatMap((c) =>
+        c.filter.predicate ? operatorsOf(c.filter.predicate) : [],
+      ),
     );
     expect(Object.keys(operators).filter((op) => !seen.has(op as PredicateOp))).toEqual([]);
   });
@@ -122,6 +131,12 @@ describe('predicate vectors', () => {
 
   test.each(cases.filter((c) => c.literal))('compiled, the same answer: $name', (c) => {
     expect(answer(compiled(predicateOf(c)), given(c.record))).toBe(c.expect);
+  });
+
+  test('without a key, `_key` is a field like any other', () => {
+    expect(evaluatePredicate(Predicates.equal('_key', 'own'), { _key: 'own' })).toBe(true);
+    expect(evaluatePredicate(Predicates.equal('_key.x', 1), { _key: { x: 1 } })).toBe(true);
+    expect(evaluatePredicate(Predicates.isNull('_key'), {})).toBe(true);
   });
 
   test.each(differences)('differs from the server: $name', (c) => {

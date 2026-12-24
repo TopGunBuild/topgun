@@ -14,13 +14,14 @@ import { ChangeTracker, ChangeEvent } from './ChangeTracker';
 import { logger } from './utils/logger';
 import { toStorable } from '@topgunbuild/core';
 import type { PredicateNode } from '@topgunbuild/core';
+import { sortedRows } from './QueryHandle';
 import type { PaginationInfo } from './QueryHandle';
 
 /**
  * Filter options for hybrid queries.
  */
 export interface HybridQueryFilter {
-  /** Traditional where clause filters */
+  /** Fields that must equal a value, all of them, as in `QueryFilter`. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- where clause accepts arbitrary field values; field types are validated at the CRDT merge layer, not at the filter definition
   where?: Record<string, any>;
   /** Predicate tree (can include FTS predicates) */
@@ -325,52 +326,17 @@ export class HybridQueryHandle<T> {
    * Get sorted results with _key and _score.
    */
   private getSortedResults(): HybridResultItem<T>[] {
-    const results: HybridResultItem<T>[] = Array.from(this.currentResults.entries()).map(
-      ([key, entry]) => ({
-        value: entry.value,
-        _key: key,
-        _score: entry.score,
-        _matchedTerms: entry.matchedTerms,
-      }),
-    );
-
-    // Sort by configured sort fields
-    if (this.filter.sort) {
-      results.sort((a, b) => {
-        for (const [field, direction] of Object.entries(this.filter.sort!)) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- sort comparator accesses dynamic field keys on typed results; any is used to index by runtime field name
-          let valA: any;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- sort comparator accesses dynamic field keys on typed results; any is used to index by runtime field name
-          let valB: any;
-
-          if (field === '_score') {
-            // Special handling for _score
-            valA = a._score ?? 0;
-            valB = b._score ?? 0;
-          } else if (field === '_key') {
-            valA = a._key;
-            valB = b._key;
-          } else {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access on typed value; sort field name is a runtime string
-            valA = (a.value as any)[field];
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic field access on typed value; sort field name is a runtime string
-            valB = (b.value as any)[field];
-          }
-
-          if (valA < valB) return direction === 'asc' ? -1 : 1;
-          if (valA > valB) return direction === 'asc' ? 1 : -1;
-        }
-        return 0;
-      });
-    }
-
-    // Apply limit (cursor filtering is done server-side)
-    let sliced = results;
-    if (this.filter.limit) {
-      sliced = sliced.slice(0, this.filter.limit);
-    }
-
-    return sliced;
+    const rows = Array.from(this.currentResults, ([key, entry]) => ({ key, ...entry }));
+    const { sort, limit } = this.filter;
+    // Without a sort the rows stay in the order they were given in: the server ranks by score.
+    // The cursor is the server's to apply.
+    const shown = sort ? sortedRows(rows, { sort, limit }) : rows.slice(0, limit ?? undefined);
+    return shown.map((row) => ({
+      value: row.value,
+      _key: row.key,
+      _score: row.score,
+      _matchedTerms: row.matchedTerms,
+    }));
   }
 
   /**
