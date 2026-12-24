@@ -96,8 +96,8 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 | Variable | Type | Default | Consumer | Notes |
 |---|---|---|---|---|
 | `JWT_SECRET` | string | none | `bin/topgun_server.rs` | The key tokens are verified with: an HMAC secret (HS256), or an RSA public key in PEM format (RS256). The server does not start without it unless `TOPGUN_NO_AUTH` is set. |
-| `TOPGUN_JWT_ISSUER` | string | unset (not checked) | `bin/topgun_server.rs` | The `iss` every token must carry, on client connections and the admin API. Set it when `JWT_SECRET` is the key of a shared identity provider. Tokens of the built-in admin login open the admin API without it. |
-| `TOPGUN_JWT_AUDIENCE` | string | unset (not checked) | `bin/topgun_server.rs` | The `aud` every token must carry, on client connections and the admin API. Tokens of the built-in admin login open the admin API without it. |
+| `TOPGUN_JWT_ISSUER` | string | unset (not checked) | `bin/topgun_server.rs` | The `iss` every token must carry, on client connections and the admin API. Set it when `JWT_SECRET` is the key of a shared identity provider. While `JWT_SECRET` is a shared secret, tokens of the built-in admin login open the admin API without it. |
+| `TOPGUN_JWT_AUDIENCE` | string | unset (not checked) | `bin/topgun_server.rs` | The `aud` every token must carry, on client connections and the admin API. While `JWT_SECRET` is a shared secret, tokens of the built-in admin login open the admin API without it. |
 | `TOPGUN_CLOSE_ON_TOKEN_EXPIRY` | bool | on | `bin/topgun_server.rs` | Closes a WebSocket connection when its token has expired, plus 60 s. |
 | `TOPGUN_TENANT_CLAIM` | string | unset (tenancy off) | `bin/topgun_server.rs` | The JWT claim that carries the tenant of a client. |
 | `TOPGUN_GUEST_CLAIM` | string | unset | `bin/topgun_server.rs` | The JWT claim that marks a guest token. See [Authentication](/docs/guides/authentication). |

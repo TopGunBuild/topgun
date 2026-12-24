@@ -133,8 +133,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured claim, or with another value, gets 401, and the log says why. **After the upgrade:** if
   one of the two is set, sign in to the dashboard again, and give the tokens your scripts use for
   the admin API the configured claims. Tokens of the built-in login carry
-  `iss: "topgun-admin-login"`. If neither is set, nothing changes. **If the key is shared, set
-  both.**
+  `iss: "topgun-admin-login"`. If neither is set, nothing changes, unless something reads that new
+  `iss`: with `TOPGUN_TENANT_CLAIM=iss` the login no longer opens the admin API (403), and a custom
+  validator that checks `iss` now sees it. **If the key is shared, set both.**
 - **Security (server): a client could write forged lines into the server's log.** The reason of a
   refused token was logged as it came, and it can repeat text from the token, line breaks included;
   no valid token was needed. It is now escaped and cut to 200 characters.
