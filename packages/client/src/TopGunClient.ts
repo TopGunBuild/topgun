@@ -107,8 +107,9 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  *   write stays queued.
  * - `'timeout'` — the server did not acknowledge in time, or the device's storage
  *   did not take the write in time. The write stays queued and may still be accepted.
- * - `'rejected'` — **the server refused this write and retrying cannot help.**
- *   Terminal, and a decision made by the server. It is not rolled back: the map
+ * - `'rejected'` — **the write was refused and retrying cannot help.** Terminal:
+ *   a decision of the server or, above about 2 MB, of the client before the
+ *   write is sent. It is not rolled back: the map
  *   keeps the value written, unless, while the write was pending, the server
  *   sent another value of the key or accepted an earlier write of yours to it;
  *   the map may then go back to that value. The application must present the
@@ -119,7 +120,7 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  *   in the caller, not in a retry.
  *
  * `'rejected'` and `'failed'` are the two non-success outcomes with a cause and
- * must not be conflated: the first means the server said no, the second means
+ * must not be conflated: the first means the write was refused, the second means
  * there was nothing to ask about.
  */
 export type WriteConfirmation = 'synced' | 'offline' | 'timeout' | 'failed' | 'rejected';
@@ -1069,8 +1070,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * - `'timeout'` — connected, but the server did not acknowledge within
    *   `timeoutMs`; the write is not yet confirmed durable. Also when the device's
    *   storage did not take the write in that time, connected or not.
-   * - `'rejected'` — the server refused this write and **retrying cannot help**.
-   *   A server decision and terminal, so it is never a `'timeout'` in disguise.
+   * - `'rejected'` — the server or, above about 2 MB, the client itself refused
+   *   this write and **retrying cannot help**. Terminal, so it is never a
+   *   `'timeout'` in disguise.
    *   It is not rolled back: the map keeps the value written, unless, while the
    *   write was pending, the server sent another value of the key or accepted an
    *   earlier write of yours to it; the map may then go back to that value.
