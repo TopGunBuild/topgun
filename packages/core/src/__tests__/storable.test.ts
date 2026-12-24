@@ -459,11 +459,11 @@ describe.each(['IndexedLWWMap', 'IndexedORMap'])('a date in a query of an %s', (
     }
   });
 
-  it('undefined finds what has no such field, and not a null', () => {
+  it('undefined finds nothing, neither a missing field nor a null', () => {
     const { write, keys } = open('no');
     write('none', { group: 'a' });
     write('null', { at: null });
-    expect(keys({ type: 'eq', attribute: 'at', value: undefined })).toEqual(['none']);
+    expect(keys({ type: 'eq', attribute: 'at', value: undefined })).toEqual([]);
   });
 });
 

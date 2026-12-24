@@ -340,14 +340,14 @@ describe('Predicate', () => {
       expect(evaluatePredicate(predicate, { age: 25 })).toBe(false);
     });
 
-    test('should match undefined value in data with undefined target', () => {
+    test('an undefined value finds nothing, a missing field included', () => {
       const predicate = Predicates.equal('optional', undefined);
-      expect(evaluatePredicate(predicate, { name: 'Test' })).toBe(true);
+      expect(evaluatePredicate(predicate, { name: 'Test' })).toBe(false);
     });
 
-    test('should match null value in data', () => {
+    test('a null value finds nothing, a null field included', () => {
       const predicate = Predicates.equal('nullField', null);
-      expect(evaluatePredicate(predicate, { nullField: null })).toBe(true);
+      expect(evaluatePredicate(predicate, { nullField: null })).toBe(false);
       expect(evaluatePredicate(predicate, { nullField: undefined })).toBe(false);
     });
 

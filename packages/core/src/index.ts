@@ -3,7 +3,12 @@ import { LWWMap, LWWRecord } from './LWWMap';
 import { ORMap, ORMapRecord, MergeKeyResult, ORMapSnapshot } from './ORMap';
 import { MerkleTree } from './MerkleTree';
 import { ORMapMerkleTree, ORMapMerkleNode } from './ORMapMerkleTree';
-import { hashORMapLeaf, timestampToString, compareTimestamps } from './ORMapMerkle';
+import {
+  hashORMapLeaf,
+  timestampToString,
+  compareCodePoints,
+  compareTimestamps,
+} from './ORMapMerkle';
 import { PNCounterImpl } from './PNCounter';
 import type { PNCounter, PNCounterState, PNCounterStateObject, PNCounterConfig } from './PNCounter';
 import { Ringbuffer } from './Ringbuffer';
@@ -18,7 +23,7 @@ import type {
 } from './EventJournal';
 
 export { HLC, LWWMap, ORMap, MerkleTree, ORMapMerkleTree, PNCounterImpl };
-export { hashORMapLeaf, timestampToString, compareTimestamps };
+export { hashORMapLeaf, timestampToString, compareCodePoints, compareTimestamps };
 export type { PNCounter, PNCounterState, PNCounterStateObject, PNCounterConfig };
 
 // Event Journal exports
@@ -39,6 +44,7 @@ export type { WriteRejection, WriteRejectionCause } from './WriteRejection';
 export * from './utils/hash';
 export * from './serializer';
 export { MAX_VALUE_LEVELS, toStorable } from './storable';
+export { sameContent } from './deepEqual';
 export * from './predicate';
 export * from './security';
 export * from './schemas';

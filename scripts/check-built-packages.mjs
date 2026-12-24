@@ -58,6 +58,7 @@ const NOT_IN_CORE = names(`
 const CORE_VALUES = names(`
   DEFAULT_CIRCUIT_BREAKER_CONFIG DEFAULT_CONNECTION_POOL_CONFIG DEFAULT_PARTITION_ROUTER_CONFIG
   HLC LWWMap ORMap ORMapMerkleTree PARTITION_COUNT PNCounterImpl Predicates SortedMap bytesToVector
+  compareCodePoints sameContent
   decodeBase64Url deserialize evaluatePredicate hashString serialize toStorable vectorToBytes
   EntryProcessRequestSchema EntryProcessBatchRequestSchema EntryProcessResponseSchema
   EntryProcessBatchResponseSchema EntryProcessorSchema EntryProcessKeyResultSchema

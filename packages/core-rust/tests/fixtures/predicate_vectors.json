@@ -1,0 +1,1861 @@
+{
+  "version": 1,
+  "description": "What a filter answers (TG-PRED-001), for the client and the server alike. record and filter are given as JSON and as the hex of the MsgPack a client sends. JSON has no undefined, NaN, -0 and bytes: they are {\"$\": \"undefined\"}, {\"$\": \"NaN\"}, {\"$\": \"-0\"} and {\"$\": \"bytes\", \"hex\": …}. literal marks a case whose regex patterns are the escaped form of a text. differences holds what differs on purpose, with both answers: \"throws\" on the client, \"refused\" is a query the server answers with an error.",
+  "cases": [
+    {
+      "name": "like: * is an ordinary character, not a repeat",
+      "record": {"a":"aaa"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a*"}},
+      "expect": false,
+      "recordHex": "de0001a161a3616161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a2612a"
+    },
+    {
+      "name": "like: * matches itself",
+      "record": {"a":"a*"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a*"}},
+      "expect": true,
+      "recordHex": "de0001a161a2612a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a2612a"
+    },
+    {
+      "name": "like: * between two % finds nothing without one",
+      "record": {"a":"zzz"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"%a*%"}},
+      "expect": false,
+      "recordHex": "de0001a161a37a7a7a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a425612a25"
+    },
+    {
+      "name": "like: ? is an ordinary character",
+      "record": {"a":"a"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"ab?%"}},
+      "expect": false,
+      "recordHex": "de0001a161a161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a461623f25"
+    },
+    {
+      "name": "like: a leading * matches itself",
+      "record": {"a":"*x"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"*x"}},
+      "expect": true,
+      "recordHex": "de0001a161a22a78",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a22a78"
+    },
+    {
+      "name": "like: a dot is an ordinary character",
+      "record": {"a":"axc"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a.c"}},
+      "expect": false,
+      "recordHex": "de0001a161a3617863",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a3612e63"
+    },
+    {
+      "name": "like: the case is ignored",
+      "record": {"a":"ABC"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"%b%"}},
+      "expect": true,
+      "recordHex": "de0001a161a3414243",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a3256225"
+    },
+    {
+      "name": "like: the whole text must match",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"ab"}},
+      "expect": false,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "like: _ is one character, an emoji too",
+      "record": {"a":"\ud83d\ude00"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"_"}},
+      "expect": true,
+      "recordHex": "de0001a161a4f09f9880",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a15f"
+    },
+    {
+      "name": "like: _ is exactly one",
+      "record": {"a":"ab"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"_"}},
+      "expect": false,
+      "recordHex": "de0001a161a26162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a15f"
+    },
+    {
+      "name": "like: % does not cross a line feed",
+      "record": {"a":"a\nb"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a%b"}},
+      "expect": false,
+      "recordHex": "de0001a161a3610a62",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a3612562"
+    },
+    {
+      "name": "like: % crosses a carriage return",
+      "record": {"a":"a\rb"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a%b"}},
+      "expect": true,
+      "recordHex": "de0001a161a3610d62",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a3612562"
+    },
+    {
+      "name": "like: a line feed at the end counts",
+      "record": {"a":"a\n"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"a"}},
+      "expect": false,
+      "recordHex": "de0001a161a2610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a161"
+    },
+    {
+      "name": "like: the long s is an s without case",
+      "record": {"a":"\u017f"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"s"}},
+      "expect": true,
+      "recordHex": "de0001a161a2c5bf",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a173"
+    },
+    {
+      "name": "like: the Kelvin sign is a k without case",
+      "record": {"a":"\u212a"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"k"}},
+      "expect": true,
+      "recordHex": "de0001a161a3e284aa",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a16b"
+    },
+    {
+      "name": "like: a backslash does not escape %",
+      "record": {"a":"xa%y"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"%a\\%%"}},
+      "expect": false,
+      "recordHex": "de0001a161a478612579",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a525615c2525"
+    },
+    {
+      "name": "like: a backslash is itself",
+      "record": {"a":"xa\\by"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"%a\\%%"}},
+      "expect": true,
+      "recordHex": "de0001a161a578615c6279",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a525615c2525"
+    },
+    {
+      "name": "like: not on an array",
+      "record": {"a":["abc"]},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":"abc"}},
+      "expect": false,
+      "recordHex": "de0001a16191a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c7565a3616263"
+    },
+    {
+      "name": "like: a value that is not a text",
+      "record": {"a":"5"},
+      "filter": {"predicate":{"op":"like","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161a135",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a46c696b65a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "eq undefined on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"$":"undefined"}}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26571a9617474726962757465a161"
+    },
+    {
+      "name": "eq undefined on a value",
+      "record": {"a":"bob"},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"$":"undefined"}}},
+      "expect": false,
+      "recordHex": "de0001a161a3626f62",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26571a9617474726962757465a161"
+    },
+    {
+      "name": "in [undefined] on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[{"$":"undefined"}]}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "neq undefined on a value",
+      "record": {"a":"bob"},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":{"$":"undefined"}}},
+      "expect": false,
+      "recordHex": "de0001a161a3626f62",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6571a9617474726962757465a161"
+    },
+    {
+      "name": "not eq undefined turns nothing into every row",
+      "record": {"a":"bob"},
+      "filter": {"predicate":{"op":"not","children":[{"op":"eq","attribute":"a","value":{"$":"undefined"}}]}},
+      "expect": true,
+      "recordHex": "de0001a161a3626f62",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e91de0002a26f70a26571a9617474726962757465a161"
+    },
+    {
+      "name": "gt undefined on a value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":{"$":"undefined"}}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26774a9617474726962757465a161"
+    },
+    {
+      "name": "path: eq",
+      "record": {"address":{"city":"Kyiv"}},
+      "filter": {"predicate":{"op":"eq","attribute":"address.city","value":"Kyiv"}},
+      "expect": true,
+      "recordHex": "de0001a761646472657373de0001a463697479a44b796976",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465ac616464726573732e63697479a576616c7565a44b796976"
+    },
+    {
+      "name": "path: eq, another value",
+      "record": {"address":{"city":"Lviv"}},
+      "filter": {"predicate":{"op":"eq","attribute":"address.city","value":"Kyiv"}},
+      "expect": false,
+      "recordHex": "de0001a761646472657373de0001a463697479a44c766976",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465ac616464726573732e63697479a576616c7565a44b796976"
+    },
+    {
+      "name": "path: three steps",
+      "record": {"a":{"b":{"c":1}}},
+      "filter": {"predicate":{"op":"eq","attribute":"a.b.c","value":1}},
+      "expect": true,
+      "recordHex": "de0001a161de0001a162de0001a16301",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a5612e622e63a576616c756501"
+    },
+    {
+      "name": "path: isNotNull",
+      "record": {"address":{"city":"Kyiv"}},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"address.city"}},
+      "expect": true,
+      "recordHex": "de0001a761646472657373de0001a463697479a44b796976",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465ac616464726573732e63697479"
+    },
+    {
+      "name": "path: isNull of a missing step",
+      "record": {},
+      "filter": {"predicate":{"op":"isNull","attribute":"address.city"}},
+      "expect": true,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465ac616464726573732e63697479"
+    },
+    {
+      "name": "path: isNull of a present field",
+      "record": {"address":{"city":"Kyiv"}},
+      "filter": {"predicate":{"op":"isNull","attribute":"address.city"}},
+      "expect": false,
+      "recordHex": "de0001a761646472657373de0001a463697479a44b796976",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465ac616464726573732e63697479"
+    },
+    {
+      "name": "path: a name with a dot cannot be named",
+      "record": {"a.b":1},
+      "filter": {"predicate":{"op":"eq","attribute":"a.b","value":1}},
+      "expect": false,
+      "recordHex": "de0001a3612e6201",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a3612e62a576616c756501"
+    },
+    {
+      "name": "path: a name with a dot does not stand in for the path",
+      "record": {"a.b":1,"a":{"b":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a.b","value":2}},
+      "expect": true,
+      "recordHex": "de0002a3612e6201a161de0001a16202",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a3612e62a576616c756502"
+    },
+    {
+      "name": "path: a name with a dot is not tried after the path",
+      "record": {"a.b":1,"a":{"b":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a.b","value":1}},
+      "expect": false,
+      "recordHex": "de0002a3612e6201a161de0001a16202",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a3612e62a576616c756501"
+    },
+    {
+      "name": "path: no step into an array",
+      "record": {"tags":["x"]},
+      "filter": {"predicate":{"op":"eq","attribute":"tags.0","value":"x"}},
+      "expect": false,
+      "recordHex": "de0001a47461677391a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a6746167732e30a576616c7565a178"
+    },
+    {
+      "name": "path: no length of an array",
+      "record": {"tags":["x"]},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"tags.length"}},
+      "expect": false,
+      "recordHex": "de0001a47461677391a178",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465ab746167732e6c656e677468"
+    },
+    {
+      "name": "path: no length of a text",
+      "record": {"s":"abc"},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"s.length"}},
+      "expect": false,
+      "recordHex": "de0001a173a3616263",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465a8732e6c656e677468"
+    },
+    {
+      "name": "path: no step into bytes",
+      "record": {"s":{"$":"bytes","hex":"01"}},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"s.0"}},
+      "expect": false,
+      "recordHex": "de0001a173c40101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465a3732e30"
+    },
+    {
+      "name": "path: an inherited name is no field",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"constructor"}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465ab636f6e7374727563746f72"
+    },
+    {
+      "name": "path: an inherited name below a field is none",
+      "record": {"a":{}},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"a.constructor"}},
+      "expect": false,
+      "recordHex": "de0001a161de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465ad612e636f6e7374727563746f72"
+    },
+    {
+      "name": "path: a field named with the empty text",
+      "record": {"":1},
+      "filter": {"predicate":{"op":"eq","attribute":"","value":1}},
+      "expect": true,
+      "recordHex": "de0001a001",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a0a576616c756501"
+    },
+    {
+      "name": "path: isNull of a field under auth",
+      "record": {"auth":{"x":1}},
+      "filter": {"predicate":{"op":"isNull","attribute":"auth.x"}},
+      "expect": false,
+      "recordHex": "de0001a461757468de0001a17801",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a6617574682e78"
+    },
+    {
+      "name": "path: isNotNull of a field under auth",
+      "record": {"auth":{"x":1}},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"auth.x"}},
+      "expect": true,
+      "recordHex": "de0001a461757468de0001a17801",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465a6617574682e78"
+    },
+    {
+      "name": "path: isNull of auth itself",
+      "record": {"auth":1},
+      "filter": {"predicate":{"op":"isNull","attribute":"auth"}},
+      "expect": false,
+      "recordHex": "de0001a46175746801",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a461757468"
+    },
+    {
+      "name": "path: eq of a field under auth",
+      "record": {"auth":{"x":1}},
+      "filter": {"predicate":{"op":"eq","attribute":"auth.x","value":1}},
+      "expect": true,
+      "recordHex": "de0001a461757468de0001a17801",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a6617574682e78a576616c756501"
+    },
+    {
+      "name": "neq on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":1}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "neq on a null field",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":1}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "neq on another value",
+      "record": {"a":2},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":1}},
+      "expect": true,
+      "recordHex": "de0001a16102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "neq on the same value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":1}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "not eq on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"not","children":[{"op":"eq","attribute":"a","value":1}]}},
+      "expect": true,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e91de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "not eq on a null field",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"not","children":[{"op":"eq","attribute":"a","value":1}]}},
+      "expect": true,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e91de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "eq null on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "eq null on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "neq null on a value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "in [null] on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[null]}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "in [null] on a value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[null]}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "in with a null beside the value",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[null,1]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756592c001"
+    },
+    {
+      "name": "containsAny [null] on [null]",
+      "record": {"a":[null]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":[null]}},
+      "expect": false,
+      "recordHex": "de0001a16191c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "containsAll [null] on [null]",
+      "record": {"a":[null]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[null]}},
+      "expect": false,
+      "recordHex": "de0001a16191c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "containsAll with a null beside a present element",
+      "record": {"a":[null,1]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[null,1]}},
+      "expect": false,
+      "recordHex": "de0001a16192c001",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756592c001"
+    },
+    {
+      "name": "containsAny with a null beside a present element",
+      "record": {"a":[null,1]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":[null,1]}},
+      "expect": true,
+      "recordHex": "de0001a16192c001",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756592c001"
+    },
+    {
+      "name": "containsAny [undefined] on [null]",
+      "record": {"a":[null]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":[{"$":"undefined"}]}},
+      "expect": false,
+      "recordHex": "de0001a16191c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "eq [null] on [null]",
+      "record": {"a":[null]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[null]}},
+      "expect": true,
+      "recordHex": "de0001a16191c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c756591c0"
+    },
+    {
+      "name": "gte 0 on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"gte","attribute":"a","value":0}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a3677465a9617474726962757465a161a576616c756500"
+    },
+    {
+      "name": "lte 5 on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"lte","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36c7465a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "lt 5 on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"lt","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26c74a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "lt 5 on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"lt","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26c74a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "isNull on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"isNull","attribute":"a"}},
+      "expect": true,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "isNull on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"isNull","attribute":"a"}},
+      "expect": true,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "isNull on 0",
+      "record": {"a":0},
+      "filter": {"predicate":{"op":"isNull","attribute":"a"}},
+      "expect": false,
+      "recordHex": "de0001a16100",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "isNotNull on null",
+      "record": {"a":null},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"a"}},
+      "expect": false,
+      "recordHex": "de0001a161c0",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "isNotNull on false",
+      "record": {"a":false},
+      "filter": {"predicate":{"op":"isNotNull","attribute":"a"}},
+      "expect": true,
+      "recordHex": "de0001a161c2",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a969734e6f744e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "eq: 1 and 1",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":1}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "eq: 1.5",
+      "record": {"a":1.5},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":1.5}},
+      "expect": true,
+      "recordHex": "de0001a161cb3ff8000000000000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565cb3ff8000000000000"
+    },
+    {
+      "name": "eq: -0 and 0",
+      "record": {"a":{"$":"-0"}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":0}},
+      "expect": true,
+      "recordHex": "de0001a16100",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c756500"
+    },
+    {
+      "name": "eq: NaN equals nothing",
+      "record": {"a":{"$":"NaN"}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"$":"NaN"}}},
+      "expect": false,
+      "recordHex": "de0001a161cb7ff8000000000000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565cb7ff8000000000000"
+    },
+    {
+      "name": "neq: NaN differs from itself",
+      "record": {"a":{"$":"NaN"}},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":{"$":"NaN"}}},
+      "expect": true,
+      "recordHex": "de0001a161cb7ff8000000000000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565cb7ff8000000000000"
+    },
+    {
+      "name": "eq: the largest exact number",
+      "record": {"a":9007199254740991},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":9007199254740991}},
+      "expect": true,
+      "recordHex": "de0001a161cb433fffffffffffff",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565cb433fffffffffffff"
+    },
+    {
+      "name": "eq: a number is not its text",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":"1"}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565a131"
+    },
+    {
+      "name": "neq: a number and its text",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":"1"}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565a131"
+    },
+    {
+      "name": "eq: true is not 1",
+      "record": {"a":true},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":1}},
+      "expect": false,
+      "recordHex": "de0001a161c3",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "eq: true",
+      "record": {"a":true},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":true}},
+      "expect": true,
+      "recordHex": "de0001a161c3",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c3"
+    },
+    {
+      "name": "eq: the case counts",
+      "record": {"a":"A"},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":"a"}},
+      "expect": false,
+      "recordHex": "de0001a161a141",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565a161"
+    },
+    {
+      "name": "eq: a date is its text",
+      "record": {"a":"2026-01-01T00:00:00.000Z"},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":"2026-01-01T00:00:00.000Z"}},
+      "expect": true,
+      "recordHex": "de0001a161b8323032362d30312d30315430303a30303a30302e3030305a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565b8323032362d30312d30315430303a30303a30302e3030305a"
+    },
+    {
+      "name": "eq: equal arrays",
+      "record": {"a":[1,2]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[1,2]}},
+      "expect": true,
+      "recordHex": "de0001a161920102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565920102"
+    },
+    {
+      "name": "neq: equal arrays",
+      "record": {"a":[1,2]},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":[1,2]}},
+      "expect": false,
+      "recordHex": "de0001a161920102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565920102"
+    },
+    {
+      "name": "eq: arrays in another order",
+      "record": {"a":[1,2]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[2,1]}},
+      "expect": false,
+      "recordHex": "de0001a161920102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565920201"
+    },
+    {
+      "name": "eq: an array and its beginning",
+      "record": {"a":[1,2]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[1]}},
+      "expect": false,
+      "recordHex": "de0001a161920102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c75659101"
+    },
+    {
+      "name": "eq: equal objects",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"x":1,"y":2}}},
+      "expect": true,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0002a17801a17902"
+    },
+    {
+      "name": "neq: equal objects",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":{"x":1,"y":2}}},
+      "expect": false,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565de0002a17801a17902"
+    },
+    {
+      "name": "eq: objects with the names in another order",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"y":2,"x":1}}},
+      "expect": true,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0002a17902a17801"
+    },
+    {
+      "name": "neq: objects with the names in another order",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":{"y":2,"x":1}}},
+      "expect": false,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565de0002a17902a17801"
+    },
+    {
+      "name": "eq: another order of names inside an array",
+      "record": {"a":[{"x":1,"y":2}]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[{"y":2,"x":1}]}},
+      "expect": true,
+      "recordHex": "de0001a16191de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c756591de0002a17902a17801"
+    },
+    {
+      "name": "eq: another order of names inside an object",
+      "record": {"a":{"o":{"x":1,"y":2}}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"o":{"y":2,"x":1}}}},
+      "expect": true,
+      "recordHex": "de0001a161de0001a16fde0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0001a16fde0002a17902a17801"
+    },
+    {
+      "name": "in: an object with the names in another order",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[{"y":2,"x":1}]}},
+      "expect": true,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756591de0002a17902a17801"
+    },
+    {
+      "name": "containsAll: an object with the names in another order",
+      "record": {"a":[{"x":1,"y":2}]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[{"y":2,"x":1}]}},
+      "expect": true,
+      "recordHex": "de0001a16191de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591de0002a17902a17801"
+    },
+    {
+      "name": "containsAny: an object with the names in another order",
+      "record": {"a":[{"x":1,"y":2}]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":[{"y":2,"x":1}]}},
+      "expect": true,
+      "recordHex": "de0001a16191de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756591de0002a17902a17801"
+    },
+    {
+      "name": "eq: an object with one field more",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"x":1}}},
+      "expect": false,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0001a17801"
+    },
+    {
+      "name": "eq: an object with another name",
+      "record": {"a":{"x":null}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"y":null}}},
+      "expect": false,
+      "recordHex": "de0001a161de0001a178c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0001a179c0"
+    },
+    {
+      "name": "eq: an object with another value",
+      "record": {"a":{"x":1,"y":2}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"x":1,"y":3}}},
+      "expect": false,
+      "recordHex": "de0001a161de0002a17801a17902",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0002a17801a17903"
+    },
+    {
+      "name": "eq: an array is no object",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"0":"x"}}},
+      "expect": false,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0001a130a178"
+    },
+    {
+      "name": "eq: a null inside an object",
+      "record": {"a":{"x":null}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"x":null}}},
+      "expect": true,
+      "recordHex": "de0001a161de0001a178c0",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565de0001a178c0"
+    },
+    {
+      "name": "eq: equal bytes",
+      "record": {"a":{"$":"bytes","hex":"0102"}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"$":"bytes","hex":"0102"}}},
+      "expect": true,
+      "recordHex": "de0001a161c4020102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c4020102"
+    },
+    {
+      "name": "neq: equal bytes",
+      "record": {"a":{"$":"bytes","hex":"0102"}},
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":{"$":"bytes","hex":"0102"}}},
+      "expect": false,
+      "recordHex": "de0001a161c4020102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c7565c4020102"
+    },
+    {
+      "name": "eq: other bytes",
+      "record": {"a":{"$":"bytes","hex":"0102"}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":{"$":"bytes","hex":"0103"}}},
+      "expect": false,
+      "recordHex": "de0001a161c4020102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565c4020103"
+    },
+    {
+      "name": "eq: bytes are no array",
+      "record": {"a":{"$":"bytes","hex":"0102"}},
+      "filter": {"predicate":{"op":"eq","attribute":"a","value":[1,2]}},
+      "expect": false,
+      "recordHex": "de0001a161c4020102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a576616c7565920102"
+    },
+    {
+      "name": "gt: a text and a number",
+      "record": {"a":"10"},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161a23130",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "gt: a number and a text",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":"5"}},
+      "expect": false,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c7565a135"
+    },
+    {
+      "name": "gt: an array and a number",
+      "record": {"a":[5]},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":3}},
+      "expect": false,
+      "recordHex": "de0001a1619105",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c756503"
+    },
+    {
+      "name": "gte: an object and a text",
+      "record": {"a":{"x":1}},
+      "filter": {"predicate":{"op":"gte","attribute":"a","value":""}},
+      "expect": false,
+      "recordHex": "de0001a161de0001a17801",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a3677465a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "gt: booleans have no order",
+      "record": {"a":true},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":false}},
+      "expect": false,
+      "recordHex": "de0001a161c3",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c7565c2"
+    },
+    {
+      "name": "gte: a boolean and itself",
+      "record": {"a":true},
+      "filter": {"predicate":{"op":"gte","attribute":"a","value":true}},
+      "expect": false,
+      "recordHex": "de0001a161c3",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a3677465a9617474726962757465a161a576616c7565c3"
+    },
+    {
+      "name": "gte: NaN has no order",
+      "record": {"a":{"$":"NaN"}},
+      "filter": {"predicate":{"op":"gte","attribute":"a","value":0}},
+      "expect": false,
+      "recordHex": "de0001a161cb7ff8000000000000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a3677465a9617474726962757465a161a576616c756500"
+    },
+    {
+      "name": "lt: NaN has no order",
+      "record": {"a":0},
+      "filter": {"predicate":{"op":"lt","attribute":"a","value":{"$":"NaN"}}},
+      "expect": false,
+      "recordHex": "de0001a16100",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26c74a9617474726962757465a161a576616c7565cb7ff8000000000000"
+    },
+    {
+      "name": "gt: an emoji after U+FF01, by code point",
+      "record": {"a":"\ud83d\ude00"},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":"\uff01"}},
+      "expect": true,
+      "recordHex": "de0001a161a4f09f9880",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c7565a3efbc81"
+    },
+    {
+      "name": "gt: lower case after upper case",
+      "record": {"a":"b"},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":"B"}},
+      "expect": true,
+      "recordHex": "de0001a161a162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c7565a142"
+    },
+    {
+      "name": "gt: numbers",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":9}},
+      "expect": true,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c756509"
+    },
+    {
+      "name": "gt: the same number",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"gt","attribute":"a","value":10}},
+      "expect": false,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26774a9617474726962757465a161a576616c75650a"
+    },
+    {
+      "name": "gte: the same number",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"gte","attribute":"a","value":10}},
+      "expect": true,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a3677465a9617474726962757465a161a576616c75650a"
+    },
+    {
+      "name": "lt: numbers",
+      "record": {"a":1.5},
+      "filter": {"predicate":{"op":"lt","attribute":"a","value":2}},
+      "expect": true,
+      "recordHex": "de0001a161cb3ff8000000000000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26c74a9617474726962757465a161a576616c756502"
+    },
+    {
+      "name": "lt: the beginning of a text",
+      "record": {"a":"ab"},
+      "filter": {"predicate":{"op":"lt","attribute":"a","value":"abc"}},
+      "expect": true,
+      "recordHex": "de0001a161a26162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26c74a9617474726962757465a161a576616c7565a3616263"
+    },
+    {
+      "name": "lte: the same text",
+      "record": {"a":"ab"},
+      "filter": {"predicate":{"op":"lte","attribute":"a","value":"ab"}},
+      "expect": true,
+      "recordHex": "de0001a161a26162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36c7465a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "between: inside",
+      "record": {"a":5},
+      "filter": {"predicate":{"op":"between","attribute":"a","value":[5,20]}},
+      "expect": true,
+      "recordHex": "de0001a16105",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a76265747765656ea9617474726962757465a161a576616c7565920514"
+    },
+    {
+      "name": "between: outside",
+      "record": {"a":21},
+      "filter": {"predicate":{"op":"between","attribute":"a","value":[5,20]}},
+      "expect": false,
+      "recordHex": "de0001a16115",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a76265747765656ea9617474726962757465a161a576616c7565920514"
+    },
+    {
+      "name": "between: a text and numbers",
+      "record": {"a":"10"},
+      "filter": {"predicate":{"op":"between","attribute":"a","value":[5,20]}},
+      "expect": false,
+      "recordHex": "de0001a161a23130",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a76265747765656ea9617474726962757465a161a576616c7565920514"
+    },
+    {
+      "name": "between: one bound",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"between","attribute":"a","value":[5]}},
+      "expect": false,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a76265747765656ea9617474726962757465a161a576616c75659105"
+    },
+    {
+      "name": "between: a null bound",
+      "record": {"a":10},
+      "filter": {"predicate":{"op":"between","attribute":"a","value":[null,20]}},
+      "expect": false,
+      "recordHex": "de0001a1610a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a76265747765656ea9617474726962757465a161a576616c756592c014"
+    },
+    {
+      "name": "contains: a part of a text",
+      "record": {"a":"x a.b*c"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[".b*"]},{"op":"regex","attribute":"a","value":"\\.b\\*"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a77820612e622a63",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a32e622ade0003a26f70a57265676578a9617474726962757465a161a576616c7565a55c2e625c2a"
+    },
+    {
+      "name": "contains: every sign is itself",
+      "record": {"a":"x \\^$.*+?()[]{}|/-# y"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["\\^$.*+?()[]{}|/-#"]},{"op":"regex","attribute":"a","value":"\\\\\\^\\$\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|/-#"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161b578205c5e242e2a2b3f28295b5d7b7d7c2f2d232079",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591b15c5e242e2a2b3f28295b5d7b7d7c2f2d23de0003a26f70a57265676578a9617474726962757465a161a576616c7565bf5c5c5c5e5c245c2e5c2a5c2b5c3f5c285c295c5b5c5d5c7b5c7d5c7c2f2d23"
+    },
+    {
+      "name": "contains: a dot is no wildcard",
+      "record": {"a":"axb"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["a.b"]},{"op":"regex","attribute":"a","value":"a\\.b"}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161a3617862",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a3612e62de0003a26f70a57265676578a9617474726962757465a161a576616c7565a4615c2e62"
+    },
+    {
+      "name": "contains: * is no wildcard",
+      "record": {"a":"aaa"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["a*"]},{"op":"regex","attribute":"a","value":"a\\*"}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161a3616161",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a2612ade0003a26f70a57265676578a9617474726962757465a161a576616c7565a3615c2a"
+    },
+    {
+      "name": "contains: % is no wildcard",
+      "record": {"a":"aaa"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["%"]},{"op":"regex","attribute":"a","value":"%"}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161a3616161",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a125de0003a26f70a57265676578a9617474726962757465a161a576616c7565a125"
+    },
+    {
+      "name": "contains: the case counts",
+      "record": {"a":"hello World"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["world"]},{"op":"regex","attribute":"a","value":"world"}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161ab68656c6c6f20576f726c64",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a5776f726c64de0003a26f70a57265676578a9617474726962757465a161a576616c7565a5776f726c64"
+    },
+    {
+      "name": "contains: across a line feed",
+      "record": {"a":"a\nb"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["a\nb"]},{"op":"regex","attribute":"a","value":"a\nb"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a3610a62",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a3610a62de0003a26f70a57265676578a9617474726962757465a161a576616c7565a3610a62"
+    },
+    {
+      "name": "contains: an emoji",
+      "record": {"a":"x\ud83d\ude00y"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["\ud83d\ude00"]},{"op":"regex","attribute":"a","value":"\ud83d\ude00"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a678f09f988079",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a4f09f9880de0003a26f70a57265676578a9617474726962757465a161a576616c7565a4f09f9880"
+    },
+    {
+      "name": "contains: the empty text is in every text",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[""]},{"op":"regex","attribute":"a","value":""}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a0de0003a26f70a57265676578a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "contains: the empty text on a number",
+      "record": {"a":5},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[""]},{"op":"regex","attribute":"a","value":""}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a16105",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a0de0003a26f70a57265676578a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "contains: the empty text on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[""]},{"op":"regex","attribute":"a","value":""}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a0de0003a26f70a57265676578a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "contains: an element of an array",
+      "record": {"a":["urgent","x"]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["urgent"]},{"op":"regex","attribute":"a","value":"urgent"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a16192a6757267656e74a178",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a6757267656e74de0003a26f70a57265676578a9617474726962757465a161a576616c7565a6757267656e74"
+    },
+    {
+      "name": "contains: a part of an element",
+      "record": {"a":["urgently"]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":["urgent"]},{"op":"regex","attribute":"a","value":"urgent"}]}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a16191a8757267656e746c79",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591a6757267656e74de0003a26f70a57265676578a9617474726962757465a161a576616c7565a6757267656e74"
+    },
+    {
+      "name": "contains: a number in an array",
+      "record": {"a":[4,5]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[5]}]}},
+      "expect": true,
+      "recordHex": "de0001a161920405",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659105"
+    },
+    {
+      "name": "contains: a number in a text",
+      "record": {"a":"15"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[5]}]}},
+      "expect": false,
+      "recordHex": "de0001a161a23135",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659105"
+    },
+    {
+      "name": "contains: a list as one element",
+      "record": {"a":[["abc"]]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[["abc"]]}]}},
+      "expect": true,
+      "recordHex": "de0001a1619191a3616263",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659191a3616263"
+    },
+    {
+      "name": "contains: a list is not its elements",
+      "record": {"a":["abc"]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[["abc"]]}]}},
+      "expect": false,
+      "recordHex": "de0001a16191a3616263",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659191a3616263"
+    },
+    {
+      "name": "contains: a list is not a text",
+      "record": {"a":"xabcx"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[["abc"]]}]}},
+      "expect": false,
+      "recordHex": "de0001a161a57861626378",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659191a3616263"
+    },
+    {
+      "name": "contains: a list is not an equal text",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[["abc"]]}]}},
+      "expect": false,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659191a3616263"
+    },
+    {
+      "name": "contains: an object in an array",
+      "record": {"a":[{"x":1}]},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a","value":[{"x":1}]}]}},
+      "expect": true,
+      "recordHex": "de0001a16191de0001a17801",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e91de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756591de0001a17801"
+    },
+    {
+      "name": "contains: null on [null]",
+      "record": {"a":[null]},
+      "filter": {"predicate":{"op":"or","children":[]}},
+      "expect": false,
+      "recordHex": "de0001a16191c0",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e90"
+    },
+    {
+      "name": "contains: null on a text",
+      "record": {"a":"nullable"},
+      "filter": {"predicate":{"op":"or","children":[]}},
+      "expect": false,
+      "recordHex": "de0001a161a86e756c6c61626c65",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e90"
+    },
+    {
+      "name": "contains: undefined on a text",
+      "record": {"a":"undefined x"},
+      "filter": {"predicate":{"op":"or","children":[]}},
+      "expect": false,
+      "recordHex": "de0001a161ab756e646566696e65642078",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e90"
+    },
+    {
+      "name": "contains: a nested field",
+      "record": {"a":{"b":"xyz"}},
+      "filter": {"predicate":{"op":"or","children":[{"op":"containsAll","attribute":"a.b","value":["y"]},{"op":"regex","attribute":"a.b","value":"y"}]}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161de0001a162a378797a",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a3612e62a576616c756591a179de0003a26f70a57265676578a9617474726962757465a3612e62a576616c7565a179"
+    },
+    {
+      "name": "startsWith: the beginning",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":"ab"}},
+      "expect": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "startsWith: the case counts",
+      "record": {"a":"ABC"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":"ab"}},
+      "expect": false,
+      "recordHex": "de0001a161a3414243",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "startsWith: _ is itself",
+      "record": {"a":"johnXdoe"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":"john_doe"}},
+      "expect": false,
+      "recordHex": "de0001a161a86a6f686e58646f65",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565a86a6f686e5f646f65"
+    },
+    {
+      "name": "startsWith: the empty text",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":""}},
+      "expect": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "startsWith: null",
+      "record": {"a":"null x"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a161a66e756c6c2078",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "startsWith: a number",
+      "record": {"a":"5x"},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161a23578",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "startsWith: not on an array",
+      "record": {"a":["ab"]},
+      "filter": {"predicate":{"op":"startsWith","attribute":"a","value":"ab"}},
+      "expect": false,
+      "recordHex": "de0001a16191a26162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70aa73746172747357697468a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "endsWith: the end",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"endsWith","attribute":"a","value":"bc"}},
+      "expect": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a8656e647357697468a9617474726962757465a161a576616c7565a26263"
+    },
+    {
+      "name": "endsWith: ? is itself",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"endsWith","attribute":"a","value":"c?"}},
+      "expect": false,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a8656e647357697468a9617474726962757465a161a576616c7565a2633f"
+    },
+    {
+      "name": "endsWith: null",
+      "record": {"a":"x null"},
+      "filter": {"predicate":{"op":"endsWith","attribute":"a","value":null}},
+      "expect": false,
+      "recordHex": "de0001a161a678206e756c6c",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a8656e647357697468a9617474726962757465a161a576616c7565c0"
+    },
+    {
+      "name": "containsAll: elements",
+      "record": {"a":["x","y","z"]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":["x","y"]}},
+      "expect": true,
+      "recordHex": "de0001a16193a178a179a17a",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756592a178a179"
+    },
+    {
+      "name": "containsAll: one is missing",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":["x","y"]}},
+      "expect": false,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756592a178a179"
+    },
+    {
+      "name": "containsAll: numbers",
+      "record": {"a":[1,2]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[1]}},
+      "expect": true,
+      "recordHex": "de0001a161920102",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c75659101"
+    },
+    {
+      "name": "containsAll: not in a text",
+      "record": {"a":"red blue"},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":["red","blue"]}},
+      "expect": false,
+      "recordHex": "de0001a161a872656420626c7565",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756592a3726564a4626c7565"
+    },
+    {
+      "name": "containsAll: the empty list on an array",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[]}},
+      "expect": true,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756590"
+    },
+    {
+      "name": "containsAll: the empty list on a text",
+      "record": {"a":"x"},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":[]}},
+      "expect": false,
+      "recordHex": "de0001a161a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c756590"
+    },
+    {
+      "name": "containsAll: a single value",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAll","attribute":"a","value":"x"}},
+      "expect": true,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416c6ca9617474726962757465a161a576616c7565a178"
+    },
+    {
+      "name": "containsAny: elements",
+      "record": {"a":["x","y"]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":["y","z"]}},
+      "expect": true,
+      "recordHex": "de0001a16192a178a179",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756592a179a17a"
+    },
+    {
+      "name": "containsAny: none",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":["y","z"]}},
+      "expect": false,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756592a179a17a"
+    },
+    {
+      "name": "containsAny: not in a text",
+      "record": {"a":"red"},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":["red","blue"]}},
+      "expect": false,
+      "recordHex": "de0001a161a3726564",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756592a3726564a4626c7565"
+    },
+    {
+      "name": "containsAny: a part of an element",
+      "record": {"a":["redder"]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":["red"]}},
+      "expect": false,
+      "recordHex": "de0001a16191a6726564646572",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756591a3726564"
+    },
+    {
+      "name": "containsAny: the empty list",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":[]}},
+      "expect": false,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c756590"
+    },
+    {
+      "name": "containsAny: a single value",
+      "record": {"a":["x"]},
+      "filter": {"predicate":{"op":"containsAny","attribute":"a","value":"x"}},
+      "expect": true,
+      "recordHex": "de0001a16191a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab636f6e7461696e73416e79a9617474726962757465a161a576616c7565a178"
+    },
+    {
+      "name": "in: a value of the list",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[1,2]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c7565920102"
+    },
+    {
+      "name": "in: not a value of the list",
+      "record": {"a":3},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[1,2]}},
+      "expect": false,
+      "recordHex": "de0001a16103",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c7565920102"
+    },
+    {
+      "name": "in: one value on an array",
+      "record": {"a":["x","y"]},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":"x"}},
+      "expect": true,
+      "recordHex": "de0001a16192a178a179",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c7565a178"
+    },
+    {
+      "name": "in: one value on a value",
+      "record": {"a":"x"},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":"x"}},
+      "expect": false,
+      "recordHex": "de0001a161a178",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c7565a178"
+    },
+    {
+      "name": "in: an array of the list",
+      "record": {"a":[1]},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[[1]]}},
+      "expect": true,
+      "recordHex": "de0001a1619101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c7565919101"
+    },
+    {
+      "name": "in: the empty list",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"in","attribute":"a","value":[]}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a2696ea9617474726962757465a161a576616c756590"
+    },
+    {
+      "name": "regex: anchors and a wildcard",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^a.c$"}},
+      "expect": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a55e612e6324"
+    },
+    {
+      "name": "regex: a wildcard is not a literal dot",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a.c"}},
+      "expect": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a3612e63"
+    },
+    {
+      "name": "regex: \\d is not the text d",
+      "record": {"a":"5"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\d"}},
+      "expect": true,
+      "recordHex": "de0001a161a135",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a25c64"
+    },
+    {
+      "name": "regex: an escaped backslash, then a wildcard",
+      "record": {"a":"\\x"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\\\."}},
+      "expect": true,
+      "recordHex": "de0001a161a25c78",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35c5c2e"
+    },
+    {
+      "name": "regex: an escaped backslash, then a wildcard, is not a literal dot",
+      "record": {"a":"\\"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\\\."}},
+      "expect": false,
+      "recordHex": "de0001a161a15c",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35c5c2e"
+    },
+    {
+      "name": "regex: a literal pattern",
+      "record": {"a":"xa.b"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a\\.b"}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a478612e62",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a4615c2e62"
+    },
+    {
+      "name": "regex: a literal pattern that is not there",
+      "record": {"a":"xaab"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a\\.b"}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161a478616162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a4615c2e62"
+    },
+    {
+      "name": "regex: a literal backslash",
+      "record": {"a":"x\\.y"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\\\\\."}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a4785c2e79",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a45c5c5c2e"
+    },
+    {
+      "name": "regex: the empty pattern",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":""}},
+      "expect": true,
+      "literal": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a0"
+    },
+    {
+      "name": "regex: a literal pattern on an array",
+      "record": {"a":["ab"]},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"ab"}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a16191a26162",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "regex: a literal pattern on a missing field",
+      "record": {},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"ab"}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0000",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a26162"
+    },
+    {
+      "name": "regex: the case counts",
+      "record": {"a":"ABC"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"abc"}},
+      "expect": false,
+      "literal": true,
+      "recordHex": "de0001a161a3414243",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a3616263"
+    },
+    {
+      "name": "regex: . is one character, an emoji too",
+      "record": {"a":"\ud83d\ude00"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^.$"}},
+      "expect": true,
+      "recordHex": "de0001a161a4f09f9880",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35e2e24"
+    },
+    {
+      "name": "regex: \\p{L}",
+      "record": {"a":"\u00e9"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\p{L}$"}},
+      "expect": true,
+      "recordHex": "de0001a161a2c3a9",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a75e5c707b4c7d24"
+    },
+    {
+      "name": "regex: a class written out",
+      "record": {"a":"a5"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[a-z][0-9]$"}},
+      "expect": true,
+      "recordHex": "de0001a161a26135",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ac5e5b612d7a5d5b302d395d24"
+    },
+    {
+      "name": "regex: a count",
+      "record": {"a":"aaa"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^a{2,3}$"}},
+      "expect": true,
+      "recordHex": "de0001a161a3616161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a85e617b322c337d24"
+    },
+    {
+      "name": "regex: one of two",
+      "record": {"a":"dog"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^(cat|dog)$"}},
+      "expect": true,
+      "recordHex": "de0001a161a3646f67",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ab5e286361747c646f672924"
+    },
+    {
+      "name": "regex: an escaped sign that needs none",
+      "record": {"a":"@"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\@"}},
+      "expect": true,
+      "recordHex": "de0001a161a140",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a25c40"
+    },
+    {
+      "name": "regex: a value that is not a text",
+      "record": {"a":"5"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":5}},
+      "expect": false,
+      "recordHex": "de0001a161a135",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c756505"
+    },
+    {
+      "name": "and: both",
+      "record": {"a":1,"b":2},
+      "filter": {"predicate":{"op":"and","children":[{"op":"eq","attribute":"a","value":1},{"op":"eq","attribute":"b","value":2}]}},
+      "expect": true,
+      "recordHex": "de0002a16101a16202",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a3616e64a86368696c6472656e92de0003a26f70a26571a9617474726962757465a161a576616c756501de0003a26f70a26571a9617474726962757465a162a576616c756502"
+    },
+    {
+      "name": "and: one",
+      "record": {"a":1,"b":2},
+      "filter": {"predicate":{"op":"and","children":[{"op":"eq","attribute":"a","value":1},{"op":"eq","attribute":"b","value":3}]}},
+      "expect": false,
+      "recordHex": "de0002a16101a16202",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a3616e64a86368696c6472656e92de0003a26f70a26571a9617474726962757465a161a576616c756501de0003a26f70a26571a9617474726962757465a162a576616c756503"
+    },
+    {
+      "name": "and: empty",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"and","children":[]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a3616e64a86368696c6472656e90"
+    },
+    {
+      "name": "or: one",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"or","children":[{"op":"eq","attribute":"a","value":2},{"op":"eq","attribute":"a","value":1}]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e92de0003a26f70a26571a9617474726962757465a161a576616c756502de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "or: empty",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"or","children":[]}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26f72a86368696c6472656e90"
+    },
+    {
+      "name": "not: of nothing",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"not","children":[]}},
+      "expect": true,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e90"
+    },
+    {
+      "name": "a leaf without a field",
+      "record": {"a":1},
+      "filter": {"predicate":{"op":"eq","value":1}},
+      "expect": false,
+      "recordHex": "de0001a16101",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a26571a576616c756501"
+    },
+    {
+      "name": "a number has no fields",
+      "record": 5,
+      "filter": {"predicate":{"op":"isNull","attribute":"a"}},
+      "expect": true,
+      "recordHex": "05",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a669734e756c6ca9617474726962757465a161"
+    },
+    {
+      "name": "a field of a number",
+      "record": 5,
+      "filter": {"predicate":{"op":"neq","attribute":"a","value":1}},
+      "expect": false,
+      "recordHex": "05",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a36e6571a9617474726962757465a161a576616c756501"
+    },
+    {
+      "name": "the record 0 is a record",
+      "record": 0,
+      "filter": {"predicate":{"op":"and","children":[]}},
+      "expect": true,
+      "recordHex": "00",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a3616e64a86368696c6472656e90"
+    },
+    {
+      "name": "the empty text is a record",
+      "record": "",
+      "filter": {"predicate":{"op":"and","children":[]}},
+      "expect": true,
+      "recordHex": "a0",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a3616e64a86368696c6472656e90"
+    },
+    {
+      "name": "false is a record",
+      "record": false,
+      "filter": {"predicate":{"op":"not","children":[{"op":"eq","attribute":"a","value":1}]}},
+      "expect": true,
+      "recordHex": "c2",
+      "filterHex": "de0001a9707265646963617465de0002a26f70a36e6f74a86368696c6472656e91de0003a26f70a26571a9617474726962757465a161a576616c756501"
+    }
+  ],
+  "differences": [
+    {
+      "name": "regex: \\w beyond ASCII",
+      "record": {"a":"\u00e9"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\w$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a2c3a9",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a45e5c7724"
+    },
+    {
+      "name": "regex: \\d beyond ASCII",
+      "record": {"a":"\u0663"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^\\d$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a2d9a3",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a45e5c6424"
+    },
+    {
+      "name": "regex: \\b beyond ASCII",
+      "record": {"a":"\u00e9a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"\\ba"}},
+      "client": true,
+      "server": false,
+      "recordHex": "de0001a161a3c3a961",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35c6261"
+    },
+    {
+      "name": "regex: . on a carriage return",
+      "record": {"a":"\r"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^.$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a10d",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a35e2e24"
+    },
+    {
+      "name": "regex: a lookahead",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a(?=b)"}},
+      "client": true,
+      "server": "refused",
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a661283f3d6229"
+    },
+    {
+      "name": "regex: a backreference",
+      "record": {"a":"aa"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"(a)\\1"}},
+      "client": true,
+      "server": "refused",
+      "recordHex": "de0001a161a26161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a52861295c31"
+    },
+    {
+      "name": "regex: a bare brace",
+      "record": {"a":"a{"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"a{"}},
+      "client": true,
+      "server": "refused",
+      "recordHex": "de0001a161a2617b",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a2617b"
+    },
+    {
+      "name": "regex: (?i)",
+      "record": {"a":"ABC"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"(?i)abc"}},
+      "client": "throws",
+      "server": true,
+      "recordHex": "de0001a161a3414243",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a7283f6929616263"
+    },
+    {
+      "name": "regex: \\z",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"c\\z"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a3635c7a"
+    },
+    {
+      "name": "regex: a class of POSIX",
+      "record": {"a":"a"},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"^[[:alpha:]]$"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0001a161a161",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565ad5e5b5b3a616c7068613a5d5d24"
+    },
+    {
+      "name": "regex: an invalid pattern",
+      "record": {"a":"("},
+      "filter": {"predicate":{"op":"regex","attribute":"a","value":"("}},
+      "client": "throws",
+      "server": "refused",
+      "recordHex": "de0001a161a128",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a57265676578a9617474726962757465a161a576616c7565a128"
+    },
+    {
+      "name": "match in a plain query",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"match","attribute":"a","query":"abc"}},
+      "client": false,
+      "server": "refused",
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a56d61746368a9617474726962757465a161a57175657279a3616263"
+    },
+    {
+      "name": "matchPhrase in a plain query",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"matchPhrase","attribute":"a","query":"abc"}},
+      "client": false,
+      "server": "refused",
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab6d61746368506872617365a9617474726962757465a161a57175657279a3616263"
+    },
+    {
+      "name": "matchPrefix in a plain query",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"matchPrefix","attribute":"a","prefix":"ab"}},
+      "client": false,
+      "server": "refused",
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70ab6d61746368507265666978a9617474726962757465a161a6707265666978a26162"
+    },
+    {
+      "name": "the operator contains of an earlier client",
+      "record": {"a":"abc"},
+      "filter": {"predicate":{"op":"contains","attribute":"a","value":"b"}},
+      "client": false,
+      "server": "refused",
+      "recordHex": "de0001a161a3616263",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a8636f6e7461696e73a9617474726962757465a161a576616c7565a162"
+    },
+    {
+      "name": "valueRef names another field on the server only",
+      "record": {"a":1,"b":1},
+      "filter": {"predicate":{"op":"eq","attribute":"a","valueRef":"data.b"}},
+      "client": false,
+      "server": true,
+      "recordHex": "de0002a16101a16201",
+      "filterHex": "de0001a9707265646963617465de0003a26f70a26571a9617474726962757465a161a876616c7565526566a6646174612e62"
+    }
+  ]
+}

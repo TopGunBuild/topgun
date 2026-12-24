@@ -70,6 +70,10 @@ export const PredicateOpSchema = z.enum([
   'between',
   'isNull',
   'isNotNull',
+  'containsAll',
+  'containsAny',
+  'startsWith',
+  'endsWith',
 ]);
 // Type export omitted: PredicateOp is already exported from predicate.ts
 
