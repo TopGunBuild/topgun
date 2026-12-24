@@ -25,10 +25,6 @@ import type {
   ORMapSyncRespBucketsPayload,
   ORMapSyncRespLeafPayload,
   ORMapDiffResponsePayload,
-  RegisterResolverResponse,
-  UnregisterResolverResponse,
-  ListResolversResponse,
-  MergeRejectedMessage,
 } from '@topgunbuild/core';
 
 /**
@@ -67,12 +63,6 @@ export interface ManagerDelegates {
       name: string,
       state: { positive: Record<string, number>; negative: Record<string, number> },
     ): void;
-  };
-  conflictResolverClient: {
-    handleRegisterResponse(message: RegisterResolverResponse): void;
-    handleUnregisterResponse(message: UnregisterResolverResponse): void;
-    handleListResponse(message: ListResolversResponse): void;
-    handleMergeRejected(message: MergeRejectedMessage): void;
   };
   searchClient: {
     handleSearchResponse(payload: SearchRespPayload): void;
@@ -153,10 +143,6 @@ export const CLIENT_MESSAGE_TYPES = [
   'GC_PRUNE',
   'COUNTER_UPDATE',
   'COUNTER_RESPONSE',
-  'REGISTER_RESOLVER_RESPONSE',
-  'UNREGISTER_RESOLVER_RESPONSE',
-  'LIST_RESOLVERS_RESPONSE',
-  'MERGE_REJECTED',
   'SEARCH_RESP',
   'SEARCH_UPDATE',
   'SQL_QUERY_RESP',
@@ -238,20 +224,6 @@ export function registerClientMessageHandlers(
     COUNTER_RESPONSE: (msg) => {
       const { name, state } = msg.payload;
       managers.counterManager.handleCounterUpdate(name, state);
-    },
-
-    // RESOLVER handlers
-    REGISTER_RESOLVER_RESPONSE: (msg) => {
-      managers.conflictResolverClient.handleRegisterResponse(msg);
-    },
-    UNREGISTER_RESOLVER_RESPONSE: (msg) => {
-      managers.conflictResolverClient.handleUnregisterResponse(msg);
-    },
-    LIST_RESOLVERS_RESPONSE: (msg) => {
-      managers.conflictResolverClient.handleListResponse(msg);
-    },
-    MERGE_REJECTED: (msg) => {
-      managers.conflictResolverClient.handleMergeRejected(msg);
     },
 
     // SEARCH handlers

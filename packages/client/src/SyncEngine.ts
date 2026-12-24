@@ -47,7 +47,6 @@ import type {
 } from './BackpressureConfig';
 import { DEFAULT_BACKPRESSURE_CONFIG } from './BackpressureConfig';
 import type { IConnectionProvider } from './types';
-import { ConflictResolverClient } from './ConflictResolverClient';
 import { AuthRequiredError } from './errors/AuthRequiredError';
 import { RecordSyncStateTracker } from './RecordSyncState';
 import {
@@ -599,11 +598,8 @@ export class SyncEngine {
   private readonly backpressureConfig: BackpressureConfig;
   private readonly backpressureController: BackpressureController;
 
-  // Conflict Resolver client
-  private readonly conflictResolverClient: ConflictResolverClient;
-
   // Per-record sync-state tracker — projects opLog mutations + connection
-  // state + MergeRejection stream into a four-state tag per (mapName, key).
+  // state + writes the server refused into a four-state tag per (mapName, key).
   private readonly recordSyncStateTracker: RecordSyncStateTracker;
 
   constructor(config: SyncEngineConfig) {
@@ -787,21 +783,14 @@ export class SyncEngine {
       getClaimedEpoch: () => this.lastAckedEpoch,
     });
 
-    // Initialize Conflict Resolver client
-    this.conflictResolverClient = new ConflictResolverClient(this);
-
-    // Initialize per-record sync-state tracker. Wire connection-state and
-    // merge-rejection subscriptions through the tracker's disposer registry
-    // so they are torn down with dispose() in close().
+    // Initialize per-record sync-state tracker. Wire the connection-state
+    // subscription through the tracker's disposer registry so it is torn down
+    // with dispose() in close().
     this.recordSyncStateTracker = new RecordSyncStateTracker(this.stateMachine.getState());
     const offState = this.stateMachine.onStateChange((event) => {
       this.recordSyncStateTracker.onConnectionStateChange(event.to);
     });
     this.recordSyncStateTracker.registerDisposer(offState);
-    const offRejection = this.conflictResolverClient.onRejection((rejection) => {
-      this.recordSyncStateTracker.onRejection(rejection);
-    });
-    this.recordSyncStateTracker.registerDisposer(offRejection);
 
     // Initialize MessageRouter and register all handlers
     this.messageRouter = new MessageRouter({
@@ -828,7 +817,6 @@ export class SyncEngine {
         topicManager: this.topicManager,
         lockManager: this.lockManager,
         counterManager: this.counterManager,
-        conflictResolverClient: this.conflictResolverClient,
         searchClient: this.searchClient,
         sqlClient: this.sqlClient,
         vectorSearchClient: this.vectorSearchClient,
@@ -4262,18 +4250,6 @@ export class SyncEngine {
     return this.hybridSearchClient.hybridSearch(mapName, queryText, options);
   }
 
-  // ============================================
-  // Conflict Resolver Client
-  // ============================================
-
-  /**
-   * Get the conflict resolver client for registering custom resolvers
-   * and subscribing to merge rejection events.
-   */
-  public getConflictResolverClient(): ConflictResolverClient {
-    return this.conflictResolverClient;
-  }
-
   /**
    * Get the per-record sync-state tracker. Used by QueryHandle to project
    * sync-state snapshots filtered to its result-set keys, and by the
@@ -4498,16 +4474,10 @@ export class SyncEngine {
     this.writeRejectionEmitter.emit(rejection);
 
     // Feed the per-record tracker only when the target is known: a slot keyed by
-    // two empty strings would be a record no application can ever look up.
+    // two empty strings would be a record no application can ever look up. Not
+    // the event object: a listener has had it and may have changed it.
     if (mapName && key) {
-      this.recordSyncStateTracker.onRejection({
-        mapName,
-        key,
-        attemptedValue,
-        reason,
-        timestamp,
-        nodeId: this.nodeId,
-      });
+      this.recordSyncStateTracker.onRejection({ mapName, key, timestamp });
     }
   }
 

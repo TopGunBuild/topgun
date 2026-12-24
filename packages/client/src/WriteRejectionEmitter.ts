@@ -56,12 +56,12 @@ export function writeRejectionCauseFromCode(code?: number): WriteRejectionCause 
  * Fan-out point for {@link WriteRejection} events.
  *
  * **Holds no event buffer, by design.** The engine emits and does not store: a
- * refusal is presented, never rolled back, so the refused value stays in the
- * local map and the op log remains the system of record. Truncating or dropping
- * a notification therefore never destroys data, and memory is O(listeners)
- * rather than O(events) — which is what keeps a reconnect burst of thousands of
- * refusals bounded on the client. Applications that want history ask for it
- * explicitly (`useWriteRejections`'s bounded `maxHistory` ring).
+ * refusal is presented, not rolled back, and what the local map holds does not
+ * depend on the event. Truncating or dropping a notification therefore never
+ * destroys data, and memory is O(listeners) rather than O(events) — which is
+ * what keeps a reconnect burst of thousands of refusals bounded on the client.
+ * Applications that want history ask for it explicitly (`useWriteRejections`'s
+ * bounded `maxHistory` ring).
  *
  * Events are session-scoped and do not survive a page reload; after one, a
  * refused record reads as synced while holding a value the server rejected. The

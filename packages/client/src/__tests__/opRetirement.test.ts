@@ -632,6 +632,17 @@ describe('op-log rows and the verdicts that delete them', () => {
       expect(mock.frames).toEqual([['1'], ['2']]);
     });
 
+    it('a listener that changes the event does not move the conflicted state', async () => {
+      await boot(new BatchRowStore());
+      engine!.onWriteRejected((event) => (event.key = 'other'));
+      await write('a');
+      await deliver(refusal('1'));
+
+      const tracker = engine!.getRecordSyncStateTracker();
+      expect(tracker.get('users', 'a')).toBe('conflicted');
+      expect(tracker.get('users', 'other')).toBe('synced');
+    });
+
     it('an op being retired is neither sent nor re-armed', async () => {
       const store = new BatchRowStore();
       const pending = deferred();

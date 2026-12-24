@@ -53,9 +53,9 @@ The [idempotency post](/blog/idempotency-keys-offline-outbox) described a second
 
 ## Does anyone hear about it?
 
-Not today. The client tracks a per-record state (`packages/client/src/RecordSyncState.ts`): `synced`, `pending`, `local-only` and `conflicted`. `conflicted` means the server refused your write (or a conflict resolver rejected it, which can't happen until resolvers ship). A write that was accepted and then replaced by someone else's later arrival was acknowledged, so it reads `synced`. Nothing on either device marks the lost edit.
+Not today. The client tracks a per-record state (`packages/client/src/RecordSyncState.ts`): `synced`, `pending`, `local-only` and `conflicted`. `conflicted` means the server refused your write. A write that was accepted and then replaced by someone else's later arrival was acknowledged, so it reads `synced`. Nothing on either device marks the lost edit.
 
-The place to hook a smarter merge would be a server-side conflict resolver. In TopGun those are on the roadmap: `getConflictResolvers().register` throws with a pointer there, because user-defined merge code needs a sandbox on the server.
+The place to hook a smarter merge would be a server-side conflict resolver. In TopGun those are on the roadmap, because user-defined merge code needs a sandbox on the server.
 
 ## The bug: comparing two clocks
 

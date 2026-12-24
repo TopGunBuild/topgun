@@ -1945,7 +1945,7 @@ if (hasMore) {
 
 A live update is delivered on the next timer turn, together with every other update that arrived in that turn: one `subscribe` call with the new rows, and one `onDelta` array holding every change in the order it arrived — a key changed twice gives two `update` events. A server snapshot, and a `loadMore()` page, is delivered before the call that delivered it returns, after any live updates still waiting. The pull methods (`consumeChanges()`, `getLastChange()`, `getPendingChanges()`) see a change as soon as it arrives.
 
-Your own writes show at once, offline too: `map.set()` and `map.remove()` change the rows of this client's live queries of that map in the same step, by each query's filter, sort and limit, and are delivered on the next timer turn. Until the server confirms the write, the query keeps showing it; then it shows the server's row. If the server refuses the write for good, the row goes back to the server's version, while the map keeps the value you wrote; `client.onWriteRejected()` tells you about the refusal. A value above about 2 MB is refused the same way, by the client before it is sent. Queries with a `cursor`, hybrid queries and live searches show your write when the server's update arrives.
+Your own writes show at once, offline too: `map.set()` and `map.remove()` change the rows of this client's live queries of that map in the same step, by each query's filter, sort and limit, and are delivered on the next timer turn. Until the server confirms the write, the query keeps showing it; then it shows the server's row. If the server refuses the write for good, the row goes back to the server's version, while the map keeps the value you wrote (unless, while the write was pending, the server sent another value of the key or accepted an earlier write of yours to it; the map may then go back to that value); `client.onWriteRejected()` tells you about the refusal. A value above about 2 MB is refused the same way, by the client before it is sent. Queries with a `cursor`, hybrid queries and live searches show your write when the server's update arrives.
 
 Rows are ordered by the server's sort-key order: booleans, then numbers, then strings, then `null` and missing values; `desc` reverses a field; ties are broken by key. While the client is online, the server's page, its cursor pages and its live updates follow the same order. `false` sorts before `true`; numbers compare as doubles, with `NaN` after every other number, and integers above 2^53 tie when they round to one double; strings compare by code point. Dates are stored as ISO text, so they sort by time. Object, array and binary sort values rank as missing. The sort field `_key` is the record's key. A query without `sort` is ordered by key; on the server, such a query's page has no order when it has no `limit` or has a filter. A paged query whose `fields` omits a sort field is not covered: its cursor is built from the projected row.
 
@@ -2459,23 +2459,31 @@ The server records every applied mutation (`PUT`/`OR_ADD` → `PUT`, `REMOVE`/`O
 - **Opt-out.** Set `TOPGUN_JOURNAL_ENABLED=false` on the server to disable capture; reads then return no events.
 - **Only maps you may read.** With [RBAC policies](/docs/guides/rbac) configured, a journal read or subscription that names a map needs read access to it, and one that names no map returns and pushes only events of the maps the caller may read. Events of the server's internal maps are never returned.
 
-## Conflict Resolvers
+## Refused Writes
 
-### `getConflictResolvers()`
+### `onWriteRejected(listener)`
 
 ```typescript
-public getConflictResolvers(): ConflictResolverClient
+public onWriteRejected(listener: (rejection: WriteRejection) => void): () => void
 ```
 
-Observe merge rejections (the built-in CRDT merge logic rejected a remote change). The returned client's `register` / `unregister` / `list` methods throw — registering custom server-side resolvers requires a WASM sandbox on the v2.x roadmap, see [/docs/roadmap](/docs/roadmap).
+Calls `listener` once for each write the server refused for good: a missing permission, a value that does not fit the schema, a value that is too large (above about 2 MB the client refuses it itself, before it is sent), an invalid map name. Sending the same write again cannot help, so tell the user or write a different value. Returns an unsubscribe function.
 
 ```typescript
-const resolvers = client.getConflictResolvers();
-
-resolvers.onRejection((rejection) => {
-  console.log(`Merge rejected: ${rejection.reason}`);
+const unsubscribe = client.onWriteRejected((rejection) => {
+  if (rejection.cause === 'forbidden') {
+    console.warn(`You cannot edit ${rejection.mapName}/${rejection.key}`);
+  } else {
+    console.warn(`Not saved: ${rejection.reason}`);
+  }
 });
 ```
+
+- The map keeps the value you wrote, unless, while the write was pending, the server sent another value of the key or accepted an earlier write of yours to it; the map may then go back to that value.
+- Live queries drop the refused write and go back to the server's row.
+- The record reads `conflicted`, unless the key has a later write. The event is not stored: after a reload it does not come again, and the record reads `synced`.
+
+`getConflictResolvers()` was removed in 3.0.0; the Rust server never ran a custom resolver and never sent the event of `onRejection`.
 
 ## Per-Record Sync State
 
@@ -2485,7 +2493,7 @@ resolvers.onRejection((rejection) => {
 public getRecordSyncStateTracker(): RecordSyncStateTracker
 ```
 
-The tracker projects op-log mutations, connection state, and merge rejections into a four-state tag per `(mapName, key)`. Used by React hooks (`useSyncState`, the `*WithSyncState` companions) and by advanced consumers reading sync state outside a query context.
+The tracker projects op-log mutations, connection state, and refused writes into a four-state tag per `(mapName, key)`. Used by React hooks (`useSyncState`, the `*WithSyncState` companions) and by advanced consumers reading sync state outside a query context.
 
 ## Cluster Mode API
 
@@ -2756,7 +2764,7 @@ Companion: `useORMapWithSyncState`.
 
 ### `useSyncState`
 
-Returns the current `RecordSyncState` for a `(mapName, key)` pair. The state is one of `synced`, `pending`, `conflict`, or `offline`. Re-renders only when *that* key's state changes. See [Offline-first apps](/docs/guides/offline-first) for the canonical reconnect-and-merge pattern.
+Returns the current `RecordSyncState` for a `(mapName, key)` pair. The state is one of `synced`, `pending`, `local-only`, or `conflicted`. Re-renders only when *that* key's state changes. See [Offline-first apps](/docs/guides/offline-first) for the canonical reconnect-and-merge pattern.
 
 ```tsx
 
@@ -2830,17 +2838,42 @@ function useEventJournal(
 ): { events: JournalEvent[]; loading: boolean; error: Error | null }
 ```
 
-## Conflict Resolvers
+## Refused Writes
 
-### `useMergeRejections`
+### `useWriteRejections`
 
-Surface merge rejections (the built-in CRDT merge logic rejected a remote change). Useful for telling the user "your edit conflicted".
+Collects the writes the server refused for good: a missing permission, a value that does not fit the schema, a value that is too large (above about 2 MB the client refuses it itself, before it is sent), an invalid map name. Useful for telling the user "your edit was not saved".
 
 ```typescript
-function useMergeRejections(
-  options?: { mapName?: string; key?: string }
-): MergeRejection[]
+function useWriteRejections(
+  options?: { mapName?: string; maxHistory?: number }
+): { rejections: WriteRejection[]; lastRejection: WriteRejection | null; clear: () => void }
 ```
+
+`rejections` holds the latest `maxHistory` refusals (default 100), oldest first. `clear` empties the list.
+
+```tsx
+
+function RefusedEdit() {
+  const { lastRejection, clear } = useWriteRejections({ mapName: 'todos' });
+  if (!lastRejection) return null;
+
+  return (
+    <p>
+      {lastRejection.cause === 'forbidden'
+        ? 'You cannot edit this todo.'
+        : `Not saved: ${lastRejection.reason}`}
+      <button onClick={clear}>OK</button>
+    </p>
+  );
+}
+```
+
+- The map keeps the value you wrote, unless, while the write was pending, the server sent another value of the key or accepted an earlier write of yours to it; the map may then go back to that value.
+- Live queries drop the refused write and go back to the server's row.
+- `useSyncState` reads `conflicted` for the record, unless the key has a later write. The event is not stored: after a reload the list is empty, and `useSyncState` reads `synced`.
+
+`useMergeRejections` was removed in 3.0.0; the Rust server never sent the event it waited for.
 
 > Custom user-defined resolvers (`useConflictResolver`) and server-side entry processors require a WASM sandbox on the server, which is planned. See [/docs/roadmap](/docs/roadmap). `useConflictResolver` was removed pre-launch to avoid runtime errors; `client.executeOnKey` was removed in 3.0.0 and returns with the sandbox.
 
@@ -3320,7 +3353,7 @@ Leaf keys grouped under the given path.
 
 - **`Predicates`** — composable filter builders (`equal`, `gt`, `lt`, `contains`, `and`, `or`, `not`, `match`, `matchPhrase`, `matchPrefix`). Used by `client.query`, `client.hybridQuery`, and the React hooks.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
-- **`MergeRejection`** — event shape emitted when the built-in CRDT merge logic rejects a remote change. Observed via `useMergeRejections` (React) or `client.getConflictResolvers().onRejection()`.
+- **`WriteRejection`** — event shape for a write the server refused, with its `cause` and `reason`. Observed via `useWriteRejections` (React) or `client.onWriteRejected()`.
 - **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.
 - **Full-Text Search** — `FTSTokenizer`, `FTSInvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
 - **Deterministic Simulation Testing** — `VirtualClock`, `SeededRNG`, `VirtualNetwork`, `InvariantChecker`, `ScenarioRunner` for property-based distributed tests.

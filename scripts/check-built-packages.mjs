@@ -7,8 +7,8 @@
  * in the built ES module that is up to Node or the application's bundler.
  * Then bundles a client the way a browser application does, runs it, and fails
  * if the bundle is over budget or holds zod, which a client never calls.
- * And checks what core publishes: which names it exports, and that it ships no
- * module its entry point does not reach.
+ * And checks what is published: which names core, client and react export, and
+ * that core ships no module its entry point does not reach.
  *
  * Needs `pnpm -r build`.
  */
@@ -25,7 +25,7 @@ const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 
 const BUNDLE_BUDGET_GZIP = 80_500;
 
 const names = (text) => text.trim().split(/\s+/);
-// The indexed maps answer some queries wrongly, and no server runs an entry processor.
+// The indexed maps answer some queries wrongly, and no server runs an entry processor or a resolver.
 const NOT_IN_CORE = names(`
   IndexedLWWMap IndexedORMap ORMapQueryResult ORMapSearchResult
   SimpleAttribute MultiValueAttribute simpleAttribute multiAttribute Attribute
@@ -50,6 +50,9 @@ const NOT_IN_CORE = names(`
   BuiltInProcessors EntryProcessorDefSchema validateProcessorCode FORBIDDEN_PATTERNS
   DEFAULT_PROCESSOR_RATE_LIMITS EntryProcessorDef EntryProcessorFn EntryProcessorResult
   ProcessorRateLimitConfig
+  BuiltInResolvers ConflictResolverDefSchema validateResolverCode RESOLVER_FORBIDDEN_PATTERNS
+  DEFAULT_RESOLVER_RATE_LIMITS compareHLCTimestamps deepMerge ConflictResolverDef ConflictResolverFn
+  MergeContext MergeResult ResolverRateLimitConfig MergeRejection
 `);
 // What the other packages import, the messages of the wire, and the full-text search.
 const CORE_VALUES = names(`
@@ -58,13 +61,16 @@ const CORE_VALUES = names(`
   decodeBase64Url deserialize evaluatePredicate hashString serialize toStorable vectorToBytes
   EntryProcessRequestSchema EntryProcessBatchRequestSchema EntryProcessResponseSchema
   EntryProcessBatchResponseSchema EntryProcessorSchema EntryProcessKeyResultSchema
+  ConflictResolverSchema RegisterResolverRequestSchema RegisterResolverResponseSchema
+  UnregisterResolverRequestSchema UnregisterResolverResponseSchema ListResolversRequestSchema
+  ListResolversResponseSchema MergeRejectedMessageSchema
   FTSTokenizer FTSInvertedIndex BM25Scorer FullTextIndex ENGLISH_STOPWORDS porterStem
 `);
 const CORE_TYPES = names(`
   Aggregation AuthAckMessage AuthFailMessage AuthMessage BatchMessage CircuitBreakerConfig
-  ClusterClientConfig ConflictResolverDef ConnectionPoolConfig ConnectionState DeviceAckMessage
+  ClusterClientConfig ConnectionPoolConfig ConnectionState DeviceAckMessage
   DeviceHelloMessage ErrorMessage GcPruneMessage JournalEvent JournalEventType LWWRecord
-  ListResolversResponse MatchOptions MergeRejectedMessage MergeRejection NodeHealth
+  ListResolversResponse MatchOptions MergeRejectedMessage NodeHealth
   ORMapDiffResponsePayload ORMapRecord ORMapSyncRespBucketsPayload ORMapSyncRespLeafPayload
   ORMapSyncRespRootPayload OpAckMessage OpRejectedMessage PNCounter PNCounterState
   PNCounterStateObject PartitionChange PartitionMap PartitionMapDeltaMessage PartitionMapMessage
@@ -75,9 +81,17 @@ const CORE_TYPES = names(`
   UnregisterResolverResponse WriteRejection WriteRejectionCause
   EntryProcessRequest EntryProcessBatchRequest EntryProcessResponse EntryProcessBatchResponse
   EntryProcessor EntryProcessKeyResult
+  ConflictResolver RegisterResolverRequest UnregisterResolverRequest ListResolversRequest
   FTSTokenizerOptions TermInfo Posting BM25Options ScoredDocument FullTextIndexConfig
   FTSSearchOptions FTSSearchResult SerializedIndex
 `);
+const NOT_IN_CLIENT = names('ConflictResolverClient ResolverInfo RegisterResult');
+const CLIENT_VALUES = names('RecordSyncStateTracker');
+const NOT_IN_REACT = names('useMergeRejections UseMergeRejectionsOptions UseMergeRejectionsResult');
+const REACT_VALUES = names('useWriteRejections useSyncState');
+const NOT_ON_THE_CLIENT = names(
+  'executeOnKey executeOnKeys getConflictResolvers getConflictResolverClient',
+);
 
 const storage = () => {
   const never = () => undefined;
@@ -178,20 +192,20 @@ function declarations(name) {
   });
 }
 
-async function coreExports() {
+async function packageExports(pkg, unwanted, values, types = []) {
   const problems = [];
   const compare = (where, has, wanted) => {
-    const extra = NOT_IN_CORE.filter(has);
+    const extra = unwanted.filter(has);
     const missing = wanted.filter((name) => !has(name));
     if (extra.length > 0) problems.push(`${where} exports ${extra.join(', ')}`);
     if (missing.length > 0) problems.push(`${where} does not export ${missing.join(', ')}`);
   };
   for (const [format, load] of FORMATS) {
-    const core = await load('core');
-    compare(format, (name) => name in core, CORE_VALUES);
+    const loaded = await load(pkg);
+    compare(format, (name) => name in loaded, values);
   }
-  for (const { entry, exported } of declarations('core'))
-    compare(entry, (name) => exported.has(name), [...CORE_VALUES, ...CORE_TYPES]);
+  for (const { entry, exported } of declarations(pkg))
+    compare(entry, (name) => exported.has(name), [...values, ...types]);
   if (problems.length > 0) throw new Error(problems.join('\n     '));
 }
 
@@ -212,12 +226,13 @@ async function coreFiles() {
     throw new Error(`it ships modules that src/index.ts does not reach: ${extra.join(', ')}`);
 }
 
-/** No server runs an entry processor, so nothing may offer one, not even the class underneath. */
+/** No server runs an entry processor or a resolver, so nothing may offer one, not even the engine. */
 async function clientMethods() {
   const problems = [];
   const compare = (where, has) => {
-    for (const method of ['executeOnKey', 'executeOnKeys'])
+    for (const method of NOT_ON_THE_CLIENT)
       if (has(method)) problems.push(`${where} has ${method}`);
+    if (!has('onWriteRejected')) problems.push(`${where} has no onWriteRejected`);
   };
   for (const cls of ['TopGunClient', 'SyncEngine']) {
     for (const [format, load] of FORMATS) {
@@ -251,7 +266,9 @@ for (const [format, load] of FORMATS) {
 }
 for (const [what, check] of [
   ['bundled client', bundledClient],
-  ['exports of core', coreExports],
+  ['exports of core', () => packageExports('core', NOT_IN_CORE, CORE_VALUES, CORE_TYPES)],
+  ['exports of client', () => packageExports('client', NOT_IN_CLIENT, CLIENT_VALUES)],
+  ['exports of react', () => packageExports('react', NOT_IN_REACT, REACT_VALUES)],
   ['files of core', coreFiles],
   ['methods of the client', clientMethods],
 ]) {

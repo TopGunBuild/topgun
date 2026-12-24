@@ -1,4 +1,4 @@
-import type { MergeRejection, Timestamp } from '@topgunbuild/core';
+import type { Timestamp, WriteRejection } from '@topgunbuild/core';
 import { SyncState } from './SyncState';
 
 /**
@@ -41,20 +41,16 @@ export interface TrackedOpLogEntry {
  *   - `synced`     — server OP_ACK received (or no local write outstanding)
  *   - `pending`    — local write in opLog, transmission in flight (connection up)
  *   - `local-only` — local write in opLog, awaiting reconnect (connection down)
- *   - `conflicted` — the server did not take the write as issued: either a
- *                    server-side resolver rejected/downgraded it, or the server
- *                    **permanently refused** it (permission denied, schema
- *                    violation, oversized value)
+ *   - `conflicted` — the latest write of the key was **permanently refused**: by
+ *                    the server (permission denied, schema violation, oversized
+ *                    value) or, above about 2 MB, by the client before it is sent
  *
- * `conflicted` covers BOTH of those. It deliberately does not distinguish them:
- * a `'refused'` member would be additive at the type level but a source break
- * for every consumer with an exhaustive switch. Ask
- * `client.onWriteRejected(cb)` / `useWriteRejections()` when the application
+ * Ask `client.onWriteRejected(cb)` / `useWriteRejections()` when the application
  * needs the cause, the refused value, or the human-readable reason.
  *
- * A refusal is session-scoped: it is observed on the wire, never re-read from
- * storage, so after a page reload a refused record projects `'synced'` again
- * while holding a value the server rejected. `'synced'` therefore does not by
+ * A refusal is session-scoped: it is kept in memory only, so after a page reload
+ * a refused record projects `'synced'` again while holding a value that was
+ * refused. `'synced'` therefore does not by
  * itself guarantee the server accepted the write. The durable refused-writes
  * store that would close this gap is tracked as TODO-667.
  */
@@ -93,6 +89,9 @@ export interface OpLogObserver {
  */
 const ONLINE_STATES: ReadonlySet<SyncState> = new Set([SyncState.CONNECTED, SyncState.SYNCING]);
 
+/** What the tracker reads of a refused write. */
+type RejectedWrite = Pick<WriteRejection, 'mapName' | 'key' | 'timestamp'>;
+
 /**
  * Per-`(mapName, key)` tracker entry. Stores only the latest observed
  * timestamp (single-slot, not history) — sufficient for the four-state
@@ -103,16 +102,16 @@ interface TrackerEntry {
   latestOpTimestamp: Timestamp | null;
   /** True when the latest observed opLog entry's synced flag is true. */
   syncedFlag: boolean;
-  /** Latest MergeRejection seen for this (mapName, key); null if none. */
-  rejection: MergeRejection | null;
+  /** Latest refused write seen for this (mapName, key); null if none. */
+  rejection: RejectedWrite | null;
 }
 
 type ChangeListener = (snapshot: ReadonlyMap<string, RecordSyncState>) => void;
 
 /**
  * Projects existing client-observable signals (OpLog mutations, connection
- * state, merge rejections and terminal server refusals) into a per-record
- * `RecordSyncState` map per map name.
+ * state and terminal server refusals) into a per-record `RecordSyncState` map
+ * per map name.
  *
  * Owned by SyncEngine; SyncEngine.close() must call dispose() as part of its
  * teardown sequence.
@@ -138,8 +137,7 @@ export class RecordSyncStateTracker {
 
   /**
    * Register a teardown function to be invoked on dispose(). SyncEngine wires
-   * SyncStateMachine.onStateChange and ConflictResolverClient.onRejection
-   * teardowns in via this.
+   * the SyncStateMachine.onStateChange teardown in via this.
    */
   registerDisposer(fn: () => void): void {
     if (this.disposed) {
@@ -211,13 +209,9 @@ export class RecordSyncStateTracker {
    * whether the late-arrival case (rejection older than latest local write)
    * suppresses the conflicted state.
    *
-   * Fed from two places in SyncEngine: ConflictResolverClient.onRejection (a
-   * server-side resolver rejected/downgraded the write) and the terminal
-   * refusal path (the server permanently refused it). Both project to
-   * `conflicted` — see {@link RecordSyncState} for why the two are not
-   * distinguished here.
+   * Fed by the terminal refusal path in SyncEngine.
    */
-  onRejection(rejection: MergeRejection): void {
+  onRejection(rejection: RejectedWrite): void {
     if (this.disposed) return;
     const slot = this.ensureEntry(rejection.mapName, rejection.key);
     slot.rejection = rejection;

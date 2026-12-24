@@ -107,17 +107,20 @@ export const DEFAULT_QUERY_ONCE_TIMEOUT_MS = 5000;
  *   write stays queued.
  * - `'timeout'` — the server did not acknowledge in time, or the device's storage
  *   did not take the write in time. The write stays queued and may still be accepted.
- * - `'rejected'` — **the server refused this write and retrying cannot help.**
- *   Terminal, and a decision made by the server. The local value is
- *   deliberately kept rather than rolled back, so the application must present
- *   the refusal instead of assuming the data is gone.
+ * - `'rejected'` — **the write was refused and retrying cannot help.** Terminal:
+ *   a decision of the server or, above about 2 MB, of the client before the
+ *   write is sent. It is not rolled back: the map
+ *   keeps the value written, unless, while the write was pending, the server
+ *   sent another value of the key or accepted an earlier write of yours to it;
+ *   the map may then go back to that value. The application must present the
+ *   refusal.
  * - `'failed'` — a **local** outcome, not a server decision: there was no
  *   recordable write to confirm (no tracked op for that map and key, or the
  *   local write itself failed). The write never reached the wire, so the fix is
  *   in the caller, not in a retry.
  *
  * `'rejected'` and `'failed'` are the two non-success outcomes with a cause and
- * must not be conflated: the first means the server said no, the second means
+ * must not be conflated: the first means the write was refused, the second means
  * there was nothing to ask about.
  */
 export type WriteConfirmation = 'synced' | 'offline' | 'timeout' | 'failed' | 'rejected';
@@ -1067,10 +1070,13 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * - `'timeout'` — connected, but the server did not acknowledge within
    *   `timeoutMs`; the write is not yet confirmed durable. Also when the device's
    *   storage did not take the write in that time, connected or not.
-   * - `'rejected'` — the server refused this write and **retrying cannot help**.
-   *   A server decision and terminal, so it is never a `'timeout'` in disguise.
-   *   The local value is deliberately kept rather than rolled back: present the
-   *   refusal to the user instead of assuming their data is gone.
+   * - `'rejected'` — the server or, above about 2 MB, the client itself refused
+   *   this write and **retrying cannot help**. Terminal, so it is never a
+   *   `'timeout'` in disguise.
+   *   It is not rolled back: the map keeps the value written, unless, while the
+   *   write was pending, the server sent another value of the key or accepted an
+   *   earlier write of yours to it; the map may then go back to that value.
+   *   Present the refusal to the user.
    * - `'failed'` — a **local** outcome, not a server decision: there was no
    *   recordable write to confirm (no tracked op, or the local op could not be
    *   committed), so the write never reached the wire. Fix the caller; do not
@@ -1507,63 +1513,19 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   }
 
   // ============================================
-  // Conflict Resolver API
+  // Refused Writes and Sync State
   // ============================================
-
-  /**
-   * Get the conflict resolver client for registering custom merge resolvers.
-   *
-   * Conflict resolvers allow you to customize how merge conflicts are handled
-   * on the server. You can implement business logic like:
-   * - First-write-wins for booking systems
-   * - Numeric constraints (non-negative, min/max)
-   * - Owner-only modifications
-   * - Custom merge strategies
-   *
-   * @returns ConflictResolverClient instance
-   *
-   * @example
-   * ```typescript
-   * const resolvers = client.getConflictResolvers();
-   *
-   * // Register a first-write-wins resolver
-   * await resolvers.register('bookings', {
-   *   name: 'first-write-wins',
-   *   code: `
-   *     if (context.localValue !== undefined) {
-   *       return { action: 'reject', reason: 'Slot already booked' };
-   *     }
-   *     return { action: 'accept', value: context.remoteValue };
-   *   `,
-   *   priority: 100,
-   * });
-   *
-   * // Subscribe to merge rejections
-   * resolvers.onRejection((rejection) => {
-   *   console.log(`Merge rejected: ${rejection.reason}`);
-   *   // Optionally refresh local state
-   * });
-   *
-   * // List registered resolvers
-   * const registered = await resolvers.list('bookings');
-   * console.log('Active resolvers:', registered);
-   *
-   * // Unregister when done
-   * await resolvers.unregister('bookings', 'first-write-wins');
-   * ```
-   */
-  public getConflictResolvers() {
-    return this.syncEngine.getConflictResolverClient();
-  }
 
   /**
    * Subscribe to writes the server **permanently refused** — a permission
    * denial, a schema violation, an oversized value.
    *
-   * A refused write is never rolled back: the local value stays, and this event
-   * is how the application learns the server will not accept it. Retrying it
-   * cannot help, so the useful responses are to tell the user, or to write a
-   * different value.
+   * A refused write is not rolled back: the map keeps the value you wrote,
+   * unless, while the write was pending, the server sent another value of the
+   * key or accepted an earlier write of yours to it; the map may then go back to
+   * that value. This event is how the application learns the server will not
+   * accept the write. Retrying it cannot help, so the useful responses are to
+   * tell the user, or to write a different value.
    *
    * **These events are session-scoped and do NOT survive a page reload.** After
    * a reload the refused record reads as `'synced'` again, and a `'synced'`
@@ -1595,7 +1557,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
 
   /**
    * Get the per-record sync-state tracker — projects opLog mutations,
-   * connection state, and merge rejections into a four-state tag per
+   * connection state, and refused writes into a four-state tag per
    * (mapName, key). Used by React hooks (`useSyncState`, the
    * `*WithSyncState` companions) and by advanced consumers reading
    * sync state outside a query context.

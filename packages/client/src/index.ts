@@ -78,10 +78,6 @@ export { PNCounterHandle } from './PNCounterHandle';
 export { EventJournalReader } from './EventJournalReader';
 export type { JournalEventData, JournalSubscribeOptions } from './EventJournalReader';
 
-// Conflict Resolver exports
-export { ConflictResolverClient } from './ConflictResolverClient';
-export type { ResolverInfo, RegisterResult } from './ConflictResolverClient';
-
 // Write-refusal surface exports
 export { WriteRejectionEmitter, writeRejectionCauseFromCode } from './WriteRejectionEmitter';
 export type { WriteRejectionListener } from './WriteRejectionEmitter';

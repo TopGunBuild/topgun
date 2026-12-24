@@ -190,8 +190,8 @@ describe('useQuery + syncState integration', () => {
     expect(result.current.syncState.get('todo-1')).toBe('synced');
   });
 
-  // AC #4 (branch A): MergeRejection >= latest opLog timestamp -> conflicted.
-  it('AC#4-A: MergeRejection >= latest opLog timestamp flips key to conflicted', () => {
+  // AC #4 (branch A): rejection >= latest opLog timestamp -> conflicted.
+  it('AC#4-A: rejection >= latest opLog timestamp flips key to conflicted', () => {
     const { result } = renderHook(() => useQuery<Todo>('todos'), { wrapper });
 
     act(() => {
@@ -205,10 +205,7 @@ describe('useQuery + syncState integration', () => {
       tracker.onRejection({
         mapName: 'todos',
         key: 'todo-1',
-        attemptedValue: { text: 'buy milk' },
-        reason: 'duplicate',
         timestamp: ts(150),
-        nodeId: 'serverA',
       });
     });
     expect(result.current.syncState.get('todo-1')).toBe('conflicted');
@@ -230,10 +227,7 @@ describe('useQuery + syncState integration', () => {
       tracker.onRejection({
         mapName: 'todos',
         key: 'todo-1',
-        attemptedValue: { text: 'old value' },
-        reason: 'duplicate',
         timestamp: ts(100),
-        nodeId: 'serverA',
       });
     });
     // Falls through to projection rule 2 — pending, NOT conflicted.
@@ -252,10 +246,7 @@ describe('useQuery + syncState integration', () => {
       tracker.onRejection({
         mapName: 'todos',
         key: 'todo-1',
-        attemptedValue: { text: 'buy milk' },
-        reason: 'duplicate',
         timestamp: ts(100),
-        nodeId: 'serverA',
       });
     });
     expect(result.current.syncState.get('todo-1')).toBe('conflicted');
