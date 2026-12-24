@@ -207,9 +207,13 @@ Variables, by group:
 - Record cache: `TOPGUN_MAX_RAM_MB`, `TOPGUN_EVICTION_HIGH_PCT`, `TOPGUN_EVICTION_LOW_PCT`, `TOPGUN_EVICTION_INTERVAL_MS`
 - Write-behind: `TOPGUN_WRITEBEHIND_FLUSH_INTERVAL_MS`, `TOPGUN_WRITEBEHIND_BATCH_SIZE` (no effect), `TOPGUN_WRITEBEHIND_CAPACITY`, `TOPGUN_WRITEBEHIND_CAPACITY_MB`, `TOPGUN_WRITEBEHIND_SHUTDOWN_TIMEOUT_MS`
 - WAL: `TOPGUN_WAL_FSYNC_POLICY`, `TOPGUN_WAL_WATERMARK_STALL_BOUND_MS`, `TOPGUN_OR_DELTA_WAL`
-- Journal, TTL, tombstones: `TOPGUN_JOURNAL_ENABLED`, `TOPGUN_JOURNAL_CAPACITY`, `TOPGUN_EXPIRY_SWEEP_INTERVAL_MS`, `TOPGUN_EXPIRY_SWEEP_ROWS_PER_SEC`, `TOPGUN_RECLAMATION_MARGIN_EPOCHS`
+- Journal, TTL, tombstones: `TOPGUN_JOURNAL_ENABLED`, `TOPGUN_JOURNAL_CAPACITY`, `TOPGUN_EXPIRY_SWEEP_INTERVAL_MS`, `TOPGUN_EXPIRY_SWEEP_ROWS_PER_SEC`, `TOPGUN_RECLAMATION_MARGIN_EPOCHS`, `TOPGUN_EPOCH_WIDTH`, `TOPGUN_PRUNE_RECORD`
 - Encryption: `TOPGUN_ENCRYPTION_AT_REST`, `TOPGUN_MASTER_KEY_PROVIDER`, `TOPGUN_MASTER_KEY_FILE`, `TOPGUN_MASTER_KEY_PREVIOUS_FILE`
-- Tenancy, auth, limits: `TOPGUN_TENANT_CLAIM`, `TOPGUN_GUEST_CLAIM`, `TOPGUN_CLOSE_ON_TOKEN_EXPIRY`, `TOPGUN_OP_RATE_PER_SEC`, `TOPGUN_OP_RATE_BURST`
+- Network and auth: `PORT`, `TOPGUN_BIND_ADDR`, `JWT_SECRET`, `TOPGUN_NO_AUTH`, `TOPGUN_ALLOW_NO_AUTH_PUBLIC_BIND`, `TOPGUN_JWT_ISSUER`, `TOPGUN_JWT_AUDIENCE`, `TOPGUN_CORS_ORIGINS`, `TOPGUN_TRUSTED_PROXY`, `INSECURE_FORWARD_AUTH_ERRORS`
+- Admin: `TOPGUN_ADMIN_USERNAME`, `TOPGUN_ADMIN_PASSWORD`, `TOPGUN_ADMIN_SUBJECTS`, `TOPGUN_ADMIN_DIR`
+- Indexes and embeddings: `TOPGUN_INDEX_PATH`, `TOPGUN_VECTOR_INDEX_PATH`, `TOPGUN_EMBEDDING_PROVIDER`, `TOPGUN_EMBEDDING_MODEL`, `TOPGUN_EMBEDDING_BASE_URL`, `TOPGUN_EMBEDDING_API_KEY`, `TOPGUN_EMBEDDING_DIMENSION`, `TOPGUN_VECTOR_MAPS`
+- Logging: `RUST_LOG`, `TOPGUN_LOG_FORMAT`
+- Tenancy, token expiry, limits: `TOPGUN_TENANT_CLAIM`, `TOPGUN_GUEST_CLAIM`, `TOPGUN_CLOSE_ON_TOKEN_EXPIRY`, `TOPGUN_OP_RATE_PER_SEC`, `TOPGUN_OP_RATE_BURST`
 
 What to know without opening them:
 
@@ -217,11 +221,11 @@ What to know without opening them:
 - **A failed WAL fsync or stream write aborts the process** (exit 134), under every policy. It is never retried.
 - **While the node runs, an acknowledged write the store refuses is retried, never dropped** (unless the refusal is one that stops the node, exit 72 below; the write then stays in the WAL for the next start), and a full write-behind buffer refuses new keys with a transient error. Startup recovery is different: a WAL frame the store refuses there is logged and skipped until the next restart, and the node serves the key's previous value (TODO-823).
 - **Exit codes.** 72: a flush or drain commit met an I/O error, corruption or an inconsistent row in RocksDB, or a value that cannot be encoded or stored (a restart does not always heal these). 70: the flush task or the watchdog panicked. 71: the shutdown after such a failure failed itself. 1: a refused start, a store that does not open included. A read that meets an I/O error or corruption returns the error and does not stop the node.
-- **One server process per data directory; nothing enforces it.** The data directory and the WAL directory are one unit: back up, restore and move them together, with the server stopped by a stop that exits 0 and logs `drained=true`. Before upgrading a node whose store is still the single file at `TOPGUN_REDB_PATH`, copy that file to another disk as well.
+- **One server process per data directory; nothing enforces it.** The data directory and the WAL directory are one unit: back up, restore and move them together, with the server stopped by a stop that exits 0 and logs `drained=true`. Before upgrading a node whose store is still the single file at `TOPGUN_REDB_PATH`, copy that file to another disk as well. The index descriptor files (`TOPGUN_INDEX_PATH`, `TOPGUN_VECTOR_INDEX_PATH`) are outside both directories by default and need a copy of their own.
 - **A backup of an encrypted store cannot be restored without the master key that wrapped it.** That does not make the backup safe to hand out: record keys, map names and anything written before encryption was turned on can still be in it as plaintext. Keep a retired master key until every backup taken under it has expired. Turning encryption off does not end the need for the key: the store refuses every later start without it.
 - **A rollback to a binary built before the RocksDB engine loses, on the server, every write acknowledged since the migration**, and also the acknowledged writes the older binary had not yet stored (WAL frames above the applied watermark) if its last stop before the upgrade was a crash or logged `drained=false`. So stop the older binary with `drained=true` before upgrading. Follow the steps in `ROLLBACK.md`; never delete `engine.redb.pre-rocksdb`, the `.pre-migration` file or the marker file at `TOPGUN_REDB_PATH` without reading it.
 
-**Keep it there.** A new or changed variable, log line, metric, exit code or on-disk format is documented in these files, in the same change as the code. This file gets at most the variable's name in the list above, or a changed line of the summary.
+**Keep it there.** A new or changed variable, log line, metric, exit code or on-disk format is documented in these files, in the same change as the code. A variable users set also goes into `apps/docs-astro/src/content/docs/reference/server.mdx`. This file gets at most the variable's name in the list above, or a changed line of the summary.
 
 ## Simulation Testing
 

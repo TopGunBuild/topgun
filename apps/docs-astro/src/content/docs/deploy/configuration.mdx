@@ -7,7 +7,8 @@ order: 54
 import CodeBlock from '../../../components/docs/CodeBlock.astro';
 import { ChevronRight } from 'lucide-react';
 
-export const devEnvCode = `# Minimal .env for local development (RocksDB default, no auth required)
+export const devEnvCode = `# Minimal .env for local development (RocksDB default, no tokens)
+TOPGUN_NO_AUTH=1
 RUST_LOG=topgun_server=info
 # STORAGE_BACKEND defaults to rocksdb — omit for zero-config local dev
 # TOPGUN_DATA_DIR defaults to ./topgun-data — omit to keep the store in cwd`;
@@ -62,7 +63,7 @@ Operator-oriented configuration cheatsheet. For the complete variable list with 
 
 ## Where to look up every variable
 
-[Server & CLI reference → Environment variables](/docs/reference/server) lists all 22 variables the binary reads, with source-file line numbers and consumer paths. Every variable documented on the Deploy pages traces back to that table. Do not rely on memory — check the reference page.
+[Server & CLI reference → Environment variables](/docs/reference/server) lists the variables the binary reads. Every variable documented on the Deploy pages traces back to that table. Do not rely on memory — check the reference page.
 
 ## Minimal `.env` (development)
 
@@ -70,7 +71,7 @@ Operator-oriented configuration cheatsheet. For the complete variable list with 
   <CodeBlock title=".env (development)" language="bash" code={devEnvCode} />
 </div>
 
-Zero configuration needed for local development: `pnpm start:server` uses the embedded RocksDB store by default, binds to `0.0.0.0:8080`, and does not require `JWT_SECRET` (auth is skipped when the variable is absent). Add `TOPGUN_NO_AUTH=true` if you want to disable auth checks explicitly (test and demo use only — do not enable in production).
+Local development needs one setting: `TOPGUN_NO_AUTH=1 pnpm start:server` starts without tokens, on the embedded RocksDB store, at `127.0.0.1:8080`. Use it for tests and demos only. Without it the server needs `JWT_SECRET` and does not start when the variable is missing.
 
 ## Production `.env`
 
@@ -108,7 +109,7 @@ Before going live, verify:
 - [ ] **TLS is terminated externally.** The binary does not read `TOPGUN_TLS_*` env vars today. Use a reverse proxy (nginx, Caddy, AWS ALB) to terminate TLS in front of the server.
 - [ ] **Memory ceiling is set.** `TOPGUN_MAX_RAM_MB` is set to ~80% of your instance RAM. Default 1024 MB is tuned for demo; most production instances have more.
 - [ ] **Log format is set.** For log aggregators (Datadog, CloudWatch, Splunk), set `TOPGUN_LOG_FORMAT=json`. Default is human-readable text.
-- [ ] **Admin credentials are changed.** `TOPGUN_ADMIN_USERNAME` defaults to `admin`; `TOPGUN_ADMIN_PASSWORD` has no default and causes a startup error if the admin UI is served — set it explicitly.
+- [ ] **Admin credentials are changed.** `TOPGUN_ADMIN_USERNAME` defaults to `admin`; `TOPGUN_ADMIN_PASSWORD` has no default, and without it nobody can log in to the admin dashboard.
 - [ ] **Bind address is explicit.** `TOPGUN_BIND_ADDR=0.0.0.0` in containers ensures the server listens on all interfaces, not just loopback.
 
 ## Cross-links
