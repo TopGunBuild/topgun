@@ -173,7 +173,7 @@ function declarations(name) {
     const exported = new Map(
       checker.getExportsOfModule(checker.getSymbolAtLocation(file)).map((s) => [s.name, s]),
     );
-    return { entry, exported };
+    return { entry, exported, checker, ts };
   });
 }
 
@@ -211,6 +211,30 @@ async function coreFiles() {
     throw new Error(`it ships modules that src/index.ts does not reach: ${extra.join(', ')}`);
 }
 
+/** No server runs an entry processor, so nothing may offer one, not even the class underneath. */
+async function clientMethods() {
+  const problems = [];
+  const compare = (where, has) => {
+    for (const method of ['executeOnKey', 'executeOnKeys'])
+      if (has(method)) problems.push(`${where} has ${method}`);
+  };
+  for (const cls of ['TopGunClient', 'SyncEngine']) {
+    for (const [format, load] of FORMATS) {
+      const { prototype } = (await load('client'))[cls];
+      compare(`${format} ${cls}`, (method) => method in prototype);
+    }
+    for (const { entry, exported, checker, ts } of declarations('client')) {
+      const symbol = exported.get(cls);
+      const type = checker.getDeclaredTypeOfSymbol(
+        symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol,
+      );
+      if (!type.isClass()) throw new Error(`${entry} declares no class ${cls}`);
+      compare(`${entry} ${cls}`, (method) => type.getProperty(method) !== undefined);
+    }
+  }
+  if (problems.length > 0) throw new Error(problems.join('\n     '));
+}
+
 let failed = 0;
 for (const [format, load] of FORMATS) {
   for (const name of PACKAGES) {
@@ -228,6 +252,7 @@ for (const [what, check] of [
   ['bundled client', bundledClient],
   ['exports of core', coreExports],
   ['files of core', coreFiles],
+  ['methods of the client', clientMethods],
 ]) {
   try {
     await check();

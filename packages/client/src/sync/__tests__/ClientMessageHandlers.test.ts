@@ -28,10 +28,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        entryProcessorClient: {
-          handleEntryProcessResponse: jest.fn(),
-          handleEntryProcessBatchResponse: jest.fn(),
-        },
         conflictResolverClient: {
           handleRegisterResponse: jest.fn(),
           handleUnregisterResponse: jest.fn(),
@@ -92,10 +88,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        entryProcessorClient: {
-          handleEntryProcessResponse: jest.fn(),
-          handleEntryProcessBatchResponse: jest.fn(),
-        },
         conflictResolverClient: {
           handleRegisterResponse: jest.fn(),
           handleUnregisterResponse: jest.fn(),
@@ -151,10 +143,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        entryProcessorClient: {
-          handleEntryProcessResponse: jest.fn(),
-          handleEntryProcessBatchResponse: jest.fn(),
-        },
         conflictResolverClient: {
           handleRegisterResponse: jest.fn(),
           handleUnregisterResponse: jest.fn(),
@@ -209,10 +197,6 @@ describe('ClientMessageHandlers', () => {
         topicManager: { handleTopicMessage: jest.fn() },
         lockManager: { handleLockGranted: jest.fn(), handleLockReleased: jest.fn() },
         counterManager: { handleCounterUpdate: jest.fn() },
-        entryProcessorClient: {
-          handleEntryProcessResponse: jest.fn(),
-          handleEntryProcessBatchResponse: jest.fn(),
-        },
         conflictResolverClient: {
           handleRegisterResponse: jest.fn(),
           handleUnregisterResponse: jest.fn(),
@@ -255,8 +239,8 @@ describe('ClientMessageHandlers', () => {
   });
 
   describe('CLIENT_MESSAGE_TYPES', () => {
-    it('should contain 38 message types', () => {
-      expect(CLIENT_MESSAGE_TYPES.length).toBe(38);
+    it('should contain 36 message types', () => {
+      expect(CLIENT_MESSAGE_TYPES.length).toBe(36);
     });
 
     it('should include DEVICE_ACK', () => {

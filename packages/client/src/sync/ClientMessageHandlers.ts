@@ -25,8 +25,6 @@ import type {
   ORMapSyncRespBucketsPayload,
   ORMapSyncRespLeafPayload,
   ORMapDiffResponsePayload,
-  EntryProcessResponse,
-  EntryProcessBatchResponse,
   RegisterResolverResponse,
   UnregisterResolverResponse,
   ListResolversResponse,
@@ -69,10 +67,6 @@ export interface ManagerDelegates {
       name: string,
       state: { positive: Record<string, number>; negative: Record<string, number> },
     ): void;
-  };
-  entryProcessorClient: {
-    handleEntryProcessResponse(message: EntryProcessResponse): void;
-    handleEntryProcessBatchResponse(message: EntryProcessBatchResponse): void;
   };
   conflictResolverClient: {
     handleRegisterResponse(message: RegisterResolverResponse): void;
@@ -159,8 +153,6 @@ export const CLIENT_MESSAGE_TYPES = [
   'GC_PRUNE',
   'COUNTER_UPDATE',
   'COUNTER_RESPONSE',
-  'ENTRY_PROCESS_RESPONSE',
-  'ENTRY_PROCESS_BATCH_RESPONSE',
   'REGISTER_RESOLVER_RESPONSE',
   'UNREGISTER_RESOLVER_RESPONSE',
   'LIST_RESOLVERS_RESPONSE',
@@ -246,14 +238,6 @@ export function registerClientMessageHandlers(
     COUNTER_RESPONSE: (msg) => {
       const { name, state } = msg.payload;
       managers.counterManager.handleCounterUpdate(name, state);
-    },
-
-    // PROCESSOR handlers
-    ENTRY_PROCESS_RESPONSE: (msg) => {
-      managers.entryProcessorClient.handleEntryProcessResponse(msg);
-    },
-    ENTRY_PROCESS_BATCH_RESPONSE: (msg) => {
-      managers.entryProcessorClient.handleEntryProcessBatchResponse(msg);
     },
 
     // RESOLVER handlers
