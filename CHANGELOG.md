@@ -473,7 +473,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before. Not de-duplicated: operations without `opOrigin` or with an id that is not the decimal
   text of a safe integer, `TOPGUN_NO_AUTH` servers and anonymous HTTP requests, and a re-send that
   reaches another node of a cluster. The memory is bounded and never refuses or delays a write (see
-  "Replay de-duplication" in `CLAUDE.md`); new metrics, present from the first scrape:
+  "Replay de-duplication" in
+  `packages/server-rust/docs/CONFIGURATION.md`); new metrics, present from the first scrape:
   `topgun_op_replay_skipped_total{evidence}`, `topgun_op_replay_evictions_total{evidence}`,
   `topgun_op_replay_marks` and `topgun_op_replay_floors`.
 - **Changed (client, protocol): every operation carries the origin of the client that wrote it, and
@@ -1157,8 +1158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Error: store open: refusing to start: store format: refusing to open: a key in the reserved keyspace 0x12`.
     It changes no record or metadata row and no WAL file. A data directory this binary only opened, with no write, holds no
     `0x12` row and is served by the earlier binary. There is no tool that removes version rows;
-    the way back is the engine rollback ("Rolling a node BACK across the engine change" in the
-    operations notes), unchanged. Proven against the build of `67ff9b67` by `version-rollback`.
+    the way back is the engine rollback ("Rolling a node BACK across the engine change" in
+    `packages/server-rust/docs/ROLLBACK.md`), unchanged. Proven against the build of `67ff9b67` by `version-rollback`.
   - **Upgrade note.** Stop the older binary until its stop logs `drained=true` before upgrading.
     After an unclean stop of an older binary under `batched` fsync, its store can hold a key's
     value whose frame was never fsynced while an older frame of the key is still in the WAL; this

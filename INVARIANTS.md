@@ -56,7 +56,8 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   acked frames written since the last fsync that began — the window of one node, not of each
   partition (before the stream it was one window per partition, so it can only have shrunk) —
   and NO MORE than that window. A process crash (`kill -9`) loses none of them: they are in the
-  page cache. The gap is a documented product trade-off (CLAUDE.md); its BOUND is the invariant.
+  page cache. The gap is a documented product trade-off
+  (`packages/server-rust/docs/DURABILITY.md`); its BOUND is the invariant.
 - **Maintaining code:** `wal/log_writer.rs` — the syncer's start rule (`BATCH_FRAMES`,
   `BATCH_AGE`) and the publication of the fsynced position.
 - **Enforcing test:** `log_writer.rs::r_e_batched_window_is_bounded` — with the syncer's
@@ -3984,7 +3985,7 @@ weaker than a test.
   `m07_a_legacy_table_that_is_not_a_store_table_refuses_the_migration` — in
   `redb_migration_tests.rs`. What an older binary does on a migrated store is stated by
   `TG-ENG-007` and proven by the two-binary run `tests/integration-rust/map-name-rollback.test.ts`
-  (the rollback rule in `CLAUDE.md`); it needs the older binary, so CI excludes it and it is run
+  (the rollback rule in `packages/server-rust/docs/ROLLBACK.md`); it needs the older binary, so CI excludes it and it is run
   locally.
 - **Violation consequence:** two legacy tables would be copied into one map, or a primary read as
   a backup and dropped from `list_maps`, so the migrated store serves Merkle root 0 for durable

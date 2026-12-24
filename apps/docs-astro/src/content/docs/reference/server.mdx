@@ -51,7 +51,7 @@ Every other knob (storage backend, auth, search indexes, admin UI, memory limits
 
 ## Environment variables
 
-All variables below correspond to direct `std::env::var(...)` reads or `tracing-subscriber::EnvFilter::try_from_default_env()` consumers in `packages/server-rust/src/`. Variables not in this table are not read by the binary.
+All variables below correspond to direct `std::env::var(...)` reads or `tracing-subscriber::EnvFilter::try_from_default_env()` consumers in `packages/server-rust/src/`. Full detail on each, and a few variables for diagnosing the server (`TOPGUN_EPOCH_WIDTH`, `TOPGUN_PRUNE_RECORD`, `TOPGUN_RECLAMATION_MARGIN_EPOCHS`, `TOPGUN_OR_DELTA_WAL`, `TOPGUN_WAL_WATERMARK_STALL_BOUND_MS`), are in the [configuration reference in the repository](https://github.com/TopGunBuild/topgun/blob/main/packages/server-rust/docs/CONFIGURATION.md).
 
 ### Storage backend
 
@@ -62,12 +62,32 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 | `TOPGUN_REDB_PATH` | path | `./topgun.redb` | `storage/datastores/redb.rs` | The store file of earlier versions: migrated into the data directory once and kept as `{path}.pre-migration`; a small marker file then stays at this path so that an older binary refuses to start. Not the store. A set-but-empty value is refused at startup. See [Storage backends](/docs/deploy/storage-backends#upgrading-from-a-store-file). |
 | `TOPGUN_WAL_DIR` | path | `./topgun-wal` | `storage/datastores/write_behind.rs` | Directory of the write-ahead log. Keep it on the same volume as the data directory. |
 
+### Durability, memory of the store engine, encryption
+
+| Variable | Type | Default | Notes |
+|---|---|---|---|
+| `TOPGUN_WAL_FSYNC_POLICY` | string | `batched` | `batched` acknowledges a write without waiting for its fsync, so a power loss can lose the newest acknowledged writes. `per_op` waits for it. `none` never syncs (tests only). |
+| `TOPGUN_ENGINE_CACHE_MB` | u64 | `256` | Memory budget of the store engine, in MiB, on top of `TOPGUN_MAX_RAM_MB`. |
+| `TOPGUN_WRITEBEHIND_SHUTDOWN_TIMEOUT_MS` | u64 | `30000` | How long a graceful stop waits for buffered writes to reach the store. |
+| `TOPGUN_EXPIRY_SWEEP_INTERVAL_MS` | u64 | `10000` | The least time between two sweeps that delete expired records. |
+| `TOPGUN_EXPIRY_SWEEP_ROWS_PER_SEC` | u64 | `4096` | How many stored rows a sweep reads per second. |
+| `TOPGUN_JOURNAL_ENABLED` | bool | on | Keeps the event journal, in memory only. |
+| `TOPGUN_JOURNAL_CAPACITY` | u64 | `10000` | How many events the journal keeps. |
+| `TOPGUN_ENCRYPTION_AT_REST` | `on` / `off` | `off` | Seals stored values. See [Encryption at rest](/docs/guides/encryption-at-rest). |
+| `TOPGUN_MASTER_KEY_PROVIDER` | string | none | `file` is the only provider. |
+| `TOPGUN_MASTER_KEY_FILE` | path | none | File that holds the master key. |
+| `TOPGUN_MASTER_KEY_PREVIOUS_FILE` | path | none | The old master key, during a rotation. |
+
+`DATABASE_URL` must not be set: the server refuses to start with it, because the Postgres backend has been removed.
+
 ### Networking
 
 | Variable | Type | Default | Consumer | Notes |
 |---|---|---|---|---|
 | `PORT` | u16 | `8080` | `bin/topgun_server.rs:168` (via `#[arg(env = "PORT")]`) | Client WebSocket port. Equivalent to `--port`. |
-| `TOPGUN_BIND_ADDR` | string | `"0.0.0.0"` | `bin/topgun_server.rs:203` | Bind address for the client WebSocket listener. Override to `127.0.0.1` for loopback-only deployments. |
+| `TOPGUN_BIND_ADDR` | string | `"0.0.0.0"`; `"127.0.0.1"` with `TOPGUN_NO_AUTH` | `bin/topgun_server.rs` | Bind address for the client port. Set `127.0.0.1` for loopback-only deployments. |
+| `TOPGUN_CORS_ORIGINS` | list | empty (no cross-origin access) | `bin/topgun_server.rs` | Comma-separated origins browsers may call the HTTP endpoints from; `*` allows all, without credentials. It does not limit WebSocket connections. |
+| `TOPGUN_TRUSTED_PROXY` | truthy | unset | `bin/topgun_server.rs` | Takes the client address from `X-Forwarded-For` for rate limits. Set it only behind a proxy that sets the header. |
 | `TOPGUN_OP_RATE_PER_SEC` | u32 | `20000` | `bin/topgun_server.rs` | Operations per second the op budget of each caller refills at; `0` disables the budgets. One budget per authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address, shared by its WebSocket connections and `/sync` requests; a guest is also charged to a budget its tenant's guests from its address share. Per node. A value that does not parse warns and falls back to the default. |
 | `TOPGUN_OP_RATE_BURST` | u32 | `40000` | `bin/topgun_server.rs` | The most operations such a budget holds. With a non-zero rate, `0` counts as `1`. A value that does not parse warns and falls back to the default. |
 
@@ -75,11 +95,18 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 
 | Variable | Type | Default | Consumer | Notes |
 |---|---|---|---|---|
-| `JWT_SECRET` | string | none | `network/module.rs:454` | HMAC secret for signing/verifying JWTs. Required for production auth. |
-| `TOPGUN_NO_AUTH` | truthy | unset | `bin/topgun_server.rs:477` | If set (`"true"`, `"1"`), disables auth. Test and demo use only. |
+| `JWT_SECRET` | string | none | `bin/topgun_server.rs` | The key tokens are verified with: an HMAC secret (HS256), or an RSA public key in PEM format (RS256). The server does not start without it unless `TOPGUN_NO_AUTH` is set. |
+| `TOPGUN_JWT_ISSUER` | string | unset (not checked) | `bin/topgun_server.rs` | The `iss` every client token must carry. Set it when `JWT_SECRET` is the key of a shared identity provider. Not checked on the admin API. |
+| `TOPGUN_JWT_AUDIENCE` | string | unset (not checked) | `bin/topgun_server.rs` | The `aud` every client token must carry. Not checked on the admin API. |
+| `TOPGUN_CLOSE_ON_TOKEN_EXPIRY` | bool | on | `bin/topgun_server.rs` | Closes a WebSocket connection when its token has expired, plus 60 s. |
+| `TOPGUN_TENANT_CLAIM` | string | unset (tenancy off) | `bin/topgun_server.rs` | The JWT claim that carries the tenant of a client. |
+| `TOPGUN_GUEST_CLAIM` | string | unset | `bin/topgun_server.rs` | The JWT claim that marks a guest token. See [Authentication](/docs/guides/authentication). |
+| `TOPGUN_NO_AUTH` | truthy | unset | `bin/topgun_server.rs:477` | If set (`"true"`, `"1"`), disables auth. Test and demo use only. On a non-loopback bind address the admin API and dashboard are then not served. |
+| `TOPGUN_ALLOW_NO_AUTH_PUBLIC_BIND` | truthy | unset | `bin/topgun_server.rs` | Serves them there all the same: anyone who reaches the port is an administrator. |
 | `INSECURE_FORWARD_AUTH_ERRORS` | truthy | unset | `bin/topgun_server.rs:470` | If set, forwards upstream auth errors verbatim in responses. Insecure; do not enable in production. |
 | `TOPGUN_ADMIN_USERNAME` | string | `"admin"` | `network/handlers/admin.rs:111` | Username for the admin dashboard login. |
-| `TOPGUN_ADMIN_PASSWORD` | string | required if admin enabled | `network/handlers/admin.rs:112` | Password for the admin dashboard login. |
+| `TOPGUN_ADMIN_PASSWORD` | string | none | `network/handlers/admin.rs` | Password for the admin dashboard login. Without it the server starts, and every login fails with status 500. Do not set it to an empty value: that counts as an empty password. |
+| `TOPGUN_ADMIN_SUBJECTS` | list | empty | `bin/topgun_server.rs` | Comma-separated token subjects (`sub`) that bypass map policies. See [RBAC](/docs/guides/rbac). |
 | `TOPGUN_ADMIN_DIR` | path | bundled SPA (npm) / `./admin-dashboard/dist` (monorepo) | `network/module.rs:478` | Static-file directory served at `/admin/*`. When unset, the `npx @topgunbuild/server` distribution auto-resolves the admin SPA bundled inside the package (the bin shim injects this path), and the monorepo falls back to `./admin-dashboard/dist`. Set an explicit path to override — the shim never overwrites an operator-provided value. |
 
 ### Search indexes
@@ -88,6 +115,8 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 |---|---|---|---|---|
 | `TOPGUN_INDEX_PATH` | path | `./scalar_indexes.json` | `bin/topgun_server.rs:1485`, `network/module.rs:377`, `network/handlers/admin.rs:1441` | JSON file listing the scalar index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
 | `TOPGUN_VECTOR_INDEX_PATH` | path | `./vector_indexes.json` | `network/handlers/admin.rs:1531` | JSON file listing the vector index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
+
+Both defaults are relative to the working directory, not to `TOPGUN_DATA_DIR`. Set them to a path on your persistent volume and back the files up with the data.
 
 ### Embeddings and semantic search
 

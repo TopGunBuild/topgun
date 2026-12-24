@@ -177,7 +177,7 @@ policy from the `perop` env string with a never-flush config and is red-on-rever
 fix).
 
 Production context: `per_op` maximizes durability at a per-write fsync cost. The server default is
-`Batched` (CLAUDE.md production-defaults), a throughput/durability balance; the soak deliberately
+`Batched` (`packages/server-rust/docs/CONFIGURATION.md`), a throughput/durability balance; the soak deliberately
 selects `per_op` because its assertion is acked == durable on an unclean kill.
 
 ### Crash-window `write_errors` are transient connection drops, not a write-path defect
