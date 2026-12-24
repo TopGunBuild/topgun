@@ -2816,9 +2816,9 @@ weaker than a test.
     map again — one that carries the `mirrorKeyTombstones` heal of the TS client and keeps its
     tombstones in persistent storage.
   - (e) for a tag whose tombstone is pruned and whose mark is lost (a restart, an eviction, another
-    node, a caller without a scope: `TG-SYNC-005`): the resend is applied as a new add, and the
-    removed value is back for everyone (TODO-1160). A device that confirmed the tombstone keeps it in
-    its stored set, whatever the server prunes, and is not affected. A tag that is removed and pruned
+    node, a caller without a scope: `TG-SYNC-005`), which is only from a device the prune did not
+    wait for (Not claimed of `TG-OR-010`): the resend is applied as a new add, and the removed value
+    is back for everyone. A device that confirmed the tombstone keeps it in its stored set, whatever the server prunes, and is not affected. A tag that is removed and pruned
     after the look and before the sender's next walk. An HTTP `/sync` client, which is told nothing:
     it shows the value until its next WebSocket start.
   - (e) and (f) for a second tab that still holds the row of an op the first tab got the ack for
@@ -2930,10 +2930,12 @@ weaker than a test.
      is closed at once: the counter starts one above it. Every row at or above `P` comes back as a
      claim and as nothing else, so its device is waited for and not yet known. Cursors without a
      boundary row come from an earlier version: the highest of them becomes `P` and is stored; pins
-     have no part in that. If more tombstones are stored than (lag limit + 2) × epoch width, `P` is
-     raised to the recovery epoch, in the store first, synced, with one `WARN`: every row then lies
-     below it, also when its device connects later, and the first claim after the start lets all of
-     them go. A failed read or write refuses the start.
+     have no part in that. Rows that do not decode give nothing, and one `WARN` with their number.
+     If more tombstones are stored than (lag limit + margin + 2) × epoch width, `P` is raised to the
+     recovery epoch, in the store first, synced, with one `WARN`: every row then lies below it, also
+     when its device connects later. The counter then starts the margin higher, so the first claim
+     after the start lets all of them go. The margin is `TOPGUN_RECLAMATION_MARGIN_EPOCHS`. A failed
+     read or write refuses the start.
   4. *The gate* is active while the durability watermark is above 0 or `P` is above 1.
   5. *Re-admission.* A gated init notes the current epoch for its connection, the lowest of them if
      there are several. An ACK at or above it tracks the device at that epoch, or leaves a higher
@@ -2950,15 +2952,15 @@ weaker than a test.
   7. *The row.* Cursor and pin are one row per device in the cursor map, the later replacing the
      other; a pin's value is not 8 bytes long, so a reader of cursors sees none in it. The worker
      keeps the latest row the store refused and offers it again about once a second until it is stored
-     or the device is forgotten.
+     or the device is forgotten, pins before cursors, each kind until its first refusal.
 - **Why a removed value stays removed:** a value cannot be removed before it was added, so its
   tombstone gets the epoch of its device's claim or a later one, and after a start the recovery epoch,
   above every row. A pass takes only epochs strictly below the lowest claim. So the tombstone stays
   until the device confirms, falls behind the lag limit, or a start finds too many.
-- **The bound:** at most 2 × lag limit × epoch width tombstones and three epochs are held, however
-  often the server restarts: about two million at the defaults, about 400 MB by an estimate of 200
-  bytes each, outside `TOPGUN_MAX_RAM_MB`. Not in it: tombstones that came by a push, until the next
-  start, and a server on which nobody confirms or adds, which prunes nothing.
+- **The bound:** at most the tombstones of 2 × (lag limit + margin) + 3 epochs are held, however
+  often the server restarts: about two million at the defaults (margin 0), about 400 MB by an estimate
+  of 200 bytes each, outside `TOPGUN_MAX_RAM_MB`. Not in it: tombstones that came by a push, until
+  the next start, and a server on which nobody confirms or adds, which prunes nothing.
 - **What a refused ACK means:** the server answers nothing. On the open connection the device's own
   writes and the live events go on; its walk pushes are dropped. The next connection is a full
   resync again. A resync is overtaken only if its epoch is closed and every tracked device has
@@ -2976,19 +2978,23 @@ weaker than a test.
   - A device the prune does not wait for: one more than the lag limit behind its last confirmation or
     its pin; one that was away when a start found too many tombstones; an HTTP-only client, a
     published 2.0.x client and a connection whose device binding failed, which have no device
-    identity; one whose pin was not on disk when the process ended (milliseconds before a `kill -9`,
-    the fsync window of a power loss, the time the store refused rows), if it had no cursor; one whose
-    add first arrived by a push, or before this version. Its resend can bring its removed value back
-    (`TG-OR-009`). An add the server never saw is applied from every one of them.
+    identity; one whose latest row, pin or cursor, was not on disk when the process ended (milliseconds
+    before a `kill -9`, the fsync window of a power loss, the time the store refused rows; a clean stop
+    does not wait for the row worker either, TODO-1195); one whose add first arrived by a push, or
+    before this version. Its resend can bring its removed value back (`TG-OR-009`). An add the server
+    never saw is applied from every one of them.
   - Exact protection beyond the lag limit or at a start above the bound: it needs a durable epoch per
     tombstone (TODO-669).
   - A start that raises `P` resyncs every device at about the same time. After a power loss under the
     `batched` fsync policy it also drops acknowledged OR writes, removes included, that the server
     lost and only their device still held.
   - A device that opens a map only after it connected stays pinned until a connection of its ends with
-    an ACK. An op still unanswered when its device confirms past the remove is not waited for any more;
-    the device holds the tombstone by then. A guest gets a new device identity after a restart, so its
-    old pin stays until the lag limit (TODO-1044).
+    an ACK. A guest gets a new device identity after a restart, so its old pin stays until the lag
+    limit (TODO-1044).
+  - An op, or an earlier copy of it on another connection, that is still being applied when its device
+    confirms past the remove is not waited for any more. In the process that applied the add its replay
+    mark skips it (not under `TOPGUN_NO_AUTH`); otherwise the value is back until the device's next
+    walk hands the tombstone back, and for good if the device is reloaded first (TODO-739).
   - A device that never returns holds the prune back until it is more than the lag limit behind;
     expiry by silence is TODO-669, a cursor row below the boundary TODO-581.
   - A bound on the number of devices: every one that adds or confirms has an entry in memory, about 150
@@ -3031,9 +3037,11 @@ weaker than a test.
   `rows_come_back_as_claims_and_nothing_else`,
   `a_start_waits_for_the_rows_at_or_above_the_boundary`,
   `the_tombstones_stay_bounded_whatever_the_restarts`,
+  `a_margin_does_not_shorten_the_wait_for_an_absent_device`, `a_start_reports_rows_it_cannot_read`,
   `a_start_above_the_limit_gives_the_absent_devices_up`, `a_device_that_adds_is_waited_for`,
   `a_device_beyond_the_lag_limit_is_waited_for_again_from_its_next_add`, `the_row_of_a_pin`,
-  `a_refused_device_row_is_stored_once_there_is_room`; and
+  `a_refused_device_row_is_stored_once_there_is_room`,
+  `refused_pins_are_offered_before_refused_cursors`; and
   `a_pass_that_takes_nothing_refuses_no_claim`. `claims_are_counted_without_a_fold`
   (`reclamation_registry.rs`); `a_device_that_adds_is_waited_for` (`crdt.rs`);
   `a_push_stops_where_its_connection_loses_the_device` (`sync.rs`).
@@ -3063,11 +3071,13 @@ weaker than a test.
   limit; no row before the first cursor, or the cursors winning over the row; a lower value
   overwriting the row; no claims at the start, no pin; a pin left out of the recovery epoch, a row
   below the boundary counted, the recovery epoch left open, a restored device tracked; no limit at the
-  start, the old limit without the two epochs, the limit without the epoch width, the claims left out
-  without raising the boundary; a pin that admits, that a later add moves, that is set after the ops,
-  that survives the ACK, or that gives way to an old cursor; a pin stored like a cursor, dropped when
-  refused, or hidden behind an older cursor; a fold per new claimant; the ownership asked once per
-  push; the highest number taken as a boundary.
+  start, the old limit without the two epochs, the limit without the epoch width or the margin, the
+  claims left out without raising the boundary, the counter without the margin where a start raised the
+  boundary or with it at every start, no word about rows that do not decode; a pin that admits, that a
+  later add moves, that is set after the ops, that survives the ACK, or that gives way to an old cursor; a pin stored like a cursor, dropped when
+  refused, or hidden behind an older cursor; the refused cursors offered before the pins, or all
+  refused rows each time; a fold per new claimant or per raise of a claim that is not the minimum, or
+  none where it is; the ownership asked once per push; the highest number taken as a boundary.
 - **Violation consequence:** a device that was away while a value was removed and its tombstone
   pruned brings the value back for everyone, after a restart or without one; or a refused device never
   comes back; or tombstones grow without bound.

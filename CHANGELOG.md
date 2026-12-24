@@ -87,7 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     that are away and resyncs every device, with a `WARN`. Nor does it wait for a device whose first
     add came milliseconds before the server was killed.
   - **Memory.** Up to about two million records of removed values, about 400 MB by estimate, outside
-    `TOPGUN_MAX_RAM_MB`, however often the server restarts; and about 300 bytes for each device that
+    `TOPGUN_MAX_RAM_MB`, however often the server restarts (twice
+    `TOPGUN_RECLAMATION_MARGIN_EPOCHS` epochs more, if that is set); and about 300 bytes for each device that
     added or synced, without a bound on their number.
 - **Fixed (server, client): a removed OR-Map value no longer comes back because the answer to its add
   was lost (`TG-OR-009`).** When the answer to an add was lost, the client sends it again. The server
@@ -120,10 +121,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   date, so every later connection was a full resync of all its OR-Maps, and what its syncs pushed was
   dropped. The same happened after a confirmation that was lost with its connection.
 - **Changed (on-disk format): the store holds the prune boundary (`TG-OR-010`, `TG-ENG-006`).** One new
-  metadata row, `prune_boundary`, is written once a device has confirmed an OR-Map epoch. Nothing has
-  to be done on an upgrade. A RocksDB server binary built before this change refuses a data directory
-  that holds the row (`store format: refusing to open: unknown metadata "prune_boundary"`, exit 1,
-  changing no record), because it would drop tombstones without recording it.
+  metadata row, `prune_boundary`, is written once a device has confirmed an OR-Map epoch, and by a
+  start that finds too many records of removed values. Nothing has to be done on an upgrade. A RocksDB server
+  binary built before this change refuses a data directory that holds the row (`store format: refusing
+  to open: unknown metadata "prune_boundary"`, exit 1, changing no record), because it would drop
+  tombstones without recording it.
 
 - **Changed (server, protocol): a replayed operation is confirmed on the replaying connection's
   live queries (`TG-LIVE-008`, `TG-SYNC-005`).** When a client resends over WebSocket a
