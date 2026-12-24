@@ -707,7 +707,7 @@ struct RegistryState {
     /// the value behind the in-progress gauge — registry state, not a calling convention.
     sweep_in_progress: bool,
     /// The minimum the gauge shows. For the gauge only: every ceiling is folded anew. It lets a
-    /// new claimant, which can only lower the minimum, be counted without a fold.
+    /// claim be counted without a fold, unless it is the lowest one and goes up.
     shown_min: Option<Epoch>,
     /// How often the claims were folded for their minimum.
     #[cfg(test)]
@@ -948,11 +948,13 @@ impl ReclamationRegistry {
         let held = state.claims.get(&key).copied();
         let stored = held.map_or(claim, |held| merge(held, claim));
         state.claims.insert(key, stored);
-        if held.is_some() {
+        if held.is_some_and(|held| held < stored && state.shown_min == Some(held)) {
+            // The lowest claim went up, so the minimum may be any other one now.
             self.publish_claim_gauges(&mut state, scope);
         } else {
-            // Every device that adds registers here on the write path, and the claims are as many
-            // as the devices: a new one is counted, not folded over.
+            // Every device that adds or confirms registers here under the frontier's lock, and the
+            // claims are as many as the devices: one that can only lower the minimum, or was above
+            // it, is counted, not folded over.
             let min = state.shown_min.map_or(stored, |min| min.min(stored));
             self.show_claim_gauges(&mut state, Some(min));
         }
@@ -1230,8 +1232,9 @@ mod tests {
         registry.lock().folds.get()
     }
 
-    /// Every stored claim comes back at a start and every device that adds registers one on the
-    /// write path, so neither may cost a pass over all the others.
+    /// Every stored claim comes back at a start, every device that adds registers one on the write
+    /// path, and every ACK raises one, so none of them may cost a pass over all the others. Only a
+    /// raise of the lowest claim needs it.
     #[test]
     fn claims_are_counted_without_a_fold() {
         const DEVICES: u64 = 10_000;
@@ -1252,6 +1255,19 @@ mod tests {
             registry.register_claim(&format!("new{n}"), ClaimScope::Global, 20_000 - n);
         }
         assert_eq!(folds(&registry), before, "a new claimant is counted");
+        assert_eq!(shown_and_folded(&registry), [Some(5); 2]);
+
+        let before = folds(&registry);
+        for n in 6..DEVICES {
+            registry.register_claim(&format!("old{n}"), ClaimScope::Global, n + 1);
+            registry.replace_claim(&format!("old{n}"), n);
+        }
+        registry.register_claim(&claimant("old5"), ClaimScope::Global, 5);
+        assert_eq!(
+            folds(&registry),
+            before,
+            "a claim that is not raised from the minimum is counted"
+        );
         assert_eq!(shown_and_folded(&registry), [Some(5); 2]);
 
         let (lowest, next) = (claimant("old5"), claimant("old6"));
