@@ -47,8 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Mixed versions:** a 2.x client goes on writing `{}` for a `Date`, over a good value too, and reads
     text where its code expects a `Date`. Update all clients of an app together.
 - **Removed (breaking, core): `IndexedLWWMap`, `IndexedORMap` and the query engine behind them.** Some
-  of their queries gave wrong answers without an error: `neq` on a field with a hash index returned the
-  equal rows; without a suitable index `in`, `between` and `has` returned nothing and `and` of two
+  of their queries gave wrong answers without an error: `neq` on an indexed field returned the equal
+  rows; without a suitable index `in`, `between` and `has` returned nothing and `and` of two
   ranges returned every row; a standing query never saw later writes. No other package of TopGun used
   them, so `client.query`, `useQuery` and `client.search` are not affected.
   - Gone with them: attributes (`simpleAttribute`, …), indexes (`HashIndex`, `NavigableIndex`,
