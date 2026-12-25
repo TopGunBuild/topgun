@@ -1792,6 +1792,31 @@ mod tests {
         );
     }
 
+    /// `/sync` logs the refusal of a token nobody signed as one bounded line.
+    #[tokio::test]
+    async fn an_unsigned_token_cannot_write_its_own_log_line() {
+        use crate::network::handlers::auth::refusal_log::{forged_token, LogCapture};
+
+        let state = test_state_with_auth(true);
+        let (mut parts, _) = axum::http::Request::builder()
+            .header(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", forged_token()),
+            )
+            .body(())
+            .unwrap()
+            .into_parts();
+        let log = LogCapture::start(tracing::Level::DEBUG);
+        let claims = <ClientClaims as OptionalFromRequestParts<AppState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        .unwrap();
+        assert!(claims.is_none());
+        let line = log.one_line_for_the_forged_token("/sync");
+        assert!(line.contains("HTTP client token refused"), "{line:?}");
+    }
+
     /// AC4: When auth_validator is None, valid token is accepted (no regression).
     #[tokio::test]
     async fn client_claims_no_validator_accepts_valid_token() {

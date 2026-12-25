@@ -9,11 +9,17 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use jsonwebtoken::Validation;
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::{Algorithm, Validation};
 
 use super::admin_types::ErrorResponse;
+use super::auth::{apply_iss_aud_validation, decode_error_reason, decode_jwt_key};
 use super::auth_validator::AuthValidationContext;
 use super::AppState;
+
+/// The `iss` of the tokens the built-in login issues. Only the admin API knows
+/// it: a client connection goes by the configured issuer and audience alone.
+pub(super) const LOGIN_ISSUER: &str = "topgun-admin-login";
 
 /// Error type returned when admin authentication fails.
 #[derive(Debug)]
@@ -69,6 +75,12 @@ impl IntoResponse for AdminAuthError {
 
         (status, body).into_response()
     }
+}
+
+/// Refuses a token as invalid. The answer does not say why, so the log has to.
+fn refuse_token(reason: String) -> AdminAuthError {
+    tracing::warn!(reason = %reason, "admin token refused");
+    AdminAuthError::InvalidToken(reason)
 }
 
 /// Axum extractor that validates a JWT Bearer token and requires the `"admin"` role.
@@ -133,24 +145,45 @@ impl FromRequestParts<AppState> for AdminClaims {
 
         // Validate JWT — do NOT clear required_spec_claims so that `exp` is
         // enforced. Use the configured clock skew tolerance for leeway.
-        let (algorithm, key) =
-            super::auth::decode_jwt_key(jwt_secret).map_err(AdminAuthError::InvalidToken)?;
-        let mut validation = Validation::new(algorithm);
-        validation.validate_aud = false;
-        validation.leeway = state.config.jwt_clock_skew_secs;
-
+        let (algorithm, key) = decode_jwt_key(jwt_secret).map_err(refuse_token)?;
         // Decode into serde_json::Value to obtain raw_claims for AuthValidationContext.
-        let token_data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
-            .map_err(|e| AdminAuthError::InvalidToken(e.to_string()))?;
-
-        let raw_claims = token_data.claims.clone();
+        let decode = |issuer: Option<&str>, audience: Option<&str>| {
+            let mut validation = Validation::new(algorithm);
+            apply_iss_aud_validation(&mut validation, issuer, audience);
+            validation.leeway = state.config.jwt_clock_skew_secs;
+            jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
+        };
+        let issuer = state.config.jwt_issuer.as_deref();
+        let audience = state.config.jwt_audience.as_deref();
+        let mut decoded = decode(issuer, audience);
+        // A token of the built-in login carries neither configured claim, only its
+        // own issuer. The login signs with a shared secret, so under a public key
+        // that issuer can only be somebody else's.
+        if decoded.is_err()
+            && (issuer.is_some() || audience.is_some())
+            && algorithm == Algorithm::HS256
+        {
+            let login = decode(Some(LOGIN_ISSUER), None);
+            // Not a login token: the first refusal is the one that explains it.
+            let other_issuer = login.as_ref().is_err_and(|e| match e.kind() {
+                ErrorKind::InvalidIssuer => true,
+                ErrorKind::MissingRequiredClaim(claim) => claim == "iss",
+                _ => false,
+            });
+            if !other_issuer {
+                decoded = login;
+            }
+        }
+        let raw_claims = decoded
+            .map_err(|e| refuse_token(decode_error_reason(&e)))?
+            .claims;
 
         // Reject tokens without a subject claim — anonymous identity is not
         // permitted for admin endpoints.
         let user_id = raw_claims["sub"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| AdminAuthError::InvalidToken("missing sub claim in JWT".to_string()))?;
+            .ok_or_else(|| refuse_token("missing sub claim in JWT".to_string()))?;
 
         // A tenant token is refused whatever the claim's value (an explicit
         // `null` included) and whatever its roles, so the answer names the
@@ -173,7 +206,7 @@ impl FromRequestParts<AppState> for AdminClaims {
                     return Err(AdminAuthError::GuestToken(claim.to_owned()));
                 }
                 Some(_) => {
-                    return Err(AdminAuthError::InvalidToken(format!(
+                    return Err(refuse_token(format!(
                         "invalid guest claim `{claim}` in JWT"
                     )));
                 }
@@ -625,9 +658,6 @@ CQIDAQAB
         validator: Option<Arc<dyn crate::network::handlers::auth_validator::AuthValidator>>,
         claims: serde_json::Value,
     ) -> (StatusCode, String) {
-        use axum::routing::get;
-        use tower::ServiceExt;
-
         let mut token = serde_json::json!({
             "sub": "operator",
             "exp": jsonwebtoken::get_current_timestamp() + 3600,
@@ -648,6 +678,14 @@ CQIDAQAB
             auth_validator: validator,
             ..AppState::for_test()
         };
+        get_maps_as(state, &token).await
+    }
+
+    /// `GET /api/admin/maps` with `token`, as it stands.
+    async fn get_maps_as(state: AppState, token: &str) -> (StatusCode, String) {
+        use axum::routing::get;
+        use tower::ServiceExt;
+
         let resp = axum::Router::new()
             .route(
                 "/api/admin/maps",
@@ -788,5 +826,171 @@ CQIDAQAB
                 "{claims}: {message}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Issuer and audience, and the log line of a refused token
+    // -----------------------------------------------------------------------
+
+    const ISSUER: &str = "https://idp.example";
+    const AUDIENCE: &str = "this-app";
+
+    /// A server that asks for `issuer` and `audience`, with `secret` as its key.
+    fn state_asking(secret: &str, issuer: Option<&str>, audience: Option<&str>) -> AppState {
+        AppState {
+            config: Arc::new(NetworkConfig {
+                jwt_issuer: issuer.map(str::to_owned),
+                jwt_audience: audience.map(str::to_owned),
+                ..NetworkConfig::default()
+            }),
+            jwt_secret: Some(secret.to_owned()),
+            ..AppState::for_test()
+        }
+    }
+
+    /// An admin token with the given `iss` and `aud`, signed for the server's
+    /// kind of key: RS256 with the test key pair, or HS256 with the test secret.
+    fn admin_token(rsa: bool, iss: Option<&str>, aud: Option<&str>, expires_in: i64) -> String {
+        let now = i64::try_from(jsonwebtoken::get_current_timestamp()).unwrap();
+        let mut claims = serde_json::json!({
+            "sub": "operator",
+            "roles": ["admin"],
+            "exp": now + expires_in,
+        });
+        for (name, value) in [("iss", iss), ("aud", aud)] {
+            if let Some(value) = value {
+                claims[name] = value.into();
+            }
+        }
+        let (header, key) = if rsa {
+            (
+                Header::new(jsonwebtoken::Algorithm::RS256),
+                EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes()).unwrap(),
+            )
+        } else {
+            (
+                Header::default(),
+                EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+            )
+        };
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_checks_issuer_and_audience() {
+        const OTHER: Option<&str> = Some("other");
+        const LOGIN: Option<&str> = Some("topgun-admin-login");
+        let (iss, aud) = (Some(ISSUER), Some(AUDIENCE));
+        // (RSA key, configured issuer and audience, the token's, admitted)
+        let cases = [
+            (false, (iss, aud), (iss, aud), true),
+            (false, (iss, aud), (iss, OTHER), false),
+            (false, (iss, aud), (OTHER, aud), false),
+            (false, (iss, aud), (iss, None), false),
+            (false, (iss, aud), (None, aud), false),
+            (false, (iss, aud), (None, None), false),
+            (false, (None, aud), (None, aud), true),
+            (false, (None, aud), (OTHER, aud), true),
+            (false, (None, aud), (OTHER, OTHER), false),
+            (false, (None, aud), (None, None), false),
+            (false, (iss, None), (iss, None), true),
+            (false, (iss, None), (iss, OTHER), true),
+            (false, (iss, None), (OTHER, OTHER), false),
+            (false, (iss, None), (None, None), false),
+            (true, (iss, aud), (iss, aud), true),
+            (true, (iss, aud), (iss, OTHER), false),
+            // No login token can exist under a public key.
+            (true, (iss, aud), (LOGIN, aud), false),
+            (true, (None, aud), (LOGIN, None), false),
+            (true, (iss, None), (LOGIN, None), false),
+            (false, (None, None), (None, None), true),
+            (false, (None, None), (OTHER, OTHER), true),
+            (true, (None, None), (OTHER, OTHER), true),
+        ];
+        for (rsa, configured, claims, admitted) in cases {
+            let secret = if rsa {
+                TEST_RSA_PUBLIC_PEM
+            } else {
+                TEST_SECRET
+            };
+            let state = state_asking(secret, configured.0, configured.1);
+            let token = admin_token(rsa, claims.0, claims.1, 3600);
+            let (status, message) = get_maps_as(state, &token).await;
+            // Past the extractor the handler answers 503: no store.
+            let expected = if admitted {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(
+                status, expected,
+                "rsa={rsa}, configured {configured:?}, token {claims:?}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_logs_its_reason_once_and_never_itself() {
+        use crate::network::handlers::auth::refusal_log::{forged_token, LogCapture};
+
+        let log = LogCapture::start(tracing::Level::WARN);
+        let asking = || state_asking(TEST_SECRET, None, Some(AUDIENCE));
+        for (case, token, named, not_named) in [
+            (
+                "wrong audience",
+                admin_token(false, Some(ISSUER), Some("other"), 3600),
+                "InvalidAudience",
+                "claim: iss",
+            ),
+            (
+                "an expired login",
+                admin_token(false, Some("topgun-admin-login"), None, -3600),
+                "ExpiredSignature",
+                "claim: aud",
+            ),
+            (
+                "neither claim",
+                admin_token(false, None, None, 3600),
+                "claim: aud",
+                "claim: iss",
+            ),
+        ] {
+            let answer = get_maps_as(asking(), &token).await;
+            assert_eq!(
+                answer,
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "invalid or expired token".to_string()
+                ),
+                "{case}"
+            );
+            let line = log.one_line(case);
+            assert!(line.contains("WARN"), "{case}: {line:?}");
+            assert!(
+                line.contains(named) && !line.contains(not_named),
+                "{case}: {line:?}"
+            );
+            assert!(!line.contains(&token), "{case}: the token is logged");
+        }
+
+        let rejecting = AppState {
+            auth_validator: Some(Arc::new(|_ctx: &AuthValidationContext| {
+                Err("revoked".to_string())
+            })),
+            ..asking()
+        };
+        let token = admin_token(false, None, Some(AUDIENCE), 3600);
+        let answer = get_maps_as(rejecting, &token).await;
+        assert_eq!(answer.1, "invalid or expired token");
+        let line = log.one_line("custom validator");
+        assert!(
+            line.contains("custom auth validator rejected admin token"),
+            "{line:?}"
+        );
+
+        let answer = get_maps_as(asking(), &forged_token()).await;
+        assert_eq!(answer.1, "invalid or expired token");
+        let line = log.one_line_for_the_forged_token("admin API");
+        assert!(line.contains("WARN"), "{line:?}");
     }
 }

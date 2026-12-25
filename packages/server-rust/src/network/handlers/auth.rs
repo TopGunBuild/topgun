@@ -91,6 +91,15 @@ pub(crate) fn apply_iss_aud_validation(
     }
 }
 
+/// The reason a token did not decode, safe to log and to send.
+///
+/// The token's header is parsed before its signature is checked, and an unknown
+/// `alg` is echoed in the error as it was sent. Escaped and cut, it can neither
+/// start a log line of its own nor flood the log.
+pub(crate) fn decode_error_reason(err: &jsonwebtoken::errors::Error) -> String {
+    err.to_string().escape_debug().take(200).collect()
+}
+
 /// Errors that can occur during authentication.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -359,7 +368,7 @@ impl AuthHandler {
         let raw_claims = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
             .map_err(|e| TokenRefusal {
                 expired: matches!(e.kind(), jsonwebtoken::errors::ErrorKind::ExpiredSignature),
-                reason: format!("{e}"),
+                reason: decode_error_reason(&e),
             })?
             .claims;
         // The decode above requires `exp` and parses it as an unsigned integer,
@@ -891,6 +900,30 @@ RQIDAQAB
             .map(|(principal, _)| principal)
     }
 
+    /// The handshake logs the refusal of a token nobody signed as one bounded
+    /// line; the refresh on an open connection logs the same reason.
+    #[tokio::test]
+    async fn an_unsigned_token_cannot_write_its_own_log_line() {
+        use super::refusal_log::{forged_token, LogCapture};
+
+        let (handler, _tx, _rx) = setup();
+        let log = LogCapture::start(tracing::Level::WARN);
+        assert!(run_auth(&handler, forged_token()).await.is_err());
+        let line = log.one_line_for_the_forged_token("handshake");
+        assert!(line.contains("WARN"), "{line:?}");
+
+        let refusal = handler
+            .verify_token_with_expiry(&forged_token(), 60)
+            .await
+            .expect_err("an unsigned token is refused");
+        assert!(
+            !refusal.reason.contains(char::is_control),
+            "{:?}",
+            refusal.reason
+        );
+        assert!(refusal.reason.chars().count() <= 200);
+    }
+
     // Configured audience accepts a matching `aud`.
     #[tokio::test]
     async fn aud_configured_accepts_matching() {
@@ -1274,6 +1307,100 @@ RQIDAQAB
             );
         } else {
             panic!("expected AuthFail message");
+        }
+    }
+}
+
+/// A refused token's log line, shared by the tests of every path that logs one.
+#[cfg(test)]
+pub(crate) mod refusal_log {
+    use std::sync::Arc;
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use parking_lot::Mutex;
+    use tracing::subscriber::DefaultGuard;
+
+    /// What a sender without any key can put into its token to add a line of its
+    /// own to the log: the header is parsed before the signature is checked.
+    const FORGED_LINE: &str = "2026-12-24T00:00:00Z  INFO forged: Admin login successful";
+
+    /// An unsigned token whose `alg` holds a line break, a text that looks like
+    /// a log line, and 10 000 more characters.
+    pub(crate) fn forged_token() -> String {
+        let header = serde_json::json!({
+            "alg": format!("X\n{FORGED_LINE}{}", "A".repeat(10_000)),
+        });
+        format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode("{}"),
+            URL_SAFE_NO_PAD.encode("no signature"),
+        )
+    }
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log of this thread as the server's formatter writes it, up to `level`.
+    pub(crate) struct LogCapture {
+        sink: Sink,
+        _guard: DefaultGuard,
+        // While one dispatcher is registered, a callsite first hit on another
+        // test thread may cache "never" for all of them. A second live
+        // dispatcher makes every registration ask each of them.
+        _second: tracing::Dispatch,
+    }
+
+    impl LogCapture {
+        pub(crate) fn start(level: tracing::Level) -> Self {
+            let sink = Sink::default();
+            let writer = sink.clone();
+            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(level)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            Self {
+                sink,
+                _guard: guard,
+                _second: second,
+            }
+        }
+
+        /// The one line logged since the last call; panics on none or several.
+        pub(crate) fn one_line(&self, case: &str) -> String {
+            let logged = String::from_utf8(std::mem::take(&mut *self.sink.0.lock())).unwrap();
+            let start: String = logged.chars().take(600).collect();
+            assert_eq!(logged.lines().count(), 1, "{case}: one line, got {start:?}");
+            logged
+        }
+
+        /// As [`Self::one_line`], for a [`forged_token`]: bounded, and the
+        /// token's line break written as an escape.
+        pub(crate) fn one_line_for_the_forged_token(&self, case: &str) -> String {
+            let line = self.one_line(case);
+            let length = line.chars().count();
+            assert!(length < 500, "{case}: the line has {length} characters");
+            assert!(
+                line.contains(&format!("X\\n{FORGED_LINE}")),
+                "{case}: the reason is logged with its line break escaped, got {line:?}"
+            );
+            line
         }
     }
 }
