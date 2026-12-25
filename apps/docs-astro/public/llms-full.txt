@@ -2124,7 +2124,7 @@ if (await lock.lock(10000)) {
 }
 ```
 
-`DistributedLock` methods: `lock(ttl?: number)` makes one attempt and resolves to `true` or `false`; `unlock()`; `isLocked()`, which does not notice that the lock ran out. The default `ttl` is 10 000 ms.
+`DistributedLock` methods: `lock(ttl?: number)` makes one attempt and resolves to `true` or `false`; `unlock()`; `isLocked()`, which turns `false` when the time is over by the client's clock or the connection is lost, and does not ask the server. The default `ttl` is 10 000 ms.
 
 ### `getPNCounter(name)`
 

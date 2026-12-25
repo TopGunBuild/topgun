@@ -10,7 +10,7 @@ Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
 indexes, VEC vector indexes, TTL record expiry, VAL values, LIVE live queries, QRY queries,
-PRED filters, EPH ephemeral class). Cite the ID
+PRED filters, EPH ephemeral class, LOCK named locks). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
 `aspirational`. Precedent: omnigraph `docs/invariants.md` (structure) — improved here with the
@@ -8740,3 +8740,41 @@ weaker than a test.
 - **Violation consequence:** state of a departed owner reappears after a restart.
 - **Discovered by:** TODO-959 (SPEC-413, SPEC-436).
 - **Status:** decided, **enforced** (single node).
+
+### TG-LOCK-001: A client believes it holds a named lock only from the server's grant until the lease ends
+
+- **Scope:** `client.getLock(name)` of a client of **one** server, against `LockRegistry`
+  (`packages/server-rust/src/service/domain/coordination_lock.rs`).
+- **Statement:**
+  (a) *Grant.* `lock()` resolves `true` only if the server granted this request and the lease has
+  not ended. A refusal, any other answer, no answer within `ttl` + 5 s, a request that was not sent
+  and a connection lost while waiting give `false`, the last two at once, and leave a lease the
+  handle already holds as it is. A `ttl` that is not, rounded up, a safe integer above 0 gives
+  `false` without a frame.
+  (b) *One lease per name.* The lock manager keeps the newest lease of each name: its token and its
+  end, the moment of sending plus `ttl` by `Date.now()`. The server starts the lease later, and does
+  not extend it for a repeated request, which it answers with the same token; so a grant with the
+  token already kept belongs to the lease already kept, and a grant that nobody waits for any more
+  is kept as a lease that is over.
+  (c) *End.* A lease ends with its time, with a release, with a grant of another token, and with the
+  connection (`handleConnectionLost`, `close()`, `resetConnection()`), which also forgets the
+  tokens: they start again at 1 when the server restarts. `isLocked()` is `true` only while the
+  handle's lease has not ended.
+  (d) *Release.* `unlock()` sends a release only for a lease that runs or that ended by its time,
+  so it cannot free a lock that another handle of the client took under the same token since.
+- **Not claimed:** that a write is made under the lock, since the server does not check locks on
+  writes; exclusion between handles of one client, since the holder is the connection; exclusion
+  across a restart of the server or between the nodes of a cluster; and, for a client connected to
+  several nodes, that the loss of one is noticed: `isLocked()` then ends only with the time, a
+  waiting request with its timer, and a first lock on another node can be refused for one `ttl`
+  (TODO-1158). A client that was cut off notices it late, and a clock set back during the lease
+  lengthens it.
+- **Maintaining code:** `packages/client/src/sync/LockManager.ts`,
+  `packages/client/src/DistributedLock.ts`; `SyncEngine.handleConnectionLost` and `closeConnection`.
+- **Enforcing test:** `packages/client/src/__tests__/DistributedLock.test.ts` (the handle, the lock
+  manager and the engine as they are, with a fake socket and clock: (a) to (d));
+  `tests/integration-rust/locks.test.ts` (two clients and the real server: refusal, and the name
+  free again after a release, the time, a closed holder and a restart of the server).
+- **Violation consequence:** two clients do the same work at once, each sure that it is alone.
+- **Discovered by:** TODO-1066: the client took a refusal for a grant (SPEC-475).
+- **Status:** decided, **enforced**.

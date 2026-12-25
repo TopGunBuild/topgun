@@ -143,19 +143,19 @@ A lock is a name that one client at a time can hold, for a limited time. Use it 
 With one server, while it runs:
 
 - **One holder at a time.** The server grants a name to one connection. Another client that asks for it is refused until the lock is free.
-- **A lock ends by itself.** The server frees it when its time (`ttlMs`) is over, so a client that hangs cannot keep it for ever.
+- **A lock ends by itself.** The server frees it when its time (`ttlMs`) is over, so a client that hangs cannot keep it for ever. Right after that a new `lock()` can return `false` once, because the server frees the name a moment later.
 - **A lock ends with the connection.** When the holder disconnects, the server frees its locks, usually within a few seconds. If the connection dies without a close, the server notices after about a minute, unless the time of the lock ends first.
 - **Only the holder can release it.** Another client's `unlock()` does nothing.
 
 ### What it does not do
 
 - **It does not survive a server restart.** Locks are kept in memory. After a restart every name is free, and another client can take a lock the first one still believes it holds.
-- **It does not tell you that you lost it.** After its time is over, after a disconnect or after a server restart, `isLocked()` still returns `true` until you call `unlock()`.
+- **It does not tell you that you lost it.** There is no event. `isLocked()` turns `false` when the time is over by the client's clock, or when the client notices that the connection is gone. A client that was cut off can notice late.
 - **It does not wait.** `lock()` makes one attempt. There is no queue; to wait for a lock, try again after a pause.
 - **It does not extend.** Calling `lock()` again while you hold the name does not add time. Choose a `ttlMs` longer than the work can take.
 - **It does not separate tasks inside one client.** The holder is the connection. Two handles with the same name from the same `TopGunClient` can both lock it, and the release of one frees both.
-- **It does not work offline.** Without a connection `lock()` returns `false` at once.
-- **It does not work across a cluster.** Each node keeps its own locks, so clients connected to different nodes can hold the same name at once. Raft-backed cluster locks are planned; see the [roadmap](/docs/roadmap).
+- **It does not work offline.** Without a connection `lock()` returns `false` at once. It needs a WebSocket connection, which `TopGunClient` always uses.
+- **It does not work across a cluster.** Each node keeps its own locks, so clients connected to different nodes can hold the same name at once. If your client is connected to several nodes and the one that granted the lock fails, `isLocked()` can stay `true` until the time is over. Raft-backed cluster locks are planned; see the [roadmap](/docs/roadmap).
 - **Permission policies do not cover it.** Any client that may connect can ask for any lock name. If the server separates tenants, the name must start with the client's own tenant.
 
 ### Basic usage
@@ -202,9 +202,9 @@ async function processJob() {
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `lock(ttlMs?)` | `Promise<boolean>` | One attempt to take the lock. `true` if the server granted it; `false` if another client holds it, if there is no connection, or if no answer came. `ttlMs` is how long the server keeps the lock, 10 000 by default; `0` is refused. |
+| `lock(ttlMs?)` | `Promise<boolean>` | One attempt to take the lock. `true` if the server granted it; `false` if another client holds it, if there is no connection or it is lost while waiting, or if no answer came in time. `ttlMs` is how long the server keeps the lock, 10 000 by default. It must be above 0; otherwise `lock()` returns `false` without asking the server. |
 | `unlock()` | `Promise<void>` | Release the lock. No-op if this handle did not take it. It also resolves when the server did not confirm the release; the lock then ends by its time. |
-| `isLocked()` | `boolean` | `true` from a successful `lock()` until `unlock()`. It does not ask the server, so it does not show that the lock ran out. |
+| `isLocked()` | `boolean` | `true` from a successful `lock()` until `unlock()`, until the time is over by the client's clock, or until the client notices that the connection is gone. It does not ask the server. |
 
 ### When correctness depends on it
 
