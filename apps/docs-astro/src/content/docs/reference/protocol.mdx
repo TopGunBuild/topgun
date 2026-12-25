@@ -668,7 +668,7 @@ See the <a href="/docs/guides/write-concern" className="text-brand hover:underli
   <span className="text-neutral-600 dark:text-neutral-300">Advisory locks, one holder at a time, on a single node.</span>
 </div>
 
-The server answers a `LOCK_REQUEST` with `LOCK_GRANTED`, or with `LOCK_RELEASED` and `success: false` when another connection holds the name, the name is not allowed or `ttl` is 0. `ttl` is in milliseconds; without it the lock ends only by a release or a disconnect. A request by the connection that already holds the name gets the same `fencingToken` and does not extend the lock.
+The server answers a `LOCK_REQUEST` with `LOCK_GRANTED`, or with `LOCK_RELEASED` and `success: false` when another connection holds the name, the name is not allowed or `ttl` is 0. `ttl` is in milliseconds; without it the lock ends only by a release or a disconnect. A request by the connection that already holds the name gets the same `fencingToken` and does not extend the lock. Two requests get no `LOCK_*` answer: one for a name outside the client's tenant, and one over the rate limit, which gets only a general `ERROR` 429 without the `requestId`. Answers can arrive in another order than the requests were sent.
 
 The `fencingToken` names a grant in `LOCK_RELEASE`. It grows with each new grant of a name while the server runs, and starts again at 1 after a restart. The server does not check it on writes.
 

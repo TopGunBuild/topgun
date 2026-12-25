@@ -156,7 +156,7 @@ With one server, while it runs:
 - **It does not separate tasks inside one client.** The holder is the connection. Two handles with the same name from the same `TopGunClient` can both lock it, and the release of one frees both.
 - **It does not work offline.** Without a connection `lock()` returns `false` at once. It needs a WebSocket connection, which `TopGunClient` always uses.
 - **It does not work across a cluster.** Each node keeps its own locks, so clients connected to different nodes can hold the same name at once. If your client is connected to several nodes and the one that granted the lock fails, `isLocked()` can stay `true` until the time is over. Raft-backed cluster locks are planned; see the [roadmap](/docs/roadmap).
-- **Permission policies do not cover it.** Any client that may connect can ask for any lock name. If the server separates tenants, the name must start with the client's own tenant.
+- **Permission policies do not cover it.** Any client that may connect can ask for any lock name. If the server separates tenants, the name must start with the client's own tenant; otherwise `lock()` returns `false`, but only after `ttlMs` + 5 s.
 
 ### Basic usage
 
