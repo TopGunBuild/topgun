@@ -129,7 +129,7 @@ export class SubscriptionRegistry {
     // The tool's `filter` is a field-equality map, as in `topgun_query`; at the
     // top level of a QueryFilter its keys would be read as query options (and
     // field conditions dropped), so the filter goes under `where`. An empty
-    // filter sends no `where`, because `where: {}` rejects non-map values.
+    // filter sends no `where`: a 2.x server rejects non-map values for `where: {}`.
     const query: QueryFilter = Object.keys(filter).length > 0 ? { where: filter } : {};
     const handle = this.client.query<Record<string, unknown>>(map, query);
 

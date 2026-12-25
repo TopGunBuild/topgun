@@ -327,7 +327,7 @@ fn sort_order_vectors_hold() {
         "../../../../core-rust/tests/fixtures/sort_order_vectors.json"
     ))
     .expect("the vectors parse");
-    assert_eq!(vectors.cases.len(), 26);
+    assert_eq!(vectors.cases.len(), 27);
     for case in vectors.cases {
         let mut keys: Vec<SortKey> = case
             .rows

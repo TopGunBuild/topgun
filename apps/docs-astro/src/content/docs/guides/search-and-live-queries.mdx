@@ -210,18 +210,22 @@ export function AffordableElectronics() {
 
 ### Nested fields
 
-Name a field inside an object with dots. It works in every predicate, online and offline:
+Name a field inside an object with dots. It works in every predicate and in `where`, online and offline:
 
 ```ts
 import { Predicates } from '@topgunbuild/client';
 
 const inKyiv = Predicates.equal('address.city', 'Kyiv');
+const users = client.query('users', { where: { 'address.city': 'Kyiv' } });
 ```
+
+Every entry of `where` is an `equal`. If you give both `where` and `predicate`, a row must match both.
 
 - If a step is missing, the field counts as missing: `isNull('address.city')` matches a user without an address.
 - Steps go into objects only, not into lists: `tags.0` names nothing. Use `contains('tags', 'urgent')`, `containsAny` or `containsAll`.
-- A dot always means a step. A field whose own name contains a dot cannot be used in a predicate.
-- `where`, `sort`, `fields`, `groupBy` and aggregations take top-level fields only. For a nested field use a predicate.
+- A dot always means a step. A field whose own name contains a dot cannot be used in a filter.
+- `sort`, `fields`, `groupBy` and aggregations take top-level fields only.
+- `_key` is the key of the record, in `where` and in predicates of `query`, `queryOnce` and `useQuery`. A field of your own with that name cannot be used there. The filters of vector and hybrid search and of HTTP `/sync` do not know the key: there `_key` is a field like any other.
 
 ### Null, text and patterns
 

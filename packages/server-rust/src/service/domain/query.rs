@@ -62,7 +62,7 @@ use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
-    evaluate_predicate, evaluate_where, execute_query as predicate_execute_query, is_bad_pattern,
+    evaluate_predicate, execute_query as predicate_execute_query, is_bad_pattern, matches_query,
     patterns_of, value_to_rmpv, EvalContext,
 };
 use crate::service::operation::{
@@ -442,18 +442,6 @@ impl QuerySubscription {
             }
             then(deltas)
         })
-    }
-}
-
-/// Whether `data` matches the query's predicate or where clause; a query with
-/// neither matches every value.
-pub(crate) fn matches_query(query: &Query, data: &rmpv::Value) -> bool {
-    if let Some(pred) = &query.predicate {
-        evaluate_predicate(pred, &EvalContext::data_only(data))
-    } else if let Some(wh) = &query.r#where {
-        evaluate_where(wh, data)
-    } else {
-        true
     }
 }
 
@@ -1099,7 +1087,7 @@ impl QueryRegistry {
             if own_only && own.is_none() {
                 continue;
             }
-            let matches = new_value.is_some_and(|v| matches_query(&sub.query, v));
+            let matches = new_value.is_some_and(|v| matches_query(&sub.query, Some(key), v));
             if sub
                 .delta_buffer
                 .route(key, new_record, matches, own.as_deref())

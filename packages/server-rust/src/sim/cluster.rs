@@ -4852,4 +4852,106 @@ mod tests {
             "every node must hold one entry, under the client's tag"
         );
     }
+
+    /// A query with a nested `where` and a predicate finds, on each side of a
+    /// partition, the record of that side that fulfils both, and after the heal
+    /// those of both sides: in the plan's answer and in a live subscription, and
+    /// never a record that fulfils one of the two (TG-PRED-001).
+    #[tokio::test]
+    #[cfg(feature = "simulation")]
+    async fn a_nested_where_and_a_predicate_agree_across_partition_and_heal() {
+        use topgun_core::messages::base::{PredicateNode, PredicateOp};
+
+        fn record(id: &str, city: &str, n: i64) -> rmpv::Value {
+            let address = rmpv::Value::Map(vec![("city".into(), city.into())]);
+            rmpv::Value::Map(vec![
+                ("address".into(), address),
+                ("id".into(), id.into()),
+                ("n".into(), n.into()),
+            ])
+        }
+
+        /// The ids of the rows of the plan's answer, and the keys a subscriber
+        /// of the node holds, both sorted; a record's key is its id.
+        async fn answers(
+            cluster: &SimCluster,
+            node: usize,
+            query: &Query,
+            rx: &mut mpsc::Receiver<OutboundMessage>,
+            seen: &mut Vec<(String, topgun_core::messages::base::ChangeEventType)>,
+        ) -> [Vec<String>; 2] {
+            let rows = cluster.query(node, "people", query.clone()).await;
+            let mut found: Vec<String> = rows
+                .expect("the query runs")
+                .iter()
+                .filter_map(|row| {
+                    let id = |(k, _): &&(rmpv::Value, rmpv::Value)| k.as_str() == Some("id");
+                    let (_, id) = row.value.as_map()?.iter().find(id)?;
+                    id.as_str().map(str::to_string)
+                })
+                .collect();
+            let registry = cluster.nodes[node].crdt_service.query_registry();
+            registry.fence_lanes().await;
+            seen.extend(drain_live_updates(rx, "both"));
+            let mut live: Vec<String> = replay_membership(seen).into_iter().collect();
+            found.sort();
+            live.sort();
+            [found, live]
+        }
+
+        let mut cluster = SimCluster::new(2, 23);
+        cluster.start().expect("cluster start");
+        let query = Query {
+            r#where: Some([("address.city".to_string(), "Kyiv".into())].into()),
+            predicate: Some(PredicateNode {
+                op: PredicateOp::Gte,
+                attribute: Some("n".to_string()),
+                value: Some(5.into()),
+                ..PredicateNode::default()
+            }),
+            ..Query::default()
+        };
+        let mut subscribers = Vec::new();
+        for (i, node) in cluster.nodes.iter_mut().enumerate() {
+            // Each node answers alone from its own records.
+            let id = format!("sim-node-{i}");
+            set_membership(node, &[&id]);
+            assign_partitions(node, &|_| id.clone());
+            let rx = subscribe_and_observe(node, "people", "both", query.clone()).await;
+            subscribers.push((rx, Vec::new()));
+        }
+
+        cluster.inject_partition(&[0], &[1]);
+        for node in 0..2 {
+            for (what, city, n) in [
+                ("both", "Kyiv", 5),
+                ("where", "Kyiv", 4),
+                ("pred", "Lviv", 5),
+            ] {
+                let id = format!("{what}-{node}");
+                let write = cluster.write(node, "people", &id, record(&id, city, n));
+                write.await.expect("the write is applied");
+            }
+        }
+        for (src, dst) in [(0, 1), (1, 0)] {
+            let sync = cluster.merkle_sync_pair(src, dst, "people");
+            sync.await.expect("nothing crosses the partition");
+        }
+        for (node, (rx, seen)) in subscribers.iter_mut().enumerate() {
+            let own = vec![format!("both-{node}")];
+            let answers = answers(&cluster, node, &query, rx, seen).await;
+            assert_eq!(answers, [own.clone(), own], "node {node}, partitioned");
+        }
+
+        cluster.heal_partition();
+        for (src, dst) in [(0, 1), (1, 0)] {
+            let sync = cluster.merkle_sync_pair(src, dst, "people");
+            sync.await.expect("the sides sync");
+        }
+        for (node, (rx, seen)) in subscribers.iter_mut().enumerate() {
+            let all = vec!["both-0".to_string(), "both-1".to_string()];
+            let answers = answers(&cluster, node, &query, rx, seen).await;
+            assert_eq!(answers, [all.clone(), all], "node {node}, healed");
+        }
+    }
 }

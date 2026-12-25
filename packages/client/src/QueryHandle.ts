@@ -1,4 +1,10 @@
-import { SortedMap, compareCodePoints, evaluatePredicate, toStorable } from '@topgunbuild/core';
+import {
+  Predicates,
+  SortedMap,
+  compareCodePoints,
+  evaluatePredicate,
+  toStorable,
+} from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import type { ChangeEvent } from './ChangeTracker';
 import { deepEqual } from './utils/deepEqual';
@@ -9,6 +15,11 @@ import type { RecordSyncState } from './RecordSyncState';
 import { QueryError } from './errors/QueryError';
 
 export interface QueryFilter {
+  /**
+   * Fields that must equal a value, all of them; what `Predicates.equal` says of a field holds
+   * here. A dot is a step into an object, and `_key` is the record's key. With `predicate`,
+   * both must hold.
+   */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- equality filters compare field values of unknown type; narrowing would require a generic on QueryFilter
   where?: Record<string, any>;
   predicate?: PredicateNode;
@@ -39,13 +50,17 @@ export interface QueryFilter {
  * @internal
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record values are untyped here; the filter names their fields at run time
-export function matchesFilter(filter: QueryFilter, value: any): boolean {
-  for (const [field, expected] of Object.entries(filter.where ?? {})) {
-    // A value the caller does not have selects nothing, as in a predicate.
-    if (expected === undefined || expected === null || value[field] !== expected) return false;
-  }
-  return !filter.predicate || evaluatePredicate(filter.predicate, value);
+export function matchesFilter(filter: QueryFilter, key: string, value: any): boolean {
+  const holds = (predicate: PredicateNode) => evaluatePredicate(predicate, value, key);
+  return (
+    Object.entries(filter.where ?? {}).every((entry) => holds(Predicates.equal(...entry))) &&
+    (!filter.predicate || holds(filter.predicate))
+  );
 }
+
+/** Whether a value has fields on the server; an array and bytes have none. */
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Object.prototype.toString.call(value) === '[object Object]';
 
 /**
  * The value as the server projects it to `fields`: an object keeps only the named
@@ -54,7 +69,7 @@ export function matchesFilter(filter: QueryFilter, value: any): boolean {
  * @internal
  */
 export function projectFields<T>(fields: string[] | undefined, value: T): T {
-  if (!fields || Object.prototype.toString.call(value) !== '[object Object]') return value;
+  if (!fields || !isRecord(value)) return value;
   return Object.fromEntries(
     Object.entries(value as object).filter(([field]) => fields.includes(field)),
   ) as T;
@@ -156,6 +171,49 @@ function compareSortValues(a: unknown, b: unknown): number {
     default:
       return 0;
   }
+}
+
+/** The order of two rows: field by field as the server's sort key, then the key. */
+function compareSortKeys(fields: [string, 'asc' | 'desc'][], a: SortKey, b: SortKey): number {
+  for (let i = 0; i < fields.length; i++) {
+    const c = compareSortValues(a.values[i], b.values[i]);
+    if (c !== 0) return fields[i][1] === 'desc' ? -c : c;
+  }
+  return compareCodePoints(a.key, b.key);
+}
+
+/** A `score` is what the field `_score` names; without one it is a field of the record. */
+function sortKeyOf(
+  fields: [string, 'asc' | 'desc'][],
+  key: string,
+  value: unknown,
+  score?: number,
+): SortKey {
+  const record = isRecord(value) ? value : undefined;
+  const valueOf = ([field]: [string, unknown]) =>
+    field === '_key' ? key : field === '_score' && score !== undefined ? score : record?.[field];
+  return { values: fields.map(valueOf), key };
+}
+
+/**
+ * The rows a sort and a limit leave, in the server's order (TG-SORT-001).
+ *
+ * @internal
+ */
+export function sortedRows<R extends { key: string; value: unknown; score?: number }>(
+  rows: R[],
+  { sort, limit }: Pick<QueryFilter, 'sort' | 'limit'>,
+): R[] {
+  const fields = Object.entries(sort ?? {});
+  return rows
+    .map((row) => {
+      // Only a row of a hybrid query has one, and it may be unknown.
+      const score = 'score' in row ? (row.score ?? 0) : undefined;
+      return { row, at: sortKeyOf(fields, row.key, row.value, score) };
+    })
+    .sort((a, b) => compareSortKeys(fields, a.at, b.at))
+    .slice(0, limit ?? undefined)
+    .map(({ row }) => row);
 }
 
 /** Cursor status for debugging */
@@ -309,7 +367,7 @@ export class QueryHandle<T> {
     this.mapName = mapName;
     this.fields = this.filter.fields;
     this.sortFields = Object.entries(this.filter.sort ?? {});
-    this.order = new SortedMap<SortKey, Entry<T>>(this.compareSortKeys);
+    this.order = new SortedMap<SortKey, Entry<T>>((a, b) => compareSortKeys(this.sortFields, a, b));
   }
 
   public subscribe(callback: SubscribeCallback<T>): () => void {
@@ -665,7 +723,7 @@ export class QueryHandle<T> {
     // handle as it was. The row is a copy, so a caller that changes its object in
     // place and writes it again still makes a change.
     const row =
-      value !== null && value !== undefined && matchesFilter(this.filter, value)
+      value !== null && value !== undefined && matchesFilter(this.filter, write.key, value)
         ? toStorable(projectFields(this.fields, value))
         : undefined;
     let overlay = this.overlays.get(write.key);
@@ -801,11 +859,11 @@ export class QueryHandle<T> {
   private ownRow({ write, row }: OwnOp<T>): T | undefined {
     const limit = this.windowLimit();
     if (row === undefined || limit === Infinity) return row;
-    const place = this.sortKeyOf(write.key, row);
+    const place = sortKeyOf(this.sortFields, write.key, row);
     let before = 0;
     for (const { sortKey } of this.order.values()) {
       if (sortKey.key === write.key) continue;
-      if (this.compareSortKeys(sortKey, place) > 0) break;
+      if (compareSortKeys(this.sortFields, sortKey, place) > 0) break;
       if (++before >= limit) return undefined;
     }
     return row;
@@ -913,21 +971,6 @@ export class QueryHandle<T> {
     this.pendingChanges = [];
   }
 
-  /** The order of two rows: field by field as the server's sort key, then the key. */
-  private readonly compareSortKeys = (a: SortKey, b: SortKey): number => {
-    for (let i = 0; i < this.sortFields.length; i++) {
-      const c = compareSortValues(a.values[i], b.values[i]);
-      if (c !== 0) return this.sortFields[i][1] === 'desc' ? -c : c;
-    }
-    return compareCodePoints(a.key, b.key);
-  };
-
-  private sortKeyOf(key: string, value: T): SortKey {
-    const fields =
-      value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-    return { values: this.sortFields.map(([f]) => (f === '_key' ? key : fields?.[f])), key };
-  }
-
   /** Sets the key's row, or removes it when there is none; returns the change, if any. */
   private show(key: string, row: T | undefined, timestamp: number): ChangeEvent<T> | null {
     if (row !== undefined) return this.applyValue(key, row, timestamp);
@@ -943,15 +986,15 @@ export class QueryHandle<T> {
     // Built once per value and handed out by every emission until the value changes.
     const row = { ...(value as object), _key: key } as QueryResultItem<T>;
     if (entry === undefined) {
-      const added: Entry<T> = { value, row, sortKey: this.sortKeyOf(key, value) };
+      const added: Entry<T> = { value, row, sortKey: sortKeyOf(this.sortFields, key, value) };
       this.rows.set(key, added);
       this.order.set(added.sortKey, added);
       this.resultsSnapshotDirty = true;
       return { type: 'add', key, value, timestamp };
     }
     const previousValue = entry.value;
-    const sortKey = this.sortKeyOf(key, value);
-    if (this.compareSortKeys(entry.sortKey, sortKey) !== 0) {
+    const sortKey = sortKeyOf(this.sortFields, key, value);
+    if (compareSortKeys(this.sortFields, entry.sortKey, sortKey) !== 0) {
       this.order.delete(entry.sortKey);
       entry.sortKey = sortKey;
       this.order.set(sortKey, entry);

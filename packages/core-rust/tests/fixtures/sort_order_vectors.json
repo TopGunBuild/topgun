@@ -307,6 +307,17 @@
         ["e", "c0"]
       ],
       "order": ["d", "a", "b", "c", "e"]
+    },
+    {
+      "name": "the length of an array or of bytes is no field",
+      "sort": [["length", "asc"]],
+      "rows": [
+        ["a", "920102"],
+        ["b", "c40101"],
+        ["c", "90"],
+        ["d", "81a66c656e67746805"]
+      ],
+      "order": ["d", "a", "b", "c"]
     }
   ]
 }

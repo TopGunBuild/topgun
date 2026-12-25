@@ -11,7 +11,8 @@ import { z } from 'zod';
 export const FILTER_DESCRIPTION =
   'Field equality filter as key-value pairs: a record matches when every listed field equals the given value. ' +
   'Example: { "status": "active", "priority": "high" }. A value is compared as a whole; an object such as ' +
-  '{ "gt": 5 } is not read as an operator, and a null value matches nothing.';
+  '{ "gt": 5 } is not read as an operator, and a null value matches nothing. A dot in a name is a step into ' +
+  'an object, as in { "address.city": "Kyiv" }, and _key is the key of the record.';
 
 const SUBSCRIBE_FILTER_DESCRIPTION =
   FILTER_DESCRIPTION +
