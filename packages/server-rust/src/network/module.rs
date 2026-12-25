@@ -376,12 +376,9 @@ impl NetworkModule {
         if let (Some(ref index_factory), Some(ref store_factory)) =
             (&self.index_observer_factory, &self.store_factory)
         {
-            let scalar_path = std::path::PathBuf::from(
-                std::env::var("TOPGUN_INDEX_PATH")
-                    .unwrap_or_else(|_| "./scalar_indexes.json".to_string()),
+            let descriptors = crate::network::handlers::admin::load_scalar_descriptors(
+                &crate::network::handlers::admin::scalar_index_path(),
             );
-            let descriptors =
-                crate::network::handlers::admin::load_scalar_descriptors(&scalar_path);
             scalar_count = descriptors.len();
             if scalar_count > 0 {
                 let specs: Vec<crate::service::domain::index::scalar_rebuild::ScalarRebuildSpec> =

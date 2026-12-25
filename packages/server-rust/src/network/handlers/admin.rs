@@ -14,8 +14,10 @@
 //! - `GET /api/admin/indexes/:map/:attr/status` -- backfill progress (admin only)
 //! - `DELETE /api/admin/tenants/:tenant` -- delete a tenant's maps (admin only)
 
+use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use axum::extract::{Path, State};
@@ -50,6 +52,7 @@ use crate::service::policy::{
     expr_parser::parse_permission_expr, validate_policy, PermissionAction, PermissionPolicy,
     PolicyEffect, PolicyStore,
 };
+use crate::storage::datastores::engine_migration::{exists, sync_dir};
 use crate::storage::{check_tenant, DropOutcome, MapDataStore};
 use topgun_core::types::tenant_owns;
 
@@ -916,7 +919,7 @@ pub async fn delete_tenant(
     State(state): State<AppState>,
     Path(tenant): Path<String>,
 ) -> Response {
-    delete_tenant_at(state, tenant, scalar_descriptor_path()).await
+    delete_tenant_at(state, tenant, scalar_index_path()).await
 }
 
 /// [`delete_tenant`] with the scalar descriptor file named by the caller, so
@@ -1191,7 +1194,7 @@ pub async fn create_index(
 
     // Persist the descriptor so a subsequent restart can rebuild this index.
     // This MUST succeed before we return 201 — the durability-before-ack contract.
-    let path = scalar_descriptor_path();
+    let path = scalar_index_path();
     let mut descriptors = load_scalar_descriptors(&path);
     let now_iso = {
         let secs = SystemTime::now()
@@ -1373,7 +1376,7 @@ pub async fn remove_index_handler(
     // re-register a removed index. Disk write failures are logged but do not
     // fail the request — the in-memory removal succeeded and that is the
     // user-observable contract for DELETE.
-    if let Err(e) = remove_scalar_descriptors(&scalar_descriptor_path(), |d| {
+    if let Err(e) = remove_scalar_descriptors(&scalar_index_path(), |d| {
         d.map_name == map_name && d.attribute == attribute
     }) {
         tracing::warn!(
@@ -1456,17 +1459,180 @@ pub async fn index_backfill_status(
     ))
 }
 
+// ── The place of the two index lists ─────────────────────────────────────────
+
+/// The data directory of the durable store this process serves; unset without
+/// one, and then the lists are in the working directory.
+static INDEX_LIST_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// One of the two files that list the indexes created through the admin API.
+/// They are two so that their rewrites never race each other.
+struct IndexList {
+    /// The variable that names a file of the operator's own.
+    var: &'static str,
+    /// The file's name where the operator names none.
+    name: &'static str,
+}
+
+const SCALAR_LIST: IndexList = IndexList {
+    var: "TOPGUN_INDEX_PATH",
+    name: "scalar_indexes.json",
+};
+
+const VECTOR_LIST: IndexList = IndexList {
+    var: "TOPGUN_VECTOR_INDEX_PATH",
+    name: "vector_indexes.json",
+};
+
+impl IndexList {
+    /// The operator's own file. An empty value names none.
+    fn configured(&self) -> Option<std::path::PathBuf> {
+        std::env::var_os(self.var)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    fn in_working_dir(&self) -> std::path::PathBuf {
+        std::path::Path::new(".").join(self.name)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.configured()
+            .unwrap_or_else(|| match INDEX_LIST_DIR.get() {
+                Some(dir) => dir.join(self.name),
+                None => self.in_working_dir(),
+            })
+    }
+
+    /// Copies the list an earlier version kept in the working directory into
+    /// `data_dir`, unless one is there already. The old file is never changed.
+    ///
+    /// # Errors
+    ///
+    /// The reason to refuse the start: the old list is there and was not
+    /// copied. Serving without it would hide its indexes, and the next list
+    /// written would hide it for good.
+    fn take_over(&self, data_dir: &std::path::Path) -> Result<(), String> {
+        let old = self.in_working_dir();
+        let new = data_dir.join(self.name);
+        let shown = absolute(&old);
+        let (from, to) = (shown.display(), new.display());
+        match exists(&old) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // Nobody knows of a list there, and a server that may not look
+            // into the directory it was started in must still start.
+            Err(error) => {
+                tracing::warn!("index lists: cannot look for {from}: {error}; nothing is copied");
+                return Ok(());
+            }
+        }
+        let copied = exists(&new).and_then(|there| {
+            if !there {
+                copy_whole(&old, &new)?;
+            }
+            Ok(!there)
+        });
+        match copied {
+            Ok(true) => tracing::info!(
+                "index lists: copied {from} to {to}; the old file is kept and not read again"
+            ),
+            Ok(false) if is_same_file(&old, &new) => {}
+            Ok(false) => tracing::info!(
+                "index lists: {from} is not read, the list is {to}; delete the old file once this store is confirmed"
+            ),
+            Err(error) => {
+                return Err(format!(
+                    "index lists: {from} cannot be copied to {to}: {error}; repair the old file or move it away, or set {} to the path of the list",
+                    self.var
+                ))
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `path` as the log names it; as given when the working directory has no
+/// readable name.
+fn absolute(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether both paths lead to one file: the working directory may be the data
+/// directory, also under another name.
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Copies `old` to `new` with its permission bits, whole or not at all: a torn
+/// list would be read as an empty one.
+fn copy_whole(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(old)?;
+    // Reading a pipe would wait for a writer that never comes.
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let bytes = std::fs::read(old)?;
+    let mut tmp = new.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    // Removed rather than reused: a leftover may not be writable.
+    if exists(&tmp)? {
+        std::fs::remove_file(&tmp)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.set_permissions(meta.permissions())?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, new)?;
+    sync_dir(new.parent().unwrap_or(std::path::Path::new("/")))
+}
+
+/// Settles where this process keeps the two index lists, takes over the lists
+/// an earlier version left in the working directory, and logs both paths.
+///
+/// `data_dir` is the directory of the open durable store, `None` without one.
+/// Called once at start, before the first read of a list.
+///
+/// # Errors
+///
+/// The reason to refuse the start: an old list is there and was not copied.
+pub fn settle_index_lists(data_dir: Option<&std::path::Path>) -> Result<(), String> {
+    if let Some(dir) = data_dir {
+        for list in [&SCALAR_LIST, &VECTOR_LIST] {
+            if list.configured().is_none() {
+                list.take_over(dir)?;
+            }
+        }
+        INDEX_LIST_DIR.get_or_init(|| dir.to_path_buf());
+    }
+    let [scalar, vector] = [SCALAR_LIST, VECTOR_LIST].map(|list| {
+        let path = absolute(&list.path());
+        match exists(&path) {
+            Ok(true) => format!("{} (present)", path.display()),
+            Ok(false) => format!("{} (absent)", path.display()),
+            Err(error) => format!("{} ({error})", path.display()),
+        }
+    });
+    tracing::info!("index lists: scalar {scalar}, vector {vector}");
+    Ok(())
+}
+
 // ── Scalar index descriptor persistence ──────────────────────────────────────
 
-/// Path for the scalar index descriptor sidecar JSON file.
-///
-/// Configured via `TOPGUN_INDEX_PATH`; defaults to `./scalar_indexes.json`.
-/// Distinct from `TOPGUN_VECTOR_INDEX_PATH` so the two file rewrites never
-/// race each other.
-fn scalar_descriptor_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var("TOPGUN_INDEX_PATH").unwrap_or_else(|_| "./scalar_indexes.json".to_string()),
-    )
+/// The file that lists the scalar indexes: `TOPGUN_INDEX_PATH`, else
+/// `scalar_indexes.json` in the data directory, or in the working directory
+/// without a durable store.
+#[must_use]
+pub fn scalar_index_path() -> std::path::PathBuf {
+    SCALAR_LIST.path()
 }
 
 /// Loads all persisted `ScalarIndexDescriptor` entries from the sidecar JSON file.
@@ -1540,9 +1706,6 @@ fn remove_scalar_descriptors(
 
 // ── Vector index descriptor persistence ──────────────────────────────────────
 
-/// Default vector-index descriptor sidecar path used when none is configured.
-const DEFAULT_VECTOR_INDEX_PATH: &str = "./vector_indexes.json";
-
 /// Resolves the vector-index descriptor sidecar path from the environment at the
 /// construction boundary.
 ///
@@ -1551,25 +1714,23 @@ const DEFAULT_VECTOR_INDEX_PATH: &str = "./vector_indexes.json";
 /// the request handlers themselves never touch process-global env — that keeps
 /// them testable by direct field injection rather than `set_var`.
 ///
-/// Configured via `TOPGUN_VECTOR_INDEX_PATH`; defaults to `./vector_indexes.json`.
+/// Configured via `TOPGUN_VECTOR_INDEX_PATH`; defaults to `vector_indexes.json`
+/// in the data directory, or in the working directory without a durable store.
 #[must_use]
 pub fn vector_index_path_from_env() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var("TOPGUN_VECTOR_INDEX_PATH")
-            .unwrap_or_else(|_| DEFAULT_VECTOR_INDEX_PATH.to_string()),
-    )
+    VECTOR_LIST.path()
 }
 
 /// Path for the vector index descriptor sidecar JSON file for this request.
 ///
 /// Reads the injected `AppState::vector_index_path` (resolved from env at the
-/// construction boundary), falling back to the default when unset. No env read
-/// happens here so the path is fully determined by the injected state.
+/// construction boundary), falling back to the working directory when unset. No
+/// env read happens here so the path is fully determined by the injected state.
 fn descriptor_path(state: &AppState) -> std::path::PathBuf {
     state
         .vector_index_path
         .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_VECTOR_INDEX_PATH))
+        .unwrap_or_else(|| VECTOR_LIST.in_working_dir())
 }
 
 /// Loads all persisted `VectorIndexDescriptor` entries from the sidecar JSON file.

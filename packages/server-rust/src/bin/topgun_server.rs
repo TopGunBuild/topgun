@@ -39,7 +39,7 @@ use topgun_server::cluster::{
 };
 use topgun_server::network::config::{ConnectionConfig, NetworkConfig};
 use topgun_server::network::handlers::admin::{
-    load_vector_descriptors, vector_index_path_from_env,
+    load_vector_descriptors, scalar_index_path, settle_index_lists, vector_index_path_from_env,
 };
 use topgun_server::network::shutdown::ShutdownController;
 use topgun_server::service::expiry::SweepConfig;
@@ -434,22 +434,23 @@ fn select_datastore(settings: &EngineSettings) -> anyhow::Result<Selected> {
             // Classified here, by where the error comes from: the migration's
             // writes and the seal pass can fail with an engine error, which
             // must not be read as a store broken at runtime.
-            let (store, engine) = match open_rocks_store(&encryption, settings) {
+            let (store, engine, data_dir) = match open_rocks_store(&encryption, settings) {
                 Ok(opened) => opened,
                 Err(error) => store_open_refused(&error),
             };
-            Ok((store, backend, encryption, Some(engine)))
+            Ok((store, backend, encryption, Some((engine, data_dir))))
         }
     }
 }
 
 /// The store the binary serves, its backend, the encryption it was opened
-/// with, and the RocksDB engine behind it (for the engine gauges).
+/// with, and, of a durable store, the RocksDB engine behind it (for the engine
+/// gauges) and its data directory.
 type Selected = (
     Arc<dyn MapDataStore>,
     StorageBackend,
     EncryptionConfig,
-    Option<Arc<RocksKvEngine>>,
+    Option<(Arc<RocksKvEngine>, std::path::PathBuf)>,
 );
 
 /// Opens the RocksDB store by the location rules, migrating a redb store
@@ -457,7 +458,11 @@ type Selected = (
 fn open_rocks_store(
     encryption: &EncryptionConfig,
     settings: &EngineSettings,
-) -> anyhow::Result<(Arc<dyn MapDataStore>, Arc<RocksKvEngine>)> {
+) -> anyhow::Result<(
+    Arc<dyn MapDataStore>,
+    Arc<RocksKvEngine>,
+    std::path::PathBuf,
+)> {
     let location = RedbDataStore::location_from_env()?;
     // Under `off` too, so a sealed store is refused with the fingerprint of
     // the key it needs, and a disable unseals it.
@@ -466,7 +471,7 @@ fn open_rocks_store(
         &load_encryption(encryption)?,
         &settings.rocks_config(),
     )?;
-    Ok((Arc::new(opened.store), opened.engine))
+    Ok((Arc::new(opened.store), opened.engine, opened.data_dir))
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,8 +1133,12 @@ async fn serve(args: Args, ephemeral_maps: Option<String>) -> anyhow::Result<()>
     // Resolve the persistence backend once per process. The default branch
     // opens the RocksDB store in the data directory; STORAGE_BACKEND=null
     // preserves the legacy ephemeral integration-test behavior.
-    let (inner_data_store, backend, encryption_config, engine) =
+    let (inner_data_store, backend, encryption_config, durable) =
         select_datastore(&engine_settings)?;
+    // Before the check below reads a list, so that a start it refuses has
+    // named the file that counts.
+    settle_index_lists(durable.as_ref().map(|(_, data_dir)| data_dir.as_path()))
+        .unwrap_or_else(|reason| exit_fatal(&format!("FATAL: {reason}")));
     // Refused before anything else runs over the store, and before the WAL
     // directory is touched.
     if !ephemeral.classes.is_empty() {
@@ -1146,7 +1155,7 @@ async fn serve(args: Args, ephemeral_maps: Option<String>) -> anyhow::Result<()>
             .refuse_vector_maps(descriptors.iter().map(|d| d.map_name.as_str()))
             .unwrap_or_else(|refusal| exit_fatal(&refusal.report()));
     }
-    if let Some(engine) = engine {
+    if let Some((engine, _)) = durable {
         spawn_engine_stats(engine);
     }
 
@@ -1585,13 +1594,8 @@ async fn serve(args: Args, ephemeral_maps: Option<String>) -> anyhow::Result<()>
             admin_enabled,
             // Resolved from env once here, at the construction boundary, so
             // request handlers stay env-free.
-            vector_index_path: Some(
-                topgun_server::network::handlers::admin::vector_index_path_from_env(),
-            ),
-            scalar_index_path: std::path::PathBuf::from(
-                std::env::var("TOPGUN_INDEX_PATH")
-                    .unwrap_or_else(|_| "./scalar_indexes.json".to_string()),
-            ),
+            vector_index_path: Some(vector_index_path_from_env()),
+            scalar_index_path: scalar_index_path(),
         },
     )
     .await;
