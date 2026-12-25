@@ -4302,7 +4302,7 @@ weaker than a test.
   `auth.roles != 'banned'` holds for everybody (TODO-1206). Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
   `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
-  conversions, `condition_meaning_change`, `find_node`, `malformed_or_empty`;
+  conversions, `condition_meaning_change`, `find_node`, `malformed_warnings`;
   `service/domain/predicate.rs`
   `evaluate_policy_condition_on`, `malformed`, `evaluate_scoped`, `evaluate_leaf`,
   `evaluate_null_check`, `resource_field`, `Patterns`;
