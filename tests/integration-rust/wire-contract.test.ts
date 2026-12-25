@@ -30,6 +30,8 @@ interface Difference {
 const EXCEPTIONS: (Difference & { todo: string })[] = [
   { type: 'COUNTER_SYNC', path: 'payload.state.n', kind: 'invalid value', todo: 'TODO-1211' },
   { type: 'COUNTER_SYNC', path: 'payload.state.p', kind: 'invalid value', todo: 'TODO-1211' },
+  { type: 'COUNTER_SYNC', path: 'payload.state.negative', kind: 'unknown key', todo: 'TODO-1211' },
+  { type: 'COUNTER_SYNC', path: 'payload.state.positive', kind: 'unknown key', todo: 'TODO-1211' },
   { type: 'HYBRID_QUERY_SUBSCRIBE', path: 'type', kind: 'invalid value', todo: 'TODO-1021' },
   { type: 'HYBRID_QUERY_UNSUBSCRIBE', path: 'type', kind: 'invalid value', todo: 'TODO-1021' },
   { type: 'OP_BATCH', path: 'payload.ops.*.synced', kind: 'unknown key', todo: 'TODO-1216' },
@@ -57,22 +59,33 @@ function differencesOf(frame: any): string[] {
       describeDifference({ type: frame.type, path: at.replace(/\.\d+(?=\.|$)/g, '.*'), kind }),
     );
 
-  const parsed = MessageSchema.safeParse(frame);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) add(issue.path.join('.'), 'invalid value');
-    return found;
+  for (const issue of MessageSchema.safeParse(frame).error?.issues ?? []) {
+    add(issue.path.join('.'), 'invalid value');
   }
-  // A key the schema does not know is dropped by the parse without a word.
-  const compare = (sent: any, kept: any, prefix: string) => {
-    if (sent === null || typeof sent !== 'object' || sent instanceof Uint8Array) return;
-    for (const key of Object.keys(sent)) {
-      if (sent[key] === undefined) continue;
-      if (kept?.[key] === undefined) add(prefix + key, 'unknown key');
-      else compare(sent[key], kept[key], `${prefix}${key}.`);
-    }
-  };
-  compare(frame, parsed.data, '');
+  const schema = MessageSchema.options.find((option) => option.shape.type.value === frame.type);
+  if (schema) for (const at of unknownKeys(frame, schema)) add(at, 'unknown key');
   return found;
+}
+
+/**
+ * Keys the schema does not know, which a parse drops without a word. Read off the
+ * schema, not off what a parse keeps: a frame with an invalid value keeps nothing.
+ */
+function unknownKeys(value: any, schema: any, prefix = ''): string[] {
+  const { def } = schema;
+  if (def.innerType) return unknownKeys(value, def.innerType, prefix);
+  if (value === null || typeof value !== 'object' || value instanceof Uint8Array) return [];
+  if (def.type === 'union') {
+    const [first, ...others] = def.options.map((o: any) => unknownKeys(value, o, prefix));
+    return first.filter((key: string) => others.every((keys: string[]) => keys.includes(key)));
+  }
+  const schemaOf = (key: string) => def.shape?.[key] ?? def.element ?? def.valueType;
+  if (!def.shape && !schemaOf('')) return [];
+  return Object.keys(value).flatMap((key) => {
+    if (value[key] === undefined) return [];
+    const inner = schemaOf(key);
+    return inner ? unknownKeys(value[key], inner, `${prefix}${key}.`) : [prefix + key];
+  });
 }
 
 /** The `type: 'X'` literals of the client's source. */
