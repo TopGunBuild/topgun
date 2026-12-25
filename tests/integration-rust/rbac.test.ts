@@ -550,4 +550,64 @@ describe('Integration: RBAC Policy Enforcement (Rust Server)', () => {
     expect(ids).not.toContain('p-malformed');
     expect(ids).not.toContain('p-misspelt');
   });
+
+  // -------------------------------------------------------------------------
+  // `auth.roles` is a list: compared with a text by `!=` it would hold for every
+  // caller. `contains` asks for one role.
+  // -------------------------------------------------------------------------
+  test('a role is asked for with contains, and a comparison or a depth that opens access is refused', async () => {
+    const mapPattern = 'role-docs';
+    const url = `http://localhost:${server.port}/api/admin/policies`;
+    const post = (conditionExpr: string) =>
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ mapPattern, action: 'write', effect: 'allow', conditionExpr }),
+      });
+    for (const [conditionExpr, reason] of [
+      ["auth.roles != 'banned'", "auth.roles contains '…'"],
+      [`${'!'.repeat(65)}(data.x == 1)`, 'nested deeper than 64 levels'],
+    ]) {
+      const refused = await post(conditionExpr);
+      expect(refused.status).toBe(400);
+      const refusal = (await refused.json()) as { field: string; message: string };
+      expect(refusal.field).toBe('conditionExpr');
+      expect(refusal.message).toContain(reason);
+    }
+
+    await createPolicy(server.port, {
+      id: 'p-role-docs-allow',
+      mapPattern,
+      action: 'write',
+      effect: 'allow',
+    });
+    await createPolicy(server.port, {
+      id: 'p-role-docs-banned',
+      mapPattern,
+      action: 'write',
+      effect: 'deny',
+      conditionExpr: "auth.roles contains 'banned'",
+    });
+
+    const banned = await createRustTestClient(server.port, {
+      userId: 'role-banned',
+      roles: ['user', 'banned'],
+    });
+    const member = await createRustTestClient(server.port, {
+      userId: 'role-member',
+      roles: ['user'],
+    });
+    try {
+      await banned.waitForMessage('AUTH_ACK', 8000);
+      await member.waitForMessage('AUTH_ACK', 8000);
+      expectDenied(await writeAndWaitForResponse(banned, mapPattern, 'by-banned'));
+      expect((await writeAndWaitForResponse(member, mapPattern, 'by-member')).type).toBe('OP_ACK');
+    } finally {
+      banned.close();
+      member.close();
+    }
+  });
 });
