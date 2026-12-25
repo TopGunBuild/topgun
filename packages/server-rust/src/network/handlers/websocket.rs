@@ -34,7 +34,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use topgun_core::messages::base::{OpOrigin, OpOriginFloors};
+use topgun_core::messages::hybrid::HybridSearchRespPayload;
 use topgun_core::messages::query::{QueryRespMessage, QueryRespPayload};
+use topgun_core::messages::search::SearchRespPayload;
 use topgun_core::messages::{
     AuthAckData, AuthFailData, ClientOp, DeviceAckData, ErrorPayload, Message as TopGunMessage,
     OpAckMessage, OpAckPayload, WriteConcern,
@@ -541,10 +543,10 @@ async fn handle_socket(
             Some(Ok(Message::Binary(data))) => {
                 let decoded = match decode_message(&data) {
                     Ok(msg) => Ok(msg),
-                    Err((e, query_id)) => {
+                    Err((e, unreadable)) => {
                         debug!("failed to deserialize message from {:?}: {}", conn_id, e);
-                        match query_id {
-                            Some(query_id) => Err(query_id),
+                        match unreadable {
+                            Some(unreadable) => Err(unreadable),
                             None => continue,
                         }
                     }
@@ -613,7 +615,7 @@ async fn handle_socket(
                         InboundFrame::Envelope(UnpackedEnvelope::unpack(&batch.data))
                     }
                     Ok(other) => InboundFrame::Message(other),
-                    Err(query_id) => InboundFrame::UnreadableQuery(query_id),
+                    Err(unreadable) => InboundFrame::Unreadable(unreadable),
                 };
                 let op_cost = frame.cost();
                 if let Charge::Refused { .. } = budget.charge(op_cost) {
@@ -699,11 +701,11 @@ async fn handle_socket(
                 };
 
                 // No later frame is read until every `QUERY_SUB` of this one
-                // holds a subscribe slot and every `QUERY_SUB` and
-                // `QUERY_UNSUB` of it is in the global worker's inbox (or was
-                // refused there). The worker runs its inbox in order, so a
-                // connection's subscribes and unsubscribes take effect in the
-                // order the client sent them (TG-LIVE-006).
+                // holds a subscribe slot and every subscribe and unsubscribe
+                // of a query or a search in it is in the global worker's inbox
+                // (or was refused there). The worker runs its inbox in order,
+                // so a connection's subscribes and unsubscribes take effect in
+                // the order the client sent them (TG-LIVE-006).
                 let query_messages = frame.query_messages();
                 let (subscribes, admitted) = if query_messages == 0 {
                     (None, None)
@@ -1124,7 +1126,7 @@ fn count_batch_items(data: &[u8]) -> usize {
     count
 }
 
-/// What a `QUERY_SUB` that does not decode still says.
+/// What a `QUERY_SUB` or a search that does not decode still says.
 #[derive(serde::Deserialize)]
 struct UnreadableFrame {
     #[serde(rename = "type")]
@@ -1132,27 +1134,112 @@ struct UnreadableFrame {
     payload: UnreadablePayload,
 }
 
+/// The ids a payload may carry, of any type: the kind says which one counts.
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UnreadablePayload {
-    query_id: String,
+    #[serde(rename = "queryId")]
+    query: Option<rmpv::Value>,
+    #[serde(rename = "requestId")]
+    request: Option<rmpv::Value>,
+    #[serde(rename = "subscriptionId")]
+    subscription: Option<rmpv::Value>,
 }
 
-/// Decodes one message. With the error comes the query id of a `QUERY_SUB` that
-/// is well formed but holds something this server does not know, such as an
-/// operator: dropped without an answer, its caller would wait for ever
-/// (TG-LIVE-006). A frame refused for its depth or as malformed is not read again.
-fn decode_message(data: &[u8]) -> Result<TopGunMessage, (decode::DecodeError, Option<String>)> {
+/// A request this server cannot read, by the id its error answer carries.
+#[derive(Debug)]
+enum Unreadable {
+    Query(String),
+    Search(SearchId),
+}
+
+impl Unreadable {
+    /// `None` for a frame of another kind, or without the id of its kind.
+    fn of(frame: &UnreadableFrame) -> Option<Self> {
+        let payload = &frame.payload;
+        let text = |id: &Option<rmpv::Value>| Some(id.as_ref()?.as_str()?.to_string());
+        Some(match frame.kind.as_str() {
+            "QUERY_SUB" => Self::Query(text(&payload.query)?),
+            "SEARCH" => Self::Search(SearchId::Text(text(&payload.request)?)),
+            "SEARCH_SUB" => Self::Search(SearchId::Text(text(&payload.subscription)?)),
+            "HYBRID_SEARCH" => Self::Search(SearchId::Hybrid(text(&payload.request)?)),
+            "HYBRID_SEARCH_SUB" => Self::Search(SearchId::Hybrid(text(&payload.subscription)?)),
+            _ => return None,
+        })
+    }
+
+    /// The one answer to it, whose text holds nothing of the request
+    /// (TG-LIVE-006, TG-SRCH-001).
+    fn answer(self) -> TopGunMessage {
+        match self {
+            Self::Query(query_id) => unreadable_query_frame(&query_id, UnreadableQuery::Frame),
+            Self::Search(id) => {
+                id.failed("the search could not be read by this server".to_string())
+            }
+        }
+    }
+}
+
+/// The request or subscription id of a search, which its answer carries.
+#[derive(Debug)]
+enum SearchId {
+    Text(String),
+    Hybrid(String),
+}
+
+impl SearchId {
+    /// The id of `msg`, if it is one of the four searches that are answered.
+    fn of(msg: &TopGunMessage) -> Option<Self> {
+        Some(match msg {
+            TopGunMessage::Search { payload } => Self::Text(payload.request_id.clone()),
+            TopGunMessage::SearchSub { payload } => Self::Text(payload.subscription_id.clone()),
+            TopGunMessage::HybridSearch { payload } => Self::Hybrid(payload.request_id.clone()),
+            TopGunMessage::HybridSearchSub { payload } => {
+                Self::Hybrid(payload.subscription_id.clone())
+            }
+            _ => return None,
+        })
+    }
+
+    /// The error answer of this search; `error` is a text of the server's own,
+    /// never an error's message, which may name a map, a tenant or an internal
+    /// detail (TG-SRCH-001).
+    fn failed(self, error: String) -> TopGunMessage {
+        match self {
+            Self::Text(request_id) => TopGunMessage::SearchResp {
+                payload: SearchRespPayload {
+                    request_id,
+                    results: Vec::new(),
+                    total_count: 0,
+                    error: Some(error),
+                },
+            },
+            Self::Hybrid(request_id) => TopGunMessage::HybridSearchResp {
+                payload: HybridSearchRespPayload {
+                    request_id,
+                    results: Vec::new(),
+                    search_time_ms: 0,
+                    error: Some(error),
+                },
+            },
+        }
+    }
+}
+
+/// Decodes one message. With the error comes what a `QUERY_SUB` or a search
+/// that is well formed but holds something this server does not know, such as
+/// an operator, is to be answered under: dropped without an answer, its caller
+/// would wait for ever (TG-LIVE-006, TG-SRCH-001). A frame refused for its depth
+/// or as malformed is not read again.
+fn decode_message(data: &[u8]) -> Result<TopGunMessage, (decode::DecodeError, Option<Unreadable>)> {
     decode::decode_depth_checked(data).map_err(|e| {
-        let query_id = match e {
+        let unreadable = match e {
             decode::DecodeError::Decode(_) => {
                 decode::decode_depth_checked::<UnreadableFrame>(data).ok()
             }
             decode::DecodeError::TooDeep | decode::DecodeError::Malformed => None,
         }
-        .filter(|frame| frame.kind == "QUERY_SUB")
-        .map(|frame| frame.payload.query_id);
-        (e, query_id)
+        .and_then(|frame| Unreadable::of(&frame));
+        (e, unreadable)
     })
 }
 
@@ -1198,9 +1285,9 @@ enum UnpackedEnvelope {
     },
     /// The envelope's inner items, decoded.
     Unpacked {
-        /// Every inner item that decoded, in envelope order, and among them the
-        /// query id of each `QUERY_SUB` that did not, which dispatch answers.
-        messages: Vec<Result<TopGunMessage, String>>,
+        /// Every inner item that decoded, in envelope order, and among them
+        /// each `QUERY_SUB` and search that did not, which dispatch answers.
+        messages: Vec<Result<TopGunMessage, Unreadable>>,
         /// Framed items that did not decode and get no answer. They are skipped by dispatch and
         /// still paid for, so garbage is never cheaper than a message.
         undecodable: usize,
@@ -1265,10 +1352,10 @@ impl UnpackedEnvelope {
             // not rely on.
             match decode_message(msg_bytes) {
                 Ok(msg) => messages.push(Ok(msg)),
-                Err((e, query_id)) => {
+                Err((e, unreadable)) => {
                     debug!("failed to deserialize batch inner message: {}", e);
-                    match query_id {
-                        Some(query_id) => messages.push(Err(query_id)),
+                    match unreadable {
+                        Some(unreadable) => messages.push(Err(unreadable)),
                         None => undecodable += 1,
                     }
                 }
@@ -1316,8 +1403,8 @@ impl UnpackedEnvelope {
 enum InboundFrame {
     Envelope(UnpackedEnvelope),
     Message(TopGunMessage),
-    /// The query id of a `QUERY_SUB` this server cannot read, to be answered.
-    UnreadableQuery(String),
+    /// A `QUERY_SUB` or a search this server cannot read, to be answered.
+    Unreadable(Unreadable),
 }
 
 impl InboundFrame {
@@ -1327,14 +1414,14 @@ impl InboundFrame {
         match self {
             Self::Envelope(envelope) => envelope.cost(),
             Self::Message(msg) => message_cost(msg),
-            Self::UnreadableQuery(_) => 1,
+            Self::Unreadable(_) => 1,
         }
     }
 
-    /// The `QUERY_SUB`s and `QUERY_UNSUB`s the frame carries: the read loop
-    /// reads no later frame until each is enqueued or refused. Only a
-    /// `QUERY_SUB` takes a subscribe slot. An over-long envelope dispatches
-    /// nothing.
+    /// The subscribes and unsubscribes of queries and searches the frame
+    /// carries: the read loop reads no later frame until each is enqueued or
+    /// refused. Only a `QUERY_SUB` takes a subscribe slot. An over-long envelope
+    /// dispatches nothing.
     fn query_messages(&self) -> usize {
         match self {
             Self::Envelope(UnpackedEnvelope::Unpacked { messages, .. }) => messages
@@ -1342,34 +1429,39 @@ impl InboundFrame {
                 .flatten()
                 .filter(|msg| is_counted_query_message(msg))
                 .count(),
-            Self::Envelope(UnpackedEnvelope::OverCap { .. }) | Self::UnreadableQuery(_) => 0,
+            Self::Envelope(UnpackedEnvelope::OverCap { .. }) | Self::Unreadable(_) => 0,
             Self::Message(msg) => usize::from(is_counted_query_message(msg)),
         }
     }
 }
 
 /// Whether the read loop waits for `msg` to be enqueued before it reads the
-/// next frame: the global worker then runs a connection's `QUERY_SUB`s and
-/// `QUERY_UNSUB`s in frame order (TG-LIVE-006).
+/// next frame: the global worker then runs a connection's subscribes and
+/// unsubscribes of queries, searches and hybrid searches in frame order, so an
+/// unsubscribe never overtakes its subscribe (TG-LIVE-006).
 fn is_counted_query_message(msg: &TopGunMessage) -> bool {
     matches!(
         msg,
-        TopGunMessage::QuerySub(_) | TopGunMessage::QueryUnsub(_)
+        TopGunMessage::QuerySub(_)
+            | TopGunMessage::QueryUnsub(_)
+            | TopGunMessage::SearchSub { .. }
+            | TopGunMessage::SearchUnsub { .. }
+            | TopGunMessage::HybridSearchSub { .. }
+            | TopGunMessage::HybridSearchUnsub { .. }
     )
 }
 
-/// The admission of one frame that carries a `QUERY_SUB` or a `QUERY_UNSUB`:
-/// each of its `QUERY_SUB`s takes one of the connection's subscribe slots (a
-/// `QUERY_UNSUB` takes none and never waits for one), and the read loop,
-/// waiting on `done`, reads the next frame once the last of its `QUERY_SUB`s
-/// and `QUERY_UNSUB`s is enqueued or refused (TG-LIVE-006).
+/// The admission of one frame that carries a counted message
+/// ([`is_counted_query_message`]): each of its `QUERY_SUB`s takes one of the
+/// connection's subscribe slots (any other counted message takes none and never
+/// waits for one), and the read loop, waiting on `done`, reads the next frame
+/// once the last of them is enqueued or refused (TG-LIVE-006).
 struct FrameSubscribes {
     /// The connection's subscribe slots.
     slots: Arc<Semaphore>,
     /// The connection's token: a slot wait ends when it is cancelled.
     cancel: CancellationToken,
-    /// The frame's `QUERY_SUB`s and `QUERY_UNSUB`s not yet enqueued or
-    /// refused.
+    /// The frame's counted messages not yet enqueued or refused.
     remaining: usize,
     /// Dropped once `remaining` reaches zero, which wakes the read loop.
     /// `None` signals no one.
@@ -1377,7 +1469,7 @@ struct FrameSubscribes {
 }
 
 impl FrameSubscribes {
-    /// Counts one of the frame's `QUERY_SUB`s or `QUERY_UNSUB`s as handed on.
+    /// Counts one of the frame's counted messages as handed on.
     fn handed_on(&mut self) {
         self.remaining = self.remaining.saturating_sub(1);
         if self.remaining == 0 {
@@ -1425,9 +1517,8 @@ async fn dispatch_message(
             )
             .await;
         }
-        InboundFrame::UnreadableQuery(query_id) => {
-            let answer = unreadable_query_frame(&query_id, UnreadableQuery::Frame);
-            send_frame(&answer, &tx).await;
+        InboundFrame::Unreadable(unreadable) => {
+            send_frame(&unreadable.answer(), &tx).await;
         }
         InboundFrame::Message(tg_msg) => {
             dispatch_one_message(
@@ -1506,6 +1597,7 @@ async fn dispatch_one_message(
         TopGunMessage::QuerySub(sub) => Some(sub.payload.query_id.clone()),
         _ => None,
     };
+    let search_id = SearchId::of(&tg_msg);
     // Read before classification consumes the message.
     let counted = is_counted_query_message(&tg_msg);
 
@@ -1534,7 +1626,7 @@ async fn dispatch_one_message(
     }
     let enqueued = enqueued.map(|op| dispatcher.enqueue(op));
 
-    // The read loop is woken only once this `QUERY_SUB` or `QUERY_UNSUB` is in
+    // The read loop is woken only once this subscribe or unsubscribe is in
     // the global worker's inbox, or was refused there or by classification:
     // the worker runs its inbox in order, so nothing a later frame carries can
     // overtake it, and a refusal still lets the next frame be read without
@@ -1588,6 +1680,16 @@ async fn dispatch_one_message(
                     let query_id = query_sub_id.unwrap_or_default();
                     count_query_sub_failure(&e);
                     send_frame(&query_sub_failed_frame(&query_id, &e), tx).await;
+                }
+                // A search that fails gets the error answer of its kind, a shed
+                // one instead of the 429 below, which names no request
+                // (TG-SRCH-001).
+                Err(e) if search_id.is_some() => {
+                    debug!("dispatch error for {:?}: {}", conn_id, e);
+                    if let Some(id) = search_id {
+                        let error = format!("the search could not be served: {}", e.error_kind());
+                        send_frame(&id.failed(error), tx).await;
+                    }
                 }
                 Err(OperationError::Overloaded) => {
                     // Worker inbox is full; tell the client to back off and retry.
@@ -2438,9 +2540,8 @@ async fn dispatch_envelope(
     for item in messages {
         let inner_msg = match item {
             Ok(msg) => msg,
-            Err(query_id) => {
-                let answer = unreadable_query_frame(&query_id, UnreadableQuery::Frame);
-                send_frame(&answer, tx).await;
+            Err(unreadable) => {
+                send_frame(&unreadable.answer(), tx).await;
                 continue;
             }
         };
@@ -6302,25 +6403,9 @@ mod tests {
         }
     }
 
-    /// Sends a live and then a one-shot `QUERY_SUB` through `dispatch_one_message`
-    /// to a query service that never finishes, under `server_config`, and
-    /// returns the frames they were answered with.
+    /// Sends a live and then a one-shot `QUERY_SUB` to a query service that
+    /// never finishes and returns the frames they were answered with.
     async fn live_and_one_shot_subscribe_frames(server_config: ServerConfig) -> Vec<TopGunMessage> {
-        let server_config = Arc::new(server_config);
-        let dispatch_config = DispatchConfig {
-            worker_count: 1,
-            channel_buffer_size: 8,
-        };
-        let dispatcher = Arc::new(PartitionDispatcher::new(&dispatch_config, || {
-            let mut router = OperationRouter::new();
-            router.register(service_names::QUERY, NeverFinishes);
-            build_operation_pipeline(router, &server_config, None)
-        }));
-        let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
-            "timeout-test-node".to_string(),
-            Box::new(SystemClock),
-        )));
-        let classify_svc = OperationService::new(hlc, Arc::clone(&server_config));
         let subscribe = |query_id: &str, snapshot_only: bool| {
             TopGunMessage::QuerySub(topgun_core::messages::QuerySubMessage {
                 payload: topgun_core::messages::QuerySubPayload {
@@ -6331,9 +6416,40 @@ mod tests {
                 },
             })
         };
+        frames_of_a_service_that_never_finishes(
+            service_names::QUERY,
+            server_config,
+            [subscribe("live", false), subscribe("once", true)],
+        )
+        .await
+    }
+
+    /// Sends `messages` one after another through `dispatch_one_message` to a
+    /// service `name` that never finishes, under `server_config`, and returns
+    /// the frames they were answered with.
+    async fn frames_of_a_service_that_never_finishes<const N: usize>(
+        name: &'static str,
+        server_config: ServerConfig,
+        messages: [TopGunMessage; N],
+    ) -> Vec<TopGunMessage> {
+        let server_config = Arc::new(server_config);
+        let dispatch_config = DispatchConfig {
+            worker_count: 1,
+            channel_buffer_size: 8,
+        };
+        let dispatcher = Arc::new(PartitionDispatcher::new(&dispatch_config, || {
+            let mut router = OperationRouter::new();
+            router.register(name, NeverFinishes);
+            build_operation_pipeline(router, &server_config, None)
+        }));
+        let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
+            "timeout-test-node".to_string(),
+            Box::new(SystemClock),
+        )));
+        let classify_svc = OperationService::new(hlc, Arc::clone(&server_config));
 
         let (tx, rx) = mpsc::channel(8);
-        for msg in [subscribe("live", false), subscribe("once", true)] {
+        for msg in messages {
             dispatch_one_message(
                 msg,
                 ConnectionId(1),
@@ -6395,6 +6511,119 @@ mod tests {
             && resp.payload.error.as_deref().is_some_and(|e| {
                 e.starts_with("the query could not be served: ")
             }))
+    }
+
+    /// The four searches a client can ask for, each under the id `{id}-{n}`.
+    fn searches(id: &str) -> [TopGunMessage; 4] {
+        use topgun_core::messages::{
+            HybridSearchPayload, HybridSearchSubPayload, SearchMethod, SearchPayload,
+            SearchSubPayload,
+        };
+        [
+            TopGunMessage::Search {
+                payload: SearchPayload {
+                    request_id: format!("{id}-0"),
+                    map_name: "m".to_string(),
+                    query: "q".to_string(),
+                    options: None,
+                },
+            },
+            TopGunMessage::SearchSub {
+                payload: SearchSubPayload {
+                    subscription_id: format!("{id}-1"),
+                    map_name: "m".to_string(),
+                    query: "q".to_string(),
+                    options: None,
+                },
+            },
+            TopGunMessage::HybridSearch {
+                payload: HybridSearchPayload {
+                    request_id: format!("{id}-2"),
+                    map_name: "m".to_string(),
+                    query_text: "q".to_string(),
+                    methods: vec![SearchMethod::FullText],
+                    k: 10,
+                    query_vector: None,
+                    predicate: None,
+                    include_value: None,
+                    min_score: None,
+                },
+            },
+            TopGunMessage::HybridSearchSub {
+                payload: HybridSearchSubPayload {
+                    subscription_id: format!("{id}-3"),
+                    map_name: "m".to_string(),
+                    query_text: "q".to_string(),
+                    methods: vec![SearchMethod::FullText],
+                    k: 10,
+                    query_vector: None,
+                    predicate: None,
+                    include_value: None,
+                    min_score: None,
+                },
+            },
+        ]
+    }
+
+    /// The id and the error of a search's error answer without results, and
+    /// whether it is a hybrid search's. Any other frame reads as itself.
+    fn search_failure(frame: &TopGunMessage) -> Result<(bool, String, String), String> {
+        match frame {
+            TopGunMessage::SearchResp { payload } if payload.results.is_empty() => Ok((
+                false,
+                payload.request_id.clone(),
+                payload.error.clone().unwrap_or_default(),
+            )),
+            TopGunMessage::HybridSearchResp { payload } if payload.results.is_empty() => Ok((
+                true,
+                payload.request_id.clone(),
+                payload.error.clone().unwrap_or_default(),
+            )),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    /// What each of [`searches`] is answered with when it fails with `error`.
+    fn search_failures(id: &str, error: &str) -> Vec<Result<(bool, String, String), String>> {
+        (0..4)
+            .map(|n| Ok((n >= 2, format!("{id}-{n}"), error.to_string())))
+            .collect()
+    }
+
+    /// TG-SRCH-001: a search that is shed or ended by the operation timeout,
+    /// one-shot or live, text or hybrid, gets exactly one frame: the error
+    /// answer of its kind under its own id, with a fixed text. The answer to a
+    /// shed one replaces the 429, which names no request.
+    #[tokio::test]
+    async fn a_failed_search_is_answered_once_under_its_own_id() {
+        for (kind, config) in [
+            (
+                "overloaded",
+                ServerConfig {
+                    max_concurrent_operations: 0,
+                    ..ServerConfig::default()
+                },
+            ),
+            (
+                "timeout",
+                ServerConfig {
+                    default_operation_timeout_ms: 50,
+                    ..ServerConfig::default()
+                },
+            ),
+        ] {
+            let frames = frames_of_a_service_that_never_finishes(
+                service_names::SEARCH,
+                config,
+                searches(kind),
+            )
+            .await;
+            let answers: Vec<_> = frames.iter().map(search_failure).collect();
+            assert_eq!(
+                answers,
+                search_failures(kind, &format!("the search could not be served: {kind}")),
+            );
+        }
     }
 
     /// A shed live subscribe gets the same answer as a timed-out one, where a
@@ -7428,6 +7657,154 @@ mod tests {
                 assert!(matches!(budget.charge(TOKENS - 25), Charge::Allowed));
             },
         );
+    }
+
+    /// The bytes of a search message of type `kind` with `extra` fields.
+    fn raw_search(kind: &str, id: &str, extra: &[(&str, rmpv::Value)]) -> Vec<u8> {
+        let id_field = if kind.ends_with("_SUB") {
+            "subscriptionId"
+        } else {
+            "requestId"
+        };
+        let mut fields = vec![
+            (id_field, id.into()),
+            ("mapName", "secret".into()),
+            ("query", "q".into()),
+            ("queryText", "q".into()),
+            ("methods", vec![rmpv::Value::from("fullText")].into()),
+            ("k", 10.into()),
+        ];
+        fields.extend(extra.iter().cloned());
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut bytes,
+            &object(&[("type", kind.into()), ("payload", object(&fields))]),
+        )
+        .expect("encodes");
+        bytes
+    }
+
+    /// TG-SRCH-001: a search of each of the four types that is well formed but
+    /// holds something the server cannot decode is answered once, under its
+    /// id, with a fixed text; top-level and inside a `BATCH`, one operation
+    /// each. One that is malformed, too deep or without its id gets nothing.
+    #[test]
+    fn a_search_the_server_cannot_read_is_answered_once_and_charged_once() {
+        let kinds = ["SEARCH", "SEARCH_SUB", "HYBRID_SEARCH", "HYBRID_SEARCH_SUB"];
+        let limit = ("options", object(&[("limit", 1.5.into())]));
+        let unknown = ("predicate", predicate("no-such-operator", "secret"));
+        let unreadable = |id: &str| -> Vec<Vec<u8>> {
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(n, kind)| {
+                    let extra = [if n < 2 { &limit } else { &unknown }.clone()];
+                    raw_search(kind, &format!("{id}-{n}"), &extra)
+                })
+                .collect()
+        };
+        let (top, inner) = (unreadable("top"), batch_of(&unreadable("inner")));
+        let mut cut = raw_search("SEARCH", "cut", std::slice::from_ref(&limit));
+        cut.truncate(cut.len() - 3);
+        let budgets = Arc::new(SubjectBudgets::new(1, TOKENS));
+        on_socket_server_with(
+            |svc| svc,
+            false,
+            Arc::clone(&budgets),
+            |server| async move {
+                let (mut sink, mut rx) = read_frames(server.client);
+                for frame in top {
+                    send_bytes(&mut sink, frame).await;
+                }
+                send_bytes(&mut sink, inner).await;
+                let mut seen = Vec::new();
+                collect_until(&mut rx, &mut seen, Duration::from_secs(5), |seen| {
+                    seen.len() == 8
+                })
+                .await;
+                let mut answers: Vec<_> = seen.iter().map(search_failure).collect();
+                answers.sort();
+                let text = "the search could not be read by this server";
+                let mut expected = search_failures("inner", text);
+                expected.extend(search_failures("top", text));
+                expected.sort();
+                assert_eq!(answers, expected);
+
+                let mut deep = predicate("eq", "x");
+                for _ in 0..300 {
+                    deep = object(&[
+                        ("op", "not".into()),
+                        ("children", rmpv::Value::Array(vec![deep])),
+                    ]);
+                }
+                for frame in [
+                    raw_search("HYBRID_SEARCH", "deep", &[("predicate", deep)]),
+                    cut,
+                    // `requestId` is not the id of a subscription.
+                    raw_search("SEARCH_UNSUB", "other", &[]),
+                ] {
+                    send_bytes(&mut sink, frame).await;
+                }
+                stays_quiet(&mut rx).await;
+
+                // Eight operations, one per answer.
+                let budget = budgets.handle(&CallerKeys::for_caller(None, None));
+                assert!(matches!(budget.charge(TOKENS - 4), Charge::Refused { .. }));
+                assert!(matches!(budget.charge(TOKENS - 8), Charge::Allowed));
+            },
+        );
+    }
+
+    /// TG-LIVE-006 (c): the read loop waits until each `SEARCH_SUB`,
+    /// `SEARCH_UNSUB`, `HYBRID_SEARCH_SUB` and `HYBRID_SEARCH_UNSUB` is in the
+    /// global worker's inbox, top-level and inside a `BATCH`, and none of them
+    /// takes a subscribe slot. A one-shot search is not waited for.
+    #[tokio::test]
+    async fn live_search_frames_are_counted_and_take_no_subscribe_slot() {
+        use topgun_core::messages::{HybridSearchUnsubPayload, SearchUnsubPayload};
+
+        let [once, live, hybrid_once, hybrid_live] = searches("s");
+        let ordered = [
+            live,
+            TopGunMessage::SearchUnsub {
+                payload: SearchUnsubPayload {
+                    subscription_id: "s-1".to_string(),
+                },
+            },
+            hybrid_live,
+            TopGunMessage::HybridSearchUnsub {
+                payload: HybridSearchUnsubPayload {
+                    subscription_id: "s-3".to_string(),
+                },
+            },
+        ];
+        let inner: Vec<Vec<u8>> = ordered.iter().map(inner_body).collect();
+        let envelope = batch_of(&inner);
+        let Ok(TopGunMessage::Batch(envelope)) = rmp_serde::from_slice(&envelope) else {
+            unreachable!()
+        };
+        assert_eq!(
+            InboundFrame::Envelope(UnpackedEnvelope::unpack(&envelope.data)).query_messages(),
+            4
+        );
+        for msg in [once, hybrid_once] {
+            assert_eq!(InboundFrame::Message(msg).query_messages(), 0);
+        }
+
+        let fx = subscribe_fixture(ServerConfig::default(), |svc| svc, None);
+        let _taken = Arc::clone(&fx.slots)
+            .try_acquire_many_owned(u32::try_from(SUBSCRIBE_SLOTS_PER_CONNECTION).expect("fits"))
+            .expect("every slot is free");
+        for msg in ordered {
+            assert_eq!(
+                InboundFrame::Message(msg.clone()).query_messages(),
+                1,
+                "{msg:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(2), fx.send(msg))
+                .await
+                .expect("dispatched with every slot taken");
+        }
     }
 
     /// TG-LIVE-006: a frame that is too deep or malformed is not read a second
