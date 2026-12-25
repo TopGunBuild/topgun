@@ -260,7 +260,7 @@ safe on a later start once the configuration is fixed.
      vector index descriptor for a map that need not hold a record, and every boot registers it. A descriptor file that
      cannot be read loads as empty with a `WARN`, as it does when the indexes are registered.
    - **Way out.** Drop the name from `TOPGUN_VECTOR_MAPS`; or start without the pattern and remove the index through
-     the admin API, or edit the file at `TOPGUN_VECTOR_INDEX_PATH`.
+     the admin API, or edit the vector index list (its path is on the start line).
    - The `TOPGUN_VECTOR_MAPS` form runs in `build_services` (`bootstrap.rs:515-521`), where the vector configuration is read
      (`bootstrap.rs:579`), after WAL recovery and before the server accepts a connection. What has been written by
      then is what recovery writes on every start: no frame of an ephemeral map (refusal 3).

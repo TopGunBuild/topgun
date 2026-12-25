@@ -7217,7 +7217,8 @@ weaker than a test.
      `engine.rocksdb/`; a `D` holding `engine.redb` (the layout of earlier versions) is migrated
      into it once by `TG-ENG-008`, in the same start as a table-per-map migration when both are
      due. With `engine.rocksdb/` present, `D` may hold nothing but `engine.rocksdb/`,
-     `engine.redb` and `engine.redb.pre-rocksdb`; anything else is the L3 refusal
+     `engine.redb`, `engine.redb.pre-rocksdb` and the lists of indexes (`scalar_indexes.json`,
+     `vector_indexes.json`, and each with `.tmp`); anything else is the L3 refusal
      (`store location: {D} is not a store directory, an empty directory or absent`). Every open of
      an existing store goes through `EngineMapDataStore::open` or `open_for_migration`, so a store
      of an unknown format or with an unfinished migration is never served (`TG-ENG-006`).
@@ -7285,6 +7286,7 @@ weaker than a test.
   `m22_the_migration_holds_the_engine_exclusively_until_the_store_is_open` — in
   `storage/datastores/redb_migration_tests.rs`; the RocksDB rows,
   `r_c_location_l1_l2_with_rocksdb`, `r_c_unknown_entry_beside_rocksdb_is_l3`,
+  `r_c_index_lists_lie_beside_a_store_only`,
   `r_c_fresh_creates_only_rocksdb`, `r_c_redb_rows_through_the_delegation`,
   `r_c_legacy_file_migrates_twice_in_one_start`, `r_c_held_lock_is_an_open_refusal` — in
   `storage/datastores/rocks_store.rs`; an older binary on a migrated directory,
@@ -8695,7 +8697,8 @@ weaker than a test.
     `drained=true` stop, after which a put frame has registered its map (still refused) and a
     remove-only one has not, while a frame recovery holds at every start is refused at every start
     with the pattern; for a descriptor a start without the pattern and the removal of the index
-    through the admin API, or an edit of the file at `TOPGUN_VECTOR_INDEX_PATH`; for
+    through the admin API, or an edit of the vector index list, whose path is on the start line
+    (once an old list was copied into the data directory, the copy counts, not the old file); for
     `TOPGUN_VECTOR_MAPS` dropping the name;
   - a descriptor file that cannot be read or parsed loads as empty, as it does when the indexes are
     registered;
@@ -8712,7 +8715,8 @@ weaker than a test.
   `tg_eph_002_backup_rows_are_left_alone` (`storage/ephemeral_tests.rs`);
   `tg_eph_002_boot_refuses_a_registry_map`, `tg_eph_002_boot_refuses_a_wal_frame`,
   `tg_eph_002_boot_refuses_a_vector_map`, `tg_eph_002_boot_refuses_after_the_redb_migration`,
-  `tg_eph_002_boot_accepts_what_is_not_durable`, `tg_eph_002_boot_without_a_list_is_the_base`
+  `tg_eph_002_boot_accepts_what_is_not_durable`, `tg_eph_002_boot_without_a_list_is_the_base`,
+  `a_refused_vector_map_is_named_with_the_list_that_counts`
   (`bin/topgun_server/storage_class_boot_tests.rs`).
 - **Violation consequence:** a server map or a durable map of one tenant kept in memory only, two
   nodes that resolve one name differently, or acknowledged durable writes hidden behind, or replayed

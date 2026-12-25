@@ -208,8 +208,8 @@ TOPGUN_EMBEDDING_DIMENSION=768
 TOPGUN_VECTOR_MAPS='{"products":{"fields":["title","description"],"dimension":768}}'
 
 # Optional: JSON file listing the vector indexes created through the admin API
-# (default ./vector_indexes.json)
-TOPGUN_VECTOR_INDEX_PATH=./data/vector_indexes.json
+# (default: vector_indexes.json in the data directory, TOPGUN_DATA_DIR)
+# TOPGUN_VECTOR_INDEX_PATH=/data/vector_indexes.json
 ```
 
 On startup the server logs a single line showing the active provider, dimension, and the maps it will auto-embed, so you can confirm the configuration from the logs. For the full variable reference see the [Server reference](/docs/reference/server).
