@@ -4216,8 +4216,9 @@ weaker than a test.
 - **Stated limits:** the principal carries only `id`, `roles`, `kind` (`"user"` or `"guest"`)
   and, when it has one, `tenant`, so every other `auth.…` field — `tenant` of a principal without
   one included — is unknown (an allow on it never matches, a deny on it always applies). A stored condition whose
-  compared field was a record field named `auth` now names the principal. JSON conditions are not
-  validated: their `value_ref` `data.auth.…` still reads the record.
+  compared field was a record field named `auth` now names the principal. In a JSON condition, whose
+  comparisons are validated (TG-AUTHZ-003), a `valueRef` `data.auth.…` is accepted and still reads the
+  record.
 - **Maintaining code:** `service/domain/predicate.rs` `evaluate_policy_condition`,
   `evaluate_scoped`, `evaluate_leaf`; `service/policy/mod.rs` `PolicyEvaluator::evaluate`;
   `service/policy/expr_parser.rs` `refuse_reserved_record_field`.
@@ -4242,7 +4243,7 @@ weaker than a test.
 - **Status:** decided, **enforced**.
 
 
-### TG-AUTHZ-003: A policy placeholder matches only the principal's own whole segment, and a condition reference the server does not know fails closed
+### TG-AUTHZ-003: A policy placeholder matches only the principal's own whole segment, and a condition reference the server does not know and a malformed condition fail closed
 
 - **Scope:** permission policies as `PolicyEvaluator::evaluate_key` decides them (every path of
   TG-AUTHZ-002), their upsert (`create_policy`) and their load from the durable store.
@@ -4264,28 +4265,48 @@ weaker than a test.
   TG-AUTHZ-002, when its `value_ref` names a namespace other than `auth`, `data` and `resource`,
   when it names bare `resource` or a `resource` field other than `map` and `key` (`resource.to`
   is reserved), or when it names `resource.key` on an operation with no key (a null check there
-  is definitive: the key is null). (5) Upsert refuses (400, naming the field) a brace outside a
+  is definitive: the key is null). A **malformed** node is unknown too, decided from the node alone
+  and before the record is read: a comparison without a `value` and a `valueRef` (JSON `null` is no
+  value), or whose `value` has a kind the operator cannot use — for an order neither a number nor a
+  text, for `in` a list of nulls only, for `between` not two numbers or two texts, for `startsWith`
+  and `endsWith` not a text, for `regex` and `like` not a text or one that does not compile; a
+  comparison or a null check with no attribute or an empty one; an `and` or `or` without
+  `children`; a `not` with other than one child. A `value` beside a `valueRef` is not judged. What a
+  `valueRef` names keeps its answer whatever its kind, except that for `regex` and `like` a text that
+  does not compile makes the leaf unknown, also before the attribute is read. A well-formed
+  comparison that nothing meets (`in []`, a range upside down) is false. (5) Upsert refuses (400, naming the field) a brace outside a
   whole placeholder, an unknown placeholder, a partial-star segment, `{auth.tenant}` while
   tenancy is off, and a condition reference that is unknown whatever the resource: a `value_ref`
   in a namespace other than `auth`, `data` and `resource`, bare `resource`, and a `resource`
   field other than `map` and `key`. `resource.key` is accepted: it is unknown only when an
-  operation with no key is evaluated. (6) A policy that uses a
+  operation with no key is evaluated. It refuses a malformed node at any depth, and an `and` or `or`
+  with an empty list, in one line with the policy's id, the path in the tree, the operator, the
+  attribute, the value and the reason; and a request with a field it does not know (422, naming it),
+  which could be a misspelt `condition`. (6) A policy that uses a
   placeholder or a `keyPattern` is persisted with `scopedMapPattern` instead of `mapPattern`, so
   binaries built before it refuse the store at start rather than widen the policy; a plain policy
   keeps the earlier bytes. A stored plain row whose `mapPattern` has a brace, and a stored row the
   pattern grammar or the `keyPattern` rule refuses, stop the start. A stored condition whose
-  meaning this rule changes loads with one startup `WARN` naming the policy and the reference.
+  meaning this rule changes loads with one startup `WARN` naming the policy and the reference; one
+  with a malformed node loads with one that names the first such node, and an `and` or `or` with an
+  empty list keeps its answer (true, false) and is named by one of its own.
 - **Stated limits:** an id with a `.` (`a.b`) never fills a map placeholder, so a deny
   `t.{auth.id}.secret` covers `t.x.secret` but not that principal's own `t.a.b.secret`; an id with
   a `:` never fills a key placeholder, and one outside the topic charset never fills a topic
   placeholder. A stored `{auth.tenant}` policy loads with tenancy off and is unfilled for every
   principal without a tenant. A record field named
-  `resource` cannot be referenced from a `conditionExpr`. Single-node only.
+  `resource` cannot be referenced from a `conditionExpr`. A pattern that a `valueRef` takes from a
+  record or from `resource.key` is a client's: it is compiled at each evaluation, which can cost
+  tens of milliseconds, and nothing is logged for one that does not compile. A comparison of a kind
+  the caller or the resource never has is not found: `auth.roles` is a list, so
+  `auth.roles != 'banned'` holds for everybody (TODO-1206). Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
   `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
-  conversions, `condition_meaning_change`; `service/domain/predicate.rs`
-  `evaluate_policy_condition_on`, `evaluate_leaf`, `evaluate_null_check`, `resource_field`;
-  `network/handlers/admin.rs` `create_policy`.
+  conversions, `condition_meaning_change`, `find_node`, `malformed_or_empty`;
+  `service/domain/predicate.rs`
+  `evaluate_policy_condition_on`, `malformed`, `evaluate_scoped`, `evaluate_leaf`,
+  `evaluate_null_check`, `resource_field`, `Patterns`;
+  `network/handlers/admin.rs` `create_policy`, `admin_types.rs` `CreatePolicyRequest`.
 - **Enforcing test:** `placeholder_segment_matches_only_the_principals_own_whole_segment`,
   `unfilled_placeholder_never_widens_an_allow_and_narrows_no_deny`,
   `unfilled_placeholder_logs_once_per_policy`, `tenant_placeholder_is_filled_from_the_principal_not_the_name`,
@@ -4304,11 +4325,21 @@ weaker than a test.
   `a_missing_tenant_is_not_filled_from_the_principal_id` (Shown red on the tree that fills a
   missing tenant from the principal's id) (`mod.rs`);
   `policy_resource_fields_read_the_resource_not_the_record` (`predicate.rs`);
-  `policy_upsert_refuses_malformed_templates` (`admin.rs`); at the wire
+  `policy_upsert_refuses_malformed_templates` (`admin.rs`); for malformed conditions
+  `policy_conditions_keep_their_answers` (`agreement_tests.rs`),
+  `a_malformed_node_never_decides_for_access` (`predicate.rs`, generated, fixed seed; Shown red on
+  the tree without the rule and on the tree where `Not` does not flip `unknown`),
+  `a_malformed_condition_opens_nothing`, `a_stored_malformed_condition_loads_with_a_warning`,
+  `a_literal_pattern_of_a_policy_is_compiled_once` (`mod.rs`),
+  `the_store_of_patterns_displaces_one_for_one` (`predicate.rs`),
+  `policy_upsert_refuses_a_malformed_condition` and
+  `a_policy_with_an_unknown_field_is_refused_by_name` (`admin.rs`); at the wire
+  `tests/integration-rust/rbac.test.ts` (a malformed condition and an unknown field),
   `tests/integration-rust/policy-templating.test.ts` and, two-binary,
   `tests/integration-rust/policy-rollback.test.ts`.
 - **Violation consequence:** a visitor reads or writes another visitor's or another tenant's map
-  or topic; a policy that cannot be filled grants access or stops denying; a forged record field
+  or topic; a policy that cannot be filled grants access or stops denying; a typo in a condition
+  opens a map to everybody under `not`, or silences a deny; a forged record field
   `resource` decides a condition; an older binary reads a templated policy as a literal and
   serves wider access than was stored.
 - **Status:** decided, **enforced**.
@@ -6601,7 +6632,8 @@ weaker than a test.
   field.
   (h) *Policies.* A condition answers as before (a) to (g) were stated: objects are compared with the
   order of their names, a null element of a list equals a null, `auth` is the caller, every pattern is
-  compiled. An allow that began to match would admit what it refused.
+  compiled, and a malformed node is unknown (`TG-AUTHZ-003`), which opens nothing. An allow that began
+  to match would admit what it refused.
 - **Not claimed:**
   - What differs between the two engines of regular expressions. The `differences` of the vectors give
     examples with both answers and are not a complete list; among them `\w`, `\d`, `\s`, `\b` beyond

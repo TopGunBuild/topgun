@@ -56,7 +56,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
   of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
   client, which does not show the error), or a `regex` that does not compile. Permission policies are
-  evaluated as before.
+  evaluated as before, except for malformed conditions, see below.
+- **Security (server): a malformed comparison in a policy condition no longer opens access
+  (`TG-AUTHZ-003`).** A `regex` that does not compile, a `startsWith` with a number, a `between` without
+  two bounds, a comparison with `null` other than `== null` and `!= null`, a bare `data`: each read as
+  false. Inside `not` that was true, so an allow applied to everybody; and a deny without `not` never
+  applied. An `and` or a `not` whose `children` were missing, for example misspelt, was true as well.
+  - **The admin API refuses such a policy with 400,** as JSON or as `conditionExpr`, and also an `and` or
+    `or` with an empty list. **A field it does not know beside the condition is refused with 422:**
+    `conditon` used to give a policy without any condition.
+  - **One that is already stored fails closed:** as an allow it does not match by that part, as a deny it
+    applies. **Look for a `WARN` that names a policy at the first start:** a deny that did nothing until
+    now may shut out clients. A stored `and` or `or` with an empty list keeps its answer and is named too.
+  - In a JSON `condition` use `isNull` and `isNotNull`; `"value": null` never matched anything. The field
+    that names a reference is `valueRef`; the guides said `value_ref`, which the server ignores. A
+    pattern that a `valueRef` names is checked at each operation.
 - **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
   cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
   `topic.publish` and the values in a query's filter.
@@ -845,12 +859,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with tenancy off, and a condition reference outside `auth`, `data`, `resource.map` and
   `resource.key` (`resource.to` is reserved).
 - **Changed (server): a policy condition that references an unknown namespace now fails closed.**
-  A `value_ref` outside `auth`, `data` and `resource`, and bare `resource` or a `resource` field
+  A `valueRef` outside `auth`, `data` and `resource`, and bare `resource` or a `resource` field
   other than `map` and `key`, make their comparison unknown: an allow does not match and a deny
-  applies, also under `!`. Before, such a `value_ref` never resolved, so its comparison was
+  applies, also under `!`. Before, such a `valueRef` never resolved, so its comparison was
   false, and an attribute `resource…` read a record field of that name. A stored attribute
   `resource.map` or `resource.key` now names the evaluated map or key instead of a record field,
-  and a stored `value_ref` `resource.map` or `resource.key`, which used to resolve to nothing,
+  and a stored `valueRef` `resource.map` or `resource.key`, which used to resolve to nothing,
   now names the evaluated map or key too, so a stored allow such as `data.owner == resource.key`
   can start to match. Each stored policy whose meaning changes is named by one `WARN` at start.
 - **Rollback note (server):** a policy that uses a placeholder or a `keyPattern` is stored in an

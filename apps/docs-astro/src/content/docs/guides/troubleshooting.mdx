@@ -267,9 +267,20 @@ This guide covers common issues you may encounter when using TopGun, organized b
 
 **Symptom:** A `WARN` line at startup: `policy <id>: <reference> is not a known condition namespace; the condition now fails closed: as an allow it does not match, as a deny it applies`, `policy <id>: resource.map now names the evaluated map, not a record field`, or `policy <id>: resource.key now names the evaluated key; it used to resolve to nothing`.
 
-**Cause:** the policy's condition was stored by an earlier version and this version reads it differently. A reference outside `auth`, `data` and `resource.map` / `resource.key` is now unknown, so an allow with it does not match and a deny with it applies: before, such a `value_ref` never resolved and its comparison was false, and an attribute `resource…` read a record field of that name. An attribute `resource.map` or `resource.key` that read a record field now names the evaluated map or key. A `value_ref` `resource.map` or `resource.key` used to resolve to nothing and now names the evaluated map or key, so a stored allow such as `data.owner == resource.key` can start to match.
+**Cause:** the policy's condition was stored by an earlier version and this version reads it differently. A reference outside `auth`, `data` and `resource.map` / `resource.key` is now unknown, so an allow with it does not match and a deny with it applies: before, such a `valueRef` never resolved and its comparison was false, and an attribute `resource…` read a record field of that name. An attribute `resource.map` or `resource.key` that read a record field now names the evaluated map or key. A `valueRef` `resource.map` or `resource.key` used to resolve to nothing and now names the evaluated map or key, so a stored allow such as `data.owner == resource.key` can start to match.
 
 **Solution:** if the new meaning is not what the policy intends, delete it and re-create it with a condition the admin API accepts. The line repeats at every start while the policy is stored.
+
+### A policy is named at startup with `it is now unknown` or `without children holds for`
+
+**Symptom:** a `WARN` line at startup, after an upgrade perhaps with clients that are suddenly refused:
+
+- ``policy <id>: condition.children[0]: `regex` on `title` with `"("`: error: unclosed group; it is now unknown: it cannot make an allow match, nor keep a deny from applying``;
+- ``policy <id>: condition: `and` without children holds for everybody`` (for `or`: `for nobody`).
+
+**Cause:** an earlier version stored a condition with a part that means nothing: a value the operator cannot use, a pattern that does not compile, a comparison with `null`, a missing `attribute` or `children`. The line gives the place in the condition and the reason. Before, such a part was simply false or true, so an `allow` with it could apply to everybody, and a `deny` with it could do nothing. Now it fails closed: a `deny` that did nothing until now can shut out clients. The second line names an empty `and` or `or`; its answer is unchanged.
+
+**Solution:** delete the policy (`DELETE /api/admin/policies/<id>`) and create it again with a [condition the admin API accepts](/docs/guides/rbac#conditions). The admin API is not subject to policies, so this also works when a `deny` shuts out every client. The line repeats at every start while the policy is stored. After a rollback to an earlier version these policies open access again; delete them first.
 
 ### Upgrading to the RocksDB store and rolling back
 
