@@ -260,8 +260,8 @@ pub struct IndexListResponse {
 
 /// On-disk descriptor for a registered scalar (Hash / Navigable / Inverted) index.
 ///
-/// Persisted to `TOPGUN_INDEX_PATH` (default: `./scalar_indexes.json`) as a JSON
-/// array. Loaded at startup to re-register scalar indexes and backfill them
+/// Persisted to `TOPGUN_INDEX_PATH` (default: `scalar_indexes.json` in the data
+/// directory) as a JSON array. Loaded at startup to re-register scalar indexes and backfill them
 /// from persisted records. Mirrors `VectorIndexDescriptor` but excludes vector-
 /// specific fields (`dimension`, `distanceMetric`, HNSW params, dedup flag).
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -449,8 +449,8 @@ pub struct VectorIndexStatusResponse {
 
 /// On-disk descriptor for a registered vector index.
 ///
-/// Persisted to `TOPGUN_VECTOR_INDEX_PATH` (default: `./vector_indexes.json`)
-/// as a JSON array. Loaded at startup to re-register vector indexes and rebuild
+/// Persisted to `TOPGUN_VECTOR_INDEX_PATH` (default: `vector_indexes.json` in the
+/// data directory) as a JSON array. Loaded at startup to re-register vector indexes and rebuild
 /// their HNSW graphs from persisted records.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]

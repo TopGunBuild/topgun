@@ -58,7 +58,7 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 | Variable | Type | Default | Consumer | Notes |
 |---|---|---|---|---|
 | `STORAGE_BACKEND` | string | `"rocksdb"` | `bin/topgun_server.rs` | One of `rocksdb` or `null`; any other value is refused at startup. `redb` is a deprecated alias in this release: it is accepted with one warning, the store is RocksDB, and an existing redb store is migrated at start; the next release refuses it. `null` is in-memory ephemeral (test only). |
-| `TOPGUN_DATA_DIR` | path | `topgun-data` beside `TOPGUN_REDB_PATH` when that is set, else `./topgun-data` | `storage/datastores/redb.rs` | The store directory (used when `STORAGE_BACKEND=rocksdb`); it holds `engine.rocksdb/`. A set-but-empty value is refused at startup. |
+| `TOPGUN_DATA_DIR` | path | `topgun-data` beside `TOPGUN_REDB_PATH` when that is set, else `./topgun-data` | `storage/datastores/redb.rs` | The store directory (used when `STORAGE_BACKEND=rocksdb`); it holds `engine.rocksdb/` and the lists of indexes created through the admin API. A set-but-empty value is refused at startup. |
 | `TOPGUN_REDB_PATH` | path | `./topgun.redb` | `storage/datastores/redb.rs` | The store file of earlier versions: migrated into the data directory once and kept as `{path}.pre-migration`; a small marker file then stays at this path so that an older binary refuses to start. Not the store. A set-but-empty value is refused at startup. See [Storage backends](/docs/deploy/storage-backends#upgrading-from-a-store-file). |
 | `TOPGUN_WAL_DIR` | path | `./topgun-wal` | `storage/datastores/write_behind.rs` | Directory of the write-ahead log. Keep it on the same volume as the data directory. |
 
@@ -113,10 +113,10 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 
 | Variable | Type | Default | Consumer | Notes |
 |---|---|---|---|---|
-| `TOPGUN_INDEX_PATH` | path | `./scalar_indexes.json` | `bin/topgun_server.rs:1485`, `network/module.rs:377`, `network/handlers/admin.rs:1441` | JSON file listing the scalar index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
-| `TOPGUN_VECTOR_INDEX_PATH` | path | `./vector_indexes.json` | `network/handlers/admin.rs:1531` | JSON file listing the vector index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
+| `TOPGUN_INDEX_PATH` | path | `scalar_indexes.json` in the data directory | `network/handlers/admin.rs` | JSON file listing the scalar index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
+| `TOPGUN_VECTOR_INDEX_PATH` | path | `vector_indexes.json` in the data directory | `network/handlers/admin.rs` | JSON file listing the vector index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
 
-Both defaults are relative to the working directory, not to `TOPGUN_DATA_DIR`. Set them to a path on your persistent volume and back the files up with the data.
+The default files are in `TOPGUN_DATA_DIR` and are backed up with it (with `STORAGE_BACKEND=null` they are in the working directory). An empty value counts as unset. A path of your own needs its own backup, and it may lie in the data directory only under these two names, each list only under its own default name. Every start logs both paths on the line `index lists: …`. Earlier versions kept the files in the working directory: the first start copies them from there into the data directory and keeps the old ones.
 
 ### Embeddings and semantic search
 

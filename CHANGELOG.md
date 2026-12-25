@@ -146,6 +146,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `RecordSyncStateTracker.onRejection` takes the `mapName`, `key` and `timestamp` of a
     `WriteRejection`.
   - The wire messages are unchanged.
+- **Changed (server): the lists of indexes created through the admin API live in the data directory.**
+  `TOPGUN_INDEX_PATH` and `TOPGUN_VECTOR_INDEX_PATH` defaulted to `./scalar_indexes.json` and
+  `./vector_indexes.json`: a server started from another directory came up without its indexes and did
+  not say so, and a backup of the data directory did not hold them. Without the variables they are now
+  `scalar_indexes.json` and `vector_indexes.json` in `TOPGUN_DATA_DIR`. **Upgrade:** start this version
+  once from the directory you started the old one from. It copies the two files and keeps the old ones;
+  delete those later. If you set the variables, nothing changes; an empty value now counts as unset. A
+  path of your own may lie in the data directory only under these two names, each list only under its
+  own default name. Each start logs both paths.
 - **Security (server): an empty `TOPGUN_ADMIN_PASSWORD` no longer admits anyone.** Set to an empty
   value, as `${TOPGUN_ADMIN_PASSWORD:-}` in a compose file gives when nobody set one, it was taken as
   the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.
@@ -1271,7 +1280,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in which this binary has made a write through the WAL (every client write), at its store open — before it opens the WAL and before it listens — and exits 1:
     `Error: store open: refusing to start: store format: refusing to open: a key in the reserved keyspace 0x12`.
     It changes no record or metadata row and no WAL file. A data directory this binary only opened, with no write, holds no
-    `0x12` row and is served by the earlier binary. There is no tool that removes version rows;
+    `0x12` row and is served by the earlier binary, if it also holds no list of indexes. There is no tool that removes version rows;
     the way back is the engine rollback ("Rolling a node BACK across the engine change" in
     `packages/server-rust/docs/ROLLBACK.md`), unchanged. Proven against the build of `67ff9b67` by `version-rollback`.
   - **Upgrade note.** Stop the older binary until its stop logs `drained=true` before upgrading.
