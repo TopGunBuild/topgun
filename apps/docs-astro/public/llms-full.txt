@@ -1654,14 +1654,14 @@ In a JSON `condition` a record field is written without `data.` in `attribute` a
 }
 ```
 
-`regex`, `like` and `between` exist in a JSON `condition` only. Do not take a `regex` from a value that a client writes: it is compiled at each operation, and a bad one can cost tens of milliseconds.
+`regex`, `like` and `between` exist in a JSON `condition` only. Do not take a `regex` or `like` from a value that a client writes: it is compiled at each operation, and a bad one can cost tens of milliseconds.
 
 **Testing for a role.** `auth.roles` is a list. Test it with `in` or `containsAny` in a JSON `condition` (`{"op":"in","attribute":"auth.roles","value":"banned"}`), never with `==` or `!=`: a list never equals a text, so `auth.roles != 'banned'` holds for everybody.
 
 **Malformed conditions are refused.** The admin API answers 400 and says where in the condition the problem is and what is wrong, for:
 
 - a comparison without a value, `"value": null` included — test for null with `isNull` or `isNotNull`, or `== null` and `!= null` in a `conditionExpr`;
-- a value the operator cannot use: `>`, `>=`, `<` and `<=` need a number or a text, `startsWith` and `endsWith` a text, `between` two numbers or two texts, `in` more than nulls, `regex` and `like` a pattern that compiles;
+- a value the operator cannot use: `>`, `>=`, `<` and `<=` need a number or a text, `startsWith` and `endsWith` a text, `between` two numbers or two texts, `in` something other than a list of nulls only, `regex` and `like` a pattern that compiles;
 - a missing or empty `attribute`, such as a bare `data` in a `conditionExpr`;
 - an `and` or `or` without `children` or with an empty list, and a `not` with other than one child.
 

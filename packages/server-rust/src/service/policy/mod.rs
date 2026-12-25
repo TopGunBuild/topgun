@@ -562,25 +562,28 @@ fn find_node(
     if let Some(reason) = fault(node) {
         return Some((describe_node(node, path), reason));
     }
+    // The evaluator reads the children of these only.
+    if !matches!(
+        node.op,
+        PredicateOp::And | PredicateOp::Or | PredicateOp::Not
+    ) {
+        return None;
+    }
     (node.children.iter().flatten().enumerate())
         .find_map(|(i, child)| find_node(child, &format!("{path}.children[{i}]"), fault))
 }
 
-/// One line, whatever the names and the value hold: it goes into a log.
+/// One short line, whatever the names and the value hold: it goes into a log.
 fn describe_node(node: &PredicateNode, path: &str) -> String {
+    let cut = |text: String| text.chars().take(80).collect::<String>();
     let op = serde_json::to_value(&node.op).unwrap_or_default();
     let op = op.as_str().unwrap_or_default();
     let attribute = (node.attribute.as_ref())
-        .map(|attribute| format!(" on `{}`", attribute.escape_debug()))
+        .map(|attribute| format!(" on `{}`", cut(attribute.escape_debug().to_string())))
         .unwrap_or_default();
     // Texts in a value are escaped already.
     let value = (node.value.as_ref())
-        .map(|value| {
-            format!(
-                " with `{}`",
-                value.to_string().chars().take(80).collect::<String>()
-            )
-        })
+        .map(|value| format!(" with `{}`", cut(value.to_string())))
         .unwrap_or_default();
     format!("{path}: `{op}`{attribute}{value}")
 }
@@ -2673,6 +2676,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn a_stored_malformed_condition_loads_with_a_warning() {
         /// Id, effect, condition, and its lines as path and text.
@@ -2736,7 +2740,22 @@ mod tests {
                 combined(Op::Or, vec![unknown_reference, bad()]),
                 vec![("", unknown), ("condition.children[1]: ", malformed)],
             ),
-            ("good", PolicyEffect::Allow, good, vec![]),
+            ("good", PolicyEffect::Allow, good.clone(), vec![]),
+            (
+                "children-nobody-reads",
+                PolicyEffect::Allow,
+                PredicateNode {
+                    children: Some(vec![bad(), combined(Op::And, vec![])]),
+                    ..good
+                },
+                vec![],
+            ),
+            (
+                "long-name",
+                PolicyEffect::Allow,
+                leaf(Op::Regex, &"x".repeat(1000), s("(")),
+                vec![("condition: ", malformed)],
+            ),
         ];
         let mut loaded = std::collections::HashMap::new();
         let log = logged_by(|| {
@@ -2764,6 +2783,7 @@ mod tests {
                 assert!(line.contains(text), "{line}");
             }
         }
+        assert!(!log.contains(&"x".repeat(81)), "{log}");
 
         let record = rec(vec![("f", s("abc"))]);
         let deny = configured(vec![allow_all(), loaded.remove("deny-bad").unwrap()]);

@@ -60,8 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security (server): a malformed comparison in a policy condition no longer opens access
   (`TG-AUTHZ-003`).** A `regex` that does not compile, a `startsWith` with a number, a `between` without
   two bounds, a comparison with `null` other than `== null` and `!= null`, a bare `data`: each read as
-  false. Inside `not` that was true, so an allow applied to everybody; and a deny without `not` never
-  applied. An `and` or a `not` whose `children` were missing, for example misspelt, was true as well.
+  false (`data == null` as true). Inside `not` that was true, so an allow applied to everybody; and a
+  deny without `not` never applied. An `and` or a `not` whose `children` were missing, for example misspelt, was true as well.
   - **The admin API refuses such a policy with 400,** as JSON or as `conditionExpr`, and also an `and` or
     `or` with an empty list. **A field it does not know beside the condition is refused with 422:**
     `conditon` used to give a policy without any condition.
