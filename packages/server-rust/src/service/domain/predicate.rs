@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::sync::{Arc, LazyLock};
 
+use dashmap::DashMap;
 use regex::Regex;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query, SortDirection, SortField};
 use topgun_core::messages::query::QueryResultEntry;
@@ -138,6 +140,10 @@ pub fn evaluate_policy_condition(
 /// other than `auth`, `data` and `resource`. A null check on `resource.map` or
 /// `resource.key` is definitive (an absent key is null); one on any other
 /// `resource` reference is unknown.
+///
+/// A malformed node ([`malformed`]) is unknown too, and so is a leaf whose
+/// `value_ref` names a pattern that does not compile, whatever the record holds
+/// and also without one: were it false, `Not` would open access.
 #[must_use]
 pub fn evaluate_policy_condition_on(
     predicate: &PredicateNode,
@@ -171,6 +177,14 @@ fn evaluate_scoped(
     scope: Option<PolicyScope>,
     key: Option<&str>,
 ) -> bool {
+    // Before the record is read: a writer could leave the field out, and a read
+    // has no record.
+    if let Some(scope) = scope {
+        if malformed(predicate, |pattern| PATTERNS.get(pattern)).is_some() {
+            return scope.unknown;
+        }
+    }
+
     match predicate.op {
         // L2 combinators
         PredicateOp::And => {
@@ -326,6 +340,42 @@ fn evaluate_leaf(
         }
     }
 
+    // The comparison value: value_ref takes precedence over value.
+    let expected = if let Some(ref_str) = &predicate.value_ref {
+        let resolved = match (scope, resource_field(ref_str)) {
+            (Some(scope), Some(field)) => resolve_resource(scope.resource, field),
+            _ => resolve_value_ref(ref_str, ctx),
+        };
+        let Some(resolved) = resolved else {
+            return false;
+        };
+        resolved
+    } else {
+        match &predicate.value {
+            // A null off the wire is no value, as an absent one is. The leaf does
+            // not rely on the decoder for it: `!equal` would match every row.
+            Some(val) if scope.is_some() || !val.is_nil() => val,
+            _ => return false,
+        }
+    };
+
+    // A policy compiles every pattern, and before the attribute is read.
+    let mut policy_pattern = None;
+    if let Some(scope) = scope {
+        if let Some(source) = pattern_source(&predicate.op, expected) {
+            // One that a reference names can be a client's, so it is not kept.
+            let compiled = if predicate.value_ref.is_some() {
+                compile_pattern(&source)
+            } else {
+                PATTERNS.get(&source)
+            };
+            if compiled.is_err() {
+                return scope.unknown;
+            }
+            policy_pattern = Some(compiled);
+        }
+    }
+
     let Some(attribute) = &predicate.attribute else {
         return false;
     };
@@ -352,24 +402,9 @@ fn evaluate_leaf(
         return false;
     }
 
-    // Resolve comparison value: value_ref takes precedence over value
-    let expected = if let Some(ref_str) = &predicate.value_ref {
-        let resolved = match (scope, resource_field(ref_str)) {
-            (Some(scope), Some(field)) => resolve_resource(scope.resource, field),
-            _ => resolve_value_ref(ref_str, ctx),
-        };
-        let Some(resolved) = resolved else {
-            return false;
-        };
-        resolved
-    } else {
-        match &predicate.value {
-            // A null off the wire is no value, as an absent one is. The leaf does
-            // not rely on the decoder for it: `!equal` would match every row.
-            Some(val) if scope.is_some() || !val.is_nil() => val,
-            _ => return false,
-        }
-    };
+    if let Some(Ok(pattern)) = policy_pattern.as_deref() {
+        return actual.as_str().is_some_and(|text| pattern.is_match(text));
+    }
 
     // A stored policy is evaluated as it always was: an allow that begins to
     // match admits what it refused.
@@ -393,7 +428,7 @@ fn evaluate_leaf(
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
         PredicateOp::Like => evaluate_like(actual, expected),
-        PredicateOp::Regex => evaluate_regex(actual, expected, scope.is_none()),
+        PredicateOp::Regex => evaluate_regex(actual, expected),
         PredicateOp::In => evaluate_in(actual, expected, equal),
         PredicateOp::Between => evaluate_between(actual, expected),
         PredicateOp::ContainsAll => evaluate_contains_all(actual, expected, equal),
@@ -459,31 +494,32 @@ fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
         return false;
     };
 
+    Regex::new(&like_source(pattern)).is_ok_and(|re| re.is_match(text))
+}
+
+/// The regular expression of a LIKE pattern.
+fn like_source(pattern: &str) -> String {
     // Escape all regex metacharacters in the raw pattern, then convert
     // SQL wildcards: '%' -> '.*', '_' -> '.'
     let escaped = regex::escape(pattern);
     let regex_str = escaped.replace('%', ".*").replace('_', ".");
-    let full_pattern = format!("^(?i){regex_str}$");
-
-    Regex::new(&full_pattern).is_ok_and(|re| re.is_match(text))
+    format!("^(?i){regex_str}$")
 }
 
-/// Evaluates REGEX pattern matching (case-sensitive by default).
+/// Evaluates REGEX pattern matching in a query (case-sensitive by default).
 ///
 /// Users may embed `(?i)` in the pattern for case-insensitive matching.
 /// Compilation failures return `false` rather than panicking.
 ///
-/// With `literal_as_text`, a pattern that only stands for a text is searched as
-/// that text (see [`literal_text`]).
-fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value, literal_as_text: bool) -> bool {
+/// A pattern that only stands for a text is searched as that text (see
+/// [`literal_text`]).
+fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
     let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
         return false;
     };
 
-    if literal_as_text {
-        if let Some(literal) = literal_text(pattern) {
-            return text.contains(&literal);
-        }
+    if let Some(literal) = literal_text(pattern) {
+        return text.contains(&literal);
     }
 
     Regex::new(pattern).is_ok_and(|re| re.is_match(text))
@@ -532,6 +568,128 @@ pub(crate) fn patterns_of(predicate: &PredicateNode) -> Vec<&str> {
 /// (`TG-LIVE-006`).
 pub(crate) fn is_bad_pattern(pattern: &str) -> bool {
     literal_text(pattern).is_none() && Regex::new(pattern).is_err()
+}
+
+/// A compiled pattern of a policy, or why it does not compile. Shared, because a
+/// cloned `Regex` begins with an empty pool, and its next match is slow.
+type Compiled = Arc<Result<Regex, String>>;
+
+/// The regular expression a pattern leaf stands for; `None` for any other
+/// operator and for a value that is not a text.
+fn pattern_source<'a>(op: &PredicateOp, value: &'a rmpv::Value) -> Option<Cow<'a, str>> {
+    match op {
+        PredicateOp::Regex => value.as_str().map(Cow::Borrowed),
+        PredicateOp::Like => value.as_str().map(|text| Cow::Owned(like_source(text))),
+        _ => None,
+    }
+}
+
+pub(crate) fn compile_pattern(source: &str) -> Compiled {
+    #[cfg(test)]
+    COMPILATIONS.set(COMPILATIONS.get() + 1);
+    Arc::new(Regex::new(source).map_err(|error| {
+        // The lines before the last repeat the pattern.
+        let text = error.to_string();
+        text.lines().last().unwrap_or_default().to_string()
+    }))
+}
+
+/// The literal patterns of the policies that were decided, each compiled once:
+/// a push asks for the same one per entry, and one can take milliseconds. Only
+/// an administrator fills it, at the worst with [`Self::MAX`] times the 10 MiB
+/// the `regex` crate allows one pattern.
+#[derive(Default)]
+struct Patterns(DashMap<String, Compiled>);
+
+static PATTERNS: LazyLock<Patterns> = LazyLock::new(Patterns::default);
+
+impl Patterns {
+    const MAX: usize = 256;
+
+    /// Holds no lock while it compiles, so patterns compiled at the same moment
+    /// may exceed the bound until the next one is added.
+    fn get(&self, source: &str) -> Compiled {
+        if let Some(held) = self.0.get(source) {
+            return Arc::clone(&held);
+        }
+        let compiled = compile_pattern(source);
+        while self.0.len() >= Self::MAX {
+            // A statement of its own: the iterator locks the shard `remove` needs.
+            let other = self.0.iter().next().map(|held| held.key().clone());
+            let Some(other) = other else { break };
+            self.0.remove(&other);
+        }
+        self.0.insert(source.to_string(), Arc::clone(&compiled));
+        compiled
+    }
+}
+
+/// Why a node of a policy condition is malformed (`TG-AUTHZ-003`), judged from
+/// the node alone: it lacks a part, or its value has a kind the operator cannot
+/// use. `None` for a node that says something, also when nothing can meet it (an
+/// empty list, a range upside down). The value of a `value_ref` is not known
+/// here, and a `value` beside one is not read.
+pub(crate) fn malformed(
+    node: &PredicateNode,
+    compile: impl Fn(&str) -> Compiled,
+) -> Option<String> {
+    use PredicateOp as Op;
+
+    let reason = match (&node.op, &node.children, node.attribute.as_deref()) {
+        (Op::And | Op::Or, None, _) => "`children` is missing",
+        (Op::And | Op::Or, Some(_), _) => return None,
+        (Op::Not, Some(children), _) if children.len() == 1 => return None,
+        (Op::Not, ..) => "`not` takes exactly one child, in `children`",
+        (op, _, None)
+            if !matches!(op, Op::IsNull | Op::IsNotNull)
+                && node.value.is_none()
+                && node.value_ref.is_none() =>
+        {
+            "a comparison with null; in `conditionExpr` only `== null` and `!= null` exist"
+        }
+        (_, _, None) => "`attribute` is missing",
+        (_, _, Some("")) => "`data` alone names no field; write `data.<field>`",
+        (Op::IsNull | Op::IsNotNull, ..) => return None,
+        _ if node.value_ref.is_some() => return None,
+        (op, ..) => match &node.value {
+            None => {
+                "`value` and `valueRef` are both missing (the names are spelled so); \
+                 a test for null is `isNull` or `isNotNull`"
+            }
+            Some(value) => {
+                if let Some(source) = pattern_source(op, value) {
+                    return compile(&source).as_ref().as_ref().err().cloned();
+                }
+                unusable(op, value)?
+            }
+        },
+    };
+    Some(reason.to_string())
+}
+
+/// What `op` needs where `value` has another kind.
+fn unusable(op: &PredicateOp, value: &rmpv::Value) -> Option<&'static str> {
+    use PredicateOp as Op;
+
+    let number = |value: &rmpv::Value| as_f64(value).is_some();
+    let text = |value: &rmpv::Value| value.as_str().is_some();
+    let items = value.as_array().map(Vec::as_slice);
+    match op {
+        Op::Gt | Op::Gte | Op::Lt | Op::Lte if !number(value) && !text(value) => {
+            Some("the operator needs a number or a text")
+        }
+        Op::In if items.is_some_and(|i| !i.is_empty() && i.iter().all(rmpv::Value::is_nil)) => {
+            Some("a list of nulls only finds nothing")
+        }
+        Op::Between => match items {
+            Some([low, high]) if number(low) && number(high) || text(low) && text(high) => None,
+            _ => Some("the operator needs a list of two numbers or of two texts"),
+        },
+        Op::StartsWith | Op::EndsWith | Op::Regex | Op::Like if !text(value) => {
+            Some("the operator needs a text")
+        }
+        _ => None,
+    }
 }
 
 /// Evaluates IN operator with bidirectional array membership.
@@ -878,7 +1036,13 @@ fn compare_rmpv_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> std:
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod agreement_tests;
+thread_local! {
+    /// How many patterns of policies were compiled on this thread.
+    pub(crate) static COMPILATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) mod agreement_tests;
 
 #[cfg(test)]
 #[allow(clippy::doc_markdown)]
@@ -3037,8 +3201,8 @@ mod tests {
         value_ref == "data"
     }
 
-    /// A JSON condition is not validated, and its `value_ref` `data.auth…`
-    /// reads the record: the stated limit of TG-AUTHZ-002.
+    /// The `value_ref` `data.auth…` of a JSON condition is accepted and reads
+    /// the record: the stated limit of TG-AUTHZ-002.
     fn is_the_stated_data_auth_limit(value_ref: &str) -> bool {
         value_ref == "data.auth" || value_ref.starts_with("data.auth.")
     }
@@ -3322,6 +3486,136 @@ mod tests {
             "record fields named auth a query sees: {counts:?}"
         );
         assert!(counts.3 >= 100, "null checks on auth: {counts:?}");
+    }
+
+    // ---- Generated: a malformed node opens nothing ----
+
+    /// Stands for a node a test puts in later.
+    const HOLE: &str = "a hole";
+
+    /// `tree` with its hole number `at` filled by `one`, and every other by `rest`.
+    fn filled(
+        tree: &PredicateNode,
+        at: usize,
+        one: &PredicateNode,
+        rest: &PredicateNode,
+        met: &mut usize,
+    ) -> PredicateNode {
+        if tree.attribute.as_deref() == Some(HOLE) {
+            *met += 1;
+            return if *met == at + 1 { one } else { rest }.clone();
+        }
+        PredicateNode {
+            children: tree.children.as_ref().map(|children| {
+                (children.iter())
+                    .map(|child| filled(child, at, one, rest, met))
+                    .collect()
+            }),
+            ..tree.clone()
+        }
+    }
+
+    /// TG-AUTHZ-003 over generated condition trees: whichever of the two a
+    /// malformed node was meant to be, an allow that matches also matches with a
+    /// true and with a false in its place, and a deny that does not apply does
+    /// not apply with either.
+    #[test]
+    fn a_malformed_node_never_decides_for_access() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::cell::Cell;
+
+        let allows_matched = Cell::new(0_u32);
+        let denies_spared = Cell::new(0_u32);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 4096,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        let tree = proptest::prop_oneof![
+            2 => gen_leaf(),
+            1 => Just(leaf(PredicateOp::Eq, HOLE, rmpv::Value::Nil)),
+        ]
+        .prop_recursive(4, 12, 3, |inner| {
+            proptest::prop_oneof![
+                proptest::collection::vec(inner.clone(), 1..=3)
+                    .prop_map(|children| combinator(PredicateOp::And, children)),
+                proptest::collection::vec(inner.clone(), 1..=3)
+                    .prop_map(|children| combinator(PredicateOp::Or, children)),
+                inner.prop_map(|child| combinator(PredicateOp::Not, vec![child])),
+            ]
+        });
+        let malformed: Vec<PredicateNode> = agreement_tests::malformed_examples()
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect();
+        let case = (
+            tree,
+            proptest::sample::select(malformed),
+            gen_auth_principal(),
+            gen_base_record(),
+        );
+        let constants = [PredicateOp::And, PredicateOp::Or].map(|op| combinator(op, vec![]));
+        runner
+            .run(&case, |(tree, malformed, principal, base)| {
+                let auth = principal.as_ref().map(auth_value);
+                let data = record(&base, &[]);
+                let ctx = EvalContext {
+                    auth: auth.as_ref(),
+                    data: &data,
+                };
+                let resource = resource_value("m", Some("k"));
+                let verdict = |condition: &PredicateNode, unknown| {
+                    evaluate_policy_condition_on(condition, &ctx, unknown, &resource)
+                };
+                let mut holes = 0;
+                let condition = filled(&tree, 0, &malformed, &malformed, &mut holes);
+                if holes == 0 {
+                    return Ok(());
+                }
+                for (unknown, count) in [(false, &allows_matched), (true, &denies_spared)] {
+                    // An allow that does not match and a deny that applies open nothing.
+                    if verdict(&condition, unknown) == unknown {
+                        continue;
+                    }
+                    count.set(count.get() + 1);
+                    for (hole, constant) in
+                        (0..holes).flat_map(|hole| constants.iter().map(move |c| (hole, c)))
+                    {
+                        let meant = filled(&tree, hole, constant, &malformed, &mut 0);
+                        proptest::prop_assert_eq!(
+                            verdict(&meant, unknown),
+                            !unknown,
+                            "unknown {}, {:?} for hole {} of {:?}",
+                            unknown,
+                            constant.op,
+                            hole,
+                            condition
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let counts = (allows_matched.get(), denies_spared.get());
+        eprintln!("allows matched, denies spared: {counts:?}");
+        assert!(counts.0 >= 100 && counts.1 >= 100, "{counts:?}");
+    }
+
+    #[test]
+    fn the_store_of_patterns_displaces_one_for_one() {
+        let patterns = Patterns::default();
+        for i in 0..1_000 {
+            patterns.get(&format!("p{i}"));
+        }
+        let held: Vec<String> = patterns.0.iter().map(|p| p.key().clone()).collect();
+        assert_eq!(held.len(), 256);
+        patterns.get("another");
+        assert!(patterns.0.contains_key("another"));
+        let left = held.iter().filter(|p| patterns.0.contains_key(*p));
+        assert_eq!(left.count(), 255);
     }
 
     // ---- Pinned inputs of the generated `auth` property ----

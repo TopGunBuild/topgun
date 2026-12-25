@@ -163,8 +163,11 @@ pub struct ErrorResponse {
 // ---------------------------------------------------------------------------
 
 /// Request body for creating a new permission policy.
+///
+/// A field it does not know is refused: a misspelt `condition` would store a
+/// policy that applies always (`TG-AUTHZ-003`).
 #[derive(Deserialize, ToSchema, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreatePolicyRequest {
     /// Optional; server generates UUID if omitted.
     #[serde(default)]
