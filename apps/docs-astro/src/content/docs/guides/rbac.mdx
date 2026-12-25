@@ -209,6 +209,8 @@ curl -X POST https://api.example.com/api/admin/policies \
   }'
 ```
 
+**Conditions on record fields are for `write` policies only.** They see the record that is being written. A read is allowed or refused for a whole map: queries, searches, sync and the journal look at no record.
+
 More expression examples:
 
 ```text

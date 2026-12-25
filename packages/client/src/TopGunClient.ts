@@ -1237,15 +1237,14 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    *
    * @param mapName Name of the map to search
    * @param query Search query text
-   * @param options Search options
-   * @returns Promise resolving to search results sorted by relevance
+   * @param options Search options; `limit` is 10 if you give none, and at most 10,000
+   * @returns Promise resolving to search results sorted by relevance, each with its record
    *
    * @example
    * ```typescript
    * const results = await client.search<Article>('articles', 'machine learning', {
    *   limit: 20,
-   *   minScore: 0.5,
-   *   boost: { title: 2.0, body: 1.0 }
+   *   minScore: 0.5
    * });
    *
    * for (const result of results) {
