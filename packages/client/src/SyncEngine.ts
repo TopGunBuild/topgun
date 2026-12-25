@@ -74,6 +74,7 @@ import {
 import { OpOrigins } from './sync/OpOrigins';
 import { MAX_OP_BYTES, orderSlot } from './sync/opFrames';
 import { OutgoingOps } from './sync/OutgoingOps';
+import type { LockLease } from './sync/types';
 import type {
   SearchResult,
   SqlQueryResult,
@@ -934,6 +935,7 @@ export class SyncEngine {
     this.orMapSyncHandler.onConnectionLost();
     this.orMapStorage.connectionLost();
     this.queryManager.onConnectionLost();
+    this.lockManager.onConnectionLost();
   }
 
   /**
@@ -2620,11 +2622,7 @@ export class SyncEngine {
    * Request a distributed lock.
    * Delegates to LockManager.
    */
-  public requestLock(
-    name: string,
-    requestId: string,
-    ttl: number,
-  ): Promise<{ fencingToken: number }> {
+  public requestLock(name: string, requestId: string, ttl: number): Promise<LockLease> {
     return this.lockManager.requestLock(name, requestId, ttl);
   }
 
@@ -3703,6 +3701,9 @@ export class SyncEngine {
 
     // Cancel pending Write Concern promises (delegates to WriteConcernManager)
     this.writeConcernManager.cancelAllWriteConcernPromises(new Error('SyncEngine closed'));
+
+    // No disconnect event reports this end of the connection.
+    this.lockManager.onConnectionLost();
 
     // Clean up CounterManager
     this.counterManager.close();

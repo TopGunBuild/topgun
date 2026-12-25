@@ -518,6 +518,19 @@ export interface TopicManagerConfig {
 // ============================================
 
 /**
+ * What the client knows of a lock the server granted it. Every handle that got the
+ * same grant holds the same object, so ending it here ends it for all of them.
+ */
+export interface LockLease {
+  readonly fencingToken: number;
+  /**
+   * End of the lease by `Date.now()`. 0 if it did not end by its time: a release, a
+   * lost connection or a newer grant ended it, and there is nothing left to release.
+   */
+  until: number;
+}
+
+/**
  * Interface for distributed lock management.
  * Handles lock acquisition, release, and timeout tracking.
  */
@@ -525,22 +538,20 @@ export interface ILockManager {
   /**
    * Request a distributed lock.
    *
-   * Response timeout is derived from `ttl` as `max(ttl + 5000ms, 5000ms)`.
-   * This ensures the client waits long enough for the server to respond within
-   * the TTL window without leaking pending requests indefinitely.
-   *
    * @param name - Lock name
    * @param requestId - Unique request ID
-   * @param ttl - Lock lease duration in milliseconds (server-side)
-   * @returns Promise that resolves with fencing token on grant
+   * @param ttl - Lease in milliseconds, rounded up; must then be a safe integer above 0
+   * @returns Resolves with the lease on a grant, which may be over already. Rejects
+   *   on a refusal, without an answer within `ttl` + 5 s, and on a lost connection.
    */
-  requestLock(name: string, requestId: string, ttl: number): Promise<{ fencingToken: number }>;
+  requestLock(name: string, requestId: string, ttl: number): Promise<LockLease>;
 
   /**
    * Release a distributed lock.
    *
+   * Ends the lease of `fencingToken` at once, whatever the server answers.
    * Returns `true` only on server `success: true` ACK. `false` may mean ACK timeout,
-   * offline, send failure (`send_failed`), send exception (`send_threw`), or server
+   * offline, a lost connection, send failure (`send_failed`), send exception (`send_threw`), or server
    * `success: false` (`server_rejected`) — check debug logs for disambiguation.
    *
    * @param name - Lock name
@@ -561,9 +572,12 @@ export interface ILockManager {
    * Handle lock released message from server.
    * @param requestId - Request ID
    * @param name - Lock name
-   * @param success - Release success status
+   * @param success - Release success status; `false` also refuses an acquire
    */
   handleLockReleased(requestId: string, name: string, success: boolean): void;
+
+  /** Ends every lease and settles every request: the server frees both with the connection. */
+  onConnectionLost(): void;
 }
 
 /**
