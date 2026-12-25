@@ -2111,17 +2111,20 @@ const unsubscribe = chat.subscribe((msg) => {
 public getLock(name: string): DistributedLock
 ```
 
-Returns a distributed lock handle. See [Counters & locks](/docs/guides/counters-and-locks) for fencing-token semantics and single-node-vs-cluster caveats.
+Returns a handle for a named lock that one client at a time can hold, for a limited time. The lock is advisory: TopGun does not check it when it accepts a write, and it does not survive a server restart. [Counters & locks](/docs/guides/counters-and-locks) says what you can rely on and what to do when correctness depends on it.
 
 ```typescript
 const lock = client.getLock('resource-A');
 if (await lock.lock(10000)) {
-  // Critical section
-  await lock.unlock();
+  try {
+    // The work; confirm its writes before you unlock
+  } finally {
+    await lock.unlock();
+  }
 }
 ```
 
-`DistributedLock` methods: `lock(ttl?: number)`, `unlock()`, `isLocked()`.
+`DistributedLock` methods: `lock(ttl?: number)` makes one attempt and resolves to `true` or `false`; `unlock()`; `isLocked()`, which turns `false` when the time is over by the client's clock or the connection is lost, and does not ask the server. The default `ttl` is 10 000 ms.
 
 ### `getPNCounter(name)`
 
@@ -3483,7 +3486,7 @@ How TopGun compares to other solutions in the ecosystem.
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Distributed Locks</td>
-        <td className="py-3 px-4 text-center bg-brand-subtle/5 border-x border-brand-subtle/10 text-green-600 dark:text-green-400" title="Distributed locks in cluster mode currently use partition-routing without Raft consensus. They are safe for deployments where a single node owns the relevant partition, but provide weaker guarantees under split-brain. Raft-backed cluster locks are in development.">Fencing Tokens (single-node stable; cluster Raft: in progress)</td>
+        <td className="py-3 px-4 text-center bg-brand-subtle/5 border-x border-brand-subtle/10 text-green-600 dark:text-green-400" title="Locks are advisory: TopGun does not check them when it accepts a write, and they do not survive a server restart. Each node of a cluster keeps its own locks, so clients connected to different nodes can hold the same lock at once. Raft-backed cluster locks are planned.">Advisory, single node (cluster: planned with Raft)</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>

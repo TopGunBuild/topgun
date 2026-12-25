@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that left the list at their next change. `_key` in a query's filter is always the key of the record,
   also offline: a field of your own with that name can no longer be filtered by there. `where: {}`
   now matches every record live and over HTTP `/sync` too, also one that is not an object.
+- **Fixed (client): `lock()` returned `true` when another client held the lock (`TG-LOCK-001`).** Client
+  locks excluded nobody. It now returns `false`, and also at once when the connection is lost while it
+  waits. `isLocked()` turns `false` when the lock's time is over or the connection is gone; before, it
+  stayed `true` until `unlock()`. A `ttl` that is not above 0 is refused without asking the server.
+  Clients of 2.x still believe that they hold a refused lock: update them all.
+  `SyncEngine.requestLock()` now rejects when the lock is refused; it resolved with `false`.
 - **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
   types or missing fields the local list could keep other rows, and with a `limit` but no `sort` it
   kept the first ones of the storage instead of the first by key. `limit: 0` gives no row offline;

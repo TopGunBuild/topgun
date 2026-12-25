@@ -88,12 +88,11 @@ describe('LockManager', () => {
       );
     });
 
-    test('rejects at 5100ms (floor) for ttl=100', async () => {
+    test('rejects at 5100ms for ttl=100', async () => {
       const config = makeConfig();
       const manager = new LockManager(config);
       const lockPromise = manager.requestLock('lock-a', 'req-3', 100);
 
-      // For ttl=100: max(100+5000, 5000) = 5100ms
       jest.advanceTimersByTime(5099);
       const raceResult = await Promise.race([
         lockPromise.then(() => 'resolved').catch(() => 'rejected'),
@@ -107,23 +106,33 @@ describe('LockManager', () => {
       );
     });
 
-    test('rejects at 5s (floor) for ttl=0 edge case', async () => {
+    test('rejects ttl=0 without sending: the server refuses it', async () => {
       const config = makeConfig();
       const manager = new LockManager(config);
-      const lockPromise = manager.requestLock('lock-a', 'req-4', 0);
+      await expect(manager.requestLock('lock-a', 'req-4', 0)).rejects.toThrow('ttl');
+      expect(config.sendMessage).not.toHaveBeenCalled();
+    });
 
-      // max(0+5000, 5000) = 5000ms
-      jest.advanceTimersByTime(4999);
-      const raceResult = await Promise.race([
-        lockPromise.then(() => 'resolved').catch(() => 'rejected'),
-        Promise.resolve('pending'),
-      ]);
-      expect(raceResult).toBe('pending');
+    test('says why it failed: refused, not sent, or the connection lost', async () => {
+      const manager = new LockManager(makeConfig());
+      const refused = manager.requestLock('lock-a', 'r', 1000);
+      manager.handleLockReleased('r', 'lock-a', false);
+      await expect(refused).rejects.toThrow('Lock not granted');
 
-      jest.advanceTimersByTime(2); // total: 5001ms
-      await expect(lockPromise).rejects.toThrow(
-        'Lock request timed out waiting for server response',
+      const lost = manager.requestLock('lock-a', 'l', 1000);
+      manager.onConnectionLost();
+      await expect(lost).rejects.toThrow('Connection lost');
+
+      const unsent = new LockManager(makeConfig({ sendMessage: () => false }));
+      await expect(unsent.requestLock('lock-a', 'u', 1000)).rejects.toThrow('Failed to send');
+      const throwing = new LockManager(
+        makeConfig({
+          sendMessage: () => {
+            throw new Error('not encodable');
+          },
+        }),
       );
+      await expect(throwing.requestLock('lock-a', 't', 1000)).rejects.toThrow('not encodable');
     });
 
     test('rejects immediately when not authenticated', async () => {

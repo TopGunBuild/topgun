@@ -1,5 +1,5 @@
 import { SyncEngine } from './SyncEngine';
-import { logger } from './utils/logger';
+import type { LockLease } from './sync/types';
 
 export interface ILock {
   lock(ttl?: number): Promise<boolean>;
@@ -10,8 +10,7 @@ export interface ILock {
 export class DistributedLock implements ILock {
   private syncEngine: SyncEngine;
   private name: string;
-  private fencingToken: number | null = null;
-  private _isLocked: boolean = false;
+  private lease: LockLease | null = null;
 
   constructor(syncEngine: SyncEngine, name: string) {
     this.syncEngine = syncEngine;
@@ -19,54 +18,47 @@ export class DistributedLock implements ILock {
   }
 
   /**
-   * Acquire the distributed lock.
+   * Makes one attempt to acquire the lock (TG-LOCK-001).
    *
-   * The `ttl` parameter is the server-side lease duration in milliseconds.
-   * The client's response budget for waiting on the server grant is derived
-   * by LockManager as `max(ttl + 5000ms grace, 5000ms minimum)`, so the client
-   * will not reject before the server's TTL window elapses.
+   * `false` if another client holds it, if there is no connection or it is lost while
+   * waiting, and if the server's answer came only after `ttl` or not at all (the wait
+   * is `ttl` + 5 s). A lock this handle already holds stays as it is then.
    *
-   * @param ttl - Lock lease duration in milliseconds (server-side)
+   * @param ttl - How long the server keeps the lock, in milliseconds above 0. Asking
+   *   again while the lock is held does not extend it.
    * @returns Promise that resolves true on grant, false on failure
    */
   public async lock(ttl: number = 10000): Promise<boolean> {
     const requestId = crypto.randomUUID();
     try {
-      const result = await this.syncEngine.requestLock(this.name, requestId, ttl);
-      this.fencingToken = result.fencingToken;
-      this._isLocked = true;
+      const lease = await this.syncEngine.requestLock(this.name, requestId, ttl);
+      if (Date.now() >= lease.until) return false;
+      this.lease = lease;
       return true;
-      // Catch clause binding required by syntax; error details not needed here (lock attempt failed)
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    } catch (_e) {
+    } catch {
       return false;
     }
   }
 
+  /**
+   * Releases the lock. Resolves also when the server did not confirm it; the lock
+   * then ends by its time.
+   */
   public async unlock(): Promise<void> {
-    if (!this._isLocked || this.fencingToken === null) return;
-
-    const requestId = crypto.randomUUID();
-    try {
-      const acked = await this.syncEngine.releaseLock(this.name, requestId, this.fencingToken);
-      if (!acked) {
-        logger.debug(
-          { name: this.name, requestId },
-          'DistributedLock: release not acknowledged by server',
-        );
-      }
-    } catch (e) {
-      logger.debug(
-        { name: this.name, requestId, error: (e as Error).message },
-        'DistributedLock: release threw',
-      );
-    } finally {
-      this._isLocked = false;
-      this.fencingToken = null;
-    }
+    const lease = this.lease;
+    this.lease = null;
+    // 0: the server has freed it, and its token may be that of another handle's lock
+    // by now.
+    if (!lease || lease.until === 0) return;
+    await this.syncEngine.releaseLock(this.name, crypto.randomUUID(), lease.fencingToken);
   }
 
+  /**
+   * Whether this handle holds the lock, as far as the client can know: `false` once
+   * its time is over by the client's clock or the connection is lost. It does not ask
+   * the server.
+   */
   public isLocked(): boolean {
-    return this._isLocked;
+    return this.lease !== null && Date.now() < this.lease.until;
   }
 }

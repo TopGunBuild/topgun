@@ -65,8 +65,8 @@ Single-node APIs are stable for development and self-hosted evaluation today.
     <tbody>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Distributed Locks</td>
-        <td className="py-3 px-4 text-green-600 dark:text-green-400">Stable — fencing tokens, TTL-based expiry</td>
-        <td className="py-3 px-4 text-yellow-600 dark:text-yellow-400">Partition-routing, no consensus — safe only when a single node owns the relevant partition</td>
+        <td className="py-3 px-4 text-green-600 dark:text-green-400">Stable as advisory locks — one holder at a time, released when the time ends or the holder disconnects. Kept in memory, not checked on writes</td>
+        <td className="py-3 px-4 text-yellow-600 dark:text-yellow-400">Not shared between nodes — clients on different nodes can hold the same lock at once</td>
         <td className="py-3 px-4 text-neutral-500">Raft-replicated via openraft — tracked internally</td>
       </tr>
       <tr className="border-b border-card-border">
@@ -109,15 +109,15 @@ Single-node APIs are stable for development and self-hosted evaluation today.
   </table>
 </div>
 
-## Why This Matters: Split-Brain Risk in Partition-Routing Locks
+## What Locks Give Today
 
-Distributed locks in cluster mode currently use partition-routing without Raft consensus. They are safe for deployments where a single node owns the relevant partition, but provide weaker guarantees under split-brain. Raft-backed cluster locks are in development.
+On a single node, the server grants a named lock to one client at a time, for a limited time, and frees it when the client disconnects. That is good for keeping two clients from doing the same work twice.
 
-A split-brain occurs when a network partition causes two nodes to believe they are each the authoritative owner of the same partition. In that scenario, both nodes can independently grant locks for the same resource — violating mutual exclusion. The fencing token mechanism limits damage (stale writes are rejected by storage layers that check tokens), but does not prevent two concurrent lock-holders from being granted tokens by different nodes.
+Locks are advisory. TopGun does not check them when it accepts a write, the app cannot read the fencing token, and a server restart forgets all locks. A client whose lock ran out can still write.
 
-For single-node deployments (or deployments where partition ownership is stable and the network is reliable), this is not a practical concern. The lock implementation is correct and tested.
+In a cluster each node keeps its own locks. Two clients connected to different nodes can hold the same lock at once, also when the network is healthy.
 
-For multi-node deployments where split-brain is a real risk, wait for the Raft track before relying on distributed locks for critical mutual exclusion (payments, inventory deduplication, leader election).
+So do not rely on a lock alone where a mistake costs money or data (payments, stock, leader election). [Counters & locks](/docs/guides/counters-and-locks) says what to do instead.
 
 ## Roadmap-Only Features
 
@@ -205,7 +205,7 @@ Raft-backed cluster locks (via openraft) will provide:
 - **Leader election:** A Raft leader owns each lock namespace. Split-brain is detected via quorum — the minority partition refuses to grant locks.
 - **Automatic failover:** If the lock-owning leader fails, a new leader is elected and in-flight locks are resolved from the log.
 
-This work is tracked internally. The current partition-routing implementation is a deliberate "ship the single-node path first, add consensus later" decision — not a design flaw.
+This work is tracked internally. The current single-node implementation is a deliberate "ship the single-node path first, add consensus later" decision — not a design flaw.
 
 <div className="flex justify-between pt-10 mt-10 border-t border-card-border not-prose">
   <a href="/docs/faq" className="group flex flex-col gap-1 px-6 py-4 rounded-lg border border-card-border hover:border-neutral-400 dark:hover:border-neutral-700 transition-colors">

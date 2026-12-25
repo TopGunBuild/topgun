@@ -2,27 +2,21 @@
  * LockManager - Handles distributed lock operations for SyncEngine
  *
  * Responsibilities:
- * - Lock acquisition with TTL-coordinated timeout
- * - Lock release with acknowledgment and diagnostic logging
- * - Pending lock request tracking
- * - Message handlers for LOCK_GRANTED and LOCK_RELEASED
+ * - Asking for a lock and releasing it, each with one settled answer
+ * - One lease per lock name: how long the client may believe it holds the lock
+ * - Ending leases and requests when the connection is lost
  */
 
+import type { LockRelease, LockRequest } from '@topgunbuild/core';
+import { MAX_TIMER_MS } from '../SyncEngine';
 import { logger } from '../utils/logger';
-import type { ILockManager, LockManagerConfig } from './types';
+import type { ILockManager, LockLease, LockManagerConfig } from './types';
 
 /**
- * Grace period added to the TTL when computing the client-side response timeout
- * for lock acquisition. This covers realistic network round-trip and server
- * processing latency so the client does not give up before the server can respond.
+ * How long past the end of the lease a request waits for its answer. This covers
+ * realistic network round-trip and server processing latency.
  */
 const ACQUIRE_RESPONSE_GRACE_MS = 5000;
-
-/**
- * Minimum client-side response timeout for lock acquisition regardless of TTL.
- * Ensures very short TTLs (including 0) still wait long enough for a response.
- */
-const MIN_ACQUIRE_RESPONSE_TIMEOUT_MS = 5000;
 
 /**
  * Fixed client-side timeout for lock release acknowledgment.
@@ -32,33 +26,39 @@ const MIN_ACQUIRE_RESPONSE_TIMEOUT_MS = 5000;
  */
 const RELEASE_RESPONSE_TIMEOUT_MS = 5000;
 
-/**
- * Pending lock request state.
- *
- * Only `resolve` and `timer` are stored on the map entry. The Promise executor's
- * `reject` is captured in the surrounding closure (for requestLock timeout /
- * send-failure paths) and never read back off the stored entry, so it is not
- * kept here.
- */
+/** An end long past, and not 0: the server may still hold the lock, so it is released. */
+const OVER_BY_TIME = 1;
+
 interface PendingLockRequest {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- lock grant result shape varies (granted with fencing token vs. rejected with reason); typed as any to hold all variants in the pending-requests map
-  resolve: (res: any) => void;
+  /** Not set for a release. */
+  acquire?: {
+    name: string;
+    /** End of the lease if this request opens it. */
+    until: number;
+    /** Token of the last lease of the name granted while this request was under way. */
+    newestToken: number;
+  };
+  /** Takes the lease of a grant, or whether the server confirmed a release. */
+  settle: (answer: LockLease | boolean, error?: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 /**
- * LockManager implements ILockManager.
- *
- * Manages distributed locks with support for:
- * - Request/release pattern with fencing tokens
- * - TTL-coordinated timeout handling for lost messages
- * - Server acknowledgment tracking with diagnostic logging
+ * LockManager implements ILockManager (TG-LOCK-001).
  */
 export class LockManager implements ILockManager {
   private readonly config: LockManagerConfig;
 
   // Pending lock requests (single source of truth)
-  private pendingLockRequests: Map<string, PendingLockRequest> = new Map();
+  private readonly pendingLockRequests: Map<string, PendingLockRequest> = new Map();
+
+  /**
+   * The newest lease of each name, kept after its end: the server answers a repeated
+   * request with the same token and does not extend the lease, so only the token
+   * shows that a grant is not a new lease. An entry stays until the connection ends,
+   * one per name used; the server keeps its count of a name as long.
+   */
+  private readonly leases: Map<string, LockLease> = new Map();
 
   constructor(config: LockManagerConfig) {
     this.config = config;
@@ -69,61 +69,48 @@ export class LockManager implements ILockManager {
   // ============================================
 
   /**
-   * Request a distributed lock.
-   *
-   * The client-side response timeout is derived from the requested TTL:
-   *   `max(ttl + ACQUIRE_RESPONSE_GRACE_MS, MIN_ACQUIRE_RESPONSE_TIMEOUT_MS)`
-   *
-   * This ensures the client waits long enough for the server to respond within
-   * the TTL window. For short TTLs the floor prevents leaking pending requests.
-   * For long TTLs the grace period covers network + server processing latency.
-   *
-   * @param name - Lock name
-   * @param requestId - Unique request ID
-   * @param ttl - Lock lease duration in milliseconds (server-side)
-   * @returns Promise that resolves with fencing token on grant
+   * Request a distributed lock. See {@link ILockManager.requestLock}.
    */
-  public requestLock(
-    name: string,
-    requestId: string,
-    ttl: number,
-  ): Promise<{ fencingToken: number }> {
+  public requestLock(name: string, requestId: string, ttl: number): Promise<LockLease> {
+    // The server reads whole milliseconds only and does not answer anything else.
+    const leaseMs = Math.ceil(ttl);
+    if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) {
+      const reason = 'Lock ttl must be a number of milliseconds above 0';
+      logger.warn({ name, ttl }, reason);
+      return Promise.reject(new Error(reason));
+    }
     if (!this.config.isAuthenticated()) {
       return Promise.reject(new Error('Not connected or authenticated'));
     }
 
     return new Promise((resolve, reject) => {
-      // Response timeout scales with TTL so the client does not reject before
-      // the server's TTL window elapses. The grace period covers network latency
-      // and server processing. The floor prevents indefinite waits for ttl=0.
-      const responseTimeoutMs = Math.max(
-        ttl + ACQUIRE_RESPONSE_GRACE_MS,
-        MIN_ACQUIRE_RESPONSE_TIMEOUT_MS,
-      );
-
-      const timer = setTimeout(() => {
-        if (this.pendingLockRequests.has(requestId)) {
+      const timer = setTimeout(
+        () => {
           this.pendingLockRequests.delete(requestId);
           reject(new Error('Lock request timed out waiting for server response'));
-        }
-      }, responseTimeoutMs);
+        },
+        Math.min(leaseMs + ACQUIRE_RESPONSE_GRACE_MS, MAX_TIMER_MS),
+      );
 
-      this.pendingLockRequests.set(requestId, { resolve, timer });
+      this.pendingLockRequests.set(requestId, {
+        // From the moment of sending: the server starts the lease later, so this end
+        // can be early but never late.
+        acquire: { name, until: Date.now() + leaseMs, newestToken: 0 },
+        timer,
+        settle: (answer, error) =>
+          typeof answer === 'boolean'
+            ? reject(error ?? new Error('Lock not granted'))
+            : resolve(answer),
+      });
 
       try {
         const sent = this.config.sendMessage({
           type: 'LOCK_REQUEST',
-          payload: { requestId, name, ttl },
-        });
-        if (!sent) {
-          clearTimeout(timer);
-          this.pendingLockRequests.delete(requestId);
-          reject(new Error('Failed to send lock request'));
-        }
+          payload: { requestId, name, ttl: leaseMs },
+        } satisfies LockRequest);
+        if (!sent) this.settle(requestId, false, new Error('Failed to send lock request'));
       } catch (e) {
-        clearTimeout(timer);
-        this.pendingLockRequests.delete(requestId);
-        reject(e);
+        this.settle(requestId, false, e);
       }
     });
   }
@@ -133,7 +120,8 @@ export class LockManager implements ILockManager {
    *
    * Returns `true` only when the server responds with `LOCK_RELEASED { success: true }`.
    * Returns `false` for all other outcomes (no ACK, offline, send failure, server rejection).
-   * Each failure path emits a `logger.debug` call with a distinct `reason` code for diagnostics:
+   * Each failure path but a lost connection emits a `logger.debug` call with a distinct
+   * `reason` code for diagnostics:
    *   - `timeout`      — no ACK arrived within RELEASE_RESPONSE_TIMEOUT_MS
    *   - `offline`      — client was not online when release was attempted
    *   - `send_failed`  — sendMessage returned false without throwing
@@ -146,6 +134,11 @@ export class LockManager implements ILockManager {
    * @returns Promise that resolves with true only on server success: true ACK
    */
   public releaseLock(name: string, requestId: string, fencingToken: number): Promise<boolean> {
+    // The lease keeps its place here, so that a grant of the same token that is under
+    // way is not taken for a new lock.
+    const lease = this.leases.get(name);
+    if (lease?.fencingToken === fencingToken) lease.until = 0;
+
     if (!this.config.isOnline()) {
       logger.debug({ name, requestId, reason: 'offline' }, 'LockManager: release not sent');
       return Promise.resolve(false);
@@ -153,58 +146,82 @@ export class LockManager implements ILockManager {
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        if (this.pendingLockRequests.has(requestId)) {
-          this.pendingLockRequests.delete(requestId);
-          logger.debug({ name, requestId, reason: 'timeout' }, 'LockManager: release ACK timeout');
-          resolve(false);
-        }
+        logger.debug({ name, requestId, reason: 'timeout' }, 'LockManager: release ACK timeout');
+        this.settle(requestId, false);
       }, RELEASE_RESPONSE_TIMEOUT_MS);
 
-      this.pendingLockRequests.set(requestId, { resolve, timer });
+      this.pendingLockRequests.set(requestId, {
+        timer,
+        settle: (answer) => resolve(answer === true),
+      });
 
       try {
         const sent = this.config.sendMessage({
           type: 'LOCK_RELEASE',
           payload: { requestId, name, fencingToken },
-        });
+        } satisfies LockRelease);
         if (!sent) {
-          clearTimeout(timer);
-          this.pendingLockRequests.delete(requestId);
           logger.debug(
             { name, requestId, reason: 'send_failed' },
             'LockManager: release send failed',
           );
-          resolve(false);
+          this.settle(requestId, false);
         }
       } catch (e) {
-        clearTimeout(timer);
-        this.pendingLockRequests.delete(requestId);
         logger.debug(
           { name, requestId, reason: 'send_threw', error: (e as Error).message },
           'LockManager: release send threw',
         );
-        resolve(false);
+        this.settle(requestId, false);
       }
     });
   }
 
   /**
    * Handle lock granted message from server.
+   *
+   * The server handles every frame in a task of its own, so neither the order in which
+   * it handled the requests nor that of its answers is the order of sending.
    */
-  public handleLockGranted(requestId: string, _name: string, fencingToken: number): void {
-    const req = this.pendingLockRequests.get(requestId);
-    if (req) {
-      clearTimeout(req.timer);
-      this.pendingLockRequests.delete(requestId);
-      req.resolve({ fencingToken });
+  public handleLockGranted(requestId: string, name: string, fencingToken: number): void {
+    const request = this.pendingLockRequests.get(requestId)?.acquire;
+    let lease = this.leases.get(name);
+
+    // An answer that a newer grant overtook: the server has freed this lock already.
+    // A lower token alone does not show it while somebody waits for the answer, since
+    // each node of a cluster counts its own.
+    if (fencingToken < (request ? request.newestToken : (lease?.fencingToken ?? 0))) {
+      this.settle(requestId, false);
+      return;
     }
+
+    if (lease?.fencingToken !== fencingToken) {
+      // The server grants a new token only once it has freed the one before.
+      if (lease) lease.until = 0;
+      // A grant nobody waits for any more is kept too, as over: a later request would
+      // otherwise date the same server lease from its own, later sending.
+      lease = { fencingToken, until: request?.until ?? OVER_BY_TIME };
+      this.leases.set(name, lease);
+      // Any request under way may be the one the server handled first, and that one
+      // set the time of the lease for all.
+      for (const { acquire } of this.pendingLockRequests.values()) {
+        if (acquire?.name !== name) continue;
+        lease.until = Math.min(lease.until, acquire.until);
+        acquire.newestToken = fencingToken;
+      }
+    } else if (!request) {
+      // The request given up may have opened this lease, earlier than it is dated.
+      lease.until = Math.min(lease.until, OVER_BY_TIME);
+    }
+    this.settle(requestId, lease);
   }
 
   /**
-   * Handle lock released message from server.
+   * Handle lock released message from server: the answer to a release, and the
+   * refusal of an acquire.
    *
-   * Empty requestId (fire-and-forget ACK per SPEC-216 Assumption #7) is a safe
-   * no-op — no pending-map lookup is performed to avoid corruption.
+   * Empty requestId (fire-and-forget ACK) is a safe no-op — no pending-map lookup
+   * is performed to avoid corruption.
    */
   public handleLockReleased(requestId: string, name: string, success: boolean): void {
     if (requestId === '') {
@@ -214,16 +231,33 @@ export class LockManager implements ILockManager {
       );
       return;
     }
+    if (!success) {
+      logger.debug(
+        { name, requestId, reason: 'server_rejected' },
+        'LockManager: request rejected by server',
+      );
+    }
+    this.settle(requestId, success);
+  }
+
+  /**
+   * The server frees the locks of a connection with it, and counts the grants of a
+   * name from 1 again after a restart, so no token of before means anything now.
+   */
+  public onConnectionLost(): void {
+    for (const lease of this.leases.values()) lease.until = 0;
+    this.leases.clear();
+    const error = new Error('Connection lost while waiting for the lock');
+    for (const requestId of [...this.pendingLockRequests.keys()]) {
+      this.settle(requestId, false, error);
+    }
+  }
+
+  private settle(requestId: string, answer: LockLease | boolean, error?: unknown): void {
     const pending = this.pendingLockRequests.get(requestId);
     if (!pending) return;
     this.pendingLockRequests.delete(requestId);
     clearTimeout(pending.timer);
-    if (!success) {
-      logger.debug(
-        { name, requestId, reason: 'server_rejected' },
-        'LockManager: release rejected by server',
-      );
-    }
-    pending.resolve(success);
+    pending.settle(answer, error);
   }
 }
