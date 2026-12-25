@@ -4277,9 +4277,10 @@ weaker than a test.
   comparison that nothing meets (`in []`, a range upside down) is false. The kinds of the caller and
   the resource are known, and a comparison with a kind they never have is malformed as well.
   *`auth.roles`, a list of texts:* on the left it takes with `eq` and `neq` a literal list of texts,
-  with `in` a text, a list that is empty or holds a list, or a reference, with `containsAll` a text, a
-  list of texts or a reference, with `containsAny` a text, a list that is empty or holds a text, or a
-  reference, and with any other operator nothing; as a `valueRef` it stands only in `in`, `containsAll`
+  with `in` a text, a list that is empty or holds a list of texts (an empty one included), or a
+  reference other than `data.…`, because a list in the record would be searched for the whole list of
+  roles, with `containsAll` a text, a list of texts or a reference, with `containsAny` a text, a list
+  that is empty or holds a text, or a reference, and with any other operator nothing; as a `valueRef` it stands only in `in`, `containsAll`
   and `containsAny`, and not in `in` with itself on the left. *`auth.id`, `auth.kind`, `auth.tenant`,
   `resource.map` and `resource.key`, texts:* on the left they take with `in` a list that is empty or
   holds a text, `auth.roles` or `data.…`, with `between` two texts or `data.…`, with `containsAll` and
@@ -4288,7 +4289,8 @@ weaker than a test.
   the whole caller and the whole record and no side of a comparison. Only the kind is judged:
   `auth.kind == 'admin'` holds for nobody and is well-formed. An order between `auth.…` on the left and
   `data.…` on the right of a `conditionExpr` is stored with its sides swapped and its operator turned,
-  so it means what is written. (5) Upsert refuses (400, naming the field) a brace outside a
+  so it means what is written, and `auth.roles contains data.x` is stored as `data.x in auth.roles`.
+  (5) Upsert refuses (400, naming the field) a brace outside a
   whole placeholder, an unknown placeholder, a partial-star segment, `{auth.tenant}` while
   tenancy is off, and a condition reference that is unknown whatever the resource: a `value_ref`
   in a namespace other than `auth`, `data` and `resource`, bare `resource`, and a `resource`
@@ -4355,11 +4357,13 @@ weaker than a test.
   `policy_upsert_refuses_a_malformed_condition` and
   `a_policy_with_an_unknown_field_is_refused_by_name` (`admin.rs`); for the kinds of the caller and the
   resource `comparisons_with_the_caller_are_judged_by_kind` (`agreement_tests.rs`; Shown red on the
-  trees that let `in` with a list of texts pass for `auth.roles`, refuse `containsAny` with a mixed
+  trees that let `in` with a list of texts, with a list of numbers in a list or with a record field pass
+  for `auth.roles`, refuse `containsAny` with a mixed
   list, do not judge a `valueRef`, forget `resource.key`, and let a bare `data` pass),
   `a_malformed_condition_opens_nothing` (Shown red on the tree where such a comparison is false) and
   `policy_upsert_refuses_a_comparison_with_another_kind` (`admin.rs`); for the parser
-  `auth_roles_contains_asks_for_a_role`, `an_order_means_what_is_written_on_either_side`,
+  `auth_roles_contains_asks_for_a_role` (Shown red on the tree that keeps the sides of
+  `auth.roles contains data.x`), `an_order_means_what_is_written_on_either_side`,
   `an_expression_nests_64_levels_and_no_more`, `a_million_nested_signs_are_refused`,
   `an_expression_is_read_to_its_end` (Shown red on the tree that ends at such a character) and
   `an_error_text_cuts_no_character` (`expr_parser.rs`), `the_deepest_condition_survives_a_restart`

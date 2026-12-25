@@ -244,7 +244,7 @@ auth.roles contains 'banned'
 !(auth.roles contains 'banned')
 ```
 
-In a JSON `condition` the same is `{"op":"in","attribute":"auth.roles","value":"banned"}`, and `{"op":"containsAny","attribute":"auth.roles","value":["admin","editor"]}` asks for one of several roles. `==` and `!=` with one role are refused: a list never equals a text, so `auth.roles != 'banned'` would hold for everybody.
+In a JSON `condition` the same is `{"op":"in","attribute":"auth.roles","value":"banned"}`, and `{"op":"containsAny","attribute":"auth.roles","value":["admin","editor"]}` asks for one of several roles. For a role that the record names write `data.role in auth.roles` (JSON: `{"op":"in","attribute":"role","valueRef":"auth.roles"}`); `auth.roles contains data.role` is the same. `==` and `!=` with one role are refused: a list never equals a text, so `auth.roles != 'banned'` would hold for everybody.
 
 A value is not checked against what can occur: `auth.kind == 'admin'` is accepted and holds for nobody, because the only kinds are `'user'` and `'guest'`.
 
@@ -253,6 +253,7 @@ A value is not checked against what can occur: `auth.kind == 'admin'` is accepte
 - a comparison without a value, `"value": null` included — test for null with `isNull` or `isNotNull`, or `== null` and `!= null` in a `conditionExpr`;
 - a value the operator cannot use: `>`, `>=`, `<` and `<=` need a number or a text, `startsWith` and `endsWith` a text, `between` two numbers or two texts, `in` something other than a list of nulls only, `regex` and `like` a pattern that compiles;
 - a comparison of the caller or the resource with a kind it never has: `auth.roles` is a list of texts, and `auth.id`, `auth.kind`, `auth.tenant`, `resource.map` and `resource.key` are texts, so `auth.roles == 'x'`, `data.role == auth.roles` and `auth.id != 42` are refused, on either side;
+- a JSON `in` with `"attribute": "auth.roles"` and a `valueRef` to a record field, because a list in the record would turn the question round;
 - a comparison with the whole of `auth` or `data` instead of a field, such as `data.x == auth`;
 - a missing or empty `attribute`, such as a bare `data` in a `conditionExpr`;
 - an `and` or `or` without `children` or with an empty list, and a `not` with other than one child.

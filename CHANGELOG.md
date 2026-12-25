@@ -80,13 +80,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `auth.id`, `auth.tenant`, `auth.kind`, `resource.map` and `resource.key` on either side
   (`data.role == auth.roles` too), and a comparison with the whole of `auth` or `data`.
   - **To ask for a role write `auth.roles contains 'banned'`,** which `conditionExpr` now accepts, or in
-    JSON `in` with one role and `containsAny` with several.
+    JSON `in` with one role and `containsAny` with several. For a role that the record names write
+    `data.role in auth.roles`; `auth.roles contains data.role` is the same. A JSON `in` with
+    `"attribute": "auth.roles"` and a `valueRef` to a record field is refused: a list in the record would
+    turn the question round.
   - **Policies that a script creates:** the call now fails with 400, so check its answer; the policy is
     not stored.
   - **Policies stored by a build of `main` since June 2026** (2.x from npm keeps none): such a comparison
     is unknown. An `allow` with `auth.roles != 'banned'` stops matching, and a `deny` with
-    `auth.roles == 'banned'` applies to everybody. A `WARN` at the start names each policy and says what
-    to write.
+    `auth.roles == 'banned'` applies to everybody. A `WARN` at the start names each policy and says which
+    kind the field has. Send the policy again with the same `id` and a corrected condition: it replaces
+    the stored one, which stays if the call is refused. Do not delete a `deny` first.
 - **Security (server): a `conditionExpr` was cut at a character the parser does not know.**
   `data.public == true & auth.id == 'bob'`, with one `&`, was stored as `data.public == true` and answered
   with 201. It is now refused with 400. A policy that is already stored does not show it: compare the
@@ -94,8 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (server): `auth.id > data.x` in a `conditionExpr` was stored as `data.x > auth.id`,** and so were
   `>=`, `<` and `<=` with the caller on the left and the record on the right. They now mean what they say.
   A stored policy keeps its old, reversed meaning, and the server cannot recognise it: look for `gt`,
-  `gte`, `lt`, `lte` with a `valueRef` `auth.…` in `GET /api/admin/policies` and write such a policy
-  again. If you had turned the sign yourself to make it work, turn it back.
+  `gte`, `lt`, `lte` with a `valueRef` `auth.…` in `GET /api/admin/policies` and send such a policy again
+  with the same `id`, which replaces it. If you had turned the sign yourself to make it work, turn it back.
 - **Fixed (server): a `conditionExpr` with some 500 nested `!` was stored and then kept the server from
   starting,** and about a thousand nested parentheses ended the running server. More than 64 nested `!`
   and `(` are now refused with 400.
