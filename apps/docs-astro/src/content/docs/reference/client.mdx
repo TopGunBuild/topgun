@@ -432,17 +432,20 @@ const unsubscribe = chat.subscribe((msg) => {
 public getLock(name: string): DistributedLock
 ```
 
-Returns a distributed lock handle. See [Counters & locks](/docs/guides/counters-and-locks) for fencing-token semantics and single-node-vs-cluster caveats.
+Returns a handle for a named lock that one client at a time can hold, for a limited time. The lock is advisory: TopGun does not check it when it accepts a write, and it does not survive a server restart. [Counters & locks](/docs/guides/counters-and-locks) says what you can rely on and what to do when correctness depends on it.
 
 ```typescript
 const lock = client.getLock('resource-A');
 if (await lock.lock(10000)) {
-  // Critical section
-  await lock.unlock();
+  try {
+    // The work; confirm its writes before you unlock
+  } finally {
+    await lock.unlock();
+  }
 }
 ```
 
-`DistributedLock` methods: `lock(ttl?: number)`, `unlock()`, `isLocked()`.
+`DistributedLock` methods: `lock(ttl?: number)` makes one attempt and resolves to `true` or `false`; `unlock()`; `isLocked()`, which does not notice that the lock ran out. The default `ttl` is 10 000 ms.
 
 ### `getPNCounter(name)`
 

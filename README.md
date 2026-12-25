@@ -17,7 +17,7 @@ TopGun v2 is a complete rewrite. It's not a port — it's a new architecture bui
 - **Conflict-free merges**: Automatic conflict resolution via LWW-Map and OR-Map, with causality tracked by logical clocks.
 - **Efficient delta sync**: Only changed data moves over the wire, via Merkle tree comparison.
 - **Pluggable storage**: Data lives in an embedded store inside the server (RocksDB) — no database to run; bring your own client-side adapter.
-- **Partitioned server**: Server-side partitioning, pub/sub and distributed locks on a single node. Multi-node replication and failover are planned, not shipped (see the roadmap).
+- **Partitioned server**: Server-side partitioning, pub/sub and advisory distributed locks on a single node. Multi-node replication and failover are planned, not shipped (see the roadmap).
 - **Rust server, TypeScript client**: Type-safe SDK with a high-performance Rust backend.
 - **AI-native**: AI agents read and mutate your live data natively over MCP — the bundled `@topgunbuild/mcp-server` exposes your maps to Claude Desktop, Cursor, or any MCP client. Query, mutate, search, and subscribe without leaving your agent workflow.
 - **Hybrid search**: Real-time hybrid search in one query — exact + full-text (BM25) + semantic vector search, RRF-fused, with live subscriptions. Pluggable embeddings (local Ollama or any OpenAI-compatible endpoint). Built-in HNSW vector database; works with your existing map data. Covers vector search, semantic search, hybrid search, RAG pipelines, and embeddings out of the box.

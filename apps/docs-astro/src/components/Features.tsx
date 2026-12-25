@@ -82,7 +82,7 @@ export const Features = () => {
         <FeatureCard
           icon={Shield}
           title="Distributed Locks"
-          description="Pessimistic locking with fencing tokens (single-node; cluster-safe with Raft — on roadmap). Essential for payments and inventory."
+          description="Named locks with a time limit, so two clients do not do the same job twice. Advisory and single-node; cluster-safe locks with Raft are on the roadmap."
         />
         <FeatureCard
           icon={Globe}

@@ -95,7 +95,7 @@ How TopGun compares to other solutions in the ecosystem.
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Distributed Locks</td>
-        <td className="py-3 px-4 text-center bg-brand-subtle/5 border-x border-brand-subtle/10 text-green-600 dark:text-green-400" title="Distributed locks in cluster mode currently use partition-routing without Raft consensus. They are safe for deployments where a single node owns the relevant partition, but provide weaker guarantees under split-brain. Raft-backed cluster locks are in development.">Fencing Tokens (single-node stable; cluster Raft: in progress)</td>
+        <td className="py-3 px-4 text-center bg-brand-subtle/5 border-x border-brand-subtle/10 text-green-600 dark:text-green-400" title="Locks are advisory: TopGun does not check them when it accepts a write, and they do not survive a server restart. Each node of a cluster keeps its own locks, so clients connected to different nodes can hold the same lock at once. Raft-backed cluster locks are planned.">Advisory, single node (cluster: planned with Raft)</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>
         <td className="py-3 px-4 text-center text-red-600 dark:text-red-400">Not Supported</td>
@@ -139,7 +139,7 @@ How TopGun compares to other solutions in the ecosystem.
   </table>
 </div>
 
-<AlertBox variant="info" title="Distributed Locks — Deployment Mode Semantics" text="Distributed locks in cluster mode currently use partition-routing without Raft consensus. They are safe for deployments where a single node owns the relevant partition, but provide weaker guarantees under split-brain. Raft-backed cluster locks are in development." />
+<AlertBox variant="info" title="What a distributed lock gives" text="On a single node, one client at a time holds a named lock, for a limited time. Locks are advisory: TopGun does not check them when it accepts a write, and they do not survive a server restart. Each node of a cluster keeps its own locks, so clients connected to different nodes can hold the same lock at once. Raft-backed cluster locks are planned." />
 
 <div className="text-sm not-prose mb-8">
   <a href="/docs/roadmap" className="text-brand hover:underline">View Roadmap: distributed primitives maturity levels</a>

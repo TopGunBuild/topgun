@@ -89,6 +89,8 @@ if (acquired) {
 }
 ```
 
+A lock is advisory: it keeps two clients from doing the same work twice, but TopGun does not check it when it accepts a write, and it does not survive a server restart. See [Counters & locks](https://topgun.build/docs/guides/counters-and-locks) for what to do when correctness depends on it.
+
 ### Hybrid search (BM25 + filters)
 
 ```typescript

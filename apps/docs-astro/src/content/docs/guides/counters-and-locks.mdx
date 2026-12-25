@@ -1,11 +1,11 @@
 ---
 title: Counters & locks
-description: Distributed PN-Counter with automatic conflict resolution and single-node distributed locks with fencing tokens.
+description: Distributed PN-Counter with automatic conflict resolution and single-node advisory locks with a time limit.
 order: 15
 ---
 
 import CodeBlock from '../../../components/docs/CodeBlock.astro';
-import { ChevronRight, Lock, ShieldCheck } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { AlertBox } from '../../../components/docs/AlertBox';
 
 <div className="flex items-center gap-2 text-sm text-neutral-500 mb-8 overflow-hidden whitespace-nowrap">
@@ -18,7 +18,7 @@ import { AlertBox } from '../../../components/docs/AlertBox';
 
 # Counters & locks
 
-Counters and locks: TopGun ships a PN-Counter (increment/decrement with automatic conflict resolution) and named distributed locks (single-node, fencing-token-based — cluster-safe locks are on the Raft roadmap). Both are available from the same `TopGunClient` instance and work offline.
+Counters and locks: TopGun ships a PN-Counter (increment/decrement with automatic conflict resolution) and named distributed locks (advisory, with a time limit, on a single node — cluster-safe locks are on the Raft roadmap). Both are available from the same `TopGunClient` instance. Counters work offline; locks need a connection.
 
 ---
 
@@ -130,19 +130,33 @@ PN-Counter operations work offline — changes persist to IndexedDB and sync whe
 
 ## Section 2 — Distributed locks (single-node)
 
+A lock is a name that one client at a time can hold, for a limited time. Use it so that two clients do not do the same work twice: one worker runs the daily report, one tab refreshes a cache.
+
 <AlertBox
   variant="warning"
-  title="Deployment Mode Semantics"
-  text="Single-node: stable (fencing tokens, TTL-based expiry, disconnect-release). Cluster — current: partition-routing (safe when a single node owns the relevant partition; weaker guarantees under split-brain). Cluster — planned: Raft-replicated consensus via openraft, tracked on the roadmap."
+  title="A lock is advisory"
+  text="TopGun does not check locks when it accepts a write. A client that holds no lock, or whose lock has run out, can still write. If two clients working at once would cost you money or data, do not rely on a lock alone: see “When correctness depends on it” below."
 />
 
-| Deployment | Status | Notes |
-|-----------|--------|-------|
-| Single-node | Stable | Fencing tokens, TTL-based expiry, disconnect-release semantics in place |
-| Cluster (current) | Partition-routing | Safe when a single node owns the relevant partition; weaker guarantees under split-brain |
-| Cluster (planned) | Raft-replicated | Via openraft — Raft-backed cluster locks are on the roadmap |
+### What you can rely on
 
-Distributed locks in cluster mode currently use partition-routing without Raft consensus. They are safe for single-node deployments and for cluster deployments where a single node owns the relevant partition, but provide weaker guarantees under split-brain. Raft-backed cluster locks are in development.
+With one server, while it runs:
+
+- **One holder at a time.** The server grants a name to one connection. Another client that asks for it is refused until the lock is free.
+- **A lock ends by itself.** The server frees it when its time (`ttlMs`) is over, so a client that hangs cannot keep it for ever.
+- **A lock ends with the connection.** When the holder disconnects, the server frees its locks, usually within a few seconds. If the connection dies without a close, the server notices after about a minute, unless the time of the lock ends first.
+- **Only the holder can release it.** Another client's `unlock()` does nothing.
+
+### What it does not do
+
+- **It does not survive a server restart.** Locks are kept in memory. After a restart every name is free, and another client can take a lock the first one still believes it holds.
+- **It does not tell you that you lost it.** After its time is over, after a disconnect or after a server restart, `isLocked()` still returns `true` until you call `unlock()`.
+- **It does not wait.** `lock()` makes one attempt. There is no queue; to wait for a lock, try again after a pause.
+- **It does not extend.** Calling `lock()` again while you hold the name does not add time. Choose a `ttlMs` longer than the work can take.
+- **It does not separate tasks inside one client.** The holder is the connection. Two handles with the same name from the same `TopGunClient` can both lock it, and the release of one frees both.
+- **It does not work offline.** Without a connection `lock()` returns `false` at once.
+- **It does not work across a cluster.** Each node keeps its own locks, so clients connected to different nodes can hold the same name at once. Raft-backed cluster locks are planned; see the [roadmap](/docs/roadmap).
+- **Permission policies do not cover it.** Any client that may connect can ask for any lock name. If the server separates tenants, the name must start with the client's own tenant.
 
 ### Basic usage
 
@@ -159,20 +173,22 @@ await client.start();
 async function processJob() {
   const lock = client.getLock('process-queue-1');
 
-  // Acquire lock with 5 s TTL (auto-released if client crashes)
-  const acquired = await lock.lock(5000);
+  // Hold the lock for at most 60 s: longer than the work can take
+  const acquired = await lock.lock(60_000);
+  if (!acquired) {
+    console.log('Not acquired: another worker holds it, or there is no connection.');
+    return;
+  }
 
-  if (acquired) {
-    try {
-      console.log('Lock acquired, processing job...');
-      await doHeavyWork();
-    } finally {
-      // Always release in a finally block
-      await lock.unlock();
-      console.log('Lock released');
-    }
-  } else {
-    console.log('Could not acquire lock — another worker holds it.');
+  try {
+    const report = await buildReport();
+    client.getMap('reports').set('daily', report);
+
+    // Wait until the server has the write, then let the next worker in
+    const result = await client.confirmWrite('reports', 'daily');
+    if (result !== 'synced') console.log('The server has not confirmed the write:', result);
+  } finally {
+    await lock.unlock();
   }
 }`;
 
@@ -180,35 +196,42 @@ async function processJob() {
   <CodeBlock title="src/workers/job-processor.ts" language="typescript" code={lockBasicCode} />
 </div>
 
+**Confirm your writes before you unlock.** A write is sent in the background, and `unlock()` does not wait for it: the lock can be free before the server has the write. For a map from `getMap`, `confirmWrite(map, key)` waits for the server's answer. The next holder should read with [`queryOnce`](/docs/reference/client), which returns the server's data; its local copy may still be older.
+
 ### DistributedLock API
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `lock(ttlMs?)` | `Promise<boolean>` | Attempt to acquire. Returns `true` if granted, `false` if held by another client. `ttlMs` is the auto-release timeout if the client crashes. |
-| `unlock()` | `Promise<void>` | Release the lock. No-op if not held. |
-| `isLocked()` | `boolean` | Returns `true` if this handle currently holds the lock. |
+| `lock(ttlMs?)` | `Promise<boolean>` | One attempt to take the lock. `true` if the server granted it; `false` if another client holds it, if there is no connection, or if no answer came. `ttlMs` is how long the server keeps the lock, 10 000 by default; `0` is refused. |
+| `unlock()` | `Promise<void>` | Release the lock. No-op if this handle did not take it. It also resolves when the server did not confirm the release; the lock then ends by its time. |
+| `isLocked()` | `boolean` | `true` from a successful `lock()` until `unlock()`. It does not ask the server, so it does not show that the lock ran out. |
+
+### When correctness depends on it
+
+A client can pause, for example in a background tab, and go on after its lock ran out. By then another client may hold the lock, and TopGun accepts the writes of both. For payments, stock or anything else that must not happen twice, let the system that does the work decide:
+
+- **Do the step on your backend, in your database.** A unique constraint, a conditional update or a transaction refuses the second attempt, whoever sends it.
+- **Pass an idempotency key** to the service you call, such as a payment provider, so that a second request has no effect.
+- **Make the work safe to repeat.** Store the result under a key made from the job, such as `report:2026-12-25`, so that a second run writes the same record again.
+
+A lock is still useful next to these: it saves the second attempt most of the time.
 
 ### Fencing tokens
 
-<div className="flex items-center gap-2 mb-4 not-prose">
-  <ShieldCheck className="w-6 h-6 text-green-600" />
-  <span className="text-neutral-600 dark:text-neutral-300">When a lock is granted, the server returns a monotonically increasing fencing token. Successive acquire → release → acquire sequences always yield a strictly increasing token (invariant I2 in <code>coordination_lock.rs</code>).</span>
-</div>
+The server numbers the grants of a name, and the client sends that number back with `unlock()`, so a late release cannot free a newer lock. This is internal:
 
-<AlertBox
-  variant="info"
-  title="Why fencing tokens matter"
-  text="If a client pauses (e.g., a long GC pause) and its lock TTL expires, another client may acquire the lock. When the first client wakes up, it still thinks it holds the lock. Fencing tokens allow downstream storage systems to reject writes from the old client (its token is lower than the current holder's) — preventing silent data corruption. The high-level lock() / unlock() API handles this internally for TopGun operations."
-/>
+- The client does not give you the number, so you cannot pass it to your own storage.
+- TopGun does not compare it when it accepts a write.
+- The count starts again at 1 when the server restarts.
 
 ### Lock naming
 
-Use descriptive, namespaced names:
+A name has 1 to 256 characters: letters, digits and `_ - . : /`. The server refuses any other. Use descriptive, namespaced names:
 
 ```typescript
 // Good: entity type + ID makes collisions unlikely
 client.getLock('job-queue:partition-0');
-client.getLock('resource:payment-processor');
+client.getLock('cache:refresh-prices');
 client.getLock('cron:daily-report');
 
 // Avoid: ambiguous names that risk accidental sharing
@@ -219,7 +242,7 @@ client.getLock('lock1');
 
 **Next steps**
 
-- [Authentication](/docs/guides/authentication) — secure lock operations with per-user RBAC
+- [Authentication](/docs/guides/authentication) — who may connect, and so who may ask for a lock
 - [Offline-first apps](/docs/guides/offline-first) — understand how counter writes queue during disconnects
 - [Client API reference](/docs/reference/client) — full `getPNCounter` and `getLock` method signatures
 
