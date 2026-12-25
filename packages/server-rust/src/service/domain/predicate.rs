@@ -710,6 +710,13 @@ fn side(reference: &str) -> Side {
 fn wrong_kind(node: &PredicateNode, attribute: &str) -> Option<String> {
     use PredicateOp as Op;
 
+    fn is_text(value: &rmpv::Value) -> bool {
+        value.as_str().is_some()
+    }
+    fn are_texts(value: &rmpv::Value) -> bool {
+        (value.as_array()).is_some_and(|items| items.iter().all(is_text))
+    }
+
     let op = &node.op;
     let left = side(attribute);
     let reference = node.value_ref.as_deref().map(side);
@@ -735,21 +742,27 @@ fn wrong_kind(node: &PredicateNode, attribute: &str) -> Option<String> {
 
     // A `value` beside a reference is not read.
     let literal = node.value.as_ref().filter(|_| reference.is_none());
-    let is_text = |value: &rmpv::Value| value.as_str().is_some();
     let text = literal.is_some_and(is_text);
     let items = literal.and_then(rmpv::Value::as_array);
-    let texts = items.is_some_and(|items| items.iter().all(is_text));
+    let texts = literal.is_some_and(are_texts);
     // Of a list to choose from, one item of the right kind is enough.
     let any = |fits: fn(&rmpv::Value) -> bool| {
         items.is_some_and(|items| items.is_empty() || items.iter().any(fits))
     };
     match left {
+        // A record can hold a list there: the whole list of roles is then looked
+        // for in it, and `[[]]` would admit a caller without any role.
+        Side::Roles if *op == Op::In && reference == Some(Side::RecordField) => Some(
+            "a record can hold a list there, and the question would be another; \
+             write attribute `<field>` with `\"valueRef\":\"auth.roles\"`"
+                .to_string(),
+        ),
         Side::Roles => {
             let fits = match op {
                 Op::Eq | Op::Neq => texts,
                 // One role, or whole lists of roles.
                 Op::In => {
-                    text || any(rmpv::Value::is_array)
+                    text || any(are_texts)
                         || reference.is_some_and(|reference| reference != Side::Roles)
                 }
                 Op::ContainsAll => text || texts || reference.is_some(),
@@ -760,7 +773,7 @@ fn wrong_kind(node: &PredicateNode, attribute: &str) -> Option<String> {
                 "`auth.roles` is a list of texts; for one role write \
                  `auth.roles contains '…'` or \
                  `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, \
-                 for one of several `containsAny`"
+                 for one of several, in JSON, `containsAny`"
                     .to_string()
             })
         }

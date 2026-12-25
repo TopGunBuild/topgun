@@ -2795,8 +2795,8 @@ mod tests {
                     "condition.children[1]: `neq` on `auth.roles` with `\"banned\"`: ",
                     "`auth.roles` is a list of texts; for one role write \
                      `auth.roles contains '…'` or \
-                     `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, for one of several \
-                     `containsAny`; it is now unknown: ",
+                     `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, for one of several, in \
+                     JSON, `containsAny`; it is now unknown: ",
                 )],
             ),
         ];

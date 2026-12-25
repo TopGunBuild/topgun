@@ -969,6 +969,9 @@ fn build_in_node(
 /// - `attribute` is the LHS field (the array field), `auth.roles` in full
 /// - `value` is the scalar literal RHS, or `value_ref` for a field-reference RHS
 ///
+/// `auth.roles contains data.X` is `data.X in auth.roles`: a list in the record
+/// must not be searched for the caller's whole list of roles.
+///
 /// Any other LHS returns a `ParseError`: the rest of the caller and the resource
 /// are texts, in which `contains` would find nothing.
 fn build_contains_node(
@@ -979,7 +982,12 @@ fn build_contains_node(
 ) -> Result<PredicateNode, ParseError> {
     let attribute = match lhs {
         [data, field @ ..] if data == "data" => field.join("."),
-        [auth, roles] if auth == "auth" && roles == "roles" => lhs.join("."),
+        [auth, roles] if auth == "auth" && roles == "roles" => match &rhs {
+            RhsValue::FieldRef(segs) if segs.first().is_some_and(|s| s == "data") => {
+                return build_in_node(segs, lhs, lhs_pos, input);
+            }
+            _ => lhs.join("."),
+        },
         _ => {
             return Err(ParseError {
                 message: "left side of 'contains' must be a data.* field reference or auth.roles"
@@ -2364,6 +2372,28 @@ pub(crate) mod tests {
                 );
             }
         }
+
+        // A role that a record names. The author of the record may write a list
+        // there, which must not be asked for the whole list of roles.
+        let list = |items| rmpv::Value::Array(items);
+        let mut wrong = Vec::new();
+        for (role, roles, expected) in [
+            (rmpv::Value::from("user"), vec!["user"], true),
+            ("user".into(), vec![], false),
+            (list(vec![list(vec!["user".into()])]), vec!["user"], false),
+            (list(vec![list(vec![])]), vec![], false),
+        ] {
+            let data = make_data(&[("role", role)]);
+            let auth = make_auth("alice", &roles);
+            if condition_holds("auth.roles contains data.role", &auth, &data) != expected {
+                wrong.push(format!("{data} with roles {roles:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(
+            parsed("auth.roles contains data.role"),
+            parsed("data.role in auth.roles")
+        );
         for input in [
             "auth.id contains 'x'",
             "auth contains 'x'",
@@ -2415,10 +2445,13 @@ pub(crate) mod tests {
 
     /// An expression at the limit whose tree is the deepest one: each parenthesis
     /// holds an `or` over an `and`, and so does the whole around them.
-    pub(crate) fn deepest_expression() -> String {
-        let leaf = "data.x == 1";
-        let open = format!("{leaf} || {leaf} && (").repeat(64);
-        format!("{open}{leaf} || {leaf} && {leaf}{}", ")".repeat(64))
+    ///
+    /// With `x` other than 1 the innermost comparison alone, `data.x == {last}`,
+    /// gives the answer, so an evaluation reaches it.
+    pub(crate) fn deepest_expression(last: u8) -> String {
+        let sides = "data.x == 1 || data.x != 1 && ";
+        let open = format!("{sides}(").repeat(64);
+        format!("{open}{sides}data.x == {last}{}", ")".repeat(64))
     }
 
     /// Runs `work` in a process of its own, which is the test named `test` again. A
@@ -2455,7 +2488,7 @@ pub(crate) mod tests {
             );
             assert_eq!(err.position, 64, "{signs}");
         }
-        parsed(&deepest_expression());
+        parsed(&deepest_expression(3));
 
         // What is closed again does not count.
         let siblings = vec!["!(data.x == 1)"; 1_000];

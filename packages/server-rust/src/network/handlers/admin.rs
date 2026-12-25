@@ -3243,6 +3243,12 @@ mod tenant_tests {
                 "conditionExpr",
                 "foo.x",
             ),
+            (
+                policy_request("t.p", None, Write, Some("auth.roles contains role")),
+                false,
+                "conditionExpr",
+                "role is not in a condition namespace",
+            ),
         ];
         for (req, tenancy, field, fragment) in refused {
             let state = policy_state(tenancy);
@@ -3496,13 +3502,16 @@ mod tenant_tests {
     /// TG-AUTHZ-003: a comparison of the caller or the resource with a value of
     /// another kind is refused with what to write instead, and nothing is stored.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn policy_upsert_refuses_a_comparison_with_another_kind() {
         use topgun_core::messages::base::PredicateNode;
 
         const ROLES: &str = "`auth.roles` is a list of texts; for one role write \
              `auth.roles contains '…'` or \
              `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, \
-             for one of several `containsAny`";
+             for one of several, in JSON, `containsAny`";
+        const NOT_FROM_RECORD: &str = "a record can hold a list there, and the question would be \
+             another; write attribute `<field>` with `\"valueRef\":\"auth.roles\"`";
         const IN_ROLES: &str =
             "`auth.roles` is a list of texts; write `data.<field> in auth.roles`";
         const ID: &str = "`auth.id` is a text";
@@ -3554,6 +3563,16 @@ mod tenant_tests {
             ),
             (
                 None,
+                Some(r#"{"op":"in","attribute":"auth.roles","value":[[42]]}"#),
+                ROLES,
+            ),
+            (
+                None,
+                Some(r#"{"op":"in","attribute":"auth.roles","valueRef":"data.role"}"#),
+                NOT_FROM_RECORD,
+            ),
+            (
+                None,
                 Some(r#"{"op":"in","attribute":"auth.id","value":"alice"}"#),
                 "`auth.id` is a text; `in` needs a list of texts",
             ),
@@ -3583,6 +3602,8 @@ mod tenant_tests {
         for (expr, json) in [
             (Some("auth.roles contains 'x'"), None),
             (Some("data.role in auth.roles"), None),
+            (Some("auth.roles contains data.role"), None),
+            (Some("auth.roles contains auth.id"), None),
             (Some("data.members contains auth.id"), None),
             (Some("resource.key == auth.id"), None),
             (Some("auth.tenant == 'a'"), None),

@@ -1125,10 +1125,16 @@ pub(crate) fn wrong_kind_examples() -> Vec<PredicateNode> {
     examples.push(given(Op::Eq, "auth.roles", text("a")));
     examples.push(given(Op::Neq, "auth.roles", text("a")));
     examples.push(given(Op::In, "auth.roles", two()));
+    examples.push(given(
+        Op::In,
+        "auth.roles",
+        V::Array(vec![V::Array(vec![V::from(42)])]),
+    ));
     examples.push(given(Op::In, "auth.id", text("a")));
     for (op, attribute, value_ref) in [
         (Op::Neq, "f", "auth.roles"),
         (Op::Neq, "auth.roles", "auth.id"),
+        (Op::In, "auth.roles", "data.f"),
         (Op::Between, "f", "auth.id"),
         (Op::Neq, "auth.id", "auth"),
         (Op::Neq, "resource.key", "data"),
@@ -1171,7 +1177,7 @@ fn referring(op: PredicateOp, attribute: &str, value_ref: &str) -> PredicateNode
 }
 
 /// The literals of the tables, in the order of their columns.
-fn literals() -> [V; 10] {
+fn literals() -> [V; 12] {
     let list = |items: &[V]| V::Array(items.to_vec());
     let a = || text("a");
     [
@@ -1185,6 +1191,8 @@ fn literals() -> [V; 10] {
         list(&[list(&[a()])]),
         list(&[a(), text("b")]),
         list(&[V::from(1), V::from(2)]),
+        list(&[list(&[V::from(5)])]),
+        list(&[list(&[])]),
     ]
 }
 
@@ -1195,16 +1203,16 @@ type KindRow = (PredicateOp, [&'static str; 5]);
 
 fn kind_table() -> Vec<KindRow> {
     use PredicateOp as Op;
-    const NO_LITERAL: &str = "..........";
+    const NO_LITERAL: &str = "............";
     const NO_REFERENCE: &str = "...........";
     let mut rows = Vec::new();
     for op in [Op::Eq, Op::Neq] {
         rows.push((
             op,
             [
-                "...++...+.",
+                "...++...+...",
                 NO_REFERENCE,
-                "+.........",
+                "+...........",
                 ".+++++++...",
                 ".+++++++...",
             ],
@@ -1221,7 +1229,7 @@ fn kind_table() -> Vec<KindRow> {
             [
                 NO_LITERAL,
                 NO_REFERENCE,
-                "+.........",
+                "+...........",
                 ".+++++++...",
                 ".+++++++...",
             ],
@@ -1230,9 +1238,9 @@ fn kind_table() -> Vec<KindRow> {
     rows.push((
         Op::In,
         [
-            "+..+...+..",
-            ".+++++++...",
-            "...+++..+.",
+            "+..+...+...+",
+            ".+++++.+...",
+            "...+++..+...",
             "+.....+....",
             "++++++++...",
         ],
@@ -1242,7 +1250,7 @@ fn kind_table() -> Vec<KindRow> {
         [
             NO_LITERAL,
             NO_REFERENCE,
-            "........+.",
+            "........+...",
             "......+....",
             "......++...",
         ],
@@ -1250,7 +1258,7 @@ fn kind_table() -> Vec<KindRow> {
     rows.push((
         Op::ContainsAll,
         [
-            "+..++...+.",
+            "+..++...+...",
             "++++++++...",
             NO_LITERAL,
             NO_REFERENCE,
@@ -1260,7 +1268,7 @@ fn kind_table() -> Vec<KindRow> {
     rows.push((
         Op::ContainsAny,
         [
-            "+..+++..+.",
+            "+..+++..+...",
             "++++++++...",
             NO_LITERAL,
             NO_REFERENCE,
@@ -1372,10 +1380,10 @@ fn comparisons_with_the_caller_are_judged_by_kind() {
         for field in TEXT_FIELDS {
             row(field, texts, texts_by_ref);
         }
-        row("auth", "..........", "...........");
+        row("auth", "............", "...........");
         row("x", "", right);
     }
-    assert_eq!(judged.len(), 14 * (7 * 21 + 11));
+    assert_eq!(judged.len(), 14 * (7 * 23 + 11));
 
     let wrong: Vec<String> = (judged.iter())
         .filter(|(node, accepted)| refused(node) == *accepted)
@@ -1390,14 +1398,15 @@ fn comparisons_with_the_caller_are_judged_by_kind() {
     );
 
     // A refused one gives one answer to every caller. Refused although they tell
-    // some apart: the whole caller and record, and a list of a record or of two
-    // bounds that happens to be the caller's roles.
+    // some apart: the whole caller and record, a list of a record or of two bounds
+    // that happens to be the caller's roles, and a record field asked whether the
+    // caller has it as a role, which is another question when it is a list.
     let by_chance = |node: &PredicateNode| {
         let (attribute, value_ref) = (node.attribute.as_deref(), node.value_ref.as_deref());
         attribute == Some("auth")
             || matches!(value_ref, Some("auth" | "data" | "data."))
             || matches!(node.op, Op::Eq | Op::Neq | Op::Between) && value_ref == Some("auth.roles")
-            || matches!(node.op, Op::Eq | Op::Neq)
+            || matches!(node.op, Op::Eq | Op::Neq | Op::In)
                 && attribute == Some("auth.roles")
                 && value_ref == Some("data.x")
     };
@@ -1419,7 +1428,7 @@ fn comparisons_with_the_caller_are_judged_by_kind() {
             leaf(op.clone(), field, Some(value.clone())),
             None,
         ));
-        if field != "auth.roles" || !matches!(op, Op::Eq | Op::Neq) {
+        if field != "auth.roles" || !matches!(op, Op::Eq | Op::Neq | Op::In) {
             let by_reference = referring(op.clone(), field, "data.x");
             examples.push((field, "reference", by_reference, Some(value)));
         }
@@ -1469,7 +1478,14 @@ fn comparisons_with_the_caller_are_judged_by_kind() {
         examples.push(("x", "auth.roles", referring(op, "x", "auth.roles"), Some(x)));
     }
 
-    let mut covered = BTreeSet::new();
+    // The two settings give no caller an id among its roles; these do.
+    let by_id = referring(Op::In, "auth.roles", "auth.id");
+    let answers: BTreeSet<Option<bool>> = (settings.iter())
+        .map(|setting| compared(&by_id, setting))
+        .collect();
+    assert_eq!(answers, BTreeSet::from([Some(false), Some(true)]));
+
+    let mut covered = BTreeSet::from(["In auth.roles reference".to_string()]);
     for (field, kind, node, x) in examples {
         assert!(!refused(&node), "{}", shown(&node));
         let answers = [false, true].map(|second| compared(&node, &setting(second, x.clone())));

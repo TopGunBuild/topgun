@@ -546,14 +546,14 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        async fn written_and_read() {
+        async fn written_and_read(last: u8) {
             let policy = PermissionPolicy {
                 id: "deep".to_string(),
                 map_pattern: "docs".to_string(),
                 key_pattern: None,
                 action: PermissionAction::Read,
                 effect: PolicyEffect::Allow,
-                condition: Some(parse_permission_expr(&deepest_expression()).unwrap()),
+                condition: Some(parse_permission_expr(&deepest_expression(last)).unwrap()),
             };
             assert_eq!(policy.condition.as_ref().map(depth), Some(131));
             validate_policy(&policy, false).unwrap();
@@ -579,7 +579,13 @@ mod tests {
             assert_eq!(loaded[0].condition, policy.condition);
 
             let eval = PolicyEvaluator::new(reopened);
-            for (x, expected) in [(1, PolicyDecision::Allow), (2, PolicyDecision::Deny)] {
+            // The two conditions differ in their innermost comparison only.
+            for x in [3, 4] {
+                let expected = if x == last {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Deny
+                };
                 let data = rmpv::Value::Map(vec![("x".into(), x.into())]);
                 let decision = eval
                     .evaluate(None, PermissionAction::Read, "docs", &data)
@@ -597,7 +603,10 @@ mod tests {
                         tokio::runtime::Builder::new_current_thread()
                             .build()
                             .unwrap()
-                            .block_on(written_and_read());
+                            .block_on(async {
+                                written_and_read(3).await;
+                                written_and_read(4).await;
+                            });
                     })
                     .unwrap()
                     .join()
