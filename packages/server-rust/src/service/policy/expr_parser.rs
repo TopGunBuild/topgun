@@ -22,8 +22,18 @@
 //! BOOLEAN     = "true" | "false"
 //! IDENT       = [a-zA-Z_][a-zA-Z0-9_]*
 //! ```
+//!
+//! The left side of `in` and of the operators that are words is a `data.…`
+//! field; that of `contains` may also be `auth.roles`. At most `MAX_DEPTH`
+//! `!` and `(` may be open at the same time.
 
 use topgun_core::messages::base::{PredicateNode, PredicateOp};
+
+/// How many `!` and `(` an expression may have open at the same time
+/// (`TG-AUTHZ-003`). Each is a nested call of the parser, whose stack a request
+/// could otherwise exhaust, and up to two levels of the tree: a store reads a
+/// condition of about 500 nested nodes and refuses to start on a deeper one.
+const MAX_DEPTH: usize = 64;
 
 // ---------------------------------------------------------------------------
 // ParseError
@@ -125,7 +135,8 @@ pub(crate) enum Token {
 ///
 /// # Errors
 ///
-/// Returns `ParseError` if the input does not conform to the permission expression grammar.
+/// Returns `ParseError` if the input does not conform to the permission expression grammar,
+/// or nests more than 64 levels.
 pub fn parse_permission_expr(input: &str) -> Result<PredicateNode, ParseError> {
     let mut parser = Parser::new(input);
     let node = parser.parse_expr()?;
@@ -367,10 +378,11 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Extracts up to 20 characters of context around `pos` from `input`.
+/// Extracts up to 20 bytes of context around `pos` from `input`, in whole
+/// characters.
 fn make_snippet(input: &str, pos: usize) -> String {
-    let start = pos.saturating_sub(5);
-    let end = (pos + 15).min(input.len());
+    let start = input.floor_char_boundary(pos.saturating_sub(5));
+    let end = input.floor_char_boundary(pos + 15);
     input[start..end].to_string()
 }
 
@@ -385,6 +397,8 @@ struct Parser<'a> {
     current: (usize, Token),
     /// Whether the last lex attempt produced an error (stored for re-reporting).
     lex_error: Option<ParseError>,
+    /// The `!` and `(` that are open.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -402,6 +416,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             lex_error,
+            depth: 0,
         }
     }
 
@@ -436,6 +451,23 @@ impl<'a> Parser<'a> {
             position: pos,
             snippet: make_snippet(self.input, pos),
         }
+    }
+
+    /// Consumes a `!` or a `(` and opens its level, or refuses it before the
+    /// parser goes deeper. The caller closes the level; an error ends the parse,
+    /// so nothing closes it then.
+    fn open_level(&mut self) -> Result<(), ParseError> {
+        if self.depth == MAX_DEPTH {
+            return Err(self.error_at(
+                self.current_pos(),
+                &format!(
+                    "nested deeper than {MAX_DEPTH} levels; `a || b || c` needs no parentheses"
+                ),
+            ));
+        }
+        self.advance()?;
+        self.depth += 1;
+        Ok(())
     }
 
     // ---- Grammar productions ----
@@ -496,8 +528,9 @@ impl<'a> Parser<'a> {
     // unary_expr = "!" unary_expr | primary
     fn parse_unary_expr(&mut self) -> Result<PredicateNode, ParseError> {
         if self.current_token() == &Token::Not {
-            self.advance()?;
+            self.open_level()?;
             let operand = self.parse_unary_expr()?;
+            self.depth -= 1;
             return Ok(PredicateNode {
                 op: PredicateOp::Not,
                 attribute: None,
@@ -512,13 +545,14 @@ impl<'a> Parser<'a> {
     // primary = "(" expr ")" | comparison
     fn parse_primary(&mut self) -> Result<PredicateNode, ParseError> {
         if self.current_token() == &Token::LParen {
-            self.advance()?; // consume '('
+            self.open_level()?;
             let node = self.parse_expr()?;
             if self.current_token() != &Token::RParen {
                 let pos = self.current_pos();
                 return Err(self.error_at(pos, "expected ')'"));
             }
             self.advance()?; // consume ')'
+            self.depth -= 1;
             return Ok(node);
         }
         self.parse_comparison()
@@ -713,8 +747,9 @@ enum RhsValue {
 /// Builds a comparison `PredicateNode` from parsed LHS segments, operator token, and RHS value.
 ///
 /// Applies field reference resolution rules. `data.X op auth.Y` maps to
-/// `attribute = "X"` with `value_ref = "auth.Y"`. When auth is on the left and
-/// data on the right, sides are swapped automatically.
+/// `attribute = "X"` with `value_ref = "auth.Y"`. With auth on the left and data
+/// on the right the sides are swapped, and an order is turned with them:
+/// `auth.Y > data.X` is `X < auth.Y`.
 #[allow(clippy::too_many_lines)]
 fn build_comparison_node(lhs: &[String], op_tok: &Token, rhs: RhsValue) -> PredicateNode {
     let op = match op_tok {
@@ -749,6 +784,13 @@ fn build_comparison_node(lhs: &[String], op_tok: &Token, rhs: RhsValue) -> Predi
                 }
             } else if lhs_is_auth && rhs_is_data {
                 // Swap: auth.X op data.Y -> attribute=Y, value_ref="auth.X"
+                let op = match op {
+                    PredicateOp::Gt => PredicateOp::Lt,
+                    PredicateOp::Gte => PredicateOp::Lte,
+                    PredicateOp::Lt => PredicateOp::Gt,
+                    PredicateOp::Lte => PredicateOp::Gte,
+                    same => same,
+                };
                 let attribute = rhs_segs[1..].join(".");
                 let value_ref = lhs.join(".");
                 PredicateNode {
@@ -914,31 +956,34 @@ fn build_in_node(
     }
 }
 
-/// Builds an `In` node for `data.array contains scalar` semantics.
+/// Builds an `In` node for `data.array contains scalar` semantics, and for
+/// `auth.roles contains scalar`: does the caller have the role.
 ///
 /// The node uses `PredicateOp::In` with swapped positions so the existing
 /// bidirectional `evaluate_in` can detect the array-contains-scalar case:
-/// - `attribute` is the LHS data field (the array field)
+/// - `attribute` is the LHS field (the array field), `auth.roles` in full
 /// - `value` is the scalar literal RHS, or `value_ref` for a field-reference RHS
 ///
-/// The LHS must start with `data.`; non-data references return a `ParseError`.
+/// Any other LHS returns a `ParseError`: the rest of the caller and the resource
+/// are texts, in which `contains` would find nothing.
 fn build_contains_node(
     lhs: &[String],
     rhs: RhsValue,
     lhs_pos: usize,
     input: &str,
 ) -> Result<PredicateNode, ParseError> {
-    let lhs_is_data = lhs.first().is_some_and(|s| s == "data");
-
-    if !lhs_is_data {
-        return Err(ParseError {
-            message: "left side of 'contains' must be a data.* field reference".to_string(),
-            position: lhs_pos,
-            snippet: make_snippet(input, lhs_pos),
-        });
-    }
-
-    let attribute = lhs[1..].join(".");
+    let attribute = match lhs {
+        [data, field @ ..] if data == "data" => field.join("."),
+        [auth, roles] if auth == "auth" && roles == "roles" => lhs.join("."),
+        _ => {
+            return Err(ParseError {
+                message: "left side of 'contains' must be a data.* field reference or auth.roles"
+                    .to_string(),
+                position: lhs_pos,
+                snippet: make_snippet(input, lhs_pos),
+            })
+        }
+    };
 
     let node = match rhs {
         RhsValue::FieldRef(segs) => PredicateNode {
@@ -1077,7 +1122,7 @@ fn build_data_lhs_node(
 
 #[cfg(test)]
 #[allow(clippy::doc_markdown)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use topgun_core::messages::base::PredicateOp;
 
@@ -1388,7 +1433,9 @@ mod tests {
     // Round-trip tests (G4): parse expression, evaluate with evaluate_predicate
     // -----------------------------------------------------------------------
 
-    use crate::service::domain::predicate::{evaluate_predicate, EvalContext};
+    use crate::service::domain::predicate::{
+        evaluate_policy_condition, evaluate_predicate, EvalContext,
+    };
 
     fn make_data(pairs: &[(&str, rmpv::Value)]) -> rmpv::Value {
         rmpv::Value::Map(
@@ -1602,8 +1649,8 @@ mod tests {
 
     #[test]
     fn contains_lhs_non_data_is_error() {
-        // auth.roles contains 'x' -> parse error: LHS must be data.*
-        let err = parse_err("auth.roles contains 'x'");
+        // auth.id contains 'x' -> parse error: LHS must be data.* or auth.roles
+        let err = parse_err("auth.id contains 'x'");
         assert!(
             err.message
                 .contains("left side of 'contains' must be a data.*"),
@@ -2263,9 +2310,175 @@ mod tests {
             "1 == auth.x",
             "'admin' in auth.roles",
             "auth.id in auth.roles",
-            "auth.roles contains 'admin'",
+            "auth.id contains 'admin'",
         ] {
             parse_err(input);
+        }
+    }
+
+    /// What a policy condition answers without unknowns: the same as an allow and
+    /// as a deny.
+    fn condition_holds(expr: &str, auth: &rmpv::Value, data: &rmpv::Value) -> bool {
+        let node = parsed(expr);
+        let ctx = EvalContext {
+            auth: Some(auth),
+            data,
+        };
+        let holds = evaluate_policy_condition(&node, &ctx, false);
+        assert_eq!(
+            evaluate_policy_condition(&node, &ctx, true),
+            holds,
+            "{expr}"
+        );
+        holds
+    }
+
+    #[test]
+    fn auth_roles_contains_asks_for_a_role() {
+        assert_eq!(
+            parsed("auth.roles contains 'x'"),
+            PredicateNode {
+                op: PredicateOp::In,
+                attribute: Some("auth.roles".to_string()),
+                value: Some("x".into()),
+                ..Default::default()
+            }
+        );
+        let data = make_data(&[("role", "x".into())]);
+        for (roles, has) in [(vec!["y", "x"], true), (vec!["xy"], false), (vec![], false)] {
+            let auth = make_auth("alice", &roles);
+            for (expr, expected) in [
+                ("auth.roles contains 'x'", has),
+                ("!(auth.roles contains 'x')", !has),
+                ("auth.roles contains data.role", has),
+            ] {
+                assert_eq!(
+                    condition_holds(expr, &auth, &data),
+                    expected,
+                    "{expr} with {roles:?}"
+                );
+            }
+        }
+        for input in [
+            "auth.id contains 'x'",
+            "auth contains 'x'",
+            "auth.roles.x contains 'x'",
+            "resource.key contains 'x'",
+            "'x' in auth.roles",
+        ] {
+            parse_err(input);
+        }
+    }
+
+    #[test]
+    fn an_order_means_what_is_written_on_either_side() {
+        type Order = fn(&i64, &i64) -> bool;
+        let operators: [(&str, Order); 6] = [
+            ("==", i64::eq),
+            ("!=", i64::ne),
+            (">", i64::gt),
+            (">=", i64::ge),
+            ("<", i64::lt),
+            ("<=", i64::le),
+        ];
+        let mut wrong = Vec::new();
+        for (sign, says) in operators {
+            for (x, y) in [(1, 2), (2, 2), (3, 2)] {
+                let auth = make_data(&[("x", x.into())]);
+                let data = make_data(&[("y", y.into())]);
+                for (expr, expected) in [
+                    (format!("auth.x {sign} data.y"), says(&x, &y)),
+                    (format!("data.y {sign} auth.x"), says(&y, &x)),
+                ] {
+                    if condition_holds(&expr, &auth, &data) != expected {
+                        wrong.push(format!("{expr} with x = {x}, y = {y}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    // --- Depth ---
+
+    /// `data.x == 1` below `depth` signs, taken in turn from `signs`.
+    fn nested(signs: &str, depth: usize) -> String {
+        let open: String = signs.chars().cycle().take(depth).collect();
+        let close = ")".repeat(open.matches('(').count());
+        format!("{open}data.x == 1{close}")
+    }
+
+    /// An expression at the limit whose tree is the deepest one: each parenthesis
+    /// holds an `or` over an `and`, and so does the whole around them.
+    pub(crate) fn deepest_expression() -> String {
+        let leaf = "data.x == 1";
+        let open = format!("{leaf} || {leaf} && (").repeat(64);
+        format!("{open}{leaf} || {leaf} && {leaf}{}", ")".repeat(64))
+    }
+
+    /// Runs `work` in a process of its own, which is the test named `test` again. A
+    /// stack overflow ends a whole process, so it is one failed test here and not
+    /// a lost run.
+    pub(crate) fn in_its_own_process(test: &str, work: fn()) {
+        const CHILD: &str = "TOPGUN_TEST_IN_ITS_OWN_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            return work();
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the test binary");
+        let said = String::from_utf8_lossy(&output.stderr);
+        let end: Vec<&str> = said.lines().rev().take(5).collect();
+        assert!(output.status.success(), "{}: {end:?}", output.status);
+        // A name that finds no test succeeds as well.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn an_expression_nests_64_levels_and_no_more() {
+        for signs in ["!", "(", "!(", "((!"] {
+            parsed(&nested(signs, 64));
+            let input = nested(signs, 65);
+            let Err(err) = parse_permission_expr(&input) else {
+                panic!("65 of {signs} must be refused");
+            };
+            assert_eq!(
+                err.message,
+                "nested deeper than 64 levels; `a || b || c` needs no parentheses"
+            );
+            assert_eq!(err.position, 64, "{signs}");
+        }
+        parsed(&deepest_expression());
+
+        // What is closed again does not count.
+        let siblings = vec!["!(data.x == 1)"; 1_000];
+        for sign in [" || ", " && "] {
+            let node = parsed(&siblings.join(sign));
+            assert_eq!(node.children.map(|c| c.len()), Some(1_000));
+        }
+    }
+
+    #[test]
+    fn a_million_nested_signs_are_refused() {
+        in_its_own_process(
+            "service::policy::expr_parser::tests::a_million_nested_signs_are_refused",
+            || {
+                for sign in ["!", "("] {
+                    let err = parse_err(&sign.repeat(1_000_000));
+                    assert!(err.message.contains("64 levels"), "{err}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn an_error_text_cuts_no_character() {
+        // The snippet ends inside a letter of two bytes, and then begins in one.
+        for input in ["data.x == 1 || ééééééééé", "data.x == 'ééé' é"] {
+            let err = parse_err(input);
+            assert!(input.contains(&err.snippet), "{err}");
         }
     }
 }

@@ -526,4 +526,83 @@ mod tests {
         let eval2 = PolicyEvaluator::new(reopened);
         assert_eq!(eval2.should_evaluate().await, GateDecision::Evaluate);
     }
+
+    /// TG-AUTHZ-003: the deepest condition the parser gives is written, read back
+    /// and answered on the stack a worker has. In a debug build it takes most of it.
+    #[test]
+    fn the_deepest_condition_survives_a_restart() {
+        use crate::network::handlers::admin_types::PolicyResponse;
+        use crate::service::policy::expr_parser::parse_permission_expr;
+        use crate::service::policy::expr_parser::tests::{deepest_expression, in_its_own_process};
+        use crate::service::policy::validate_policy;
+        use crate::storage::datastores::kv_engine::MemKvEngine;
+        use crate::storage::datastores::EngineMapDataStore;
+        use topgun_core::messages::base::PredicateNode;
+
+        fn depth(node: &PredicateNode) -> usize {
+            1 + (node.children.iter().flatten())
+                .map(depth)
+                .max()
+                .unwrap_or(0)
+        }
+
+        async fn written_and_read() {
+            let policy = PermissionPolicy {
+                id: "deep".to_string(),
+                map_pattern: "docs".to_string(),
+                key_pattern: None,
+                action: PermissionAction::Read,
+                effect: PolicyEffect::Allow,
+                condition: Some(parse_permission_expr(&deepest_expression()).unwrap()),
+            };
+            assert_eq!(policy.condition.as_ref().map(depth), Some(131));
+            validate_policy(&policy, false).unwrap();
+            // The answer of the admin API holds the condition as well.
+            let answer = PolicyResponse {
+                id: policy.id.clone(),
+                map_pattern: policy.map_pattern.clone(),
+                key_pattern: None,
+                action: policy.action,
+                effect: policy.effect,
+                condition: policy.condition.clone(),
+            };
+            assert!(serde_json::to_string(&answer).unwrap().len() > 131);
+
+            let backend = Arc::new(EngineMapDataStore::open(Arc::new(MemKvEngine::new())).unwrap());
+            let store = DurablePolicyStore::new(backend.clone());
+            store.upsert_policy(policy.clone()).await.unwrap();
+
+            let reopened = Arc::new(DurablePolicyStore::new(backend));
+            reopened.load_from_backend().await.unwrap();
+            let loaded = reopened.list_policies().await.unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].condition, policy.condition);
+
+            let eval = PolicyEvaluator::new(reopened);
+            for (x, expected) in [(1, PolicyDecision::Allow), (2, PolicyDecision::Deny)] {
+                let data = rmpv::Value::Map(vec![("x".into(), x.into())]);
+                let decision = eval
+                    .evaluate(None, PermissionAction::Read, "docs", &data)
+                    .await;
+                assert_eq!(decision, expected, "x = {x}");
+            }
+        }
+
+        in_its_own_process(
+            "service::policy::durable::tests::the_deepest_condition_survives_a_restart",
+            || {
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap()
+                            .block_on(written_and_read());
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            },
+        );
+    }
 }
