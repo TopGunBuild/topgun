@@ -140,6 +140,11 @@ pub(crate) enum Token {
 pub fn parse_permission_expr(input: &str) -> Result<PredicateNode, ParseError> {
     let mut parser = Parser::new(input);
     let node = parser.parse_expr()?;
+    // A character the lexer cannot read ends the tokens as the end of the input
+    // does. Without this the condition would be stored without what follows it.
+    if let Some(error) = parser.lex_error.take() {
+        return Err(error);
+    }
     // Ensure entire input was consumed.
     if parser.current_token() != &Token::Eof {
         let pos = parser.current_pos();
@@ -2471,6 +2476,27 @@ pub(crate) mod tests {
                 }
             },
         );
+    }
+
+    /// TG-AUTHZ-003: what follows a complete comparison is never dropped.
+    #[test]
+    fn an_expression_is_read_to_its_end() {
+        for tail in [
+            "& auth.id == 'bob'",
+            "| data.y == 2",
+            "$",
+            "= 2",
+            "&& data.y == 'open",
+            "é && auth.id == 'bob'",
+        ] {
+            for input in [
+                format!("data.x == 1 {tail}"),
+                format!("(data.x == 1) {tail}"),
+                format!("data.x == null {tail}"),
+            ] {
+                parse_err(&input);
+            }
+        }
     }
 
     #[test]
