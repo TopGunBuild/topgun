@@ -625,10 +625,11 @@ impl Patterns {
 }
 
 /// Why a node of a policy condition is malformed (`TG-AUTHZ-003`), judged from
-/// the node alone: it lacks a part, or its value has a kind the operator cannot
-/// use. `None` for a node that says something, also when nothing can meet it (an
-/// empty list, a range upside down). The value of a `value_ref` is not known
-/// here, and a `value` beside one is not read.
+/// the node alone: it lacks a part, its value has a kind the operator cannot use,
+/// or it compares the caller or the resource with a kind they never have
+/// ([`wrong_kind`]). `None` for a node that says something, also when nothing can
+/// meet it (an empty list, a range upside down). What a `value_ref` finds in the
+/// record is not known here, and a `value` beside a `value_ref` is not read.
 pub(crate) fn malformed(
     node: &PredicateNode,
     compile: impl Fn(&str) -> Compiled,
@@ -650,13 +651,18 @@ pub(crate) fn malformed(
         (_, _, None) => "`attribute` is missing",
         (_, _, Some("")) => "`data` alone names no field; write `data.<field>`",
         (Op::IsNull | Op::IsNotNull, ..) => return None,
-        _ if node.value_ref.is_some() => return None,
-        (op, ..) => match &node.value {
+        (_, _, Some(attribute)) if node.value_ref.is_some() => return wrong_kind(node, attribute),
+        (op, _, Some(attribute)) => match &node.value {
             None => {
                 "`value` and `valueRef` are both missing (the names are spelled so); \
                  a test for null is `isNull` or `isNotNull`"
             }
             Some(value) => {
+                // Before what the operator needs: `auth.roles > true` is not put
+                // right by a number.
+                if let Some(reason) = wrong_kind(node, attribute) {
+                    return Some(reason);
+                }
                 if let Some(source) = pattern_source(op, value) {
                     return compile(&source).as_ref().as_ref().err().cloned();
                 }
@@ -665,6 +671,128 @@ pub(crate) fn malformed(
         },
     };
     Some(reason.to_string())
+}
+
+/// What is known of the kind of a reference before anything is evaluated: the
+/// caller and the resource are built by the server, a record is not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// `auth.roles`, always a list of texts.
+    Roles,
+    /// A field of the caller or the resource, a text wherever it is there.
+    Text,
+    /// `auth`, the whole caller.
+    Caller,
+    /// `data`, the whole record.
+    Record,
+    /// A field of the record.
+    RecordField,
+    /// Anything else, which is unknown to every caller.
+    Other,
+}
+
+fn side(reference: &str) -> Side {
+    match reference {
+        "auth.roles" => Side::Roles,
+        "auth.id" | "auth.kind" | "auth.tenant" | "resource.map" | "resource.key" => Side::Text,
+        "auth" => Side::Caller,
+        // With nothing after the dot it resolves to the whole record too.
+        "data" | "data." => Side::Record,
+        _ if reference.starts_with("data.") => Side::RecordField,
+        _ => Side::Other,
+    }
+}
+
+/// Why a comparison of the caller or the resource has a kind on its other side
+/// that they never meet (`TG-AUTHZ-003`): `auth.roles` never equals a text, nor
+/// `auth.id` a number, so the negation would hold for everybody. Only the kind is
+/// judged, not whether a value can occur.
+fn wrong_kind(node: &PredicateNode, attribute: &str) -> Option<String> {
+    use PredicateOp as Op;
+
+    fn is_text(value: &rmpv::Value) -> bool {
+        value.as_str().is_some()
+    }
+    fn are_texts(value: &rmpv::Value) -> bool {
+        (value.as_array()).is_some_and(|items| items.iter().all(is_text))
+    }
+
+    let op = &node.op;
+    let left = side(attribute);
+    let reference = node.value_ref.as_deref().map(side);
+    if left == Side::Caller || reference == Some(Side::Caller) {
+        return Some("`auth` alone is the whole caller; write `auth.<field>`".to_string());
+    }
+    match (reference, op) {
+        (Some(Side::Record), _) => {
+            return Some("`data` alone is the whole record; write `data.<field>`".to_string());
+        }
+        (Some(Side::Roles), Op::In | Op::ContainsAll | Op::ContainsAny) => {}
+        (Some(Side::Roles), _) => {
+            return Some(
+                "`auth.roles` is a list of texts; write `data.<field> in auth.roles`".to_string(),
+            );
+        }
+        (Some(Side::Text), Op::Between) => {
+            let name = node.value_ref.as_deref().unwrap_or_default();
+            return Some(format!("`{name}` is a text"));
+        }
+        _ => {}
+    }
+
+    // A `value` beside a reference is not read.
+    let literal = node.value.as_ref().filter(|_| reference.is_none());
+    let text = literal.is_some_and(is_text);
+    let items = literal.and_then(rmpv::Value::as_array);
+    let texts = literal.is_some_and(are_texts);
+    // Of a list to choose from, one item of the right kind is enough.
+    let any = |fits: fn(&rmpv::Value) -> bool| {
+        items.is_some_and(|items| items.is_empty() || items.iter().any(fits))
+    };
+    match left {
+        // A record can hold a list there: the whole list of roles is then looked
+        // for in it, and `[[]]` would admit a caller without any role.
+        Side::Roles if *op == Op::In && reference == Some(Side::RecordField) => Some(
+            "a record can hold a list there, and the question would be another; \
+             write attribute `<field>` with `\"valueRef\":\"auth.roles\"`"
+                .to_string(),
+        ),
+        Side::Roles => {
+            let fits = match op {
+                Op::Eq | Op::Neq => texts,
+                // One role, or whole lists of roles.
+                Op::In => {
+                    text || any(are_texts)
+                        || reference.is_some_and(|reference| reference != Side::Roles)
+                }
+                Op::ContainsAll => text || texts || reference.is_some(),
+                Op::ContainsAny => text || any(is_text) || reference.is_some(),
+                _ => false,
+            };
+            (!fits).then(|| {
+                "`auth.roles` is a list of texts; for one role write \
+                 `auth.roles contains '…'` or \
+                 `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, \
+                 for one of several, in JSON, `containsAny`"
+                    .to_string()
+            })
+        }
+        Side::Text => {
+            let from_record = reference == Some(Side::RecordField);
+            let fits = match op {
+                Op::In => any(is_text) || from_record || reference == Some(Side::Roles),
+                Op::Between => from_record || texts && items.is_some_and(|items| items.len() == 2),
+                Op::ContainsAll | Op::ContainsAny => false,
+                _ => text || reference.is_some(),
+            };
+            let needs = match op {
+                Op::In => "; `in` needs a list of texts",
+                _ => "",
+            };
+            (!fits).then(|| format!("`{attribute}` is a text{needs}"))
+        }
+        _ => None,
+    }
 }
 
 /// What `op` needs where `value` has another kind.
