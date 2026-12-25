@@ -7218,7 +7218,9 @@ weaker than a test.
      into it once by `TG-ENG-008`, in the same start as a table-per-map migration when both are
      due. With `engine.rocksdb/` present, `D` may hold nothing but `engine.rocksdb/`,
      `engine.redb`, `engine.redb.pre-rocksdb` and the lists of indexes (`scalar_indexes.json`,
-     `vector_indexes.json`, and each with `.tmp`); anything else is the L3 refusal
+     `vector_indexes.json`, and each with `.tmp`) as regular files or symlinks to regular files;
+     anything else, a directory or a dangling symlink under one of these four names included, is
+     the L3 refusal
      (`store location: {D} is not a store directory, an empty directory or absent`). Every open of
      an existing store goes through `EngineMapDataStore::open` or `open_for_migration`, so a store
      of an unknown format or with an unfinished migration is never served (`TG-ENG-006`).

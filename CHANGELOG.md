@@ -153,8 +153,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scalar_indexes.json` and `vector_indexes.json` in `TOPGUN_DATA_DIR`. **Upgrade:** start this version
   once from the directory you started the old one from. It copies the two files and keeps the old ones;
   delete those later. If you set the variables, nothing changes; an empty value now counts as unset. A
-  path of your own may lie in the data directory only under these two names. Each start logs both
-  paths.
+  path of your own may lie in the data directory only under these two names, each list only under its
+  own default name. Each start logs both paths.
 - **Security (server): an empty `TOPGUN_ADMIN_PASSWORD` no longer admits anyone.** Set to an empty
   value, as `${TOPGUN_ADMIN_PASSWORD:-}` in a compose file gives when nobody set one, it was taken as
   the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.

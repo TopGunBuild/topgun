@@ -116,7 +116,7 @@ All variables below correspond to direct `std::env::var(...)` reads or `tracing-
 | `TOPGUN_INDEX_PATH` | path | `scalar_indexes.json` in the data directory | `network/handlers/admin.rs` | JSON file listing the scalar index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
 | `TOPGUN_VECTOR_INDEX_PATH` | path | `vector_indexes.json` in the data directory | `network/handlers/admin.rs` | JSON file listing the vector index descriptors created through the admin API; indexes are rebuilt from stored records at start. |
 
-The default files are in `TOPGUN_DATA_DIR` and are backed up with it (with `STORAGE_BACKEND=null` they are in the working directory). An empty value counts as unset. A path of your own needs its own backup, and it may lie in the data directory only under these two names. Every start logs both paths on the line `index lists: …`. Earlier versions kept the files in the working directory: the first start copies them from there into the data directory and keeps the old ones.
+The default files are in `TOPGUN_DATA_DIR` and are backed up with it (with `STORAGE_BACKEND=null` they are in the working directory). An empty value counts as unset. A path of your own needs its own backup, and it may lie in the data directory only under these two names, each list only under its own default name. Every start logs both paths on the line `index lists: …`. Earlier versions kept the files in the working directory: the first start copies them from there into the data directory and keeps the old ones.
 
 ### Embeddings and semantic search
 
