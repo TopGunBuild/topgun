@@ -3493,6 +3493,148 @@ mod tenant_tests {
         assert!(refusal.is_none() && stored == 1, "{refusal:?}");
     }
 
+    /// TG-AUTHZ-003: a comparison of the caller or the resource with a value of
+    /// another kind is refused with what to write instead, and nothing is stored.
+    #[tokio::test]
+    async fn policy_upsert_refuses_a_comparison_with_another_kind() {
+        use topgun_core::messages::base::PredicateNode;
+
+        const ROLES: &str = "`auth.roles` is a list of texts; for one role write \
+             `auth.roles contains '…'` or \
+             `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, \
+             for one of several `containsAny`";
+        const IN_ROLES: &str =
+            "`auth.roles` is a list of texts; write `data.<field> in auth.roles`";
+        const ID: &str = "`auth.id` is a text";
+
+        async fn create(expr: Option<&str>, json: Option<&str>) -> (Option<ErrorResponse>, usize) {
+            let condition: Option<PredicateNode> =
+                json.map(|json| serde_json::from_str(json).unwrap());
+            let state = policy_state(false);
+            let request = CreatePolicyRequest {
+                id: Some("p1".to_string()),
+                condition,
+                ..policy_request("t.p", None, PermissionAction::Write, expr)
+            };
+            let refusal = match create_policy(claims(), State(state.clone()), Json(request)).await {
+                Ok((code, _)) => {
+                    assert_eq!(code, StatusCode::CREATED);
+                    None
+                }
+                Err((code, Json(body))) => {
+                    assert_eq!(code, StatusCode::BAD_REQUEST);
+                    Some(body)
+                }
+            };
+            let stored = state.policy_store.unwrap().list_policies().await.unwrap();
+            (refusal, stored.len())
+        }
+
+        let mut wrong = Vec::new();
+        for (expr, json, why) in [
+            (Some("auth.roles == 'x'"), None, ROLES),
+            (Some("!(auth.roles != 'x')"), None, ROLES),
+            (Some("auth.roles contains 5"), None, ROLES),
+            (Some("auth.id == 42"), None, ID),
+            (Some("data.role == auth.roles"), None, IN_ROLES),
+            (
+                Some("data.x == auth"),
+                None,
+                "`auth` alone is the whole caller; write `auth.<field>`",
+            ),
+            (
+                Some("resource.key != data"),
+                None,
+                "`data` alone is the whole record; write `data.<field>`",
+            ),
+            (
+                None,
+                Some(r#"{"op":"in","attribute":"auth.roles","value":["admin","editor"]}"#),
+                ROLES,
+            ),
+            (
+                None,
+                Some(r#"{"op":"in","attribute":"auth.id","value":"alice"}"#),
+                "`auth.id` is a text; `in` needs a list of texts",
+            ),
+            (
+                None,
+                Some(r#"{"op":"between","attribute":"x","valueRef":"auth.id"}"#),
+                ID,
+            ),
+        ] {
+            let label = expr.or(json).unwrap();
+            let field = expr.map_or("condition", |_| "conditionExpr");
+            match create(expr, json).await {
+                (Some(body), 0) => {
+                    let line = &body.message;
+                    if body.field.as_deref() != Some(field)
+                        || !line.ends_with(&format!(": {why}"))
+                        || line.contains('\n')
+                        || line.len() >= 400
+                    {
+                        wrong.push(format!("{label}: {:?}: {line}", body.field));
+                    }
+                }
+                (refusal, stored) => wrong.push(format!("{label}: {refusal:?}, {stored} stored")),
+            }
+        }
+
+        for (expr, json) in [
+            (Some("auth.roles contains 'x'"), None),
+            (Some("data.role in auth.roles"), None),
+            (Some("data.members contains auth.id"), None),
+            (Some("resource.key == auth.id"), None),
+            (Some("auth.tenant == 'a'"), None),
+            (Some("auth.roles == null"), None),
+            (
+                None,
+                Some(r#"{"op":"eq","attribute":"auth.roles","value":["admin"]}"#),
+            ),
+        ] {
+            let (refusal, stored) = create(expr, json).await;
+            if refusal.is_some() || stored != 1 {
+                let label = expr.or(json).unwrap();
+                wrong.push(format!("{label} must be stored: {refusal:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// TG-AUTHZ-003: the parser counts the levels of a `conditionExpr`. Those of a
+    /// JSON condition are limited by its decoder alone, below what a store reads.
+    #[tokio::test]
+    async fn a_json_condition_nests_63_levels_and_no_more() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        for (nodes, expected) in [(63, StatusCode::CREATED), (64, StatusCode::BAD_REQUEST)] {
+            let state = policy_state(false);
+            let app = axum::Router::new()
+                .route("/", axum::routing::post(create_policy))
+                .with_state(state.clone());
+            let condition = format!(
+                r#"{}{{"op":"eq","attribute":"f","value":1}}{}"#,
+                r#"{"op":"not","children":["#.repeat(nodes - 1),
+                "]}".repeat(nodes - 1)
+            );
+            let body = format!(
+                r#"{{"mapPattern":"t.p","action":"write","effect":"allow","condition":{condition}}}"#
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let answer = app.oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), expected, "{nodes} nodes");
+            let stored = state.policy_store.unwrap().list_policies().await.unwrap();
+            assert_eq!(stored.len(), usize::from(expected == StatusCode::CREATED));
+        }
+    }
+
     /// TG-AUTHZ-003: a misspelt field beside the condition would store the policy
     /// without it. What `GET` returns can be posted back.
     #[tokio::test]

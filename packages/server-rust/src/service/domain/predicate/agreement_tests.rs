@@ -9,8 +9,9 @@ use rmpv::Value as V;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
-    evaluate_policy_condition_on, evaluate_predicate, evaluate_where, execute_query,
-    is_bad_pattern, matches_query, patterns_of, EvalContext,
+    compile_pattern, evaluate_leaf, evaluate_policy_condition_on, evaluate_predicate,
+    evaluate_where, execute_query, is_bad_pattern, malformed, matches_query, patterns_of,
+    EvalContext, PolicyScope,
 };
 use crate::dag::converter::QueryToDagConverter;
 use crate::dag::coordinator::make_supplier_from_descriptor;
@@ -1098,4 +1099,405 @@ fn equal_objects_of_many_names_are_compared_without_a_nested_search() {
     let comparisons = NAME_COMPARISONS.get();
     assert!(comparisons > 0, "the names are counted");
     assert!(comparisons < 10_000_000, "{comparisons} comparisons");
+}
+
+// ---- Comparisons with the caller and the resource ----
+
+/// A comparison with the caller or the resource that a condition cannot mean,
+/// because the two sides never have the same kind (TG-AUTHZ-003): every operator
+/// `auth.roles` or a text field takes with nothing, one wrong literal for each
+/// field, and the references. The record field is `f`.
+pub(crate) fn wrong_kind_examples() -> Vec<PredicateNode> {
+    use PredicateOp as Op;
+    let given = |op, attribute, value| leaf(op, attribute, Some(value));
+    let two = || V::Array(vec![text("a"), text("b")]);
+    let mut examples: Vec<PredicateNode> = [Op::Gt, Op::Gte, Op::Lt, Op::Lte]
+        .into_iter()
+        .chain([Op::StartsWith, Op::EndsWith, Op::Regex, Op::Like])
+        .map(|op| given(op, "auth.roles", text("a")))
+        .collect();
+    examples.push(given(Op::Between, "auth.roles", two()));
+    for field in TEXT_FIELDS {
+        examples.push(given(Op::ContainsAll, field, text("a")));
+        examples.push(given(Op::ContainsAny, field, two()));
+        examples.push(given(Op::Neq, field, V::from(42)));
+    }
+    examples.push(given(Op::Eq, "auth.roles", text("a")));
+    examples.push(given(Op::Neq, "auth.roles", text("a")));
+    examples.push(given(Op::In, "auth.roles", two()));
+    examples.push(given(Op::In, "auth.id", text("a")));
+    for (op, attribute, value_ref) in [
+        (Op::Neq, "f", "auth.roles"),
+        (Op::Neq, "auth.roles", "auth.id"),
+        (Op::Between, "f", "auth.id"),
+        (Op::Neq, "auth.id", "auth"),
+        (Op::Neq, "resource.key", "data"),
+        (Op::Neq, "auth.id", "data."),
+    ] {
+        examples.push(referring(op, attribute, value_ref));
+    }
+    examples.push(given(Op::Neq, "auth", text("a")));
+    examples
+}
+
+const TEXT_FIELDS: [&str; 5] = [
+    "auth.id",
+    "auth.kind",
+    "auth.tenant",
+    "resource.map",
+    "resource.key",
+];
+
+/// `data.` resolves to the whole record, as `data` does.
+const REFERENCES: [&str; 11] = [
+    "auth.roles",
+    "auth.id",
+    "auth.kind",
+    "auth.tenant",
+    "resource.map",
+    "resource.key",
+    "data.x",
+    "auth.level",
+    "auth",
+    "data",
+    "data.",
+];
+
+fn referring(op: PredicateOp, attribute: &str, value_ref: &str) -> PredicateNode {
+    PredicateNode {
+        value_ref: Some(value_ref.to_string()),
+        ..leaf(op, attribute, None)
+    }
+}
+
+/// The literals of the tables, in the order of their columns.
+fn literals() -> [V; 10] {
+    let list = |items: &[V]| V::Array(items.to_vec());
+    let a = || text("a");
+    [
+        a(),
+        V::from(5),
+        V::from(true),
+        list(&[]),
+        list(&[a()]),
+        list(&[a(), V::from(5)]),
+        list(&[V::from(5)]),
+        list(&[list(&[a()])]),
+        list(&[a(), text("b")]),
+        list(&[V::from(1), V::from(2)]),
+    ]
+}
+
+/// What is well-formed (`+`) for an operator with `auth.roles` and with a text
+/// field on its left, each with the [`literals`] and the [`REFERENCES`], and
+/// then with the references on the right of a record field.
+type KindRow = (PredicateOp, [&'static str; 5]);
+
+fn kind_table() -> Vec<KindRow> {
+    use PredicateOp as Op;
+    const NO_LITERAL: &str = "..........";
+    const NO_REFERENCE: &str = "...........";
+    let mut rows = Vec::new();
+    for op in [Op::Eq, Op::Neq] {
+        rows.push((
+            op,
+            [
+                "...++...+.",
+                NO_REFERENCE,
+                "+.........",
+                ".+++++++...",
+                ".+++++++...",
+            ],
+        ));
+    }
+    for op in [Op::Gt, Op::Gte, Op::Lt, Op::Lte].into_iter().chain([
+        Op::StartsWith,
+        Op::EndsWith,
+        Op::Regex,
+        Op::Like,
+    ]) {
+        rows.push((
+            op,
+            [
+                NO_LITERAL,
+                NO_REFERENCE,
+                "+.........",
+                ".+++++++...",
+                ".+++++++...",
+            ],
+        ));
+    }
+    rows.push((
+        Op::In,
+        [
+            "+..+...+..",
+            ".+++++++...",
+            "...+++..+.",
+            "+.....+....",
+            "++++++++...",
+        ],
+    ));
+    rows.push((
+        Op::Between,
+        [
+            NO_LITERAL,
+            NO_REFERENCE,
+            "........+.",
+            "......+....",
+            "......++...",
+        ],
+    ));
+    rows.push((
+        Op::ContainsAll,
+        [
+            "+..++...+.",
+            "++++++++...",
+            NO_LITERAL,
+            NO_REFERENCE,
+            "++++++++...",
+        ],
+    ));
+    rows.push((
+        Op::ContainsAny,
+        [
+            "+..+++..+.",
+            "++++++++...",
+            NO_LITERAL,
+            NO_REFERENCE,
+            "++++++++...",
+        ],
+    ));
+    rows
+}
+
+/// A caller, the target of an operation and a record.
+struct Setting {
+    auth: V,
+    resource: V,
+    data: V,
+}
+
+/// The first of two settings that differ in every field, or the second, in which
+/// each text is greater.
+fn setting(second: bool, x: Option<V>) -> Setting {
+    let pick = |a: &str, b: &str| text(if second { b } else { a });
+    Setting {
+        auth: object(&[
+            ("id", pick("alice", "bob")),
+            ("roles", V::Array(vec![pick("admin", "editor")])),
+            ("kind", pick("guest", "user")),
+            ("tenant", pick("acme", "beta")),
+        ]),
+        resource: object(&[("map", pick("m1", "m2")), ("key", pick("k1", "k2"))]),
+        data: object(&x.map(|x| ("x", x)).into_iter().collect::<Vec<_>>()),
+    }
+}
+
+/// Every caller, target and record that a refused comparison is asked about.
+fn settings() -> Vec<Setting> {
+    let a = || text("a");
+    let mut all = Vec::new();
+    for id in ["a", "bob"] {
+        for roles in [vec![], vec![a()], vec![a(), text("b")]] {
+            for tenant in [None, Some("a"), Some("beta")] {
+                for key in [None, Some("a"), Some("k")] {
+                    for x in [
+                        None,
+                        Some(a()),
+                        Some(V::from(5)),
+                        Some(V::Array(vec![a()])),
+                        Some(V::Array(vec![a(), text("b")])),
+                    ] {
+                        let mut auth = vec![
+                            ("id", text(id)),
+                            ("roles", V::Array(roles.clone())),
+                            ("kind", text(if id == "a" { "guest" } else { "user" })),
+                        ];
+                        auth.extend(tenant.map(|tenant| ("tenant", text(tenant))));
+                        let mut resource = vec![("map", text(if id == "a" { "a" } else { "m" }))];
+                        resource.extend(key.map(|key| ("key", text(key))));
+                        all.push(Setting {
+                            auth: object(&auth),
+                            resource: object(&resource),
+                            data: object(&x.map(|x| ("x", x)).into_iter().collect::<Vec<_>>()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+/// What the operator itself answers, whether the node is malformed or not;
+/// `None` where a reference finds nothing.
+fn compared(node: &PredicateNode, setting: &Setting) -> Option<bool> {
+    let ctx = EvalContext {
+        auth: Some(&setting.auth),
+        data: &setting.data,
+    };
+    let answer = |unknown| {
+        let scope = PolicyScope {
+            unknown,
+            resource: Some(&setting.resource),
+        };
+        evaluate_leaf(node, &ctx, Some(scope), None)
+    };
+    let (allow, deny) = (answer(false), answer(true));
+    (allow == deny).then_some(allow)
+}
+
+/// TG-AUTHZ-003: the kinds of `auth` and `resource` are known, so a comparison
+/// of another kind is malformed. The tables are held against the evaluator: what
+/// is refused tells nobody apart, and what is accepted does.
+#[test]
+#[expect(clippy::too_many_lines, reason = "two tables and their examples")]
+fn comparisons_with_the_caller_are_judged_by_kind() {
+    use PredicateOp as Op;
+
+    let refused = |node: &PredicateNode| malformed(node, compile_pattern).is_some();
+    let literals = literals();
+    let settings = settings();
+    let mut judged = Vec::new();
+    for (op, [roles, roles_by_ref, texts, texts_by_ref, right]) in kind_table() {
+        let mut row = |attribute: &str, literal_signs: &str, reference_signs: &str| {
+            let nodes = (literals.iter())
+                .map(|value| leaf(op.clone(), attribute, Some(value.clone())))
+                .take(literal_signs.len())
+                .chain(REFERENCES.map(|reference| referring(op.clone(), attribute, reference)));
+            let signs = literal_signs.chars().chain(reference_signs.chars());
+            judged.extend(nodes.zip(signs.map(|sign| sign == '+')));
+        };
+        row("auth.roles", roles, roles_by_ref);
+        for field in TEXT_FIELDS {
+            row(field, texts, texts_by_ref);
+        }
+        row("auth", "..........", "...........");
+        row("x", "", right);
+    }
+    assert_eq!(judged.len(), 14 * (7 * 21 + 11));
+
+    let wrong: Vec<String> = (judged.iter())
+        .filter(|(node, accepted)| refused(node) == *accepted)
+        .map(|(node, accepted)| format!("accepted must be {accepted}: {}", shown(node)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {}:\n{}",
+        wrong.len(),
+        judged.len(),
+        wrong.join("\n")
+    );
+
+    // A refused one gives one answer to every caller. Refused although they tell
+    // some apart: the whole caller and record, and a list of a record or of two
+    // bounds that happens to be the caller's roles.
+    let by_chance = |node: &PredicateNode| {
+        let (attribute, value_ref) = (node.attribute.as_deref(), node.value_ref.as_deref());
+        attribute == Some("auth")
+            || matches!(value_ref, Some("auth" | "data" | "data."))
+            || matches!(node.op, Op::Eq | Op::Neq | Op::Between) && value_ref == Some("auth.roles")
+            || matches!(node.op, Op::Eq | Op::Neq)
+                && attribute == Some("auth.roles")
+                && value_ref == Some("data.x")
+    };
+    for (node, _) in (judged.iter()).filter(|(node, accepted)| !accepted && !by_chance(node)) {
+        let answers: BTreeSet<bool> = (settings.iter())
+            .filter_map(|setting| compared(node, setting))
+            .collect();
+        assert!(answers.len() < 2, "tells callers apart: {}", shown(node));
+    }
+
+    // Every accepted cell (operator, field, kind of the other side) has an
+    // example that holds in one of two settings only.
+    let mut examples: Vec<(&str, &str, PredicateNode, Option<V>)> = Vec::new();
+    let mut example = |op: &Op, field: &'static str, value: V| {
+        let kind = if value.is_array() { "list" } else { "text" };
+        examples.push((
+            field,
+            kind,
+            leaf(op.clone(), field, Some(value.clone())),
+            None,
+        ));
+        if field != "auth.roles" || !matches!(op, Op::Eq | Op::Neq) {
+            let by_reference = referring(op.clone(), field, "data.x");
+            examples.push((field, "reference", by_reference, Some(value)));
+        }
+    };
+    let pairs = [
+        ("auth.id", "alice", "bob"),
+        ("auth.kind", "guest", "user"),
+        ("auth.tenant", "acme", "beta"),
+        ("resource.map", "m1", "m2"),
+        ("resource.key", "k1", "k2"),
+    ];
+    let of = |value: V| V::Array(vec![value]);
+    let texts = [Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte]
+        .into_iter()
+        .chain([Op::StartsWith, Op::EndsWith, Op::Regex, Op::Like]);
+    for (field, less, greater) in pairs {
+        for op in texts.clone() {
+            let turned = matches!(op, Op::Gte | Op::Lt);
+            example(&op, field, text(if turned { greater } else { less }));
+        }
+        example(&Op::In, field, of(text(less)));
+        example(&Op::Between, field, V::Array(vec![text(less), text(less)]));
+    }
+    for op in [Op::Eq, Op::Neq, Op::ContainsAll, Op::ContainsAny] {
+        example(&op, "auth.roles", of(text("admin")));
+    }
+    for op in [Op::In, Op::ContainsAll, Op::ContainsAny] {
+        example(&op, "auth.roles", text("admin"));
+    }
+    example(&Op::In, "auth.roles", of(of(text("admin"))));
+    for (reference, less, greater) in pairs {
+        for op in texts.clone() {
+            let turned = matches!(op, Op::Gt | Op::Lte);
+            let x = text(if turned { greater } else { less });
+            examples.push(("x", reference, referring(op, "x", reference), Some(x)));
+        }
+        for op in [Op::In, Op::ContainsAll, Op::ContainsAny] {
+            let x = of(text(less));
+            examples.push(("x", reference, referring(op, "x", reference), Some(x)));
+        }
+    }
+    for (op, x) in [
+        (Op::In, text("admin")),
+        (Op::ContainsAll, of(text("admin"))),
+        (Op::ContainsAny, of(text("admin"))),
+    ] {
+        examples.push(("x", "auth.roles", referring(op, "x", "auth.roles"), Some(x)));
+    }
+
+    let mut covered = BTreeSet::new();
+    for (field, kind, node, x) in examples {
+        assert!(!refused(&node), "{}", shown(&node));
+        let answers = [false, true].map(|second| compared(&node, &setting(second, x.clone())));
+        assert!(
+            answers == [Some(true), Some(false)] || answers == [Some(false), Some(true)],
+            "{answers:?}: {}",
+            shown(&node)
+        );
+        covered.insert(format!("{:?} {field} {kind}", node.op));
+    }
+    for (node, _) in judged.iter().filter(|(_, accepted)| *accepted) {
+        let field = node.attribute.as_deref().unwrap_or_default();
+        let kind = match (field, node.value_ref.as_deref()) {
+            // What a record field and a field nobody has hold is not known.
+            ("x", Some("data.x" | "auth.level")) => continue,
+            ("x", Some(reference)) => reference,
+            (_, Some(_)) => "reference",
+            (_, None) if node.value.as_ref().is_some_and(V::is_array) => "list",
+            _ => "text",
+        };
+        let cell = format!("{:?} {field} {kind}", node.op);
+        assert!(covered.contains(&cell), "no example for {cell}");
+    }
+}
+
+fn shown(node: &PredicateNode) -> String {
+    format!(
+        "{:?} {:?} value {:?} reference {:?}",
+        node.op, node.attribute, node.value, node.value_ref
+    )
 }

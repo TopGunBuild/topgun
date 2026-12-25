@@ -2542,7 +2542,9 @@ mod tests {
 
     // -- Malformed conditions (TG-AUTHZ-003) --
 
-    use crate::service::domain::predicate::agreement_tests::malformed_examples;
+    use crate::service::domain::predicate::agreement_tests::{
+        malformed_examples, wrong_kind_examples,
+    };
     use crate::service::domain::predicate::COMPILATIONS;
     use topgun_core::messages::base::PredicateOp as Op;
 
@@ -2599,6 +2601,7 @@ mod tests {
     /// an allow alone, and for a deny beside an allow of everything.
     async fn decisions(
         condition: &PredicateNode,
+        who: Option<&topgun_core::Principal>,
         record: &rmpv::Value,
     ) -> [[PolicyDecision; 4]; 2] {
         let allow = on_condition("allow", PolicyEffect::Allow, condition.clone());
@@ -2609,11 +2612,11 @@ mod tests {
             .zip(&mut out)
         {
             let eval = configured(policies);
-            let rules = eval.rules_for(None, PermissionAction::Write, "m").await;
+            let rules = eval.rules_for(who, PermissionAction::Write, "m").await;
             *out = [
-                write(&eval, None, record).await,
-                write(&eval, None, &rec(vec![])).await,
-                read(&eval, None, "m").await,
+                write(&eval, who, record).await,
+                write(&eval, who, &rec(vec![])).await,
+                read(&eval, who, "m").await,
                 rules.decide(Some("k"), &rmpv::Value::Nil),
             ];
         }
@@ -2630,12 +2633,36 @@ mod tests {
         for (name, p) in malformed {
             for (shape, condition, _) in shapes(&p) {
                 assert_eq!(
-                    decisions(&condition, &record).await,
+                    decisions(&condition, None, &record).await,
                     [[Denied; 4]; 2],
                     "{name}, as {shape}"
                 );
             }
         }
+
+        // A comparison of the caller or the resource with another kind, whoever asks.
+        let with_tenant = topgun_core::Principal {
+            roles: vec!["user".to_string()],
+            ..tenanted("alice", Some("acme"))
+        };
+        let without = principal("alice", &["user"]);
+        let mut opened = Vec::new();
+        for p in wrong_kind_examples() {
+            for (shape, condition, _) in shapes(&p) {
+                for who in [Some(&with_tenant), Some(&without), None] {
+                    if decisions(&condition, who, &record).await != [[Denied; 4]; 2] {
+                        let tenant = who.map(|who| &who.tenant);
+                        opened.push(format!("{p:?}, as {shape}, for {tenant:?}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            opened.is_empty(),
+            "{}:\n{}",
+            opened.len(),
+            opened.join("\n")
+        );
 
         // The same shapes of well-formed nodes: (node, with the field, without).
         let is_abc = || leaf(Op::Eq, "f", s("abc"));
@@ -2665,7 +2692,7 @@ mod tests {
             for (shape, condition, says) in shapes(&p) {
                 let holds = [with, without, without, without].map(says);
                 assert_eq!(
-                    decisions(&condition, &record).await,
+                    decisions(&condition, None, &record).await,
                     [
                         holds.map(|holds| if holds { Allowed } else { Denied }),
                         holds.map(|holds| if holds { Denied } else { Allowed }),
@@ -2695,6 +2722,7 @@ mod tests {
             ..leaf(Op::Eq, "f", s(""))
         };
         let good = leaf(Op::Regex, "f", s("^a"));
+        let good_too = leaf(Op::Eq, "f", s("other"));
         let malformed =
             "it is now unknown: it cannot make an allow match, nor keep a deny from applying";
         let everybody = "`and` without children holds for everybody";
@@ -2756,6 +2784,21 @@ mod tests {
                 leaf(Op::Regex, &"x".repeat(1000), s("(")),
                 vec![("condition: ", malformed)],
             ),
+            (
+                "role-compared",
+                PolicyEffect::Allow,
+                combined(
+                    Op::Or,
+                    vec![good_too, leaf(Op::Neq, "auth.roles", s("banned"))],
+                ),
+                vec![(
+                    "condition.children[1]: `neq` on `auth.roles` with `\"banned\"`: ",
+                    "`auth.roles` is a list of texts; for one role write \
+                     `auth.roles contains '…'` or \
+                     `{\"op\":\"in\",\"attribute\":\"auth.roles\",\"value\":\"…\"}`, for one of several \
+                     `containsAny`; it is now unknown: ",
+                )],
+            ),
         ];
         let mut loaded = std::collections::HashMap::new();
         let log = logged_by(|| {
@@ -2789,6 +2832,9 @@ mod tests {
         let deny = configured(vec![allow_all(), loaded.remove("deny-bad").unwrap()]);
         assert_eq!(write(&deny, None, &record).await, Denied);
         assert_eq!(read(&deny, None, "m").await, Denied);
+        let member = principal("alice", &["user"]);
+        let role = configured(vec![loaded.remove("role-compared").unwrap()]);
+        assert_eq!(write(&role, Some(&member), &record).await, Denied);
         let allow = configured(vec![loaded.remove("allow-and-of-nothing").unwrap()]);
         assert_eq!(write(&allow, None, &record).await, Allowed);
         assert_eq!(read(&allow, None, "m").await, Allowed);
