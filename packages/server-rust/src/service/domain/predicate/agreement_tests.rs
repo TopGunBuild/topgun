@@ -61,6 +61,52 @@ fn not(child: PredicateNode) -> PredicateNode {
 
 // ---- Permission policies ----
 
+/// One malformed condition of each kind (TG-AUTHZ-003), on the field `f`: twelve
+/// comparisons, then four combinators.
+pub(crate) fn malformed_examples() -> Vec<(&'static str, PredicateNode)> {
+    use PredicateOp as Op;
+    let given = |op, value| leaf(op, "f", Some(value));
+    let of = |op, children| PredicateNode {
+        op,
+        children,
+        ..Default::default()
+    };
+    let good = || given(Op::Eq, text("abc"));
+    vec![
+        ("no value", leaf(Op::Eq, "f", None)),
+        (
+            "no attribute",
+            PredicateNode {
+                attribute: None,
+                ..good()
+            },
+        ),
+        ("an empty attribute", leaf(Op::Eq, "", Some(text("abc")))),
+        ("gt, a boolean", given(Op::Gt, V::from(true))),
+        ("in, nulls only", given(Op::In, V::Array(vec![V::Nil]))),
+        (
+            "between, one bound",
+            given(Op::Between, V::Array(vec![V::from(1)])),
+        ),
+        (
+            "startsWith, a list",
+            given(Op::StartsWith, V::Array(vec![text("a")])),
+        ),
+        ("endsWith, a number", given(Op::EndsWith, V::from(5))),
+        ("regex, a number", given(Op::Regex, V::from(5))),
+        ("regex, a bad pattern", given(Op::Regex, text("("))),
+        ("like, a number", given(Op::Like, V::from(5))),
+        (
+            "like, over the size limit",
+            given(Op::Like, text(&"_".repeat(500_000))),
+        ),
+        ("and without children", of(Op::And, None)),
+        ("or without children", of(Op::Or, None)),
+        ("not of nothing", of(Op::Not, Some(vec![]))),
+        ("not of two", of(Op::Not, Some(vec![good(), good()]))),
+    ]
+}
+
 /// The answers for an allow and for a deny, as `evaluate_key` asks for them.
 fn policy_answers(condition: &PredicateNode, auth: Option<&V>, data: &V) -> (bool, bool) {
     let resource = object(&[("map", text("m")), ("key", text("k"))]);
@@ -72,7 +118,7 @@ fn policy_answers(condition: &PredicateNode, auth: Option<&V>, data: &V) -> (boo
 }
 
 /// One line per value of the record's field `f`, one sign per given value: `1`
-/// where the condition holds.
+/// where the condition holds, `?` where it is unknown.
 fn policy_matrix(op: &PredicateOp) -> String {
     let fields = [
         None,
@@ -119,175 +165,180 @@ fn policy_matrix(op: &PredicateOp) -> String {
         );
         for value in &given {
             let condition = leaf(op.clone(), "f", value.clone());
-            let (allow, deny) = policy_answers(&condition, None, &data);
-            assert_eq!(allow, deny, "nothing is unknown in {op:?} on {field:?}");
-            out.push(if allow { '1' } else { '.' });
+            out.push(match policy_answers(&condition, None, &data) {
+                (true, true) => '1',
+                (false, false) => '.',
+                (false, true) => '?',
+                (true, false) => panic!("unknown opens access in {op:?} on {field:?}"),
+            });
         }
         out.push('\n');
     }
     out
 }
 
-/// What [`policy_matrix`] gave before queries got answers of their own.
+/// What [`policy_matrix`] gave before queries got answers of their own, and `?`
+/// where the given value is malformed (TG-AUTHZ-003): in every row then, because
+/// the record is not asked.
 const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
     (
         PredicateOp::Eq,
         [
-            "....................",
-            "....................",
-            "..11................",
-            ".....1..............",
-            "....................",
-            "..........1.........",
-            "...........1........",
-            "....................",
-            "....................",
-            "................1...",
-            "...................1",
+            "?...................",
+            "?...................",
+            "?.11................",
+            "?....1..............",
+            "?...................",
+            "?.........1.........",
+            "?..........1........",
+            "?...................",
+            "?...................",
+            "?...............1...",
+            "?..................1",
         ],
     ),
     (
         PredicateOp::Neq,
         [
-            "....................",
-            "....................",
-            ".1..1111111111111111",
-            ".1111.11111111111111",
-            ".1111111111111111111",
-            ".111111111.111111111",
-            ".1111111111.11111111",
-            ".1111111111111111111",
-            ".1111111111111111111",
-            ".111111111111111.111",
-            ".111111111111111111.",
+            "?...................",
+            "?...................",
+            "?1..1111111111111111",
+            "?1111.11111111111111",
+            "?1111111111111111111",
+            "?111111111.111111111",
+            "?1111111111.11111111",
+            "?1111111111111111111",
+            "?1111111111111111111",
+            "?111111111111111.111",
+            "?111111111111111111.",
         ],
     ),
     (
         PredicateOp::Gt,
         [
-            "....................",
-            "....................",
-            "....1...............",
-            "......11.1..........",
-            ".........1..........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "??........??????????",
+            "??........??????????",
+            "??..1.....??????????",
+            "??....11.1??????????",
+            "??.......1??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
         ],
     ),
     (
         PredicateOp::Gte,
         [
-            "....................",
-            "....................",
-            "..111...............",
-            ".....111.1..........",
-            ".........1..........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "??........??????????",
+            "??........??????????",
+            "??111.....??????????",
+            "??...111.1??????????",
+            "??.......1??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
         ],
     ),
     (
         PredicateOp::Lt,
         [
-            "....................",
-            "....................",
-            "....................",
-            "........1...........",
-            ".....1111...........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??......1.??????????",
+            "??...1111.??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
         ],
     ),
     (
         PredicateOp::Lte,
         [
-            "....................",
-            "....................",
-            "..11................",
-            ".....1..1...........",
-            ".....1111...........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "??........??????????",
+            "??........??????????",
+            "??11......??????????",
+            "??...1..1.??????????",
+            "??...1111.??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
+            "??........??????????",
         ],
     ),
     (
         PredicateOp::Like,
         [
-            "....................",
-            "....................",
-            "....................",
-            ".....11.............",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????11...??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
         ],
     ),
     (
         PredicateOp::Regex,
         [
-            "....................",
-            "....................",
-            "....................",
-            ".....1..11..........",
-            ".........1..........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????1..11??????????",
+            "?????....1??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
         ],
     ),
     (
         PredicateOp::In,
         [
-            "....................",
-            "....................",
-            "............1..1....",
-            "............1.......",
-            "....................",
-            "....................",
-            "....................",
-            ".111.1..............",
-            "................1...",
-            "....................",
-            "....................",
+            "?.............?.....",
+            "?.............?.....",
+            "?...........1.?1....",
+            "?...........1.?.....",
+            "?.............?.....",
+            "?.............?.....",
+            "?.............?.....",
+            "?111.1........?.....",
+            "?.............?.1...",
+            "?.............?.....",
+            "?.............?.....",
         ],
     ),
     (
         PredicateOp::Between,
         [
-            "....................",
-            "....................",
-            ".............1......",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????1??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
+            "?????????????.??????",
         ],
     ),
     (
@@ -325,72 +376,73 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
     (
         PredicateOp::ContainsAll,
         [
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "...........1........",
-            ".111.1.....11.11....",
-            "...........1....1...",
-            "....................",
-            "....................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?..........1........",
+            "?111.1.....11.11....",
+            "?..........1....1...",
+            "?...................",
+            "?...................",
         ],
     ),
     (
         PredicateOp::ContainsAny,
         [
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            ".111.1......1.11....",
-            "................1...",
-            "....................",
-            "....................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?...................",
+            "?111.1......1.11....",
+            "?...............1...",
+            "?...................",
+            "?...................",
         ],
     ),
     (
         PredicateOp::StartsWith,
         [
-            "....................",
-            "....................",
-            "....................",
-            ".....1...1..........",
-            ".........1..........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????1...1??????????",
+            "?????....1??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
         ],
     ),
     (
         PredicateOp::EndsWith,
         [
-            "....................",
-            "....................",
-            "....................",
-            ".....1..11..........",
-            ".........1..........",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
-            "....................",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????1..11??????????",
+            "?????....1??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
+            "?????.....??????????",
         ],
     ),
 ];
 
 /// An allow that begins to match admits what it refused, and a deny that stops
 /// matching admits what it forbade: whatever changes in queries, a stored
-/// condition answers as it did (TG-PRED-001, TG-AUTHZ-002).
+/// condition answers as it did (TG-PRED-001, TG-AUTHZ-002). Only a malformed
+/// node is unknown, which can do neither (TG-AUTHZ-003).
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -417,6 +469,13 @@ fn policy_conditions_keep_their_answers() {
         ("t", text(r"a\%b")),
         ("long", text(&"ab.*".repeat(500_000 / 6))),
         ("other", V::from(1)),
+        ("f", text("abc")),
+        ("nums", V::Array(vec![V::from(5)])),
+        ("off", V::from(false)),
+        ("zero", V::from(0)),
+        ("empty", text("")),
+        ("good", text("^a")),
+        ("bad", text("(")),
         ("_key", text("own")),
         (
             "auth",
@@ -428,6 +487,11 @@ fn policy_conditions_keep_their_answers() {
     let referred = |op, attribute, value_ref: &str| PredicateNode {
         value_ref: Some(value_ref.to_string()),
         ..leaf(op, attribute, None)
+    };
+    let of = |op| PredicateNode {
+        op,
+        children: Some(vec![]),
+        ..Default::default()
     };
     let (yes, no) = ((true, true), (false, false));
     let unknown = (false, true);
@@ -575,7 +639,7 @@ fn policy_conditions_keep_their_answers() {
             None,
             no,
         ),
-        // Every pattern is compiled, and one that does not compile matches nothing.
+        // Every pattern is compiled, and one that does not compile is unknown.
         (
             "regex, a literal",
             given(Op::Regex, "t", text(r"a\\%")),
@@ -592,25 +656,25 @@ fn policy_conditions_keep_their_answers() {
             "regex, a literal over the size limit",
             given(Op::Regex, "long", text(&long)),
             None,
-            no,
+            unknown,
         ),
         (
             "regex, not of one over the limit",
             not(given(Op::Regex, "long", text(&long))),
             None,
-            yes,
+            unknown,
         ),
         (
             "regex, a bad one",
             given(Op::Regex, "t", text("(")),
             None,
-            no,
+            unknown,
         ),
         (
             "regex, not of a bad one",
             not(given(Op::Regex, "t", text("("))),
             None,
-            yes,
+            unknown,
         ),
         (
             "not eq of a missing field",
@@ -624,9 +688,124 @@ fn policy_conditions_keep_their_answers() {
             Some(&alice),
             yes,
         ),
+        // A pattern of a reference is compiled before the field is read.
+        (
+            "regex by reference",
+            referred(Op::Regex, "f", "data.good"),
+            None,
+            yes,
+        ),
+        (
+            "regex by reference, a bad one",
+            referred(Op::Regex, "f", "data.bad"),
+            None,
+            unknown,
+        ),
+        (
+            "regex by reference, a bad one on a missing field",
+            referred(Op::Regex, "absent", "data.bad"),
+            None,
+            unknown,
+        ),
+        (
+            "like by reference, one over the limit on a missing field",
+            referred(Op::Like, "absent", "data.long"),
+            None,
+            unknown,
+        ),
+        // Any other value of a reference keeps its answer.
+        (
+            "startsWith by reference, a number",
+            referred(Op::StartsWith, "f", "data.zero"),
+            None,
+            no,
+        ),
+        (
+            "a reference that finds nothing",
+            referred(Op::Regex, "f", "data.absent"),
+            None,
+            no,
+        ),
+        (
+            "a bad value beside a good reference",
+            PredicateNode {
+                value: Some(text("(")),
+                ..referred(Op::Regex, "f", "data.good")
+            },
+            None,
+            yes,
+        ),
+        // Well-formed, whether anything meets it or not.
+        ("and of nothing", of(Op::And), None, yes),
+        ("or of nothing", of(Op::Or), None, no),
+        ("in nothing", given(Op::In, "f", V::Array(vec![])), None, no),
+        (
+            "containsAny of nothing",
+            given(Op::ContainsAny, "nums", V::Array(vec![])),
+            None,
+            no,
+        ),
+        (
+            "between, upside down",
+            given(Op::Between, "zero", V::Array(vec![V::from(9), V::from(1)])),
+            None,
+            no,
+        ),
+        (
+            "in, one value on a list",
+            given(Op::In, "nums", V::from(5)),
+            None,
+            yes,
+        ),
+        ("lt, the empty text", given(Op::Lt, "f", text("")), None, no),
+        ("eq, false", given(Op::Eq, "off", V::from(false)), None, yes),
+        ("eq, zero", given(Op::Eq, "zero", V::from(0)), None, yes),
+        (
+            "eq, the empty text",
+            given(Op::Eq, "empty", text("")),
+            None,
+            yes,
+        ),
     ];
+    let negated = |(allow, deny): (bool, bool)| (!deny, !allow);
     for (name, condition, auth, expected) in table {
         assert_eq!(policy_answers(&condition, auth, &data), expected, "{name}");
+        assert_eq!(
+            policy_answers(&not(condition), auth, &data),
+            negated(expected),
+            "not of: {name}"
+        );
+    }
+
+    // A malformed node is unknown whatever the record holds, and without one.
+    let mut malformed = malformed_examples();
+    for (name, op) in [("isNull", Op::IsNull), ("isNotNull", Op::IsNotNull)] {
+        malformed.push((
+            name,
+            PredicateNode {
+                op: op.clone(),
+                ..Default::default()
+            },
+        ));
+        malformed.push((name, leaf(op, "", None)));
+    }
+    for (name, bounds) in [
+        ("between, three", vec![V::from(1), V::from(2), V::from(3)]),
+        ("between, a null", vec![V::Nil, V::from(5)]),
+        ("between, a mixed pair", vec![V::from(1), text("b")]),
+    ] {
+        malformed.push((name, given(Op::Between, "zero", V::Array(bounds))));
+    }
+    for (name, condition) in malformed {
+        let negation = not(condition.clone());
+        for data in [&data, &object(&[]), &V::Nil] {
+            assert_eq!(policy_answers(&condition, None, data), unknown, "{name}");
+            assert_eq!(
+                policy_answers(&negation, None, data),
+                unknown,
+                "not of: {name}"
+            );
+        }
     }
 }
 

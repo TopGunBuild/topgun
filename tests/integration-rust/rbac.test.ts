@@ -506,4 +506,48 @@ describe('Integration: RBAC Policy Enforcement (Rust Server)', () => {
       bob.close();
     }
   });
+
+  // -------------------------------------------------------------------------
+  // A condition the server cannot use would open access under `not`, and a
+  // misspelt field would store the policy without its condition.
+  // -------------------------------------------------------------------------
+  test('a malformed condition and an unknown field are refused, and nothing is stored', async () => {
+    const url = `http://localhost:${server.port}/api/admin/policies`;
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    };
+    const condition = {
+      op: 'not',
+      children: [{ op: 'regex', attribute: 'title', value: '(' }],
+    };
+    const post = (policy: object) =>
+      fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mapPattern: 'malformed-docs',
+          action: 'write',
+          effect: 'allow',
+          ...policy,
+        }),
+      });
+
+    const malformed = await post({ id: 'p-malformed', condition });
+    expect(malformed.status).toBe(400);
+    const refusal = (await malformed.json()) as { field: string; message: string };
+    expect(refusal.field).toBe('condition');
+    expect(refusal.message).toContain('policy p-malformed: condition.children[0]: `regex`');
+
+    const misspelt = await post({ id: 'p-misspelt', conditon: condition });
+    expect(misspelt.status).toBe(422);
+    expect(await misspelt.text()).toContain('conditon');
+
+    const listed = await fetch(url, { headers });
+    const { policies } = (await listed.json()) as { policies: { id: string }[] };
+    const ids = policies.map(({ id }) => id);
+    expect(ids).toContain('p-docs-write');
+    expect(ids).not.toContain('p-malformed');
+    expect(ids).not.toContain('p-misspelt');
+  });
 });

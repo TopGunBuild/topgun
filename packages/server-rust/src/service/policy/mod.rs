@@ -11,9 +11,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use topgun_core::messages::base::PredicateNode;
+use topgun_core::messages::base::{PredicateNode, PredicateOp};
 use topgun_core::types::PrincipalKind;
 use utoipa::ToSchema;
+
+use crate::service::domain::predicate::{compile_pattern, malformed};
 
 // rmpv is used for auth context construction in PolicyEvaluator::evaluate.
 
@@ -165,7 +167,8 @@ impl TryFrom<StoredPolicy> for PermissionPolicy {
     /// Applies the pattern grammar and the `keyPattern`/action rule to a
     /// stored row (not the tenancy or condition-namespace rules, so a policy
     /// stored under other settings still loads), and logs a condition whose
-    /// meaning this version changes.
+    /// meaning this version changes, and a malformed one: a typo in one policy
+    /// must not keep a node down.
     fn try_from(row: StoredPolicy) -> Result<Self, String> {
         let map_pattern = match (row.map_pattern, row.scoped_map_pattern) {
             (Some(plain), None) => {
@@ -192,7 +195,11 @@ impl TryFrom<StoredPolicy> for PermissionPolicy {
             condition: row.condition,
         };
         validate_patterns(&policy, None).map_err(|refusal| refusal.message)?;
-        if let Some(warning) = condition_meaning_change(&policy) {
+        for warning in [condition_meaning_change(&policy)]
+            .into_iter()
+            .chain(malformed_warnings(&policy))
+            .flatten()
+        {
             tracing::warn!("{warning}");
         }
         Ok(policy)
@@ -501,7 +508,8 @@ fn validate_patterns(
 
 /// The one rule an upserted policy must pass (`TG-AUTHZ-003`, `TG-AUTHZ-004`):
 /// the pattern grammar, `keyPattern` on write rules only, `{auth.tenant}` only
-/// while tenancy is on, and a condition whose references are all known.
+/// while tenancy is on, and a condition whose references are all known and
+/// whose every node says something.
 ///
 /// # Errors
 ///
@@ -527,8 +535,68 @@ pub fn validate_policy(policy: &PermissionPolicy, tenancy: bool) -> Result<(), P
             };
             return Err(PolicyRefusal::new("condition", message));
         }
+        if let Some((place, reason)) = find_node(condition, "condition", &|node| {
+            malformed(node, compile_pattern).or_else(|| {
+                let advice = if constant(node)? {
+                    "leave the condition out to apply the policy always"
+                } else {
+                    "it holds for nobody"
+                };
+                Some(format!("`children` is empty; {advice}"))
+            })
+        }) {
+            let message = format!("policy {}: {place}: {reason}", policy.id.escape_debug());
+            return Err(PolicyRefusal::new("condition", message));
+        }
     }
     Ok(())
+}
+
+/// The first node of a condition, in tree order, that `fault` finds fault with:
+/// its place, which is its path and what it says, and the fault.
+fn find_node(
+    node: &PredicateNode,
+    path: &str,
+    fault: &dyn Fn(&PredicateNode) -> Option<String>,
+) -> Option<(String, String)> {
+    if let Some(reason) = fault(node) {
+        return Some((describe_node(node, path), reason));
+    }
+    // The evaluator reads the children of these only.
+    if !matches!(
+        node.op,
+        PredicateOp::And | PredicateOp::Or | PredicateOp::Not
+    ) {
+        return None;
+    }
+    (node.children.iter().flatten().enumerate())
+        .find_map(|(i, child)| find_node(child, &format!("{path}.children[{i}]"), fault))
+}
+
+/// One short line, whatever the names and the value hold: it goes into a log.
+fn describe_node(node: &PredicateNode, path: &str) -> String {
+    let cut = |text: String| text.chars().take(80).collect::<String>();
+    let op = serde_json::to_value(&node.op).unwrap_or_default();
+    let op = op.as_str().unwrap_or_default();
+    let attribute = (node.attribute.as_ref())
+        .map(|attribute| format!(" on `{}`", cut(attribute.escape_debug().to_string())))
+        .unwrap_or_default();
+    // Texts in a value are escaped already.
+    let value = (node.value.as_ref())
+        .map(|value| format!(" with `{}`", cut(value.to_string())))
+        .unwrap_or_default();
+    format!("{path}: `{op}`{attribute}{value}")
+}
+
+/// The answer an `and` or `or` with an empty list gives to everybody. A stored
+/// one keeps it, but it is hardly what its author meant.
+fn constant(node: &PredicateNode) -> Option<bool> {
+    let empty = node.children.as_ref().is_some_and(Vec::is_empty);
+    match node.op {
+        PredicateOp::And if empty => Some(true),
+        PredicateOp::Or if empty => Some(false),
+        _ => None,
+    }
 }
 
 /// How a condition reference reads in policy scope, where it differs from
@@ -616,6 +684,32 @@ fn condition_meaning_change(policy: &PermissionPolicy) -> Option<String> {
             policy.id, reference.path
         ),
     })
+}
+
+/// The startup warnings for a stored policy with a malformed node, and for one
+/// with an empty combinator (`TG-AUTHZ-003`).
+fn malformed_warnings(policy: &PermissionPolicy) -> [Option<String>; 2] {
+    let first = |fault: &dyn Fn(&PredicateNode) -> Option<String>| {
+        find_node(policy.condition.as_ref()?, "condition", fault)
+    };
+    let id = policy.id.escape_debug();
+    [
+        first(&|node| malformed(node, compile_pattern)).map(|(place, reason)| {
+            format!(
+                "policy {id}: {place}: {reason}; it is now unknown: it cannot make an allow \
+                 match, nor keep a deny from applying"
+            )
+        }),
+        first(&|node| {
+            let whom = if constant(node)? {
+                "everybody"
+            } else {
+                "nobody"
+            };
+            Some(whom.to_string())
+        })
+        .map(|(place, whom)| format!("policy {id}: {place} without children holds for {whom}")),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,9 +2005,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unfilled_placeholder_logs_once_per_policy() {
-        use futures_util::FutureExt;
+    /// What `run` logs on this thread.
+    fn logged_by(run: impl FnOnce()) -> String {
         use std::sync::{Mutex, PoisonError};
 
         #[derive(Clone)]
@@ -1942,6 +2035,17 @@ mod tests {
         // cannot settle its interest as "nobody listens".
         let dispatch = tracing::Dispatch::new(subscriber);
         let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        tracing::dispatcher::with_default(&dispatch, run);
+        let log = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(log).expect("utf-8 log")
+    }
+
+    #[test]
+    fn unfilled_placeholder_logs_once_per_policy() {
+        use futures_util::FutureExt;
 
         // The ids are used by no other test: the logged set is process-wide.
         let store = make_store_with(vec![
@@ -1972,7 +2076,7 @@ mod tests {
         ];
         let colon = tenanted("a.b", None);
         let keyed = tenanted("a:b", None);
-        tracing::dispatcher::with_default(&dispatch, || {
+        let log = logged_by(|| {
             for eval in &evaluators {
                 for _ in 0..2 {
                     let decision = read(eval, Some(&colon), "t.conv.a")
@@ -1986,13 +2090,6 @@ mod tests {
                 }
             }
         });
-        let log = String::from_utf8(
-            captured
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        )
-        .expect("utf-8 log");
         for id in ["log-once", "log-once-key"] {
             let text = format!("policy {id}: {{auth.id}} has no single-segment value");
             let warnings = log.lines().filter(|l| l.contains(&text)).count();
@@ -2441,6 +2538,304 @@ mod tests {
             condition_meaning_change(&stored("plain", "data.x == auth.id")),
             None
         );
+    }
+
+    // -- Malformed conditions (TG-AUTHZ-003) --
+
+    use crate::service::domain::predicate::agreement_tests::malformed_examples;
+    use crate::service::domain::predicate::COMPILATIONS;
+    use topgun_core::messages::base::PredicateOp as Op;
+
+    fn leaf(op: Op, attribute: &str, value: rmpv::Value) -> PredicateNode {
+        PredicateNode {
+            op,
+            attribute: Some(attribute.to_string()),
+            value: Some(value),
+            ..Default::default()
+        }
+    }
+
+    fn combined(op: Op, children: Vec<PredicateNode>) -> PredicateNode {
+        PredicateNode {
+            op,
+            children: Some(children),
+            ..Default::default()
+        }
+    }
+
+    fn on_condition(id: &str, effect: PolicyEffect, condition: PredicateNode) -> PermissionPolicy {
+        PermissionPolicy {
+            condition: Some(condition),
+            ..rule(id, "m", None, PermissionAction::All, effect, None)
+        }
+    }
+
+    /// A shape of a condition around `p`: its name, the condition, and what it says
+    /// when `p` is true or false.
+    type Shape = (&'static str, PredicateNode, fn(bool) -> bool);
+
+    fn shapes(p: &PredicateNode) -> [Shape; 5] {
+        let not = |child| combined(Op::Not, vec![child]);
+        let p = || p.clone();
+        [
+            ("p", p(), |p| p),
+            ("not p", not(p()), |p| !p),
+            ("not not p", not(not(p())), |p| p),
+            (
+                "not (p or false)",
+                not(combined(Op::Or, vec![p(), combined(Op::Or, vec![])])),
+                |p| !p,
+            ),
+            (
+                "true and not p",
+                combined(Op::And, vec![combined(Op::And, vec![]), not(p())]),
+                |p| !p,
+            ),
+        ]
+    }
+
+    /// The decisions of `condition` on a write of `record`, and then on what has
+    /// no record or no field: a write without it, a read, an entry of a push. For
+    /// an allow alone, and for a deny beside an allow of everything.
+    async fn decisions(
+        condition: &PredicateNode,
+        record: &rmpv::Value,
+    ) -> [[PolicyDecision; 4]; 2] {
+        let allow = on_condition("allow", PolicyEffect::Allow, condition.clone());
+        let deny = on_condition("deny", PolicyEffect::Deny, condition.clone());
+        let mut out = [[Allowed; 4]; 2];
+        for (policies, out) in [vec![allow], vec![allow_all(), deny]]
+            .into_iter()
+            .zip(&mut out)
+        {
+            let eval = configured(policies);
+            let rules = eval.rules_for(None, PermissionAction::Write, "m").await;
+            *out = [
+                write(&eval, None, record).await,
+                write(&eval, None, &rec(vec![])).await,
+                read(&eval, None, "m").await,
+                rules.decide(Some("k"), &rmpv::Value::Nil),
+            ];
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_malformed_condition_opens_nothing() {
+        let list = |items: &[&str]| rmpv::Value::Array(items.iter().map(|i| s(i)).collect());
+        let record = rec(vec![("f", s("abc")), ("l", list(&["a", "b"]))]);
+
+        let malformed = malformed_examples();
+        assert_eq!(malformed.len(), 16);
+        for (name, p) in malformed {
+            for (shape, condition, _) in shapes(&p) {
+                assert_eq!(
+                    decisions(&condition, &record).await,
+                    [[Denied; 4]; 2],
+                    "{name}, as {shape}"
+                );
+            }
+        }
+
+        // The same shapes of well-formed nodes: (node, with the field, without).
+        let is_abc = || leaf(Op::Eq, "f", s("abc"));
+        for (p, with, without) in [
+            (is_abc(), true, false),
+            (leaf(Op::Neq, "f", s("abc")), false, false),
+            (leaf(Op::Gt, "f", s("a")), true, false),
+            (leaf(Op::Gte, "f", s("b")), false, false),
+            (leaf(Op::Lt, "f", s("b")), true, false),
+            (leaf(Op::Lte, "f", s("")), false, false),
+            (leaf(Op::In, "f", list(&["abc"])), true, false),
+            (leaf(Op::In, "f", list(&[])), false, false),
+            (leaf(Op::Between, "f", list(&["a", "b"])), true, false),
+            (leaf(Op::ContainsAll, "l", list(&["a"])), true, false),
+            (leaf(Op::ContainsAny, "l", list(&[])), false, false),
+            (leaf(Op::StartsWith, "f", s("a")), true, false),
+            (leaf(Op::EndsWith, "f", s("a")), false, false),
+            (leaf(Op::Regex, "f", s("^a")), true, false),
+            (leaf(Op::Regex, "f", s("a^b")), false, false),
+            (leaf(Op::Like, "f", s("A%")), true, false),
+            (leaf(Op::IsNull, "f", rmpv::Value::Nil), false, true),
+            (leaf(Op::IsNotNull, "f", rmpv::Value::Nil), true, false),
+            (combined(Op::And, vec![is_abc()]), true, false),
+            (combined(Op::Or, vec![is_abc()]), true, false),
+            (combined(Op::Not, vec![is_abc()]), false, true),
+        ] {
+            for (shape, condition, says) in shapes(&p) {
+                let holds = [with, without, without, without].map(says);
+                assert_eq!(
+                    decisions(&condition, &record).await,
+                    [
+                        holds.map(|holds| if holds { Allowed } else { Denied }),
+                        holds.map(|holds| if holds { Denied } else { Allowed }),
+                    ],
+                    "{p:?}, as {shape}"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn a_stored_malformed_condition_loads_with_a_warning() {
+        /// Id, effect, condition, and its lines as path and text.
+        type Row<'a> = (
+            &'a str,
+            PolicyEffect,
+            PredicateNode,
+            Vec<(&'a str, &'a str)>,
+        );
+
+        let not = |child| combined(Op::Not, vec![child]);
+        let bad = || leaf(Op::Regex, "f", s("("));
+        let unknown_reference = PredicateNode {
+            value: None,
+            value_ref: Some("foo.y".to_string()),
+            ..leaf(Op::Eq, "f", s(""))
+        };
+        let good = leaf(Op::Regex, "f", s("^a"));
+        let malformed =
+            "it is now unknown: it cannot make an allow match, nor keep a deny from applying";
+        let everybody = "`and` without children holds for everybody";
+        let nobody = "`or` without children holds for nobody";
+        let unknown = "foo.y is not a known condition namespace";
+        let rows: Vec<Row> = vec![
+            (
+                "deny-bad",
+                PolicyEffect::Deny,
+                bad(),
+                vec![("condition: ", malformed)],
+            ),
+            (
+                "two-bad",
+                PolicyEffect::Allow,
+                combined(Op::And, vec![good.clone(), not(bad()), bad()]),
+                vec![("condition.children[1].children[0]: ", malformed)],
+            ),
+            (
+                "no-children",
+                PolicyEffect::Allow,
+                PredicateNode {
+                    op: Op::And,
+                    ..Default::default()
+                },
+                vec![("condition: ", malformed)],
+            ),
+            (
+                "allow-and-of-nothing",
+                PolicyEffect::Allow,
+                combined(Op::And, vec![]),
+                vec![("condition: ", everybody)],
+            ),
+            (
+                "or-of-nothing",
+                PolicyEffect::Allow,
+                not(combined(Op::Or, vec![])),
+                vec![("condition.children[0]: ", nobody)],
+            ),
+            (
+                "both",
+                PolicyEffect::Allow,
+                combined(Op::Or, vec![unknown_reference, bad()]),
+                vec![("", unknown), ("condition.children[1]: ", malformed)],
+            ),
+            ("good", PolicyEffect::Allow, good.clone(), vec![]),
+            (
+                "children-nobody-reads",
+                PolicyEffect::Allow,
+                PredicateNode {
+                    children: Some(vec![bad(), combined(Op::And, vec![])]),
+                    ..good
+                },
+                vec![],
+            ),
+            (
+                "long-name",
+                PolicyEffect::Allow,
+                leaf(Op::Regex, &"x".repeat(1000), s("(")),
+                vec![("condition: ", malformed)],
+            ),
+        ];
+        let mut loaded = std::collections::HashMap::new();
+        let log = logged_by(|| {
+            for (id, effect, condition, _) in &rows {
+                let bytes = rmp_serde::to_vec_named(&EarlierPolicy {
+                    id: (*id).to_string(),
+                    map_pattern: "m".to_string(),
+                    action: PermissionAction::All,
+                    effect: *effect,
+                    condition: Some(condition.clone()),
+                })
+                .unwrap();
+                let policy = decode(&bytes).unwrap_or_else(|e| panic!("{id} must load: {e}"));
+                loaded.insert(*id, policy);
+            }
+        });
+        for (id, _, _, expected) in &rows {
+            let lines: Vec<&str> = (log.lines())
+                .filter(|line| line.contains(&format!("policy {id}: ")))
+                .collect();
+            assert_eq!(lines.len(), expected.len(), "{id}: {log}");
+            for (line, (path, text)) in lines.iter().zip(expected) {
+                assert!(line.contains(" WARN "), "{line}");
+                assert!(line.contains(&format!("policy {id}: {path}")), "{line}");
+                assert!(line.contains(text), "{line}");
+            }
+        }
+        assert!(!log.contains(&"x".repeat(81)), "{log}");
+
+        let record = rec(vec![("f", s("abc"))]);
+        let deny = configured(vec![allow_all(), loaded.remove("deny-bad").unwrap()]);
+        assert_eq!(write(&deny, None, &record).await, Denied);
+        assert_eq!(read(&deny, None, "m").await, Denied);
+        let allow = configured(vec![loaded.remove("allow-and-of-nothing").unwrap()]);
+        assert_eq!(write(&allow, None, &record).await, Allowed);
+        assert_eq!(read(&allow, None, "m").await, Allowed);
+    }
+
+    /// The store of patterns is seen through what is compiled here again: a
+    /// pattern it holds is not.
+    #[tokio::test]
+    async fn a_literal_pattern_of_a_policy_is_compiled_once() {
+        /// How many patterns `times` decisions without a record compile.
+        async fn compiled(condition: PredicateNode, times: usize, data: &rmpv::Value) -> u64 {
+            let eval = configured(vec![on_condition("p", PolicyEffect::Allow, condition)]);
+            let rules = eval.rules_for(None, PermissionAction::Write, "m").await;
+            let before = COMPILATIONS.get();
+            for _ in 0..times {
+                let _ = rules.decide(Some("k"), data);
+            }
+            COMPILATIONS.get() - before
+        }
+        let nil = rmpv::Value::Nil;
+
+        // The patterns are used by no other test: the store is process-wide.
+        for (op, pattern) in [
+            (Op::Regex, "^once-[a-z]+$"),
+            (Op::Regex, "(once"),
+            (Op::Like, "once-%"),
+        ] {
+            assert_eq!(compiled(leaf(op, "x", s(pattern)), 1_000, &nil).await, 1);
+        }
+
+        // One that a reference names is compiled each time and not kept.
+        let pattern = "^from-a-reference$";
+        let data = rec(vec![("x", s("a")), ("pattern", s(pattern))]);
+        let referred = PredicateNode {
+            value: None,
+            value_ref: Some("data.pattern".to_string()),
+            ..leaf(Op::Regex, "x", nil.clone())
+        };
+        assert_eq!(compiled(referred, 3, &data).await, 3);
+        assert_eq!(compiled(leaf(Op::Regex, "x", s(pattern)), 1, &nil).await, 1);
+
+        // Nor is one of an upsert, which is refused here for its second child.
+        let literal = || leaf(Op::Regex, "x", s("^from-an-upsert$"));
+        let refused = combined(Op::And, vec![literal(), combined(Op::Or, vec![])]);
+        let policy = on_condition("refused", PolicyEffect::Allow, refused);
+        assert!(validate_policy(&policy, false).is_err());
+        assert_eq!(compiled(literal(), 1, &nil).await, 1);
     }
 
     // -- Generated placeholder matching against a segment-wise reference --

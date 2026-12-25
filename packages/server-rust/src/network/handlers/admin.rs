@@ -3317,6 +3317,244 @@ mod tenant_tests {
         }
     }
 
+    /// TG-AUTHZ-003: a malformed condition is refused with one line that says
+    /// where it is and what is wrong, and nothing is stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn policy_upsert_refuses_a_malformed_condition() {
+        use crate::service::domain::predicate::agreement_tests::malformed_examples;
+        use rmpv::Value as V;
+        use topgun_core::messages::base::{PredicateNode, PredicateOp as Op};
+
+        const WITH_NULL: &str =
+            "a comparison with null; in `conditionExpr` only `== null` and `!= null` exist";
+        const EMPTY_NAME: &str = "`data` alone names no field; write `data.<field>`";
+        const NO_VALUE: &str = "`value` and `valueRef` are both missing";
+
+        async fn create(req: CreatePolicyRequest) -> (Option<ErrorResponse>, usize) {
+            let state = policy_state(false);
+            let refusal = match create_policy(claims(), State(state.clone()), Json(req)).await {
+                Ok((code, _)) => {
+                    assert_eq!(code, StatusCode::CREATED);
+                    None
+                }
+                Err((code, Json(body))) => {
+                    assert_eq!(code, StatusCode::BAD_REQUEST);
+                    Some(body)
+                }
+            };
+            let stored = state.policy_store.unwrap().list_policies().await.unwrap();
+            (refusal, stored.len())
+        }
+        let request = |condition: Option<PredicateNode>, expr| CreatePolicyRequest {
+            id: Some("p1".to_string()),
+            condition,
+            ..policy_request("t.p", None, PermissionAction::Write, expr)
+        };
+        let leaf = |op, attribute: &str, value| PredicateNode {
+            op,
+            attribute: Some(attribute.to_string()),
+            value: Some(value),
+            ..Default::default()
+        };
+        let of = |op, children| PredicateNode {
+            op,
+            children: Some(children),
+            ..Default::default()
+        };
+
+        // Where, what and why, in the order of `malformed_examples`.
+        let long = format!("`like` on `f` with `\"{}`: ", "_".repeat(79));
+        let lines = [
+            ("`eq` on `f`: ", NO_VALUE),
+            ("`eq` with `\"abc\"`: ", "`attribute` is missing"),
+            ("`eq` on `` with `\"abc\"`: ", EMPTY_NAME),
+            ("`gt` on `f` with `true`: ", "a number or a text"),
+            ("`in` on `f` with `[nil]`: ", "nulls only"),
+            (
+                "`between` on `f` with `[1]`: ",
+                "two numbers or of two texts",
+            ),
+            ("`startsWith` on `f` with `[\"a\"]`: ", "needs a text"),
+            ("`endsWith` on `f` with `5`: ", "needs a text"),
+            ("`regex` on `f` with `5`: ", "needs a text"),
+            ("`regex` on `f` with `\"(\"`: ", "unclosed group"),
+            ("`like` on `f` with `5`: ", "needs a text"),
+            (long.as_str(), "exceeds size limit"),
+            ("`and`: ", "`children` is missing"),
+            ("`or`: ", "`children` is missing"),
+            ("`not`: ", "exactly one"),
+            ("`not`: ", "exactly one"),
+        ];
+        let mut refused: Vec<(CreatePolicyRequest, &str, String, &str)> = Vec::new();
+        for ((_, node), (what, why)) in malformed_examples().into_iter().zip(lines) {
+            let at = format!("condition: {what}");
+            refused.push((request(Some(node), None), "condition", at, why));
+        }
+        assert_eq!(refused.len(), 16);
+        let literal = r"ab\.\*".repeat(500_000 / 6);
+        let good = || leaf(Op::Eq, "f", V::from(1));
+        let bad = || leaf(Op::Regex, "f", V::from("("));
+        for (node, at, why) in [
+            (
+                of(Op::And, vec![]),
+                "condition: `and`: ",
+                "leave the condition out",
+            ),
+            (
+                of(Op::Or, vec![]),
+                "condition: `or`: ",
+                "it holds for nobody",
+            ),
+            (
+                of(Op::Not, vec![of(Op::Or, vec![good(), bad()])]),
+                "condition.children[0].children[1]: `regex` on `f` with ",
+                "unclosed group",
+            ),
+            (
+                leaf(Op::Regex, "f", V::from(literal)),
+                "condition: `regex` on `f` with ",
+                "exceeds size limit",
+            ),
+            (
+                PredicateNode {
+                    op: Op::IsNull,
+                    ..Default::default()
+                },
+                "condition: `isNull`: ",
+                "`attribute` is missing",
+            ),
+        ] {
+            refused.push((request(Some(node), None), "condition", at.to_string(), why));
+        }
+        for (expr, at, why) in [
+            (
+                "!(data.x > null)",
+                "condition.children[0]: `eq`: ",
+                WITH_NULL,
+            ),
+            (
+                "data.x startsWith 5",
+                "condition: `startsWith` on `x` with `5`: ",
+                "needs a text",
+            ),
+            (
+                "data.x > true",
+                "condition: `gt` on `x` with `true`: ",
+                "a number or a text",
+            ),
+            (
+                "!(data == 'x')",
+                "condition.children[0]: `eq` on `` with ",
+                EMPTY_NAME,
+            ),
+            ("data == null", "condition: `isNull` on ``: ", EMPTY_NAME),
+        ] {
+            let req = request(None, Some(expr));
+            refused.push((req, "conditionExpr", at.to_string(), why));
+        }
+        for (req, field, at, why) in refused {
+            let (refusal, stored) = create(req).await;
+            let body = refusal.unwrap_or_else(|| panic!("{at} must be refused"));
+            assert_eq!(body.field.as_deref(), Some(field), "{}", body.message);
+            let line = &body.message;
+            assert!(line.starts_with(&format!("policy p1: {at}")), "{line}");
+            assert!(line.contains(why), "{at}: {line}");
+            assert!(!line.contains('\n') && line.len() < 400, "{line}");
+            assert_eq!(stored, 0, "{at}");
+        }
+
+        let list = |items: &[i64]| V::Array(items.iter().map(|i| V::from(*i)).collect());
+        let referred = |op, value_ref: &str, value| PredicateNode {
+            value,
+            value_ref: Some(value_ref.to_string()),
+            ..leaf(op, "f", V::Nil)
+        };
+        for node in [
+            leaf(Op::In, "f", list(&[])),
+            leaf(Op::ContainsAny, "f", list(&[])),
+            leaf(Op::Between, "f", list(&[9, 1])),
+            leaf(Op::In, "f", V::from(5)),
+            leaf(Op::Lt, "f", V::from("")),
+            leaf(Op::Eq, "f", V::from(false)),
+            leaf(Op::Eq, "f", V::from(0)),
+            leaf(Op::Eq, "f", V::from("")),
+            referred(Op::Regex, "data.good", None),
+            referred(Op::StartsWith, "data.zero", None),
+            referred(Op::Regex, "data.absent", None),
+            referred(Op::Regex, "data.good", Some(V::from("("))),
+        ] {
+            let label = format!("{node:?}");
+            let (refusal, stored) = create(request(Some(node), None)).await;
+            assert!(refusal.is_none(), "{label}: {refusal:?}");
+            assert_eq!(stored, 1, "{label}");
+        }
+        let (refusal, stored) = create(request(None, Some("data.x == null"))).await;
+        assert!(refusal.is_none() && stored == 1, "{refusal:?}");
+    }
+
+    /// TG-AUTHZ-003: a misspelt field beside the condition would store the policy
+    /// without it. What `GET` returns can be posted back.
+    #[tokio::test]
+    async fn a_policy_with_an_unknown_field_is_refused_by_name() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let state = policy_state(false);
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(list_policies).post(create_policy))
+            .with_state(state.clone());
+        let send = |method: &str, body: String| {
+            let request = Request::builder()
+                .method(method)
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let answer = app.clone().oneshot(request);
+            async move {
+                let answer = answer.await.unwrap();
+                let status = answer.status();
+                let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+
+        for (field, value) in [
+            ("conditon", r#"{"op":"eq","attribute":"f","value":1}"#),
+            ("conditionexpr", r#""data.f == 1""#),
+        ] {
+            let body = format!(
+                r#"{{"mapPattern":"t.p","action":"write","effect":"allow","{field}":{value}}}"#
+            );
+            let (status, answer) = send("POST", body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert!(answer.contains(field), "{answer}");
+        }
+        let store = state.policy_store.unwrap();
+        assert!(store.list_policies().await.unwrap().is_empty());
+
+        let policy = PermissionPolicy {
+            id: "keyed".to_string(),
+            map_pattern: "t.p".to_string(),
+            key_pattern: Some("{auth.id}:*".to_string()),
+            action: PermissionAction::Write,
+            effect: PolicyEffect::Allow,
+            condition: Some(parse_permission_expr("data.f == auth.id").unwrap()),
+        };
+        store.upsert_policy(policy).await.unwrap();
+        let (_, listed) = send("GET", String::new()).await;
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        let policy = listed["policies"][0].clone();
+        assert!(policy["condition"].is_object() && policy["keyPattern"].is_string());
+        store.delete_policy("keyed").await.unwrap();
+        let (status, answer) = send("POST", policy.to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let back: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(back, policy);
+    }
+
     #[tokio::test]
     async fn policy_list_returns_key_pattern() {
         let state = policy_state(false);
