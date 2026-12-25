@@ -223,7 +223,9 @@ fn check_same_place(paths: &Paths) -> anyhow::Result<()> {
 }
 
 /// With `engine.rocksdb` present, `D` holds nothing this classifier does not
-/// know, and `engine.rocksdb` is a directory.
+/// know, and `engine.rocksdb` is a directory. The name of an index list is
+/// known only where it leads to a regular file: the reader takes anything else
+/// for an empty list.
 fn check_known_entries(data_dir: &Path) -> anyhow::Result<()> {
     let l3 = || {
         refuse(
@@ -239,11 +241,11 @@ fn check_known_entries(data_dir: &Path) -> anyhow::Result<()> {
     }
     for entry in fs::read_dir(data_dir)? {
         let name = entry?.file_name();
-        if ![ROCKS_DIR, REDB_FILE, KEPT_FILE]
-            .iter()
-            .chain(&INDEX_LIST_FILES)
-            .any(|known| name == *known)
-        {
+        let is = |known: &&str| name == **known;
+        let known = [ROCKS_DIR, REDB_FILE, KEPT_FILE].iter().any(is)
+            || INDEX_LIST_FILES.iter().any(is)
+                && fs::metadata(data_dir.join(&name)).is_ok_and(|m| m.is_file());
+        if !known {
             return Err(l3());
         }
     }
@@ -1854,7 +1856,8 @@ mod tests {
     }
 
     /// The names of the index lists, and of a copy cut short, do not stop a
-    /// store from opening; without a store they are strangers as before.
+    /// store from opening when they lead to regular files; anything else under
+    /// them, and the names without a store, are strangers.
     #[test]
     fn r_c_index_lists_lie_beside_a_store_only() {
         let names = [
@@ -1868,6 +1871,25 @@ mod tests {
         for name in names {
             fs::write(root.d.join(name), b"[]").unwrap();
             drop(open(&root, &io(), &off()).unwrap_or_else(|e| panic!("{name}: {e:#}")));
+        }
+
+        for name in names {
+            let root = Root::new();
+            drop(open(&root, &io(), &off()).expect("fresh"));
+            let (at, target) = (root.d.join(name), root.root.join("list.json"));
+            std::os::unix::fs::symlink(&target, &at).unwrap();
+            let line = format!(
+                "store location: {} is not a store directory, an empty directory or absent",
+                root.d.display()
+            );
+            let dangling = open(&root, &io(), &off()).err().expect("a dangling link");
+            assert_eq!(format!("{dangling:#}"), line, "{name}");
+            fs::write(&target, b"[]").unwrap();
+            drop(open(&root, &io(), &off()).unwrap_or_else(|e| panic!("{name}: {e:#}")));
+
+            fs::remove_file(&at).unwrap();
+            fs::create_dir(&at).unwrap();
+            assert_refused(&root, &line, || open(&root, &io(), &off()));
         }
 
         for name in names {

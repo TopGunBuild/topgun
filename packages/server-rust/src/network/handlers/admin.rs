@@ -14,8 +14,9 @@
 //! - `GET /api/admin/indexes/:map/:attr/status` -- backfill progress (admin only)
 //! - `DELETE /api/admin/tenants/:tenant` -- delete a tenant's maps (admin only)
 
+use std::fs::Permissions;
 use std::io::Write as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -1567,8 +1568,10 @@ fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// Copies `old` to `new` with its permission bits, whole or not at all: a torn
-/// list would be read as an empty one.
+/// Copies `old` to `new`, whole or not at all: a torn list would be read as an
+/// empty one. The copy has the permission bits of `old` and the owner's read
+/// and write besides: the server owns it, and may have read `old` by the bits
+/// of the group.
 fn copy_whole(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
     let meta = std::fs::metadata(old)?;
     // Reading a pipe would wait for a writer that never comes.
@@ -1588,7 +1591,7 @@ fn copy_whole(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<(
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.set_permissions(meta.permissions())?;
+    file.set_permissions(Permissions::from_mode(meta.mode() | 0o600))?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, new)?;

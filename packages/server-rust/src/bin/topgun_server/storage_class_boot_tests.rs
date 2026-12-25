@@ -949,18 +949,22 @@ fn the_index_lists_are_found_from_another_working_directory() {
 }
 
 /// The lists an earlier version kept in the working directory are taken over
-/// once, and stay where they are.
+/// once, and stay where they are. The server may read and write its copy also
+/// where it could only read the old file.
 #[test]
 fn old_index_lists_are_copied_once_byte_for_byte() {
-    for torn in [false, true] {
+    // The second mode is more than a usual umask leaves to a new file.
+    for (torn, modes, copied) in [
+        (false, [0o600, 0o666], [0o600, 0o666]),
+        (true, [0o440, 0o666], [0o640, 0o666]),
+    ] {
         let mut node = Node::without_index_paths();
         let cwd = node.start_from("old");
         let olds = [cwd.join(SCALAR_LIST), cwd.join(VECTOR_LIST)];
         write_scalar_list(&olds[0], "email");
-        set_mode(&olds[0], 0o600);
+        set_mode(&olds[0], modes[0]);
         write_vector_list(&olds[1], USERS, "embedding");
-        // More than a usual umask leaves to a new file.
-        set_mode(&olds[1], 0o666);
+        set_mode(&olds[1], modes[1]);
         let bytes = olds.each_ref().map(|old| std::fs::read(old).expect("old"));
         if torn {
             // A leftover stands beside a store only: the copy follows its open.
@@ -971,13 +975,13 @@ fn old_index_lists_are_copied_once_byte_for_byte() {
         }
 
         let (child, port) = node.listens();
-        for (old, bytes) in olds.iter().zip(&bytes) {
+        for ((old, bytes), copied) in olds.iter().zip(&bytes).zip(copied) {
             let new = node.path("data").join(old.file_name().expect("a name"));
             assert_eq!(std::fs::read(&new).ok().as_ref(), Some(bytes), "the copy");
-            assert_eq!(mode(&new), mode(old), "{}", new.display());
+            assert_eq!(mode(&new), copied, "{}", new.display());
             assert_eq!(std::fs::read(old).ok().as_ref(), Some(bytes), "the old");
         }
-        assert_eq!((mode(&olds[0]), mode(&olds[1])), (0o600, 0o666));
+        assert_eq!(olds.each_ref().map(|old| mode(old)), modes);
         let left: Vec<String> = names(&node.path("data"))
             .into_iter()
             .filter(|name| Path::new(name).extension().is_some_and(|e| e == "tmp"))
