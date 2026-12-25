@@ -56,7 +56,8 @@ describe('DistributedLock', () => {
     for (let i = 0; i < 100 && FakeSocket.last === before && before.readyState !== 1; i++) {
       await flush(100);
     }
-    await flush();
+    // A socket made at the very end of a step opens one tick later.
+    await flush(1);
     FakeSocket.last.receive({ type: 'AUTH_ACK' });
     await flush();
   }
@@ -256,6 +257,85 @@ describe('DistributedLock', () => {
       await grant(1);
       expect(await now(second)).toBe(false);
       expect(lock.isLocked()).toBe(false);
+    });
+  });
+
+  // The server handles every frame in a task of its own, so answers can overtake
+  // each other, and the last request sent can be the first one handled.
+  describe('answers that overtake each other', () => {
+    test('a lease ends at the earliest end of the requests under way with it', async () => {
+      const [short, long] = [new DistributedLock(engine, NAME), new DistributedLock(engine, NAME)];
+      const other = new DistributedLock(engine, 'other');
+      void other.lock(500);
+      const first = short.lock(1000);
+      const firstFrame = lastFrame();
+      const second = long.lock(60_000);
+      await grant(1);
+      expect(await now(second)).toBe(true);
+      await grant(1, firstFrame);
+      expect(await now(first)).toBe(true);
+      await flush(999);
+      expect([short.isLocked(), long.isLocked()]).toEqual([true, true]);
+      await flush(1);
+      expect([short.isLocked(), long.isLocked()]).toEqual([false, false]);
+    });
+
+    test('an older grant after a newer one is no lock and leaves the newer', async () => {
+      const [one, two, three] = [1, 2, 3].map(() => new DistributedLock(engine, NAME));
+      await held(one, 60_000, 1);
+      const late = two.lock(60_000);
+      const lateFrame = lastFrame();
+      void one.unlock();
+      await released(true);
+      await held(three, 60_000, 2);
+      await grant(1, lateFrame);
+      expect(await now(late)).toBe(false);
+      expect([two.isLocked(), three.isLocked()]).toEqual([false, true]);
+      void three.unlock();
+      expect(lastFrame().payload.fencingToken).toBe(2);
+    });
+
+    test('an older grant that nobody waits for leaves the newer', async () => {
+      const [one, two, three] = [1, 2, 3].map(() => new DistributedLock(engine, NAME));
+      await held(one, 60_000, 1);
+      const late = two.lock(1000);
+      const lateFrame = lastFrame();
+      await flush(6000);
+      expect(await now(late)).toBe(false);
+      void one.unlock();
+      await released(true);
+      await held(three, 60_000, 2);
+      await grant(1, lateFrame);
+      expect(three.isLocked()).toBe(true);
+
+      // It has not taken the place of the newer one either, whose end stays.
+      await flush(30_000);
+      await held(three, 60_000, 2);
+      await flush(30_000);
+      expect(three.isLocked()).toBe(false);
+    });
+
+    test('a lower token for a request sent later is a new lock', async () => {
+      // Each node of a cluster counts its own tokens.
+      const lock = new DistributedLock(engine, NAME);
+      await held(lock, 1000, 5);
+      await flush(1000);
+      await held(lock, 60_000, 1);
+      expect(lock.isLocked()).toBe(true);
+    });
+
+    test('a late grant of the token held ends the lease by time', async () => {
+      const lock = new DistributedLock(engine, NAME);
+      const first = lock.lock(10_000);
+      const firstFrame = lastFrame();
+      await flush(15_000);
+      expect(await now(first)).toBe(false);
+      // The server handled the first request just before the second.
+      await held(lock, 10_000, 1);
+      await grant(1, firstFrame);
+      expect(lock.isLocked()).toBe(false);
+      void lock.unlock();
+      expect(lastFrame()).toMatchObject({ type: 'LOCK_RELEASE', payload: { fencingToken: 1 } });
     });
   });
 

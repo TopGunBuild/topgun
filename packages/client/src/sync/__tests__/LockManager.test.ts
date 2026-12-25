@@ -113,6 +113,28 @@ describe('LockManager', () => {
       expect(config.sendMessage).not.toHaveBeenCalled();
     });
 
+    test('says why it failed: refused, not sent, or the connection lost', async () => {
+      const manager = new LockManager(makeConfig());
+      const refused = manager.requestLock('lock-a', 'r', 1000);
+      manager.handleLockReleased('r', 'lock-a', false);
+      await expect(refused).rejects.toThrow('Lock not granted');
+
+      const lost = manager.requestLock('lock-a', 'l', 1000);
+      manager.onConnectionLost();
+      await expect(lost).rejects.toThrow('Connection lost');
+
+      const unsent = new LockManager(makeConfig({ sendMessage: () => false }));
+      await expect(unsent.requestLock('lock-a', 'u', 1000)).rejects.toThrow('Failed to send');
+      const throwing = new LockManager(
+        makeConfig({
+          sendMessage: () => {
+            throw new Error('not encodable');
+          },
+        }),
+      );
+      await expect(throwing.requestLock('lock-a', 't', 1000)).rejects.toThrow('not encodable');
+    });
+
     test('rejects immediately when not authenticated', async () => {
       const config = makeConfig({ isAuthenticated: jest.fn().mockReturnValue(false) });
       const manager = new LockManager(config);

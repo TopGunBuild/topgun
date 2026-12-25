@@ -26,11 +26,20 @@ const ACQUIRE_RESPONSE_GRACE_MS = 5000;
  */
 const RELEASE_RESPONSE_TIMEOUT_MS = 5000;
 
+/** An end long past, and not 0: the server may still hold the lock, so it is released. */
+const OVER_BY_TIME = 1;
+
 interface PendingLockRequest {
-  /** End of the lease a grant for this request opens; 0 for a release. */
-  until: number;
+  /** Not set for a release. */
+  acquire?: {
+    name: string;
+    /** End of the lease if this request opens it. */
+    until: number;
+    /** Token of the last lease of the name granted while this request was under way. */
+    newestToken: number;
+  };
   /** Takes the lease of a grant, or whether the server confirmed a release. */
-  settle: (answer: LockLease | boolean) => void;
+  settle: (answer: LockLease | boolean, error?: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -46,7 +55,8 @@ export class LockManager implements ILockManager {
   /**
    * The newest lease of each name, kept after its end: the server answers a repeated
    * request with the same token and does not extend the lease, so only the token
-   * shows that a grant is not a new lease.
+   * shows that a grant is not a new lease. An entry stays until the connection ends,
+   * one per name used; the server keeps its count of a name as long.
    */
   private readonly leases: Map<string, LockLease> = new Map();
 
@@ -85,10 +95,12 @@ export class LockManager implements ILockManager {
       this.pendingLockRequests.set(requestId, {
         // From the moment of sending: the server starts the lease later, so this end
         // can be early but never late.
-        until: Date.now() + leaseMs,
+        acquire: { name, until: Date.now() + leaseMs, newestToken: 0 },
         timer,
-        settle: (answer) =>
-          typeof answer === 'boolean' ? reject(new Error('Lock not granted')) : resolve(answer),
+        settle: (answer, error) =>
+          typeof answer === 'boolean'
+            ? reject(error ?? new Error('Lock not granted'))
+            : resolve(answer),
       });
 
       try {
@@ -96,9 +108,9 @@ export class LockManager implements ILockManager {
           type: 'LOCK_REQUEST',
           payload: { requestId, name, ttl: leaseMs },
         } satisfies LockRequest);
-        if (!sent) this.settle(requestId, false);
-      } catch {
-        this.settle(requestId, false);
+        if (!sent) this.settle(requestId, false, new Error('Failed to send lock request'));
+      } catch (e) {
+        this.settle(requestId, false, e);
       }
     });
   }
@@ -139,7 +151,6 @@ export class LockManager implements ILockManager {
       }, RELEASE_RESPONSE_TIMEOUT_MS);
 
       this.pendingLockRequests.set(requestId, {
-        until: 0,
         timer,
         settle: (answer) => resolve(answer === true),
       });
@@ -168,16 +179,39 @@ export class LockManager implements ILockManager {
 
   /**
    * Handle lock granted message from server.
+   *
+   * The server handles every frame in a task of its own, so neither the order in which
+   * it handled the requests nor that of its answers is the order of sending.
    */
   public handleLockGranted(requestId: string, name: string, fencingToken: number): void {
+    const request = this.pendingLockRequests.get(requestId)?.acquire;
     let lease = this.leases.get(name);
+
+    // An answer that a newer grant overtook: the server has freed this lock already.
+    // A lower token alone does not show it while somebody waits for the answer, since
+    // each node of a cluster counts its own.
+    if (fencingToken < (request ? request.newestToken : (lease?.fencingToken ?? 0))) {
+      this.settle(requestId, false);
+      return;
+    }
+
     if (lease?.fencingToken !== fencingToken) {
       // The server grants a new token only once it has freed the one before.
       if (lease) lease.until = 0;
       // A grant nobody waits for any more is kept too, as over: a later request would
       // otherwise date the same server lease from its own, later sending.
-      lease = { fencingToken, until: this.pendingLockRequests.get(requestId)?.until ?? 0 };
+      lease = { fencingToken, until: request?.until ?? OVER_BY_TIME };
       this.leases.set(name, lease);
+      // Any request under way may be the one the server handled first, and that one
+      // set the time of the lease for all.
+      for (const { acquire } of this.pendingLockRequests.values()) {
+        if (acquire?.name !== name) continue;
+        lease.until = Math.min(lease.until, acquire.until);
+        acquire.newestToken = fencingToken;
+      }
+    } else if (!request) {
+      // The request given up may have opened this lease, earlier than it is dated.
+      lease.until = Math.min(lease.until, OVER_BY_TIME);
     }
     this.settle(requestId, lease);
   }
@@ -213,14 +247,17 @@ export class LockManager implements ILockManager {
   public onConnectionLost(): void {
     for (const lease of this.leases.values()) lease.until = 0;
     this.leases.clear();
-    for (const requestId of [...this.pendingLockRequests.keys()]) this.settle(requestId, false);
+    const error = new Error('Connection lost while waiting for the lock');
+    for (const requestId of [...this.pendingLockRequests.keys()]) {
+      this.settle(requestId, false, error);
+    }
   }
 
-  private settle(requestId: string, answer: LockLease | boolean): void {
+  private settle(requestId: string, answer: LockLease | boolean, error?: unknown): void {
     const pending = this.pendingLockRequests.get(requestId);
     if (!pending) return;
     this.pendingLockRequests.delete(requestId);
     clearTimeout(pending.timer);
-    pending.settle(answer);
+    pending.settle(answer, error);
   }
 }

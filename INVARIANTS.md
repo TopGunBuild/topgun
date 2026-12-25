@@ -8755,14 +8755,21 @@ weaker than a test.
   end, the moment of sending plus `ttl` by `Date.now()`. The server starts the lease later, and does
   not extend it for a repeated request, which it answers with the same token; so a grant with the
   token already kept belongs to the lease already kept, and a grant that nobody waits for any more
-  is kept as a lease that is over.
+  is kept as a lease that is over. The server handles every frame in a task of its own, so requests
+  and answers can overtake each other. Therefore a new lease ends at the earliest end of all
+  acquires of the name under way when its grant arrives; a grant with a lower token than a lease
+  granted while its request was under way, or one that nobody waits for with a lower token than the
+  kept lease, is no lock and changes nothing; and one that nobody waits for with the token kept ends
+  that lease by its time.
   (c) *End.* A lease ends with its time, with a release, with a grant of another token, and with the
   connection (`handleConnectionLost`, `close()`, `resetConnection()`), which also forgets the
   tokens: they start again at 1 when the server restarts. `isLocked()` is `true` only while the
   handle's lease has not ended.
   (d) *Release.* `unlock()` sends a release only for a lease that runs or that ended by its time,
   so it cannot free a lock that another handle of the client took under the same token since.
-- **Not claimed:** that a write is made under the lock, since the server does not check locks on
+- **Not claimed:** the end of a lease that the server opened for a request whose wait was over, until
+  its answer arrives: a stalled server can handle that request just before the next one, which the
+  client then dates from its own sending; that a write is made under the lock, since the server does not check locks on
   writes; exclusion between handles of one client, since the holder is the connection; exclusion
   across a restart of the server or between the nodes of a cluster; and, for a client connected to
   several nodes, that the loss of one is noticed: `isLocked()` then ends only with the time, a
@@ -8772,7 +8779,8 @@ weaker than a test.
 - **Maintaining code:** `packages/client/src/sync/LockManager.ts`,
   `packages/client/src/DistributedLock.ts`; `SyncEngine.handleConnectionLost` and `closeConnection`.
 - **Enforcing test:** `packages/client/src/__tests__/DistributedLock.test.ts` (the handle, the lock
-  manager and the engine as they are, with a fake socket and clock: (a) to (d));
+  manager and the engine as they are, with a fake socket and clock: (a) to (d), answers out of order
+  included);
   `tests/integration-rust/locks.test.ts` (two clients and the real server: refusal, and the name
   free again after a release, the time, a closed holder and a restart of the server).
 - **Violation consequence:** two clients do the same work at once, each sure that it is alone.
