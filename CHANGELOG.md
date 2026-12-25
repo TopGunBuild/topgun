@@ -55,8 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be wrong, online too: name the sort field in `fields`.
 - **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
   of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
-  client, which does not show the error), or a `regex` that does not compile. Permission policies are
-  evaluated as before, except for malformed conditions, see below.
+  client, which does not show the error), or a `regex` that does not compile. This entry does not change
+  how permission policies are evaluated; what does is under `TG-AUTHZ-002` and `TG-AUTHZ-003` below.
 - **Security (server): a malformed comparison in a policy condition no longer opens access
   (`TG-AUTHZ-003`).** A `regex` that does not compile, a `startsWith` with a number, a `between` without
   two bounds, a comparison with `null` other than `== null` and `!= null`, a bare `data`: each read as
@@ -65,12 +65,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **The admin API refuses such a policy with 400,** as JSON or as `conditionExpr`, and also an `and` or
     `or` with an empty list. **A field it does not know beside the condition is refused with 422:**
     `conditon` used to give a policy without any condition.
-  - **One that is already stored fails closed:** as an allow it does not match by that part, as a deny it
-    applies. **Look for a `WARN` that names a policy at the first start:** a deny that did nothing until
-    now may shut out clients. A stored `and` or `or` with an empty list keeps its answer and is named too.
+  - **A script that creates such a policy now gets 400, so check its answer. One already stored by a
+    build of `main` since June 2026 (2.x from npm stores none) fails closed:** as an allow it does not
+    match by that part, as a deny it applies. **Look for a `WARN` that names a policy at the first start:**
+    a deny that did nothing until now may shut out clients. A stored `and` or `or` with an empty list keeps
+    its answer and is named too.
   - In a JSON `condition` use `isNull` and `isNotNull`; `"value": null` never matched anything. The field
     that names a reference is `valueRef`; the guides said `value_ref`, which the server ignores. A
     pattern that a `valueRef` names is checked at each operation.
+- **Security (server): a policy condition that compares the caller with a value of another kind no longer
+  opens access (`TG-AUTHZ-003`).** `auth.roles` is a list, so `!(auth.roles == 'banned')` was true for
+  every caller, and in builds since `TG-AUTHZ-002` so was `auth.roles != 'banned'`; 2.x compared it with a
+  field `auth.roles` of the record. The admin API refuses such a comparison with 400, for `auth.roles`,
+  `auth.id`, `auth.tenant`, `auth.kind`, `resource.map` and `resource.key` on either side
+  (`data.role == auth.roles` too), and a comparison with the whole of `auth` or `data`.
+  - **To ask for a role write `auth.roles contains 'banned'`,** which `conditionExpr` now accepts, or in
+    JSON `in` with one role and `containsAny` with several.
+  - **Policies that a script creates:** the call now fails with 400, so check its answer; the policy is
+    not stored.
+  - **Policies stored by a build of `main` since June 2026** (2.x from npm keeps none): such a comparison
+    is unknown. An `allow` with `auth.roles != 'banned'` stops matching, and a `deny` with
+    `auth.roles == 'banned'` applies to everybody. A `WARN` at the start names each policy and says what
+    to write.
+- **Security (server): a `conditionExpr` was cut at a character the parser does not know.**
+  `data.public == true & auth.id == 'bob'`, with one `&`, was stored as `data.public == true` and answered
+  with 201. It is now refused with 400. A policy that is already stored does not show it: compare the
+  `condition` in `GET /api/admin/policies` with the expression you wrote.
+- **Fixed (server): `auth.id > data.x` in a `conditionExpr` was stored as `data.x > auth.id`,** and so were
+  `>=`, `<` and `<=` with the caller on the left and the record on the right. They now mean what they say.
+  A stored policy keeps its old, reversed meaning, and the server cannot recognise it: look for `gt`,
+  `gte`, `lt`, `lte` with a `valueRef` `auth.…` in `GET /api/admin/policies` and write such a policy
+  again. If you had turned the sign yourself to make it work, turn it back.
+- **Fixed (server): a `conditionExpr` with some 500 nested `!` was stored and then kept the server from
+  starting,** and about a thousand nested parentheses ended the running server. More than 64 nested `!`
+  and `(` are now refused with 400.
 - **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
   cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
   `topic.publish` and the values in a query's filter.
