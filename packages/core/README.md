@@ -61,7 +61,6 @@ Available operators (verbose names only):
 - Comparison: `equal`, `notEqual`, `greaterThan`, `greaterThanOrEqual`, `lessThan`, `lessThanOrEqual`, `between`
 - Membership: `isIn`, `containsAll`, `containsAny`, `isNull`, `isNotNull`
 - Text: `contains` (also an element of an array), `startsWith`, `endsWith`, `like`, `regex`
-- Full-text search, in hybrid queries only: `match`, `matchPhrase`, `matchPrefix`
 - Logical: `and`, `or`, `not`
 
 ### Hybrid Logical Clock

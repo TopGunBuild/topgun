@@ -41,8 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and write its rows again before you upgrade.
 - **Fixed (client, react, server): `where: { owner: undefined }` returned every row.** With a 3.0
   client it returns none; a 2.x client still sends the query without the condition, so update the
-  clients. `where: { owner: null }` returns none either: use `isNull`. `useQuery` and `useHybridQuery`
-  kept the rows of the query before when only an `undefined` was added.
+  clients. `where: { owner: null }` returns none either: use `isNull`. `useQuery` kept the
+  rows of the query before when only an `undefined` was added.
 - **Fixed (server): a query with both `where` and `predicate`** was answered by `where` alone and updated
   by `predicate` alone. Both must hold now. A nested path in `where`, and `_key` in a filter, gave rows
   that left the list at their next change. `_key` in a query's filter is always the key of the record,
@@ -76,8 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before, it gave all. If `fields` leaves out a sort field, the right rows are shown but their order may
   be wrong, online too: name the sort field in `fields`.
 - **Changed (server, protocol): a query the server cannot read is answered with `QUERY_FAILED`** instead
-  of silence: an operator it does not know (`Predicates.match` in a plain query, `contains` from a 2.x
-  client, which does not show the error), or a `regex` that does not compile. This entry does not change
+  of silence: an operator it does not know (`Predicates.match` or `contains` from a 2.x client,
+  which does not show the error), or a `regex` that does not compile. This entry does not change
   how permission policies are evaluated; what does is under `TG-AUTHZ-002` and `TG-AUTHZ-003` below.
 - **Security (server): a malformed comparison in a policy condition no longer opens access
   (`TG-AUTHZ-003`).** A `regex` that does not compile, a `startsWith` with a number, a `between` without
@@ -175,6 +175,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ranked text search on the server; `FullTextIndex` from `@topgunbuild/core` for ranked text search
     over records you hold on the device. If you used the maps without a client, use `LWWMap` / `ORMap`
     and filter with `evaluatePredicate`.
+- **Removed (breaking, client, react and core): `client.hybridQuery()`, `useHybridQuery` and the
+  full-text predicates.** With a full-text condition no server ever answered a hybrid query, so the list
+  stayed empty. Without one it showed only what the device held, read once.
+  - **Use instead:** without a text, `client.query` or `useQuery` with the same `where`, `predicate`,
+    `sort` and `limit`; a row is the record itself with `_key`, not `{ value, _key }`. With a text,
+    `client.search` or `useSearch` with a `limit`, and a filter over `result.value`: see "Search and
+    filter together" in the guide on search. The `predicate` of `hybridSearch` does not do this: it does
+    not restrict the text results.
+  - Gone from `@topgunbuild/client`: `HybridQueryHandle`, `HybridQueryFilter`, `HybridResultItem`,
+    `HybridResultSource`, and `subscribeToHybridQuery`, `unsubscribeFromHybridQuery` and
+    `runLocalHybridQuery` of `SyncEngine`. From `@topgunbuild/react`: `UseHybridQueryOptions` and
+    `UseHybridQueryResult`.
+  - Gone from `@topgunbuild/core`: `Predicates.match`, `matchPhrase`, `matchPrefix` and `multiMatch`, the
+    type `MatchOptions` and the fields of `PredicateNode` for them. No query accepted them: the server
+    answered with an error, and offline `not(match(…))` returned every row. For words in a text use
+    `client.search`, or `Predicates.contains` and `like`, which also work offline.
+  - `query`, `search`, `hybridSearch`, `hybridSearchSubscribe` and their hooks are unchanged.
 - **Removed (breaking, client and core): `executeOnKey` and `executeOnKeys`,** with `BuiltInProcessors`,
   `EntryProcessorDef`, `EntryProcessorDefSchema`, `EntryProcessorFn`, `EntryProcessorResult`,
   `validateProcessorCode`, `FORBIDDEN_PATTERNS`, `DEFAULT_PROCESSOR_RATE_LIMITS` and
@@ -542,7 +559,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   meanwhile; a page of `loadMore()` that arrives late no longer replaces a newer live row; a listener
   that subscribes again offline to a query object it had left is given the rows the object kept,
   where it used to hear nothing. Not covered:
-  queries with a `cursor`, hybrid queries and live searches, which show an own write at the server's
+  queries with a `cursor` and live searches, which show an own write at the server's
   update; OR-Map entries, which are no query rows. After several quick writes of one key the
   query may end on an earlier one of them, if that is the one the server applied last. Against a server
   that does not confirm writes (every published 2.x) and in cluster mode the own value stays after the
@@ -1961,8 +1978,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stop rendering the hook or pass a real name. The rule covers exactly these methods:
   `getMap` and `getORMap` (the full client rule, `:` included) and `query`, `queryOnce`,
   `queryOncePaged` and `useQuery` (the same rule without the `:` restriction, so a map that
-  already has `:` in its name can still be read). `search`, `vectorSearch`,
-  `searchSubscribe` and `hybridQuery` are not covered.
+  already has `:` in its name can still be read). `search`, `vectorSearch` and
+  `searchSubscribe` are not covered.
 - **Fixed (server):** a server whose background flush stops working no longer keeps
   accepting writes it will never store. Before, if the background task that carries
   acknowledged writes to the store crashed, the server went on acknowledging writes, reported

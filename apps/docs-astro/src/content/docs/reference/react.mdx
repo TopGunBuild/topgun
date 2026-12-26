@@ -342,31 +342,6 @@ function useSearch<T = unknown>(
 - An empty text gives no rows and asks nobody. With `debounceMs` the old text and its rows stay until the delay is over.
 - Options are compared by content, so you can write them in the call.
 
-### `useHybridQuery<T>`
-
-Combine FTS predicates with traditional filter predicates (`where`/`sort`/`limit`/`cursor`) in one query. Results include `_score` for FTS ranking.
-
-```tsx
-import { useHybridQuery } from '@topgunbuild/react';
-import { Predicates } from '@topgunbuild/core';
-
-const { results } = useHybridQuery<Article>('articles', {
-  predicate: Predicates.and(
-    Predicates.match('body', 'machine learning'),
-    Predicates.equal('category', 'tech')
-  ),
-  sort: { _score: 'desc' },
-  limit: 20,
-});
-```
-
-```typescript
-function useHybridQuery<T = unknown>(
-  mapName: string,
-  filter?: HybridQueryFilter,
-): { data: HybridResultItem<T>[]; loading: boolean; error: Error | null; nextCursor?: string; hasMore: boolean }
-```
-
 ### `useVectorSearch`
 
 ANN vector search via the HNSW index.
