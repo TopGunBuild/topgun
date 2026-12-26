@@ -25,7 +25,8 @@ const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 
 const BUNDLE_BUDGET_GZIP = 80_500;
 
 const names = (text) => text.trim().split(/\s+/);
-// The indexed maps answer some queries wrongly, and no server runs an entry processor or a resolver.
+// The indexed maps answer some queries wrongly, no server runs an entry processor or a resolver, and
+// none answers a full-text predicate.
 const NOT_IN_CORE = names(`
   IndexedLWWMap IndexedORMap ORMapQueryResult ORMapSearchResult
   SimpleAttribute MultiValueAttribute simpleAttribute multiAttribute Attribute
@@ -53,6 +54,7 @@ const NOT_IN_CORE = names(`
   BuiltInResolvers ConflictResolverDefSchema validateResolverCode RESOLVER_FORBIDDEN_PATTERNS
   DEFAULT_RESOLVER_RATE_LIMITS compareHLCTimestamps deepMerge ConflictResolverDef ConflictResolverFn
   MergeContext MergeResult ResolverRateLimitConfig MergeRejection
+  MatchOptions
 `);
 // What the other packages import, the messages of the wire, and the full-text search.
 const CORE_VALUES = names(`
@@ -71,7 +73,7 @@ const CORE_TYPES = names(`
   Aggregation AuthAckMessage AuthFailMessage AuthMessage BatchMessage CircuitBreakerConfig
   ClusterClientConfig ConnectionPoolConfig ConnectionState DeviceAckMessage
   DeviceHelloMessage ErrorMessage GcPruneMessage JournalEvent JournalEventType LWWRecord
-  ListResolversResponse MatchOptions MergeRejectedMessage NodeHealth
+  ListResolversResponse MergeRejectedMessage NodeHealth
   ORMapDiffResponsePayload ORMapRecord ORMapSyncRespBucketsPayload ORMapSyncRespLeafPayload
   ORMapSyncRespRootPayload OpAckMessage OpRejectedMessage PNCounter PNCounterState
   PNCounterStateObject PartitionChange PartitionMap PartitionMapDeltaMessage PartitionMapMessage
@@ -86,13 +88,24 @@ const CORE_TYPES = names(`
   FTSTokenizerOptions TermInfo Posting BM25Options ScoredDocument FullTextIndexConfig
   FTSSearchOptions FTSSearchResult SerializedIndex
 `);
-const NOT_IN_CLIENT = names('ConflictResolverClient ResolverInfo RegisterResult');
-const CLIENT_VALUES = names('RecordSyncStateTracker');
-const NOT_IN_REACT = names('useMergeRejections UseMergeRejectionsOptions UseMergeRejectionsResult');
-const REACT_VALUES = names('useWriteRejections useSyncState');
-const NOT_ON_THE_CLIENT = names(
-  'executeOnKey executeOnKeys getConflictResolvers getConflictResolverClient',
-);
+// No server answers a hybrid query. A hybrid search is another call, which stays.
+const NOT_IN_CLIENT = names(`
+  ConflictResolverClient ResolverInfo RegisterResult
+  HybridQueryHandle HybridQueryFilter HybridResultItem HybridResultSource
+`);
+const CLIENT_VALUES = names('RecordSyncStateTracker QueryHandle SearchHandle HybridSearchHandle');
+const NOT_IN_REACT = names(`
+  useMergeRejections UseMergeRejectionsOptions UseMergeRejectionsResult
+  useHybridQuery UseHybridQueryOptions UseHybridQueryResult
+`);
+const REACT_VALUES = names(`
+  useWriteRejections useSyncState useQuery useSearch useHybridSearch useHybridSearchSubscribe
+`);
+const NOT_ON_THE_CLIENT = names(`
+  executeOnKey executeOnKeys getConflictResolvers getConflictResolverClient
+  hybridQuery subscribeToHybridQuery unsubscribeFromHybridQuery runLocalHybridQuery
+`);
+const NOT_ON_PREDICATES = names('match matchPhrase matchPrefix multiMatch');
 
 const storage = () => {
   const never = () => undefined;
@@ -227,7 +240,21 @@ async function coreFiles() {
     throw new Error(`it ships modules that src/index.ts does not reach: ${extra.join(', ')}`);
 }
 
-/** No server runs an entry processor or a resolver, so nothing may offer one, not even the engine. */
+/** No query accepts a full-text predicate: a server refuses it, and offline its `not` matches every row. */
+async function predicateMethods() {
+  const problems = [];
+  for (const [format, load] of FORMATS) {
+    const { Predicates } = await load('core');
+    const extra = NOT_ON_PREDICATES.filter((method) => method in Predicates);
+    if (extra.length > 0) problems.push(`${format} Predicates has ${extra.join(', ')}`);
+  }
+  if (problems.length > 0) throw new Error(problems.join('\n     '));
+}
+
+/**
+ * No server runs an entry processor or a resolver, and none answers a hybrid query, so nothing may
+ * offer one, not even the engine.
+ */
 async function clientMethods() {
   const problems = [];
   const compare = (where, has) => {
@@ -271,6 +298,7 @@ for (const [what, check] of [
   ['exports of client', () => packageExports('client', NOT_IN_CLIENT, CLIENT_VALUES)],
   ['exports of react', () => packageExports('react', NOT_IN_REACT, REACT_VALUES)],
   ['files of core', coreFiles],
+  ['predicates of core', predicateMethods],
   ['methods of the client', clientMethods],
 ]) {
   try {
