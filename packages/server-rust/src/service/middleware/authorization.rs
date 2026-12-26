@@ -2933,6 +2933,15 @@ mod tests {
                     or_remove(beside(&[("x", 1)])),
                     always,
                 ),
+                (
+                    "a put beside a null add",
+                    base::ClientOp {
+                        or_record: Some(None),
+                        or_tag: Some(Some("1:0:c".to_string())),
+                        ..put(of(&[("x", 2)]))
+                    },
+                    [true, false, true],
+                ),
                 ("an OR add", add(None), never),
                 ("an OR add beside {}", add(of(&[])), never),
                 ("an OR add beside x: 2", add(of(&[("x", 2)])), never),
@@ -2998,13 +3007,16 @@ mod tests {
             }
         }
 
-        /// TG-AUTHZ-003: a put is allowed only if its value is allowed both as it was
-        /// sent and as it is stored.
+        /// TG-AUTHZ-003: under a condition on a record field a put is refused if the
+        /// condition, the store and a client could each read its value differently,
+        /// whatever the policy's effect; any other value is judged once, by content.
         #[tokio::test]
-        #[allow(clippy::too_many_lines)] // one row for each way the two differ
-        async fn a_put_is_judged_as_sent_and_as_stored() {
+        #[allow(clippy::too_many_lines)] // one row for each way a value can be read
+        async fn a_put_that_can_be_read_in_two_ways_is_refused() {
             use base::{PredicateNode, PredicateOp as Op};
             use rmpv::Value as V;
+            use PermissionAction::{Read, Write};
+            use PolicyEffect::{Allow, Deny};
 
             let s = |text: &str| V::from(text);
             let map = |fields: &[(V, V)]| V::Map(fields.to_vec());
@@ -3031,6 +3043,14 @@ mod tests {
             let (ok, bad) = (|| s("ok"), || s("bad"));
             let date = || V::Ext(-1, vec![0, 0, 0, 1]);
             let above = || V::from(u64::MAX);
+            let over = |attribute: &str| is(Op::Gt, attribute, V::from(1000));
+            // What the TypeScript client reads as the number 5000.
+            let big = || V::Ext(0x42, 5000_i64.to_be_bytes().to_vec());
+            let both = |a, b| PredicateNode {
+                op: Op::And,
+                children: Some(vec![a, b]),
+                ..Default::default()
+            };
             let ab = |a: V, b: V| map(&[(s("a"), a), (s("b"), b)]);
             let ba = |a: V, b: V| map(&[(s("b"), b), (s("a"), a)]);
             let one_two = || ab(V::from(1), V::from(2));
@@ -3095,10 +3115,101 @@ mod tests {
                     neither,
                 ),
                 (
-                    "a name of bytes forges no other",
+                    "the name null",
+                    is_bad("null"),
+                    map(&[(V::Nil, bad())]),
+                    neither,
+                ),
+                (
+                    "the name 5.0",
+                    is_bad("5"),
+                    map(&[(V::F64(5.0), bad())]),
+                    neither,
+                ),
+                (
+                    "a name of bytes",
                     is_bad("x"),
                     map(&[(V::Binary(b"x".to_vec()), bad())]),
-                    deny,
+                    neither,
+                ),
+                (
+                    "a name of bytes that is no text",
+                    is_bad("x"),
+                    map(&[(V::Binary(vec![0xff]), bad())]),
+                    neither,
+                ),
+                (
+                    "x three times, bad in the middle",
+                    is_bad("x"),
+                    map(&[
+                        (s("x"), ok()),
+                        (s("y"), ok()),
+                        (s("x"), bad()),
+                        (s("x"), ok()),
+                    ]),
+                    neither,
+                ),
+                ("x twice, the same", is_bad("x"), twice(ok(), ok()), neither),
+                (
+                    "0, then 2^64-1",
+                    over("x"),
+                    twice(V::from(0), above()),
+                    neither,
+                ),
+                (
+                    "0, then 2^64-1, in an object",
+                    over("o.x"),
+                    map(&[(s("o"), twice(V::from(0), above()))]),
+                    neither,
+                ),
+                (
+                    "not, 0, then 2^64-1",
+                    not(is(Op::Lt, "x", V::from(1000))),
+                    twice(V::from(0), above()),
+                    neither,
+                ),
+                (
+                    "a text, then a date",
+                    both(null(Op::IsNotNull), is(Op::Neq, "x", ok())),
+                    twice(ok(), date()),
+                    neither,
+                ),
+                ("an extension of 5000", over("x"), x(big()), neither),
+                (
+                    "an extension of 5000, in an object",
+                    over("o.x"),
+                    map(&[(s("o"), x(big()))]),
+                    neither,
+                ),
+                (
+                    "a date in a list, beside x",
+                    is_bad("x"),
+                    map(&[(s("x"), ok()), (s("l"), V::Array(vec![date()]))]),
+                    neither,
+                ),
+                (
+                    "a name twice in an object in a list, beside x",
+                    is_bad("x"),
+                    map(&[(s("x"), ok()), (s("l"), V::Array(vec![twice(ok(), bad())]))]),
+                    neither,
+                ),
+                (
+                    "one name in several objects",
+                    is_bad("x"),
+                    map(&[
+                        (s("x"), bad()),
+                        (s("o"), x(bad())),
+                        (s("l"), V::Array(vec![x(ok()), x(ok())])),
+                    ]),
+                    allow,
+                ),
+                ("2^63", over("x"), x(V::from(1_u64 << 63)), neither),
+                ("2^63-1", over("x"), x(V::from(i64::MAX)), allow),
+                (
+                    "-2^63",
+                    is(Op::Lt, "x", V::from(0)),
+                    x(V::from(i64::MIN)),
+                    allow,
                 ),
                 (
                     "2^64-1 < 0",
@@ -3120,12 +3231,17 @@ mod tests {
                     neither,
                 ),
                 ("null is null", null(Op::IsNull), x(V::Nil), allow),
-                ("a date as the whole value", null(Op::IsNull), date(), allow),
+                (
+                    "a date as the whole value",
+                    null(Op::IsNull),
+                    date(),
+                    neither,
+                ),
                 (
                     "not, a date as the whole value",
                     not(is(Op::Eq, "x", V::from(1))),
                     date(),
-                    allow,
+                    neither,
                 ),
                 (
                     "F32 alone",
@@ -3238,6 +3354,30 @@ mod tests {
                     *verdict = admitted(&policy, op_of(put)).await;
                 }
                 assert_eq!(verdicts, [expected.0, expected.1], "{label}: {value}");
+            }
+
+            // Only where a policy on writes to the map names a record field, and
+            // then for every key: a `keyPattern` does not narrow it.
+            for (effect, action, key_pattern, condition, expected) in [
+                (Allow, Write, None, "auth.id == 'user'", true),
+                (Deny, Write, None, "auth.id == 'other'", true),
+                (Deny, Read, None, "data.x == 1", true),
+                (Deny, Write, Some("no:*"), "data.x == 1", false),
+            ] {
+                let policy = conditional(effect, action, key_pattern, condition).await;
+                for value in [twice(ok(), ok()), x(date()), x(above())] {
+                    let put = base::ClientOp {
+                        map_name: "m".to_string(),
+                        key: "k".to_string(),
+                        record: Some(Some(lww_record(Some(value.clone())))),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        admitted(&policy, op_of(put)).await,
+                        expected,
+                        "{effect:?} {action:?} {key_pattern:?} if {condition}: {value}"
+                    );
+                }
             }
         }
     }

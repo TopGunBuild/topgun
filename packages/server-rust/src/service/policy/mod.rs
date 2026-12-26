@@ -15,10 +15,7 @@ use topgun_core::messages::base::{PredicateNode, PredicateOp};
 use topgun_core::types::PrincipalKind;
 use utoipa::ToSchema;
 
-use crate::service::domain::crdt::rmpv_to_value;
-use crate::service::domain::predicate::{
-    compile_pattern, malformed, names_record_field, value_to_rmpv,
-};
+use crate::service::domain::predicate::{compile_pattern, malformed, names_record_field};
 
 // rmpv is used for auth context construction in PolicyEvaluator::evaluate.
 
@@ -568,18 +565,46 @@ fn unseen_record_field(policy: &PermissionPolicy) -> Option<(String, String)> {
     let reason = match policy.action {
         PermissionAction::Write => return None,
         PermissionAction::Read => {
-            "a read is decided for the whole map and sees no record. Leave the record field \
-             out; to keep records apart, give them maps of their own, such as `{auth.id}.notes`"
+            "a read is decided for the whole map and sees no record. Do not just drop the record \
+             field from an allow: it would then open every record. To keep records apart, give \
+             them maps of their own, such as `{auth.id}.notes`"
         }
         PermissionAction::All => {
-            "only a write shows its record. Write one policy for `write` with this condition, \
-             and one for `read` without record fields"
+            "only a write shows its record. Send this condition in a policy for `write`. Reads \
+             need a policy of their own that asks about the caller or the map only; an allow \
+             without a condition opens every record of the map"
         }
         PermissionAction::Remove => "a remove shows no record",
     };
     find_node(policy.condition.as_ref()?, "condition", &|node| {
         names_record_field(node).then(|| reason.to_string())
     })
+}
+
+/// Whether the condition, the store and every client read the same in `value`.
+///
+/// Of a name sent twice the condition takes the first and the others the last; a
+/// name that is no text, an extension and an integer above `i64::MAX` are each
+/// another thing to one of them. What else differs, the order of the names and the
+/// width of a float, is no difference to a condition.
+fn one_reading(value: &rmpv::Value) -> bool {
+    match value {
+        rmpv::Value::Ext(..) => false,
+        rmpv::Value::Integer(n) => n.as_i64().is_some(),
+        rmpv::Value::Array(items) => items.iter().all(one_reading),
+        rmpv::Value::Map(fields) => {
+            let mut names = Vec::with_capacity(fields.len());
+            for (name, value) in fields {
+                match name.as_str() {
+                    Some(name) if one_reading(value) => names.push(name),
+                    _ => return false,
+                }
+            }
+            names.sort_unstable();
+            names.windows(2).all(|pair| pair[0] != pair[1])
+        }
+        _ => true,
+    }
 }
 
 /// Whether any node of a condition names a record field.
@@ -747,11 +772,24 @@ fn condition_warnings(policy: &PermissionPolicy) -> [Option<String>; 3] {
         .map(|(place, whom)| format!("policy {id}: {place} without children holds for {whom}")),
         unseen_record_field(policy).map(|(place, _)| {
             let action = format!("{:?}", policy.action).to_lowercase();
+            let advice = match policy.action {
+                PermissionAction::Read => {
+                    "A read condition can ask about the caller and the map only. Do not just drop \
+                     the record field from an allow: it would then open every record of the map"
+                }
+                PermissionAction::Remove => {
+                    "No operation is judged as `remove`: this policy has no effect and can be deleted"
+                }
+                PermissionAction::All | PermissionAction::Write => {
+                    "For writes, send it with the action `write`. A policy for `read` can ask about \
+                     the caller and the map only; an allow without a condition opens every record \
+                     of the map to every caller"
+                }
+            };
             format!(
                 "policy {id}: {place}: names a record field, and the policy is for `{action}`: \
                  where an operation shows no record this is unknown; it cannot make an allow \
-                 match, nor keep a deny from applying. Write a policy for `write` with it, and \
-                 one for `read` without"
+                 match, nor keep a deny from applying. {advice}"
             )
         }),
     ]
@@ -1108,14 +1146,19 @@ impl MapRules<'_> {
     /// The decision for one `key`, `None` for an operation that names none, and
     /// the record `data`; see [`PolicyEvaluator::evaluate_key`].
     ///
-    /// A put is judged on its value as it was sent, which live queries, synced
-    /// maps and the journal hand out, and as it is stored, which queries and sync
-    /// hand out later; both must be allowed. The two can differ (a name sent
-    /// twice, a number out of range), and the client chooses the bytes.
+    /// Under a condition on a record field a value that is not [`one_reading`] is
+    /// refused, whatever the effect of the policy: a live client or the store would
+    /// hold another value than the condition judged, and the sender chooses the
+    /// bytes.
     #[must_use]
     pub(crate) fn decide(&self, key: Option<&str>, data: &rmpv::Value) -> PolicyDecision {
+        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
+
         if let Some(verdict) = self.verdict {
             return verdict;
+        }
+        if self.on_record && !one_reading(data) {
+            return PolicyDecision::Deny;
         }
         let mut resource_value = vec![(
             rmpv::Value::String("map".into()),
@@ -1128,32 +1171,6 @@ impl MapRules<'_> {
             ));
         }
         let resource_value = rmpv::Value::Map(resource_value);
-
-        let as_sent = self.judge(key, data, &resource_value);
-        let has_a_value = match data {
-            rmpv::Value::Nil => false,
-            rmpv::Value::Map(fields) => !fields.is_empty(),
-            _ => true,
-        };
-        if as_sent == PolicyDecision::Deny || !has_a_value || !self.on_record {
-            return as_sent;
-        }
-        let as_stored = match value_to_rmpv(&rmpv_to_value(data)) {
-            // Stored as null, but shown: `Nil` would say that it is not.
-            rmpv::Value::Nil => rmpv::Value::Map(Vec::new()),
-            value => value,
-        };
-        self.judge(key, &as_stored, &resource_value)
-    }
-
-    /// The decision on `data` in one form.
-    fn judge(
-        &self,
-        key: Option<&str>,
-        data: &rmpv::Value,
-        resource: &rmpv::Value,
-    ) -> PolicyDecision {
-        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
 
         // Evaluate conditions and collect policies that pass.
         let mut effective: Vec<&PermissionPolicy> = Vec::new();
@@ -1170,7 +1187,7 @@ impl MapRules<'_> {
                         auth: self.auth.as_ref(),
                         data,
                     };
-                    evaluate_policy_condition_on(condition, &ctx, unknown, resource)
+                    evaluate_policy_condition_on(condition, &ctx, unknown, &resource_value)
                 };
                 if !applies(data) {
                     continue;
@@ -2976,8 +2993,24 @@ mod tests {
         const ALL: &str = "names a record field, and the policy is for `all`: ";
         const REMOVES: &str = "names a record field, and the policy is for `remove`: ";
         const RULE: &str = "where an operation shows no record this is unknown; it cannot make \
-             an allow match, nor keep a deny from applying. Write a policy for `write` with it, \
-             and one for `read` without";
+             an allow match, nor keep a deny from applying. ";
+        const ADVICE: [(&str, &str); 3] = [
+            (
+                READS,
+                "A read condition can ask about the caller and the map only. Do not just drop the \
+                 record field from an allow: it would then open every record of the map",
+            ),
+            (
+                ALL,
+                "For writes, send it with the action `write`. A policy for `read` can ask about \
+                 the caller and the map only; an allow without a condition opens every record of \
+                 the map to every caller",
+            ),
+            (
+                REMOVES,
+                "No operation is judged as `remove`: this policy has no effect and can be deleted",
+            ),
+        ];
         let secret = || leaf(Op::Eq, "secret", true.into());
         let by_reference = PredicateNode {
             value: None,
@@ -3071,8 +3104,12 @@ mod tests {
             for (line, (place, reason)) in lines.iter().zip(expected) {
                 assert!(line.contains(" WARN "), "{line}");
                 assert!(line.contains(&format!("policy {id}: {place}")), "{line}");
-                assert!(line.contains(reason), "{line}");
-                assert_eq!(line.contains(RULE), reason.starts_with("names a"), "{line}");
+                let advice = ADVICE.iter().find(|(action, _)| action == reason);
+                let text = advice.map_or((*reason).to_string(), |(action, advice)| {
+                    format!("{action}{RULE}{advice}")
+                });
+                assert!(line.contains(&text), "{line}");
+                assert_eq!(line.contains(RULE), advice.is_some(), "{line}");
             }
         }
     }

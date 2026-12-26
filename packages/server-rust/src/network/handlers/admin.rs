@@ -3828,11 +3828,12 @@ mod tenant_tests {
         use topgun_core::messages::base::PredicateNode;
         use PermissionAction::{All, Read, Remove, Write};
 
-        const READS: &str = "a read is decided for the whole map and sees no record. Leave the \
-             record field out; to keep records apart, give them maps of their own, such as \
-             `{auth.id}.notes`";
-        const ALL: &str = "only a write shows its record. Write one policy for `write` with this \
-             condition, and one for `read` without record fields";
+        const READS: &str = "a read is decided for the whole map and sees no record. Do not just \
+             drop the record field from an allow: it would then open every record. To keep records \
+             apart, give them maps of their own, such as `{auth.id}.notes`";
+        const ALL: &str = "only a write shows its record. Send this condition in a policy for \
+             `write`. Reads need a policy of their own that asks about the caller or the map only; \
+             an allow without a condition opens every record of the map";
         const REMOVES: &str = "a remove shows no record";
 
         async fn create(

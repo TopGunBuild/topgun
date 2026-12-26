@@ -10628,9 +10628,29 @@ mod tests {
 
     // -- What a policy condition is asked about --
 
-    /// TG-AUTHZ-003: the layer allows an op exactly if the condition allows both what
-    /// was sent and what the service stores of it, read back after the same op ran
-    /// without the layer.
+    /// What a value says: names sorted, floats of one width. Two values that say the
+    /// same are one to a condition.
+    fn content(value: &rmpv::Value) -> String {
+        match value {
+            rmpv::Value::Map(fields) => {
+                let mut fields: Vec<String> = (fields.iter())
+                    .map(|(name, value)| format!("{name:?}: {}", content(value)))
+                    .collect();
+                fields.sort();
+                format!("{{{}}}", fields.join(", "))
+            }
+            rmpv::Value::Array(items) => {
+                let items: Vec<String> = items.iter().map(content).collect();
+                format!("[{}]", items.join(", "))
+            }
+            rmpv::Value::F32(n) => format!("{:?}", rmpv::Value::F64(f64::from(*n))),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// TG-AUTHZ-003: the layer allows an op exactly if what the service stores of it,
+    /// read back after the same op ran without the layer, says what was sent, and the
+    /// condition allows it.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn what_a_condition_judges_is_what_the_service_stores() {
@@ -10715,14 +10735,14 @@ mod tests {
 
         const TAG: &str = "1:0:c";
         let mut rng = StdRng::seed_from_u64(478);
-        let (mut only_sent, mut only_stored, mut refused, mut allowed) = (0, 0, 0, 0);
-        let mut unseen = 0;
+        let (mut altered, mut refused, mut allowed) = (0, 0, 0);
+        let (mut unseen, mut null_adds) = (0, 0);
         for case in 0..6_000 {
             // Mostly puts; else any mix of what decides the class of an op.
             let plain_put = rng.random_bool(0.7);
             let mut some = |chance: f64| !plain_put && rng.random_bool(chance);
-            let (typed, tombstone, with_add, with_tag) =
-                (some(0.3), some(0.1), some(0.4), some(0.4));
+            let (typed, tombstone, with_add, null_add, with_tag) =
+                (some(0.3), some(0.1), some(0.4), some(0.6), some(0.4));
             let no_record = some(0.4);
             let sent = if rng.random_bool(0.9) {
                 object(&mut rng, 0)
@@ -10750,7 +10770,11 @@ mod tests {
                     (false, true) => None,
                     (false, false) => Some(Some(record.clone())),
                 },
-                or_record: with_add.then_some(Some(add)),
+                or_record: match (with_add, null_add) {
+                    (true, _) => Some(Some(add)),
+                    (false, true) => Some(None),
+                    (false, false) => None,
+                },
                 or_tag: with_tag.then(|| Some(TAG.to_string())),
                 ..Default::default()
             };
@@ -10798,7 +10822,8 @@ mod tests {
                 let ctx = EvalContext { auth: None, data };
                 evaluate_policy_condition_on(&condition, &ctx, deny, &resource) != deny
             };
-            let (sent_allows, stored_allows) = (allows(&as_sent), allows(&as_stored));
+            let same = content(&as_sent) == content(&as_stored);
+            let expected = same && allows(&as_stored);
 
             let policies = Arc::new(InMemoryPolicyStore::new());
             let rule = |id: &str, effect, condition| PermissionPolicy {
@@ -10822,7 +10847,10 @@ mod tests {
 
             let label = format!("case {case}: {effect:?} if {condition:?} on {op:?}");
             let stored = read(factory).await;
-            if sent_allows && stored_allows {
+            if same {
+                assert_eq!(allows(&as_sent), allows(&as_stored), "{label}");
+            }
+            if expected {
                 assert!(result.is_ok(), "{label}: {result:?}");
                 assert_eq!(format!("{stored:?}"), format!("{applied:?}"), "{label}");
                 allowed += 1;
@@ -10834,20 +10862,18 @@ mod tests {
                 assert!(stored.is_none(), "{label}: {stored:?}");
                 refused += 1;
             }
-            only_sent += u32::from(sent_allows && !stored_allows);
-            only_stored += u32::from(!sent_allows && stored_allows);
+            altered += u32::from(!same);
             unseen += u32::from(as_sent.is_nil());
+            let put_of_a_value =
+                matches!(&applied, Some(RecordValue::Lww { value, .. }) if *value != Value::Null);
+            null_adds += u32::from(op.or_record == Some(None) && with_tag && put_of_a_value);
         }
         eprintln!(
-            "only as sent {only_sent}, only as stored {only_stored}, refused {refused}, \
-             allowed {allowed}, not shown {unseen}"
+            "stored as another value {altered}, refused {refused}, allowed {allowed}, \
+             not shown {unseen}, puts beside a null add {null_adds}"
         );
-        assert!(
-            only_sent >= 20 && only_stored >= 20,
-            "{only_sent}, {only_stored}"
-        );
-        assert!(only_sent + only_stored >= 100, "{only_sent}, {only_stored}");
-        assert!(refused >= 500 && allowed >= 500 && unseen >= 100);
+        assert!(altered >= 500 && refused >= 500 && allowed >= 500);
+        assert!(unseen >= 100 && null_adds >= 50);
     }
 
     // -- Tombstone-bytes gauge is residency-independent --
