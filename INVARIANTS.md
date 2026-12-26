@@ -5412,11 +5412,14 @@ weaker than a test.
     cache, with the captured record. A captured remove is no match, whatever the index says by then:
     if it holds the key again, the write that brought it back is still to be notified and follows by
     itself. Nothing of the registration is sent before the close.
-  - **A skipped write supersedes the events before it.** An event carries the write generation it
-    raised, and the observer keeps the generation of its last skipped write. Phase 2 and phase 3
-    each leave out an older event that is still queued: it would put an older record of a key back,
-    and the skipped write has no event that corrects it. No search misses it: none was registered at
-    the skip, and one registered later starts from an index populated at that generation or later.
+  - **Nobody takes an event it already holds.** A write raises the map's write generation once the
+    engine holds it, and its event carries that generation. The index and the replay log keep the
+    generation their population started at, read before its scan; a live search keeps its
+    `covered_since`, read before its snapshot. So each holds every write up to its value, or a later
+    one of the same key, and leaves out an event at or below it: in phase 2, in the log, at the
+    close and live. Such an event can still be queued when a later write of its key was skipped, and
+    no event would correct what it brings back. A write above the value of a live search is never
+    skipped; one above that of the index is queued, or marks the map for a new population.
   - **The record is shared and expires.** A write's value is converted once and held once (`Arc`)
     by its event, the replay log and all captures, and encoded once, for the first update that
     sends it. It carries its expiry and the kind of its map;
@@ -5463,7 +5466,9 @@ weaker than a test.
   - Frames of a replaced registration of the same `(connection, id)`.
   - A `Clear` whose phase 3 runs after another partition's batch indexed a key after the clear:
     the close (or, for a closed subscription, the live clear path, as before) sends `LEAVE` for
-    that key. `Clear` has no production caller.
+    that key. Nor a `Clear` made just before a population or a subscribe reads its generation: the
+    store raises the generation before it empties the engine, unlike a write (`TG-READ-001`). `Clear`
+    has no production caller.
   - Bounds on the capture and the replay log: the capture holds the last write of each distinct key
     of the map written during one subscribe, matching or not, the replay log that of each distinct
     key written during one population. The values stay in memory until the close, once for all
@@ -5487,8 +5492,9 @@ weaker than a test.
   `HybridSearchSubscription::seed`, `notify_key_subscriptions`, `notify_clear_subscriptions`,
   `notify_key`, `SearchService::close_subscribe`, the `SearchSubscribe` arm of
   `SearchService::handle`, `handle_hybrid_search_subscribe`, `notify_hybrid_subscriptions_for_map`,
-  `RegistrationGuard`, `Populations::ensure` / `start` / `run`, `PopGuard`, `replay_onto` and
-  phases 2 and 3 of `process_batch`; `service/domain/search/registry.rs` — `MapCoverage`, `CoverToken`,
+  `RegistrationGuard`, `TantivyMapIndex::covers`, `ReplayLog::record`,
+  `SearchSubscription::covered_since`, `last_op_per_key`, `Populations::ensure` / `start` / `run`,
+  `PopGuard`, `replay_onto` and `process_batch`; `service/domain/search/registry.rs` — `MapCoverage`, `CoverToken`,
   `SubscriptionRegistry::register` / `covered_since` / `unregister_if_same` /
   `has_subscriptions_for_map`; the observer's generation bump (`note_write`) and `skip_write`. Citations are
   line-number-free.
@@ -5514,7 +5520,11 @@ weaker than a test.
   `live_hybrid_subscribe_on_a_quiet_map_runs_no_pass`,
   `live_search_rejects_a_populated_index_older_than_its_coverage`,
   `queued_events_older_than_a_skipped_write_change_nothing`,
-  `a_queued_clear_older_than_a_skipped_write_empties_nothing`, and the replay-log checks of
+  `a_queued_clear_older_than_a_skipped_write_empties_nothing`,
+  `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close`,
+  `a_queued_event_the_population_holds_is_not_replayed_onto_it`,
+  `a_clear_the_receiver_holds_is_neither_replayed_nor_applied_at_the_close`,
+  `an_event_of_an_unattached_observer_is_never_left_out`, and the replay-log checks of
   `tg_read_001_a_failed_population_answers_errors_and_registers_nothing` and
   `tg_read_001_a_panicked_population_releases_the_map` (`search/mod.rs`). Each was shown red on
   the mutant the table below names. Holds (`DrainHold`) stop the subscribe and the population at
@@ -5549,8 +5559,12 @@ weaker than a test.
 | `live_search_racing_first_subscribers_both_see_a_skipped_write` | coverage, two subscribers racing the 0→1 and 1→2 transitions: neither reads the previous era's `covered_since`. Shown red on the tree whose 0→1 transition does not reset `covered_since`, and on the tree whose `ensure` ignores the minimum generation | CI (`cargo test`) |
 | `live_hybrid_subscribe_on_a_quiet_map_runs_no_pass` | cost: a hybrid subscribe on a quiet map runs no notifier pass. Shown red on the tree whose handler always starts the reconciling pass | CI (`cargo test`) |
 | `live_search_rejects_a_populated_index_older_than_its_coverage` | coverage, the `Populated` arm alone: with the flag clear (as between a skipping write's bump and its flag store), an index populated before the coverage began is not accepted. Shown red on the tree that drops the `covered_since` check from that arm | CI (`cargo test`) |
-| `queued_events_older_than_a_skipped_write_change_nothing` | a write and a remove still queued when a later write of the key is skipped: neither the rows nor a fresh search of a subscription opened before the batch go back to them. Shown red on the tree without the check in phase 2 and on the tree without the check in phase 3 | CI (`cargo test`) |
-| `a_queued_clear_older_than_a_skipped_write_empties_nothing` | the same for a clear, and a clear that is not superseded still empties the view. Shown red on the tree whose clears are not checked | CI (`cargo test`) |
+| `queued_events_older_than_a_skipped_write_change_nothing` | a write and a remove still queued when a later write of the key is skipped: neither the rows nor a fresh search of a subscription opened before the batch go back to them. Shown red on the tree whose phase 2 and on the tree whose live path takes an event it holds | CI (`cargo test`) |
+| `a_queued_clear_older_than_a_skipped_write_empties_nothing` | the same for a clear, and a clear nobody holds yet still empties the view. Shown red on the tree whose index and on the tree whose live path takes a clear it holds | CI (`cargo test`) |
+| `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close` | an older write of a key captured beside a snapshot that holds the newer one, while the writer of another key is held before it looks for a subscription. Shown red on the tree whose close applies every captured write | CI (`cargo test`) |
+| `a_queued_event_the_population_holds_is_not_replayed_onto_it` | a remove and an old text processed while a population that holds the later writes waits for its swap; the map then counts as populated. Shown red on the tree whose log takes every event | CI (`cargo test`) |
+| `a_clear_the_receiver_holds_is_neither_replayed_nor_applied_at_the_close` | the same two for a clear, which also takes no later write with it, captured or in its batch. Shown red on four trees: the log or the close takes the clear; a captured clear, or one in a batch, drops the later writes | CI (`cargo test`) |
+| `an_event_of_an_unattached_observer_is_never_left_out` | an observer without the service's generation still reaches the index and the subscriber. Shown red on the tree where it gives 0 | CI (`cargo test`) |
 | `tg_read_001_a_failed_population_answers_errors_and_registers_nothing`, `tg_read_001_a_panicked_population_releases_the_map` | replay-log bound: a population that ends without a swap leaves no log. Shown red on the tree that keeps it | CI (`cargo test`) |
 
 ### TG-LIVE-003: A client connection that loses a live event it is owed is disconnected at that loss
@@ -6618,6 +6632,7 @@ weaker than a test.
 - **Enforcing test:** `search_answers_and_updates_hold_the_last_written_record`,
   `live_search_captured_remove_leaves_whatever_the_index_says`,
   `queued_events_older_than_a_skipped_write_change_nothing`,
+  `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close`,
   `the_spliced_search_update_equals_the_named_encoding`,
   `a_write_is_encoded_once_for_all_live_searches`,
   `tantivy_index_search_with_limit_zero_is_empty` (`search/mod.rs`);

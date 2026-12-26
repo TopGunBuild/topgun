@@ -237,6 +237,12 @@ pub struct SearchSubscription {
     /// `capture`; no path takes `indexes` (read or write) while it holds
     /// `capture`.
     capture: Mutex<Option<Capture>>,
+    /// The write generation the snapshot covers, set at the close: the snapshot
+    /// holds every write up to it, so an event at or below it is left out, at
+    /// the close and live. It can be an older write of a key whose last write
+    /// was skipped, which no later event would correct (`TG-LIVE-002`). No
+    /// write above it was skipped: the subscription was registered.
+    covered_since: AtomicU64,
 }
 
 /// What phase 3 recorded for a subscription while its subscribe ran.
@@ -244,11 +250,12 @@ pub struct SearchSubscription {
 struct Capture {
     /// The last write of each key whose event phase 3 processed, `None` for a
     /// remove; the close notifies each. The values are shared with the event
-    /// and every other capture, so one more subscriber adds only its keys.
-    writes: HashMap<String, Option<Arc<WrittenValue>>>,
-    /// A `Clear` was processed, before every write in `writes`; the close
+    /// and every other capture, so one more subscriber adds only its keys. Each
+    /// with the generation of its event.
+    writes: HashMap<String, (u64, Option<Arc<WrittenValue>>)>,
+    /// The highest generation of a processed `Clear`, 0 for none; the close
     /// clears the seeded cache.
-    cleared: bool,
+    cleared: u64,
 }
 
 /// The value a write stored, converted once and shared by its event, the
@@ -352,6 +359,7 @@ impl SearchSubscription {
             options,
             current_results: DashMap::new(),
             capture: Mutex::new(None),
+            covered_since: AtomicU64::new(0),
         }
     }
 }
@@ -388,6 +396,10 @@ pub struct TantivyMapIndex {
     /// Cached schema fields to avoid repeated schema lookups.
     key_field: tantivy::schema::Field,
     all_text_field: tantivy::schema::Field,
+    /// The write generation its population started at, 0 without one. Its scan
+    /// began later and holds every write up to it, so phase 2 leaves out an
+    /// event at or below it (`TG-LIVE-002`).
+    covers: u64,
 }
 
 impl TantivyMapIndex {
@@ -424,6 +436,7 @@ impl TantivyMapIndex {
             writer: Mutex::new(writer),
             key_field,
             all_text_field,
+            covers: 0,
         }
     }
 
@@ -756,8 +769,9 @@ enum IndexOp {
 #[derive(Debug)]
 struct MutationEvent {
     map_name: String,
-    /// The map's write generation this event raised, see
-    /// `SearchMutationObserver::skipped`.
+    /// The map's write generation this event raised. Who holds that generation
+    /// already leaves the event out: `TantivyMapIndex::covers`,
+    /// `ReplayLog::start_generation`, `SearchSubscription::covered_since`.
     generation: u64,
     op: IndexOp,
 }
@@ -797,9 +811,36 @@ struct SearchShared {
 /// runs, replayed onto the population's index at its swap.
 struct ReplayLog {
     population_id: u64,
+    /// The write generation the population started at: its scan holds every
+    /// write up to it, so an event at or below it is not logged.
+    start_generation: u64,
     cleared: bool,
     /// Last operation per key: `Some(value)` indexes, `None` removes.
     ops: HashMap<String, Option<Arc<WrittenValue>>>,
+}
+
+impl ReplayLog {
+    /// Logs one batch of the map: its clear, by generation, then its operations.
+    fn record(&mut self, clear: Option<u64>, ops: &[(u64, IndexOp)]) {
+        if clear.is_some_and(|generation| generation > self.start_generation) {
+            self.ops.clear();
+            self.cleared = true;
+        }
+        for (generation, op) in ops {
+            if *generation <= self.start_generation {
+                continue;
+            }
+            match op {
+                IndexOp::Index { key, written } => {
+                    self.ops.insert(key.clone(), Some(Arc::clone(written)));
+                }
+                IndexOp::Remove { key } => {
+                    self.ops.insert(key.clone(), None);
+                }
+                IndexOp::Clear => {}
+            }
+        }
+    }
 }
 
 impl SearchShared {
@@ -904,14 +945,6 @@ pub struct SearchMutationObserver {
     link: Arc<OnceLock<Arc<SearchShared>>>,
     /// This map's write generation, looked up once after the link is attached.
     generation: OnceLock<Arc<AtomicU64>>,
-    /// The generation of the last write this observer skipped, 0 before the
-    /// first. A queued event with a lower one is superseded and the batch
-    /// processor leaves it out: the skipped write may be a later one of the
-    /// same key, and no event would ever correct what the older one brings back
-    /// (`TG-SRCH-001`). Nobody misses the event. No subscription was
-    /// registered at the skip, and each one registered since started from an
-    /// index populated at that generation or later (`TG-LIVE-002`).
-    skipped: Arc<AtomicU64>,
 }
 
 impl SearchMutationObserver {
@@ -942,7 +975,6 @@ impl SearchMutationObserver {
         let shutdown_tx = Arc::new(shutdown_tx);
 
         let link: Arc<OnceLock<Arc<SearchShared>>> = Arc::new(OnceLock::new());
-        let skipped = Arc::new(AtomicU64::new(0));
 
         // Clone the registry Arc so the struct retains a reference for the
         // subscription check in enqueue_index/enqueue_remove, while the batch
@@ -960,7 +992,6 @@ impl SearchMutationObserver {
             Duration::from_millis(config.batch_interval_ms),
             config.batch_flush_threshold,
             Arc::clone(&link),
-            Arc::clone(&skipped),
         ));
 
         let observer = Self {
@@ -972,7 +1003,6 @@ impl SearchMutationObserver {
             needs_population,
             link: Arc::clone(&link),
             generation: OnceLock::new(),
-            skipped,
         };
         (observer, HybridLink { cell: link })
     }
@@ -997,8 +1027,9 @@ impl SearchMutationObserver {
     /// never reaches the batch processor. Unattached, the observer marks the
     /// map as needing population instead.
     ///
-    /// Returns the generation of this event, 0 when unattached: below that of
-    /// every write noted once the observer is attached.
+    /// Returns the generation of this event. Unattached, no index and no
+    /// subscription can know that it holds the write: `u64::MAX`, which none
+    /// leaves out.
     fn note_write(&self) -> u64 {
         if let Some(shared) = self.link.get() {
             // SeqCst: the writer's half of the Dekker pair with a subscribe's
@@ -1011,7 +1042,7 @@ impl SearchMutationObserver {
                 + 1
         } else {
             self.mark_needs_population();
-            0
+            u64::MAX
         }
     }
 
@@ -1022,28 +1053,18 @@ impl SearchMutationObserver {
             .store(true, Ordering::Release);
     }
 
-    /// Whether a text or hybrid subscription of this map is registered.
-    fn is_watched(&self) -> bool {
-        self.registry.has_subscriptions_for_map(&self.map_name)
+    /// Whether the write just noted needs no event because nobody searches the
+    /// map live. The map is then marked as needing population, so that the next
+    /// search rebuilds the index from the store.
+    fn skip_write(&self) -> bool {
+        let watched = self.registry.has_subscriptions_for_map(&self.map_name)
             || self
                 .hybrid_registry
-                .has_subscriptions_for_map(&self.map_name)
-    }
-
-    /// Whether the write of `generation` needs no event because nobody searches
-    /// the map live. It then marks the map as needing population, so that the
-    /// next search rebuilds the index from the store, and supersedes the events
-    /// still queued (see `skipped`).
-    fn skip_write(&self, generation: u64) -> bool {
-        if self.is_watched() {
-            return false;
+                .has_subscriptions_for_map(&self.map_name);
+        if !watched {
+            self.mark_needs_population();
         }
-        self.mark_needs_population();
-        self.skipped.fetch_max(generation, Ordering::SeqCst);
-        // Checked again: a subscription registered before `skipped` was raised
-        // could be served an older event in between, which only the event of
-        // this write corrects. One registered after it never is.
-        !self.is_watched()
+        !watched
     }
 
     /// Enqueues an index operation for the batch processor (no synchronous indexing).
@@ -1057,7 +1078,7 @@ impl SearchMutationObserver {
     /// for it.
     fn enqueue_index(&self, key: &str, value: &RecordValue) {
         let generation = self.note_write();
-        if self.skip_write(generation) {
+        if self.skip_write() {
             return;
         }
         if let Err(err) = self.event_tx.try_send(MutationEvent {
@@ -1083,7 +1104,7 @@ impl SearchMutationObserver {
     /// on first search query (ensuring removals are reflected when indexing resumes).
     fn enqueue_remove(&self, key: &str) {
         let generation = self.note_write();
-        if self.skip_write(generation) {
+        if self.skip_write() {
             return;
         }
         if let Err(err) = self.event_tx.try_send(MutationEvent {
@@ -1214,7 +1235,6 @@ async fn run_batch_processor(
     batch_interval: Duration,
     batch_flush_threshold: usize,
     link: Arc<OnceLock<Arc<SearchShared>>>,
-    skipped: Arc<AtomicU64>,
 ) {
     let mut batch: Vec<MutationEvent> = Vec::new();
 
@@ -1232,7 +1252,7 @@ async fn run_batch_processor(
                             batch.push(evt);
                         }
                         if !batch.is_empty() {
-                            process_batch(batch, &registry, &indexes, &connection_registry, &link, &skipped);
+                            process_batch(batch, &registry, &indexes, &connection_registry, &link);
                         }
                         return;
                     }
@@ -1269,7 +1289,7 @@ async fn run_batch_processor(
                                 batch.push(evt);
                             }
                             if !batch.is_empty() {
-                                process_batch(batch, &registry, &indexes, &connection_registry, &link, &skipped);
+                                process_batch(batch, &registry, &indexes, &connection_registry, &link);
                             }
                             return;
                         }
@@ -1291,7 +1311,6 @@ async fn run_batch_processor(
                 &indexes,
                 &connection_registry,
                 &link,
-                &skipped,
             );
         }
     }
@@ -1335,38 +1354,53 @@ fn leave_all(conn_reg: &ConnectionRegistry, sub: &SearchSubscription) {
 
 /// Notifies subscriptions about a Clear: sends LEAVE for every cached key and
 /// clears `current_results`. A subscription whose subscribe has not closed
-/// records the clear instead, and its close applies it.
+/// records the clear instead, and its close applies it. `generation` is that of
+/// the clear.
 fn notify_clear_subscriptions(
     subs: &[Arc<SearchSubscription>],
     connection_registry: &ConnectionRegistry,
+    generation: u64,
 ) {
     for sub in subs {
         if let Some(capture) = sub.capture.lock().as_mut() {
-            capture.cleared = true;
-            // They came before the clear: a value of theirs must not be sent
-            // for a key written again since.
-            capture.writes.clear();
+            capture.cleared = capture.cleared.max(generation);
+            // A value from before the clear must not be sent for a key written
+            // again since. A later one, of another partition, stays: the close
+            // may leave the clear out and keep the write.
+            capture
+                .writes
+                .retain(|_, (written, _)| *written > generation);
             continue;
         }
-        leave_all(connection_registry, sub);
+        if generation > sub.covered_since.load(Ordering::Relaxed) {
+            leave_all(connection_registry, sub);
+        }
     }
 }
 
 /// Re-scores a single key against all subscriptions for a map and sends
 /// ENTER/UPDATE/LEAVE deltas as appropriate. `written` is the value of the
 /// write, `None` for a remove. A subscription whose subscribe has not closed
-/// records the write instead, and its close notifies it.
+/// records the write instead, and its close notifies it; one whose snapshot
+/// holds the write's `generation` leaves it out (`SearchSubscription::covered_since`).
 fn notify_key_subscriptions(
     index: &TantivyMapIndex,
     subs: &[Arc<SearchSubscription>],
     connection_registry: &ConnectionRegistry,
     key: &str,
-    written: Option<&Arc<WrittenValue>>,
+    (generation, written): (u64, Option<&Arc<WrittenValue>>),
     now: u64,
 ) {
     for sub in subs {
         if let Some(capture) = sub.capture.lock().as_mut() {
-            capture.writes.insert(key.to_owned(), written.cloned());
+            capture
+                .writes
+                .insert(key.to_owned(), (generation, written.cloned()));
+            continue;
+        }
+        // Relaxed: the close stored it before it released the capture lock
+        // taken above.
+        if generation <= sub.covered_since.load(Ordering::Relaxed) {
             continue;
         }
         notify_key(
@@ -1451,7 +1485,11 @@ fn last_op_per_key(batch: Vec<MutationEvent>) -> (HashMap<String, u64>, OpsByMap
     for evt in batch {
         match evt.op {
             IndexOp::Clear => {
-                per_key_ops.retain(|(m, _), _| *m != evt.map_name);
+                // A later write queued before the clear stays: a receiver may
+                // hold the clear and not the write.
+                per_key_ops.retain(|(m, _), (generation, _)| {
+                    *m != evt.map_name || *generation > evt.generation
+                });
                 cleared_maps.insert(evt.map_name, evt.generation);
             }
             IndexOp::Index { ref key, .. } | IndexOp::Remove { ref key, .. } => {
@@ -1476,27 +1514,22 @@ fn last_op_per_key(batch: Vec<MutationEvent>) -> (HashMap<String, u64>, OpsByMap
 ///
 /// Three phases:
 ///   1. Deduplicate per `(map_name, key)` keeping the last `IndexOp`. A `Clear` op
-///      discards all prior per-key ops for that map.
+///      discards the per-key ops of that map from before it.
 ///   2. Acquire WRITE lock per map, apply index/remove/clear ops, commit once.
 ///      While a population of the map runs, log what is applied for its swap.
 ///   3. Acquire READ lock, re-score subscriptions, send ENTER/UPDATE/LEAVE deltas.
 ///      For `Clear` ops, send LEAVE for all cached keys and clear `current_results`.
 ///
-/// Phases 2 and 3 each leave out an event older than `skipped`, the
-/// generation of the observer's last skipped write (`TG-SRCH-001`, see
-/// `SearchMutationObserver::skipped`). One check would not do: a write can be
-/// skipped, and a subscription registered, between the phases.
+/// Each receiver of an event leaves out one it already holds, by its write
+/// generation (`TG-LIVE-002`, see `MutationEvent::generation`): the index and
+/// the replay log in phase 2, each subscription in phase 3 or at its close.
 fn process_batch(
     batch: Vec<MutationEvent>,
     registry: &Arc<SearchRegistry>,
     indexes: &Arc<RwLock<HashMap<String, TantivyMapIndex>>>,
     connection_registry: &Arc<ConnectionRegistry>,
     link: &OnceLock<Arc<SearchShared>>,
-    skipped: &AtomicU64,
 ) {
-    // SeqCst: with the store in `skip_write`.
-    let superseded = |generation: u64| generation < skipped.load(Ordering::SeqCst);
-
     let (cleared_maps, ops_by_map) = last_op_per_key(batch);
 
     // --- Phase 2: Index documents (WRITE lock, one commit per map) ---
@@ -1506,52 +1539,31 @@ fn process_batch(
         // here meanwhile is logged and replayed onto it (`TG-READ-001`).
         let mut replay = link.get().map(|shared| shared.replay.lock());
         for (map_name, ops) in &ops_by_map {
-            // `skipped` is read under the `indexes` and `replay` locks: a
-            // population that started after the skip has either swapped its
-            // index in or logs what is applied here, and neither may take an
-            // older event.
-            let has_clear = cleared_maps
-                .get(map_name)
-                .is_some_and(|generation| !superseded(*generation));
             let index = indexes_w.entry(map_name.clone()).or_default();
-            let mut log = replay.as_mut().and_then(|logs| logs.get_mut(map_name));
-
-            if has_clear {
-                index.clear();
-                if let Some(log) = log.as_mut() {
-                    log.ops.clear();
-                    log.cleared = true;
-                }
+            let clear = cleared_maps.get(map_name).copied();
+            if let Some(log) = replay.as_mut().and_then(|logs| logs.get_mut(map_name)) {
+                log.record(clear, ops);
             }
 
-            let mut did_mutate = has_clear;
+            if clear.is_some_and(|generation| generation > index.covers) {
+                // Commits internally.
+                index.clear();
+            }
+            let mut did_mutate = false;
             for (generation, op) in ops {
-                if superseded(*generation) {
+                if *generation <= index.covers {
                     continue;
                 }
                 match op {
                     IndexOp::Index { key, written } => {
                         index.index_document(key, &written.value);
-                        if let Some(log) = log.as_mut() {
-                            log.ops.insert(key.clone(), Some(Arc::clone(written)));
-                        }
-                        did_mutate = true;
                     }
-                    IndexOp::Remove { key } => {
-                        index.remove_document(key);
-                        if let Some(log) = log.as_mut() {
-                            log.ops.insert(key.clone(), None);
-                        }
-                        did_mutate = true;
-                    }
-                    IndexOp::Clear => {}
+                    IndexOp::Remove { key } => index.remove_document(key),
+                    IndexOp::Clear => continue,
                 }
+                did_mutate = true;
             }
-
-            // TantivyMapIndex::clear() commits internally, so only commit
-            // explicitly when there are per-key ops after a clear, or when
-            // there was no clear at all.
-            if did_mutate && (!has_clear || !ops.is_empty()) {
+            if did_mutate {
                 index.commit();
             }
         }
@@ -1560,9 +1572,7 @@ fn process_batch(
     // --- Phase 3: Notify subscribers ---
     for (map_name, generation) in &cleared_maps {
         let subs = registry.get_subscriptions_for_map(map_name);
-        if !superseded(*generation) {
-            notify_clear_subscriptions(&subs, connection_registry);
-        }
+        notify_clear_subscriptions(&subs, connection_registry, *generation);
     }
 
     for (map_name, ops) in &ops_by_map {
@@ -1577,11 +1587,6 @@ fn process_batch(
         };
 
         for (generation, op) in ops {
-            // Read after `subs`: a subscription in it that is newer than a skip
-            // was registered after `skipped` was raised.
-            if superseded(*generation) {
-                continue;
-            }
             let (key, written) = match op {
                 IndexOp::Index { key, written } => (key, Some(written)),
                 IndexOp::Remove { key } => (key, None),
@@ -1590,7 +1595,14 @@ fn process_batch(
             // An observer is attached before its store serves a write, so only
             // a test meets the case without a clock: nothing has expired then.
             let now = link.get().map_or(0, |shared| shared.factory.now_ms());
-            notify_key_subscriptions(index, &subs, connection_registry, key, written, now);
+            notify_key_subscriptions(
+                index,
+                &subs,
+                connection_registry,
+                key,
+                (*generation, written),
+                now,
+            );
         }
     }
 
@@ -1718,6 +1730,7 @@ impl Populations {
             map_name.to_owned(),
             ReplayLog {
                 population_id: id,
+                start_generation,
                 cleared: false,
                 ops: HashMap::new(),
             },
@@ -1791,7 +1804,10 @@ impl Populations {
         drop(batch_tx);
         let built = indexer.await;
         let index = match (scanned, built) {
-            (Ok(()), Ok(index)) => index,
+            (Ok(()), Ok(mut index)) => {
+                index.covers = start_generation;
+                index
+            }
             (Err(error), _) => {
                 tracing::warn!(map = %map_name, error = %error, "full-text index population failed: store scan failed");
                 return;
@@ -2214,10 +2230,17 @@ impl SearchService {
     /// snapshot, applies a captured clear, sends every captured write through
     /// the live path, scored against the current index, and ends the capture.
     /// It holds the `indexes` read guard and then `sub.capture`, so no phase 3
-    /// of the map interleaves with it.
-    fn close_subscribe(&self, sub: &SearchSubscription, snapshot: &[SearchResultEntry]) {
+    /// of the map interleaves with it. The snapshot holds every write up to
+    /// `covered_since`; a captured event at or below it is left out.
+    fn close_subscribe(
+        &self,
+        sub: &SearchSubscription,
+        covered_since: u64,
+        snapshot: &[SearchResultEntry],
+    ) {
         let indexes = self.indexes.read();
         let mut capture = sub.capture.lock();
+        sub.covered_since.store(covered_since, Ordering::Relaxed);
         for entry in snapshot {
             sub.current_results.insert(
                 entry.key.clone(),
@@ -2230,12 +2253,15 @@ impl SearchService {
         let Some(captured) = capture.take() else {
             return;
         };
-        if captured.cleared {
+        if captured.cleared > covered_since {
             leave_all(&self.connection_registry, sub);
         }
         let index = indexes.get(&sub.map_name);
         let now = self.shared.factory.now_ms();
-        for (key, written) in &captured.writes {
+        for (key, (generation, written)) in &captured.writes {
+            if *generation <= covered_since {
+                continue;
+            }
             notify_key(
                 index,
                 sub,
@@ -2354,7 +2380,7 @@ impl SearchService {
                 let results = self.visible_entries(&payload.map_name, docs).await;
                 #[cfg(test)]
                 self.subscribe_hold.pass(&payload.subscription_id).await;
-                self.close_subscribe(&sub, &results);
+                self.close_subscribe(&sub, covered_since, &results);
                 guard.disarm();
 
                 let total_count = u32::try_from(results.len()).unwrap_or(u32::MAX);
@@ -5179,9 +5205,9 @@ mod tests {
         }
 
         /// `TG-SRCH-001`: events that were still queued when a later write was
-        /// skipped for lack of a subscription are superseded. They change
-        /// neither the rows nor the index of a search that is opened before
-        /// their batch runs; nothing would ever correct them.
+        /// skipped for lack of a subscription change neither the rows nor the
+        /// index of a search that is opened before their batch runs: both hold
+        /// them already, and nothing would ever correct them.
         ///
         /// The clock is paused, so no batch runs before the first sleep. The
         /// text of `both` matches in both writes, so an old event shows in its
@@ -5236,8 +5262,221 @@ mod tests {
             );
         }
 
-        /// As above for a clear, which is always queued: superseded, it empties
-        /// neither the index nor the rows; one that is not still does.
+        /// An observer attached to the service whose own batches never run, so
+        /// that a test runs them itself, between two statements of a writer,
+        /// a subscribe or a population.
+        fn observer_by_hand(h: &Harness) -> SearchMutationObserver {
+            let (observer, link) = SearchMutationObserver::new(
+                M.to_string(),
+                Arc::clone(&h.svc.registry),
+                Arc::clone(&h.svc.hybrid_registry),
+                Arc::clone(&h.svc.indexes),
+                Arc::clone(&h.svc.connection_registry),
+                SearchConfig {
+                    batch_interval_ms: 1_000_000,
+                    batch_flush_threshold: 100,
+                },
+                Arc::clone(&h.svc.needs_population),
+            );
+            h.svc.spawn_hybrid_notifier(link);
+            observer
+        }
+
+        /// A write (`None`: a remove) up to the raise of the generation, as a
+        /// store makes it, and the event it would queue.
+        fn write_by_hand(
+            h: &Harness,
+            observer: &SearchMutationObserver,
+            key: &str,
+            text: Option<&str>,
+        ) -> MutationEvent {
+            let op = if let Some(text) = text {
+                let row = doc(&format!("{TERM} {text}"));
+                let written = Arc::new(WrittenValue::of(&row));
+                h.store.put_row(M, key, row);
+                IndexOp::Index {
+                    key: key.to_string(),
+                    written,
+                }
+            } else {
+                h.store.delete_row(M, key);
+                IndexOp::Remove {
+                    key: key.to_string(),
+                }
+            };
+            MutationEvent {
+                map_name: M.to_string(),
+                generation: observer.note_write(),
+                op,
+            }
+        }
+
+        fn clear_by_hand(observer: &SearchMutationObserver) -> MutationEvent {
+            MutationEvent {
+                map_name: M.to_string(),
+                generation: observer.note_write(),
+                op: IndexOp::Clear,
+            }
+        }
+
+        fn batch_by_hand(
+            h: &Harness,
+            observer: &SearchMutationObserver,
+            batch: Vec<MutationEvent>,
+        ) {
+            process_batch(
+                batch,
+                &h.svc.registry,
+                &h.svc.indexes,
+                &h.svc.connection_registry,
+                &observer.link,
+            );
+        }
+
+        /// `TG-LIVE-002`: two writes of `x` are still queued and nobody
+        /// searches. The writer of `y` is held before it looks for a
+        /// subscription. A search registers meanwhile and captures the older
+        /// write of `x`: the snapshot holds the newer one, and so it stays,
+        /// whatever becomes of the events of `x` and `y`.
+        #[tokio::test]
+        async fn a_captured_write_the_snapshot_holds_is_not_applied_at_the_close() {
+            let mut h = harness();
+            let observer = observer_by_hand(&h);
+            text_resp(call(&h.svc, text_sub(&h, "a")).await);
+            let old = write_by_hand(&h, &observer, "x", Some("old"));
+            let new = write_by_hand(&h, &observer, "x", Some("new"));
+            unsubscribe(&h, "a").await;
+            let y = write_by_hand(&h, &observer, "y", Some("y"));
+            observer.mark_needs_population();
+
+            let mut hold = h.svc.subscribe_hold.arm("s");
+            let (svc, op) = (Arc::clone(&h.svc), text_sub(&h, "s"));
+            let task = tokio::spawn(async move { call(&svc, op).await });
+            hold.wait_reached().await;
+            batch_by_hand(&h, &observer, vec![old]);
+            assert!(
+                !observer.skip_write(),
+                "the held writer now queues its event"
+            );
+            hold.release();
+            let resp = text_resp(task.await.unwrap());
+            batch_by_hand(&h, &observer, vec![new, y]);
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("x", "new"), ("y", "y")]);
+            assert_eq!(rows(&resp, &log, "s"), want, "{log:?}");
+            assert_eq!(rows(&search(&h.svc).await, &[], ""), want);
+
+            // Later events are served.
+            let later = write_by_hand(&h, &observer, "x", Some("later"));
+            let gone = write_by_hand(&h, &observer, "y", None);
+            batch_by_hand(&h, &observer, vec![later, gone]);
+            drain(&mut h, &mut log);
+            assert_eq!(rows(&resp, &log, "s"), row_set([("x", "later")]), "{log:?}");
+        }
+
+        /// `TG-LIVE-002`, `TG-READ-001`: a remove of `x` and an old text of `z`
+        /// are still queued, both keys are written again and nobody searches.
+        /// The batch runs while a population holds the later writes already:
+        /// its log must not take the old ones, for the map counts as populated
+        /// afterwards.
+        #[tokio::test]
+        async fn a_queued_event_the_population_holds_is_not_replayed_onto_it() {
+            let h = harness();
+            let observer = observer_by_hand(&h);
+            text_resp(call(&h.svc, text_sub(&h, "a")).await);
+            let removed = write_by_hand(&h, &observer, "x", None);
+            let old = write_by_hand(&h, &observer, "z", Some("old"));
+            unsubscribe(&h, "a").await;
+            let _skipped = write_by_hand(&h, &observer, "x", Some("back"));
+            h.store.put_row(M, "z", doc("nothing"));
+            observer.note_write();
+            assert!(observer.skip_write());
+
+            let mut hold = h.svc.populations.swap_hold.arm(M);
+            let svc = Arc::clone(&h.svc);
+            let one_shot = tokio::spawn(async move { search(&svc).await });
+            hold.wait_reached().await;
+            batch_by_hand(&h, &observer, vec![removed, old]);
+            hold.release();
+            let want = row_set([("x", "back")]);
+            assert_eq!(rows(&one_shot.await.unwrap(), &[], ""), want);
+            assert!(h.svc.populations.is_populated(M), "precondition");
+            let live = text_resp(call(&h.svc, text_sub(&h, "b")).await);
+            assert_eq!(rows(&live, &[], ""), want);
+        }
+
+        /// As the two above for a clear: neither the log of a population nor
+        /// the close of a subscribe takes one that is held already, and it
+        /// takes no later write with it.
+        #[tokio::test]
+        async fn a_clear_the_receiver_holds_is_neither_replayed_nor_applied_at_the_close() {
+            let mut h = harness();
+            store_rows(&h, 1);
+            let observer = observer_by_hand(&h);
+            let clears = [(); 3].map(|()| clear_by_hand(&observer));
+            let [replayed, captured, batched] = clears;
+            let _skipped = write_by_hand(&h, &observer, "x", Some("x"));
+            assert!(observer.skip_write());
+
+            let mut hold = h.svc.populations.swap_hold.arm(M);
+            let svc = Arc::clone(&h.svc);
+            let one_shot = tokio::spawn(async move { search(&svc).await });
+            hold.wait_reached().await;
+            batch_by_hand(&h, &observer, vec![replayed]);
+            hold.release();
+            let once = rows(&one_shot.await.unwrap(), &[], "");
+            assert_eq!(once, row_set([("s0", "stored 0"), ("x", "x")]));
+
+            let mut hold = h.svc.subscribe_hold.arm("s");
+            let (svc, op) = (Arc::clone(&h.svc), text_sub(&h, "s"));
+            let task = tokio::spawn(async move { call(&svc, op).await });
+            hold.wait_reached().await;
+            let y = write_by_hand(&h, &observer, "y", Some("y"));
+            batch_by_hand(&h, &observer, vec![y]);
+            batch_by_hand(&h, &observer, vec![captured]);
+            let z = write_by_hand(&h, &observer, "z", Some("z"));
+            batch_by_hand(&h, &observer, vec![z, batched]);
+            hold.release();
+            let resp = text_resp(task.await.unwrap());
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("s0", "stored 0"), ("x", "x"), ("y", "y"), ("z", "z")]);
+            assert_eq!(rows(&resp, &log, "s"), want, "{log:?}");
+            assert_eq!(rows(&search(&h.svc).await, &[], ""), want);
+        }
+
+        /// An observer that is not attached to the service has no generation to
+        /// give: its events are applied and sent.
+        #[tokio::test(start_paused = true)]
+        async fn an_event_of_an_unattached_observer_is_never_left_out() {
+            let mut h = harness();
+            store_rows(&h, 1);
+            let resp = text_resp(call(&h.svc, text_sub(&h, "u")).await);
+            let (observer, _link) = SearchMutationObserver::new(
+                M.to_string(),
+                Arc::clone(&h.svc.registry),
+                Arc::clone(&h.svc.hybrid_registry),
+                Arc::clone(&h.svc.indexes),
+                Arc::clone(&h.svc.connection_registry),
+                SearchConfig::default(),
+                Arc::clone(&h.svc.needs_population),
+            );
+            let record = Record {
+                value: doc(&format!("{TERM} x")),
+                metadata: crate::storage::record::RecordMetadata::new(1_000, 64),
+            };
+            observer.on_put("x", &record, None, false);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("s0", "stored 0"), ("x", "x")]);
+            assert_eq!(rows(&resp, &log, "u"), want, "{log:?}");
+            assert!(old_index_has(&h, "x"));
+        }
+
+        /// As above for a clear, which is always queued: an old one empties
+        /// neither the index nor the rows; one they do not hold still does.
         #[tokio::test(start_paused = true)]
         async fn a_queued_clear_older_than_a_skipped_write_empties_nothing() {
             let mut h = harness();
