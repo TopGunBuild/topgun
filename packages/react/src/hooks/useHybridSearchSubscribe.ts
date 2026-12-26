@@ -39,7 +39,7 @@ export interface UseHybridSearchSubscribeResult<T> {
   results: HybridSearchHandleResult<T>[];
   /** True until the server has answered this query, while there is a connection to answer on. */
   loading: boolean;
-  /** Why the server refused the search, or why it could not be started; null after an answer. */
+  /** Why the server refused the search, or why it could not start; null after a good answer. */
   error: Error | null;
 }
 
