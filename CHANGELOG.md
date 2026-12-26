@@ -65,7 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (react): `useSearch` and `useHybridSearchSubscribe`.** `loading` stayed `true` for ever after
   the text had changed, and was `false` before the first answer. An emptied field could show rows, and
   the same text typed again none. Options written in the call that hold an object, such as `boost` or
-  `predicate`, crashed the component. A refused search is now in `error`. If your tests replace the
+  `predicate`, crashed the component. A refused search is now in `error`, and `useHybridSearch` no longer shows the
+  rows of the search before beside it. If your tests replace the
   client by a fake, it now also needs `getConnectionState`, `onConnectionStateChange` and, on the search
   handle, `getSnapshotMeta`.
 - **Fixed (client): a live search gives a changed row as a new object.** Before, it changed the object

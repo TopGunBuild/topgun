@@ -6617,8 +6617,9 @@ weaker than a test.
   exactly while the text after the debounce is not empty (and the hook is `enabled`) and the server's
   answer to this text and these options is due: until an answer, also an empty one or an error, and only
   in the connection states `CONNECTING`, `AUTHENTICATING`, `SYNCING` and `CONNECTED`. Once `false` it
-  stays `false` until the text or the options change, also over a reconnect. No render shows the rows
-  of another text, and an empty text gives no rows and no error.
+  stays `false` until the text or the options change, also over a reconnect; so it is `false`
+  throughout for a text that came while there was no connection. No render shows the rows of another
+  text, and an empty text gives no rows and no error.
 - **Stated limits:**
   - a frame that is malformed or too deep gets no answer, and one over the op budget gets a 429 that
     names no request: its caller waits until its own timeout or the end of the connection, and a live

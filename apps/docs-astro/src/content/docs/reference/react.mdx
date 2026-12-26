@@ -316,7 +316,6 @@ function ArticleSearch() {
   const [q, setQ] = useState('');
   const { results, loading } = useSearch<Article>('articles', q, {
     limit: 20,
-    minScore: 0.5,
   });
 
   return (
@@ -338,7 +337,7 @@ function useSearch<T = unknown>(
 ): { results: SearchResult<T>[]; loading: boolean; error: Error | null }
 ```
 
-- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. A client made without a `serverUrl` shows `loading: true` for any text that is not empty.
+- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. Without a connection it is `false`, also for a text typed then, and stays so until the answer: no rows and `loading: false` do not always mean that nothing matches. A client made without a `serverUrl` shows `loading: true` for any text that is not empty.
 - **`error`** holds the server's refusal, for example when a policy does not let the user read the map.
 - An empty text gives no rows and asks nobody. With `debounceMs` the old text and its rows stay until the delay is over.
 - Options are compared by content, so you can write them in the call.
@@ -389,10 +388,14 @@ Tri-hybrid search (exact + full-text + semantic, fused via Reciprocal Rank Fusio
 ```typescript
 function useHybridSearch(
   mapName: string,
-  queryText: string,
-  options?: HybridSearchClientOptions,
+  queryText: string | null,
+  options?: HybridSearchClientOptions & { enabled?: boolean },
 ): { results: HybridSearchClientResult[]; loading: boolean; error: Error | null }
 ```
+
+`null`, an empty text and `enabled: false` search nothing.
+
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map.
 
 ### `useHybridSearchSubscribe<T>`
 
@@ -407,6 +410,8 @@ function useHybridSearchSubscribe<T = unknown>(
 ```
 
 `loading`, `error`, an empty text and the options behave as in [`useSearch`](#usesearcht). `enabled: false` acts as an empty text, at once.
+
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map.
 
 ---
 
