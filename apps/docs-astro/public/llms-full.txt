@@ -3009,7 +3009,7 @@ function useHybridSearch(
 
 `null`, an empty text and `enabled: false` search nothing.
 
-The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map.
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
 ### `useHybridSearchSubscribe<T>`
 
@@ -3025,7 +3025,7 @@ function useHybridSearchSubscribe<T = unknown>(
 
 `loading`, `error`, an empty text and the options behave as in [`useSearch`](#usesearcht). `enabled: false` acts as an empty text, at once.
 
-The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map.
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
 ---
 

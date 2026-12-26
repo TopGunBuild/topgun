@@ -469,6 +469,27 @@ describe.each(kinds)('$name', ({ hook, type }) => {
     await pass(1);
     expect(sent(from)).toEqual(['unsub', 'unsub', 'sub:bc']);
   });
+
+  it.each(['map', 'client'])(
+    'asks another %s for the same text at once, and delays the next text',
+    async (changed) => {
+      const view = mount(hook, 'a', () => ({ debounceMs: 300 }));
+      const old = client;
+      if (changed === 'map') mapName = 'other';
+      else connect();
+      await pass(50);
+      FakeSocket.frames = [];
+
+      view.type('a');
+      expect(sent()).toEqual(['unsub', 'sub:a']);
+      view.type('ab');
+      await pass(299);
+      expect(sent()).toEqual(['unsub', 'sub:a']);
+      await pass(1);
+      expect(sent()).toEqual(['unsub', 'sub:a', 'unsub', 'sub:ab']);
+      if (old !== client) await old.close();
+    },
+  );
 });
 
 it('useHybridSearchSubscribe applies enabled at once', () => {
