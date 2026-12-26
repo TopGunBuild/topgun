@@ -28,6 +28,7 @@ export type {
   IWriteConcernManager,
   WriteConcernManagerConfig,
   ICounterManager,
+  CounterListener,
   CounterManagerConfig,
   ISearchClient,
   SearchClientConfig,

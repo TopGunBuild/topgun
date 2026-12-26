@@ -21,7 +21,14 @@ import type {
 import type { OwnWrite, QueryHandle, QueryFilter } from '../QueryHandle';
 import type { StorageCalls } from '../utils/engineStorage';
 import type { TopicHandle } from '../TopicHandle';
-import type { LWWRecord, QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbuild/core';
+import type {
+  LWWRecord,
+  PNCounterState,
+  PNCounterStateObject,
+  QueryRespPayload,
+  QueryUpdatePayload,
+  Timestamp,
+} from '@topgunbuild/core';
 
 /**
  * Interface for WebSocket connection management.
@@ -617,47 +624,49 @@ export interface WriteConcernManagerConfig {
 // ============================================
 
 /**
+ * Merges a counter state from the server and may return the entries that are higher
+ * here, for the server.
+ */
+export type CounterListener = (state: PNCounterState) => PNCounterState | void;
+
+/**
  * Interface for PN counter management.
  * Handles counter subscriptions, requests, and sync operations.
  */
 export interface ICounterManager {
   /**
-   * Subscribe to counter updates from server.
+   * Subscribe to counter states from the server.
    * @param name - Counter name
-   * @param listener - Callback when counter state is updated
+   * @param listener - Merges the state; what it returns is sent if the state was an answer
    * @returns Unsubscribe function
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- counter state is the raw PN counter object (positive/negative maps) whose exact shape the listener interprets
-  onCounterUpdate(name: string, listener: (state: any) => void): () => void;
+  onCounterUpdate(name: string, listener: CounterListener): () => void;
 
   /**
-   * Request initial counter state from server.
+   * Ask the server for the state of a counter.
    * @param name - Counter name
    */
   requestCounter(name: string): void;
 
   /**
-   * Sync local counter state to server.
-   * @param name - Counter name
-   * @param state - Counter state to sync
+   * Ask for every open counter, on each new authenticated connection.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- counter state forwarded to server is the internal PN counter shape; interface stays agnostic to avoid coupling to core types
-  syncCounter(name: string, state: any): void;
+  requestAll(): void;
 
   /**
-   * Handle incoming counter update from server.
+   * Send counts to the server.
+   * @param name - Counter name
+   * @param state - The state, or a part of it
+   */
+  syncCounter(name: string, state: PNCounterState): void;
+
+  /**
+   * Handle a counter state from the server.
    * @param name - Counter name
    * @param stateObj - Counter state object
+   * @param isAnswer - It answers a request, so what the server lacks is sent
    */
-  handleCounterUpdate(
-    name: string,
-    stateObj: { positive: Record<string, number>; negative: Record<string, number> },
-  ): void;
-
-  /**
-   * Clean up resources (clear listeners).
-   */
-  close(): void;
+  handleCounterUpdate(name: string, stateObj: PNCounterStateObject, isAnswer?: boolean): void;
 }
 
 /**

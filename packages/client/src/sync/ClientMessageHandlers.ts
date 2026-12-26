@@ -25,6 +25,7 @@ import type {
   ORMapSyncRespBucketsPayload,
   ORMapSyncRespLeafPayload,
   ORMapDiffResponsePayload,
+  PNCounterStateObject,
 } from '@topgunbuild/core';
 
 /**
@@ -59,10 +60,7 @@ export interface ManagerDelegates {
     handleLockReleased(requestId: string, name: string, success: boolean): void;
   };
   counterManager: {
-    handleCounterUpdate(
-      name: string,
-      state: { positive: Record<string, number>; negative: Record<string, number> },
-    ): void;
+    handleCounterUpdate(name: string, state: PNCounterStateObject, isAnswer?: boolean): void;
   };
   searchClient: {
     handleSearchResponse(payload: SearchRespPayload): void;
@@ -223,7 +221,7 @@ export function registerClientMessageHandlers(
     },
     COUNTER_RESPONSE: (msg) => {
       const { name, state } = msg.payload;
-      managers.counterManager.handleCounterUpdate(name, state);
+      managers.counterManager.handleCounterUpdate(name, state, true);
     },
 
     // SEARCH handlers
