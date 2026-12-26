@@ -238,8 +238,8 @@ PN-Counter handle with reactive value.
 ```tsx
 import { usePNCounter } from '@topgunbuild/react';
 
-function LikeButton() {
-  const { value, increment } = usePNCounter('likes:post-123');
+function VoteButton() {
+  const { value, increment } = usePNCounter('votes:retro-42');
   return <button onClick={increment}>👍 {value}</button>;
 }
 ```
@@ -248,7 +248,7 @@ function LikeButton() {
 function usePNCounter(name: string): UsePNCounterResult
 ```
 
-`UsePNCounterResult` exposes `value` plus `increment`, `decrement`, and `addAndGet` callbacks.
+`UsePNCounterResult` exposes `value`, the callbacks `increment`, `decrement` and `add(delta)`, and `loading`. `loading` is `false` right after mounting; it does not say that the server has answered.
 
 ## Server-Side Logic
 

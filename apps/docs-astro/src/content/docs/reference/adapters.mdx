@@ -97,6 +97,8 @@ adapter.initialize('my-app');
 const client = new TopGunClient({ storage: adapter });
 ```
 
+If users share a device, give each a storage of its own: call `adapter.initialize('my-app-' + userId)` before you create the client. Otherwise the next user sees what the one before stored, and what was not sent yet goes out under the new sign-in.
+
 The first call decides. A call made after the client was created has no effect, and `IDBAdapter` warns about it in the console. The name you chose stays: a client built later on the same adapter opens that database again, never the default one. If you want `topgun_offline_db` after all, create a new `IDBAdapter`.
 
 ### Non-blocking initialization

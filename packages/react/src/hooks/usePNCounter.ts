@@ -14,7 +14,7 @@ export interface UsePNCounterResult {
   decrement: () => void;
   /** Add delta (positive or negative) to the counter */
   add: (delta: number) => void;
-  /** Loading state (true until first value received) */
+  /** Loading state (false right after mounting; not a sign that the server answered) */
   loading: boolean;
 }
 
@@ -25,17 +25,17 @@ export interface UsePNCounterResult {
  * and sync to server when connected. They guarantee convergence across
  * distributed nodes without coordination.
  *
- * @param name The counter name (e.g., 'likes:post-123')
+ * @param name The counter name (e.g., 'votes:retro-42')
  * @returns Counter value and methods
  *
  * @example Basic usage
  * ```tsx
- * function LikeButton({ postId }: { postId: string }) {
- *   const { value, increment } = usePNCounter(`likes:${postId}`);
+ * function VoteButton({ retroId }: { retroId: string }) {
+ *   const { value, increment } = usePNCounter(`votes:${retroId}`);
  *
  *   return (
  *     <button onClick={increment}>
- *       ❤️ {value}
+ *       👍 {value}
  *     </button>
  *   );
  * }

@@ -54,6 +54,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stayed `true` until `unlock()`. A `ttl` that is not above 0 is refused without asking the server.
   Clients of 2.x still believe that they hold a refused lock: update them all.
   `SyncEngine.requestLock()` now rejects when the lock is refused; it resolved with `false`.
+- **Fixed (client): PN counters sync (`TG-CNT-001`).** The client named the fields differently from the
+  server, so no increment left the device. **After the update each device sends what it has counted
+  since it was installed, so a counter can jump at first. This includes what earlier users of the same
+  device counted.** Changes made offline are sent at the next connect. Two tabs no longer overwrite each
+  other's stored counts, and a configured `nodeId` no longer makes a counter lose increments. The server
+  keeps counters in memory: after a restart they come back from the clients that open them. Use them for
+  tens of clients at a time.
+- **Changed (core): `PNCounterImpl.addAndGet` throws a `TypeError` when the count would not be a finite
+  number.**
 - **Fixed (server): results of `client.search`, `client.searchSubscribe` and `useSearch` hold the record
   (`TG-SRCH-001`).** `value` was always `null`, so `result.value.title` threw. Live updates bring the
   record too. With a 2.x server it stays `null`: upgrade the server first. For a key of an OR-Map it is
