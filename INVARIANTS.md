@@ -6457,7 +6457,7 @@ weaker than a test.
   - (b) on a snapshot clamped at `max_query_records` (`has_more: true`): its rows are the clamped
     answer, so a write below `watermark` of a key past the clamp is covered as a non-row of that
     answer, which is what the same query without the write answers too (`TG-QRY-001`).
-  - (d) for cursor, hybrid and live-search queries and one-shot reads (an own write shows at its
+  - (d) for cursor and live-search queries and one-shot reads (an own write shows at its
     frame), and for OR entries, which no live query shows (TODO-993).
   - (d), that the row is the server's while a write is accepted without a stamp — by a server without
     `OP_ACK.stamps`, in cluster mode: another client's change applied after the
@@ -6744,7 +6744,7 @@ weaker than a test.
 - **Scope:** the order of query rows on one server version: the bounded scan (`FullScanPager`), the
   `Sort` vertex and the coordinator's global sort, the page cursor, the live window; the order
   the TypeScript client shows an online live query's rows in; and the rows a `sort` and a `limit`
-  leave of the ones a device holds, for a plain and a hybrid query without a server. The agreement is over values as the
+  leave of the ones a device holds, for a plain query without a server. The agreement is over values as the
   store returns them; the totality over every value.
 - **Statement:**
   (O1) a sort field names a top-level entry of the record's map, by its literal name (no dot path);
@@ -8231,7 +8231,7 @@ weaker than a test.
 ### TG-VAL-001: The value that `set` and `add` return is the value every reader gets, or the write throws
 
 - **Scope:** the TypeScript client: `LWWMap.set`, `ORMap.add`, `TopicHandle.publish`, the filter of
-  `query`, `queryOnce`, `queryOncePaged` and `hybridQuery`, `ORMap.remove` by value, and every
+  `query`, `queryOnce` and `queryOncePaged`, `ORMap.remove` by value, and every
   method of `IndexedLWWMap` and `IndexedORMap` that takes a query; these two are in the repository
   and not published.
 - **Statement:** a value an app writes is replaced, before its record is made, by what JSON would store
@@ -8260,7 +8260,7 @@ weaker than a test.
   writing `{}`; `undefined` as the whole value; `-0` arrives as `0`.
 - **Maintaining code:** `packages/core/src/storable.ts` — `toStorable`; its callers in `LWWMap.ts`,
   `ORMap.ts`, `IndexedLWWMap.ts`, `IndexedORMap.ts`, `packages/client/src/QueryHandle.ts`,
-  `HybridQueryHandle.ts`, `TopicHandle.ts` and
+  `TopicHandle.ts` and
   `packages/adapters/src/IDBAdapter.ts` (`readable`).
 - **Enforcing test:** `packages/core/src/__tests__/storable.test.ts`,
   `packages/client/src/__tests__/storableValues.test.ts`,

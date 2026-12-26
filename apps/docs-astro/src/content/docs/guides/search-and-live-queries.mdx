@@ -342,6 +342,42 @@ For a live, auto-updating ranked result set, use `client.searchSubscribe()` with
 
 ---
 
+## Search and filter together
+
+`client.search()` ranks by text, and each result holds its record. To filter by fields as well, filter the results:
+
+```tsx
+import { useState } from 'react';
+import { useSearch } from '@topgunbuild/react';
+
+interface Article {
+  title: string;
+  category: string;
+}
+
+function TechArticles() {
+  const [text, setText] = useState('');
+  const { results, loading } = useSearch<Article>('articles', text, { limit: 200 });
+  const found = results.filter((hit) => hit.value.category === 'tech').slice(0, 20);
+
+  return (
+    <>
+      <input value={text} onChange={(e) => setText(e.target.value)} />
+      {loading ? <p>…</p> : found.map((hit) => <p key={hit.key}>{hit.value.title}</p>)}
+    </>
+  );
+}
+```
+
+`client.search()` works the same way for one answer. For conditions built with `Predicates`, use `evaluatePredicate(condition, hit.value, hit.key)` from `@topgunbuild/core`. Write a date in the condition as text, `date.toISOString()`: a query converts it, `evaluatePredicate` does not.
+
+- The filter sees only the best `limit` hits of the search (10 if you give none). Set it well above the number you want to show. There are no further pages.
+- Without a text `useSearch` finds nothing. To show a filtered list while the field is empty, use `useQuery`.
+- A result from an OR-Map has no record: its `value` is `null`, so there is nothing to filter by.
+- The search needs the server. To filter by text offline, see "Filter text offline" above.
+
+---
+
 **Next steps**
 
 - [Schema-typed data](/docs/guides/schema-typed-data) — add compile-time types to query results

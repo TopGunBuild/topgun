@@ -105,9 +105,6 @@ describe('predicate vectors', () => {
       and: true,
       or: true,
       not: true,
-      match: true,
-      matchPhrase: true,
-      matchPrefix: true,
     };
     const seen = new Set(
       [...cases, ...differences].flatMap((c) =>

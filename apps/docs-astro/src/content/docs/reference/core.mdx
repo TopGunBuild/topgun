@@ -380,7 +380,7 @@ Leaf keys grouped under the given path.
 
 `@topgunbuild/core` also re-exports types and helpers consumed across the stack. Highlights:
 
-- **`Predicates`** — composable filter builders (`equal`, `gt`, `lt`, `contains`, `and`, `or`, `not`, `match`, `matchPhrase`, `matchPrefix`). Used by `client.query`, `client.hybridQuery`, and the React hooks.
+- **`Predicates`** — composable filter builders (`equal`, `greaterThan`, `lessThan`, `contains`, `and`, `or`, `not`). Used by `client.query` and the React hooks.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
 - **`WriteRejection`** — event shape for a write the server refused, with its `cause` and `reason`. Observed via `useWriteRejections` (React) or `client.onWriteRejected()`.
 - **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.

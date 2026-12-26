@@ -19,7 +19,6 @@ import type {
   OperationDroppedEvent,
 } from '../BackpressureConfig';
 import type { OwnWrite, QueryHandle, QueryFilter } from '../QueryHandle';
-import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { StorageCalls } from '../utils/engineStorage';
 import type { TopicHandle } from '../TopicHandle';
 import type { LWWRecord, QueryRespPayload, QueryUpdatePayload, Timestamp } from '@topgunbuild/core';
@@ -266,12 +265,6 @@ export interface IQueryManager {
   getQueries(): Map<string, QueryHandle<any>>;
 
   /**
-   * Get all hybrid queries.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query handle type parameter is erased at the manager level; individual handles are typed at creation
-  getHybridQueries(): Map<string, HybridQueryHandle<any>>;
-
-  /**
    * Subscribe to a standard query.
    * @param query - Query handle to subscribe
    */
@@ -285,41 +278,12 @@ export interface IQueryManager {
   unsubscribeFromQuery(queryId: string): void;
 
   /**
-   * Subscribe to a hybrid query (FTS + filter).
-   * @param query - Hybrid query handle to subscribe
-   */
-  subscribeToHybridQuery<T>(query: HybridQueryHandle<T>): void;
-
-  /**
-   * Unsubscribe from a hybrid query.
-   * @param queryId - ID of the hybrid query to unsubscribe
-   */
-  unsubscribeFromHybridQuery(queryId: string): void;
-
-  /**
-   * Get a hybrid query by ID.
-   * @param queryId - ID of the hybrid query
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- hybrid query handle type parameter is erased at lookup time; the caller narrows the result
-  getHybridQuery(queryId: string): HybridQueryHandle<any> | undefined;
-
-  /**
    * Run a local query against storage.
    * @param mapName - Name of the map to query
    * @param filter - Query filter
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- local query returns raw record values whose type is unknown at the query-manager interface level; callers cast to T
   runLocalQuery(mapName: string, filter: QueryFilter): Promise<{ key: string; value: any }[]>;
-
-  /**
-   * Run a local hybrid query.
-   * @param mapName - Name of the map to query
-   * @param filter - Hybrid query filter
-   */
-  runLocalHybridQuery<T>(
-    mapName: string,
-    filter: HybridQueryFilter,
-  ): Promise<Array<{ key: string; value: T; score?: number; matchedTerms?: string[] }>>;
 
   /**
    * Register a live search handle; it subscribes now if authenticated, else at the next restore.

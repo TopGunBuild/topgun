@@ -10,7 +10,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { deserialize, MessageSchema, Predicates } from '@topgunbuild/core';
+import { deserialize, MessageSchema } from '@topgunbuild/core';
 import { TopGunClient } from '@topgunbuild/client';
 
 import { createTestToken, MemoryStorageAdapter, spawnRustServer, SpawnedServer } from './helpers';
@@ -32,8 +32,6 @@ const EXCEPTIONS: (Difference & { todo: string })[] = [
   { type: 'COUNTER_SYNC', path: 'payload.state.p', kind: 'invalid value', todo: 'TODO-1211' },
   { type: 'COUNTER_SYNC', path: 'payload.state.negative', kind: 'unknown key', todo: 'TODO-1211' },
   { type: 'COUNTER_SYNC', path: 'payload.state.positive', kind: 'unknown key', todo: 'TODO-1211' },
-  { type: 'HYBRID_QUERY_SUBSCRIBE', path: 'type', kind: 'invalid value', todo: 'TODO-1021' },
-  { type: 'HYBRID_QUERY_UNSUBSCRIBE', path: 'type', kind: 'invalid value', todo: 'TODO-1021' },
   { type: 'OP_BATCH', path: 'payload.ops.*.synced', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'OP_BATCH', path: 'payload.ops.*.timestamp', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'ORMAP_SYNC_INIT', path: 'claimedEpoch', kind: 'unknown key', todo: 'TODO-1216' },
@@ -173,9 +171,6 @@ describe('Integration: the frames of the client against the schema', () => {
     await sends(['QUERY_SUB'], () => (stop = sorted.subscribe(() => undefined)));
     await sends(['QUERY_UNSUB'], () => stop());
     await sends(['QUERY_SUB'], () => b.query('docs', { fields: ['n'] }).subscribe(() => undefined));
-    const hybrid = a.hybridQuery('docs', { predicate: Predicates.match('title', 'hello') });
-    await sends(['HYBRID_QUERY_SUBSCRIBE'], () => (stop = hybrid.subscribe(() => undefined)));
-    await sends(['HYBRID_QUERY_UNSUBSCRIBE'], () => stop());
 
     // Searches
     await sends(['SEARCH'], () => a.search('docs', 'hello'));

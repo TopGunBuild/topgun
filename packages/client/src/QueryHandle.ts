@@ -182,16 +182,9 @@ function compareSortKeys(fields: [string, 'asc' | 'desc'][], a: SortKey, b: Sort
   return compareCodePoints(a.key, b.key);
 }
 
-/** A `score` is what the field `_score` names; without one it is a field of the record. */
-function sortKeyOf(
-  fields: [string, 'asc' | 'desc'][],
-  key: string,
-  value: unknown,
-  score?: number,
-): SortKey {
+function sortKeyOf(fields: [string, 'asc' | 'desc'][], key: string, value: unknown): SortKey {
   const record = isRecord(value) ? value : undefined;
-  const valueOf = ([field]: [string, unknown]) =>
-    field === '_key' ? key : field === '_score' && score !== undefined ? score : record?.[field];
+  const valueOf = ([field]: [string, unknown]) => (field === '_key' ? key : record?.[field]);
   return { values: fields.map(valueOf), key };
 }
 
@@ -200,17 +193,13 @@ function sortKeyOf(
  *
  * @internal
  */
-export function sortedRows<R extends { key: string; value: unknown; score?: number }>(
+export function sortedRows<R extends { key: string; value: unknown }>(
   rows: R[],
   { sort, limit }: Pick<QueryFilter, 'sort' | 'limit'>,
 ): R[] {
   const fields = Object.entries(sort ?? {});
   return rows
-    .map((row) => {
-      // Only a row of a hybrid query has one, and it may be unknown.
-      const score = 'score' in row ? (row.score ?? 0) : undefined;
-      return { row, at: sortKeyOf(fields, row.key, row.value, score) };
-    })
+    .map((row) => ({ row, at: sortKeyOf(fields, row.key, row.value) }))
     .sort((a, b) => compareSortKeys(fields, a.at, b.at))
     .slice(0, limit ?? undefined)
     .map(({ row }) => row);

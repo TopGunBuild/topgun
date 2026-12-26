@@ -29,13 +29,7 @@ return results;
 
 // Other examples:
 // Full-text search:
-// return await client.search('articles', 'hello world');
-//
-// Hybrid query (FTS + filters):
-// const h = client.hybridQuery('products', {
-//   predicate: { $fts: 'laptop' },
-//   where: { price: { $lt: 1000 } }
-// });`;
+// return await client.search('articles', 'hello world');`;
 
 export function QueryPlayground() {
   const [code, setCode] = useState(EXAMPLE_QUERY);

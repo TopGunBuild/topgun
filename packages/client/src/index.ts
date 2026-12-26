@@ -114,10 +114,6 @@ export type {
   HybridSearchSubscribeOptions,
 } from './HybridSearchHandle';
 
-// Hybrid Query exports
-export { HybridQueryHandle } from './HybridQueryHandle';
-export type { HybridQueryFilter, HybridResultItem, HybridResultSource } from './HybridQueryHandle';
-
 // Cluster exports
 export { ConnectionPool, PartitionRouter, ClusterClient };
 export type {

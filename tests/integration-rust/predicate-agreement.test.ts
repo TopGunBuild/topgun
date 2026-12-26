@@ -258,13 +258,6 @@ describe('Integration: a filter means the same on the client and the server', ()
       .catch((error) => error);
     const keysOf = (rows: { _key: string }[]) => rows.map((row) => row._key);
     expect(keysOf(failure.localData)).toEqual(keysOf(online));
-
-    const hybrid: string[][] = [];
-    const stop = client.hybridQuery('order', filter).subscribe((rows) => hybrid.push(keysOf(rows)));
-    await waitUntil(() => hybrid.length > 0, ANSWER_MS, 5);
-    stop();
-    // Without a sort the hybrid query keeps the order it was given, and that is the server's.
-    expect(hybrid.at(-1)).toEqual(keysOf(online));
   });
 
   test('over HTTP `/sync` `_key` is a field of the record', async () => {
@@ -350,7 +343,7 @@ describe('Integration: a filter means the same on the client and the server', ()
   test.each<[string, PredicateNode, string]>([
     [
       'an operator it does not know',
-      Predicates.match('name', 'x'),
+      { op: 'match', attribute: 'name', query: 'x' } as unknown as PredicateNode,
       'QUERY_FAILED: the query could not be read by this server',
     ],
     [

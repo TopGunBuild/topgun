@@ -155,7 +155,6 @@ describe('the database does not open', () => {
       const counter = client.getPNCounter('counter');
       let shown: string[] = [];
       client.query(MAP, {}).subscribe((rows) => (shown = rows.map((row) => row._key).sort()));
-      client.hybridQuery(MAP, {}).subscribe(() => undefined);
 
       // Queued behind the open, which then fails.
       map.set('queued', 'x');
