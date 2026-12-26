@@ -20,7 +20,6 @@ import type {
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
 import { QueryHandle } from './QueryHandle';
 import type { QueryFilter } from './QueryHandle';
-import type { HybridQueryHandle, HybridQueryFilter } from './HybridQueryHandle';
 import { TopicHandle } from './TopicHandle';
 import { logger } from './utils/logger';
 import { deleteOpRows } from './utils/deleteOpRows';
@@ -4258,37 +4257,6 @@ export class SyncEngine {
    */
   public getRecordSyncStateTracker(): RecordSyncStateTracker {
     return this.recordSyncStateTracker;
-  }
-
-  // ============================================
-  // Hybrid Query Support - Delegates to QueryManager
-  // ============================================
-
-  /**
-   * Subscribe to a hybrid query (FTS + filter combination).
-   * Delegates to QueryManager.
-   */
-  public subscribeToHybridQuery<T>(query: HybridQueryHandle<T>): void {
-    this.queryManager.subscribeToHybridQuery(query);
-  }
-
-  /**
-   * Unsubscribe from a hybrid query.
-   * Delegates to QueryManager.
-   */
-  public unsubscribeFromHybridQuery(queryId: string): void {
-    this.queryManager.unsubscribeFromHybridQuery(queryId);
-  }
-
-  /**
-   * Run a local hybrid query (FTS + filter combination).
-   * Delegates to QueryManager.
-   */
-  public async runLocalHybridQuery<T>(
-    mapName: string,
-    filter: HybridQueryFilter,
-  ): Promise<Array<{ key: string; value: T; score?: number; matchedTerms?: string[] }>> {
-    return this.queryManager.runLocalHybridQuery<T>(mapName, filter);
   }
 
   /**

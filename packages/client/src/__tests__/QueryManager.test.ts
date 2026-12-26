@@ -2,17 +2,13 @@ import { QueryManager } from '../sync/QueryManager';
 import type { QueryManagerConfig } from '../sync/types';
 import type { IStorageAdapter } from '../IStorageAdapter';
 import { QueryHandle } from '../QueryHandle';
-import { HybridQueryHandle } from '../HybridQueryHandle';
 import { SyncEngine } from '../SyncEngine';
 
-// Mock SyncEngine for QueryHandle/HybridQueryHandle
+// Mock SyncEngine for QueryHandle
 const mockSyncEngine = {
   subscribeToQuery: jest.fn(),
   unsubscribeFromQuery: jest.fn(),
   runLocalQuery: jest.fn().mockResolvedValue([]),
-  subscribeToHybridQuery: jest.fn(),
-  unsubscribeFromHybridQuery: jest.fn(),
-  runLocalHybridQuery: jest.fn().mockResolvedValue([]),
 } as unknown as SyncEngine;
 
 // --- Mock Storage Adapter ---
@@ -131,16 +127,11 @@ describe('QueryManager', () => {
       mockIsAuthenticated.mockReturnValue(true);
       // Left out of the frame, the condition would be gone: every row would match.
       const where = { status: 'active', owner: undefined };
-      const predicate = { op: 'match' as const, attribute: 'body', query: 'x' };
 
       queryManager.subscribeToQuery(new QueryHandle<any>(mockSyncEngine, 'test-map', { where }));
-      queryManager.subscribeToHybridQuery(
-        new HybridQueryHandle<any>(mockSyncEngine, 'test-map', { where, predicate }),
-      );
 
-      const [[plain], [hybrid]] = mockSendMessage.mock.calls;
+      const [[plain]] = mockSendMessage.mock.calls;
       expect(plain.payload.query.where).toStrictEqual({ status: 'active', owner: null });
-      expect(hybrid.payload.where).toStrictEqual({ status: 'active', owner: null });
     });
 
     it('should serialize sort as ordered array on the wire', () => {
@@ -202,34 +193,6 @@ describe('QueryManager', () => {
         type: 'QUERY_UNSUB',
         payload: { queryId: wireId },
       });
-    });
-  });
-
-  describe('Hybrid Queries', () => {
-    it('should subscribe to a hybrid query and add it to the map', () => {
-      const query = new HybridQueryHandle<any>(mockSyncEngine, 'test-map', {});
-
-      queryManager.subscribeToHybridQuery(query);
-
-      expect(queryManager.getHybridQueries().has(query.id)).toBe(true);
-    });
-
-    it('should get a hybrid query by ID', () => {
-      const query = new HybridQueryHandle<any>(mockSyncEngine, 'test-map', {});
-      queryManager.subscribeToHybridQuery(query);
-
-      const result = queryManager.getHybridQuery(query.id);
-
-      expect(result).toBe(query);
-    });
-
-    it('should unsubscribe from a hybrid query and remove it from the map', () => {
-      const query = new HybridQueryHandle<any>(mockSyncEngine, 'test-map', {});
-      queryManager.subscribeToHybridQuery(query);
-
-      queryManager.unsubscribeFromHybridQuery(query.id);
-
-      expect(queryManager.getHybridQueries().has(query.id)).toBe(false);
     });
   });
 
@@ -339,65 +302,6 @@ describe('QueryManager', () => {
     });
   });
 
-  describe('runLocalHybridQuery', () => {
-    it('should return matching records with score metadata', async () => {
-      mockStorage.getAllKeys.mockResolvedValue(['docs:1', 'docs:2']);
-      mockStorage.get.mockImplementation(async (key: string) => {
-        const data: Record<string, any> = {
-          'docs:1': { value: { title: 'Hello World', category: 'tech' } },
-          'docs:2': { value: { title: 'Goodbye', category: 'tech' } },
-        };
-        return data[key];
-      });
-
-      const results = await queryManager.runLocalHybridQuery<any>('docs', {
-        where: { category: 'tech' },
-      });
-
-      expect(results).toHaveLength(2);
-      expect(results[0].score).toBe(0); // Local queries have score 0
-      expect(results[0].matchedTerms).toEqual([]);
-    });
-
-    it('should apply sorting', async () => {
-      mockStorage.getAllKeys.mockResolvedValue(['items:1', 'items:2', 'items:3']);
-      mockStorage.get.mockImplementation(async (key: string) => {
-        const data: Record<string, any> = {
-          'items:1': { value: { name: 'C', price: 30 } },
-          'items:2': { value: { name: 'A', price: 10 } },
-          'items:3': { value: { name: 'B', price: 20 } },
-        };
-        return data[key];
-      });
-
-      const results = await queryManager.runLocalHybridQuery<any>('items', {
-        sort: { name: 'asc' },
-      });
-
-      expect(results[0].value.name).toBe('A');
-      expect(results[1].value.name).toBe('B');
-      expect(results[2].value.name).toBe('C');
-    });
-
-    it('should apply limit', async () => {
-      mockStorage.getAllKeys.mockResolvedValue(['items:1', 'items:2', 'items:3']);
-      mockStorage.get.mockImplementation(async (key: string) => {
-        const data: Record<string, any> = {
-          'items:1': { value: { name: 'A' } },
-          'items:2': { value: { name: 'B' } },
-          'items:3': { value: { name: 'C' } },
-        };
-        return data[key];
-      });
-
-      const results = await queryManager.runLocalHybridQuery<any>('items', {
-        limit: 2,
-      });
-
-      expect(results).toHaveLength(2);
-    });
-  });
-
   describe('resubscribeAll', () => {
     it('should resubscribe all standard queries', () => {
       mockIsAuthenticated.mockReturnValue(true);
@@ -430,25 +334,6 @@ describe('QueryManager', () => {
           payload: expect.objectContaining({ queryId: wireId, mapName: query.getMapName() }),
         });
       }
-    });
-
-    it('should resubscribe hybrid queries with FTS predicates', () => {
-      mockIsAuthenticated.mockReturnValue(true);
-
-      // Create a hybrid query with FTS predicate
-      const hybridQuery = new HybridQueryHandle<any>(mockSyncEngine, 'docs', {
-        predicate: { op: 'match', attribute: 'content', query: 'search term' },
-      });
-
-      queryManager.subscribeToHybridQuery(hybridQuery);
-      mockSendMessage.mockClear();
-
-      queryManager.resubscribeAll();
-
-      expect(mockSendMessage).toHaveBeenCalledWith({
-        type: 'HYBRID_QUERY_SUBSCRIBE',
-        payload: expect.objectContaining({ subscriptionId: hybridQuery.id }),
-      });
     });
   });
 });

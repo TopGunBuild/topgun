@@ -9,9 +9,7 @@ import { join } from 'path';
 
 import { deserialize, Predicates } from '@topgunbuild/core';
 
-import { HybridQueryHandle } from '../HybridQueryHandle';
 import { matchesFilter, QueryHandle } from '../QueryHandle';
-import type { QueryFilter } from '../QueryHandle';
 import type { SyncEngine } from '../SyncEngine';
 import { QueryManager } from '../sync/QueryManager';
 import type { QueryManagerConfig } from '../sync/types';
@@ -36,13 +34,6 @@ function device(rows: [string, unknown][]): QueryManager {
 }
 
 const keysOf = (rows: { key: string }[]) => rows.map((row) => row.key);
-
-/** What a hybrid handle shows first: the local rows, sorted again by the handle. */
-async function shownByHybrid(manager: QueryManager, filter: QueryFilter): Promise<string[]> {
-  const handle = new HybridQueryHandle<unknown>({} as SyncEngine, 'm', filter);
-  handle.onResult(await manager.runLocalHybridQuery('m', filter), 'local');
-  return handle.getSnapshot().map((row) => row._key);
-}
 
 const filters = vectorsOf<{
   name: string;
@@ -71,8 +62,6 @@ test.each(orders)('the local rows of $name', async ({ sort, rows, order: all }) 
     const filter = { sort: Object.fromEntries(sort), limit };
     const expected = order.slice(0, limit);
     expect(keysOf(await manager.runLocalQuery('m', filter))).toEqual(expected);
-    expect(keysOf(await manager.runLocalHybridQuery('m', filter))).toEqual(expected);
-    expect(await shownByHybrid(manager, filter)).toEqual(expected);
   }
 });
 
@@ -89,28 +78,19 @@ test('without a sort the rows are in the order of their keys, before the limit',
     [0, []],
   ] as const) {
     expect(keysOf(await manager.runLocalQuery('m', { limit }))).toEqual(expected);
-    expect(keysOf(await manager.runLocalHybridQuery('m', { limit }))).toEqual(expected);
-    expect(await shownByHybrid(manager, { limit })).toEqual(expected);
   }
 });
 
-test('a hybrid query sorts by the score, then by the key, and keeps the given order unsorted', () => {
-  const shown = (filter: QueryFilter) => {
-    const handle = new HybridQueryHandle<unknown>({} as SyncEngine, 'm', filter);
-    handle.onResult(
-      [
-        { key: 'c', value: {}, score: 2 },
-        { key: 'b', value: { _score: 9 } },
-        { key: 'a', value: {}, score: 2 },
-        { key: 'd', value: {}, score: 3 },
-      ],
-      'server',
-    );
-    return handle.getSnapshot().map((row) => row._key);
-  };
-  expect(shown({ sort: { _score: 'desc' } })).toEqual(['d', 'a', 'c', 'b']);
-  expect(shown({})).toEqual(['c', 'b', 'a', 'd']);
-  expect(shown({ sort: {} })).toEqual(['c', 'b', 'a', 'd']);
+test('`_score` in a sort is a field of the record like any other', async () => {
+  const manager = device([
+    ['a', { _score: 2 }],
+    ['b', {}],
+    ['c', { _score: 9 }],
+    ['d', { _score: 2 }],
+  ]);
+  const rows = await manager.runLocalQuery('m', { sort: { _score: 'desc' } });
+  // A record without the field has the highest rank.
+  expect(keysOf(rows)).toEqual(['b', 'c', 'a', 'd']);
 });
 
 test('the key of the row, not of another one, is asked for', async () => {
@@ -123,7 +103,6 @@ test('the key of the row, not of another one, is asked for', async () => {
     { predicate: Predicates.isIn('_key', ['b', 'x']) },
   ]) {
     expect(keysOf(await manager.runLocalQuery('m', filter))).toEqual(['b']);
-    expect(keysOf(await manager.runLocalHybridQuery('m', filter))).toEqual(['b']);
   }
 });
 

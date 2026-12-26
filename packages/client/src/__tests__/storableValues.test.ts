@@ -137,10 +137,8 @@ describe('a refused value', () => {
       expect(message).toContain(`at "${place}"`);
     }
     expect(() => client.query(MAP, { where })).toThrow(TypeError);
-    expect(() => client.hybridQuery(MAP, { where })).toThrow(TypeError);
     for (const query of [
       () => client.query(MAP, { where }),
-      () => client.hybridQuery(MAP, { where }),
       () => client.queryOnce(MAP, { where }),
       () => client.queryOncePaged(MAP, { where }),
     ]) {
@@ -305,11 +303,6 @@ describe('dates in a query', () => {
     await expect(client.queryOnce(MAP, query, { allowLocal: true })).rejects.toMatchObject({
       localData: expected.map((_key) => ({ _key })),
     });
-
-    const hybrid = client.hybridQuery<Row>(MAP, query);
-    hybrid.subscribe(() => undefined);
-    await settle();
-    expect(keysOf(hybrid.getSnapshot())).toEqual(expected);
   });
 
   it('leaves the filter of the app as it was', async () => {
@@ -317,7 +310,6 @@ describe('dates in a query', () => {
     const make = () => ({ where: { at: first }, limit: 2 });
     const filter = make();
     client.query(MAP, filter);
-    client.hybridQuery(MAP, filter);
     expect(filter).toStrictEqual(make());
     expect(filter.where.at).toBe(first);
   });
@@ -328,14 +320,11 @@ describe('dates in a query', () => {
     await settle();
     const filter = { where: { owner: undefined } };
     const live = client.query(MAP, filter);
-    const hybrid = client.hybridQuery(MAP, filter);
     live.subscribe(() => undefined);
-    hybrid.subscribe(() => undefined);
     await settle();
     client.getMap<string, Row>(MAP).set('own', { owner: 'bob' });
     await settle();
     expect(live.getSnapshot()).toEqual([]);
-    expect(hybrid.getSnapshot()).toEqual([]);
     expect(live.getFilter()).toStrictEqual(filter);
   });
 
@@ -350,13 +339,11 @@ describe('dates in a query', () => {
     write();
     await settle();
     const live = client.query(MAP, { where: { owner } });
-    const hybrid = client.hybridQuery(MAP, { where: { owner } });
     live.subscribe(() => undefined);
-    hybrid.subscribe(() => undefined);
     await settle();
     write();
     await settle();
-    expect([live.getSnapshot(), hybrid.getSnapshot()]).toEqual([[], []]);
+    expect(live.getSnapshot()).toEqual([]);
   });
 
   it('a predicate finds a row whose whole value is 0, an empty text or false', async () => {

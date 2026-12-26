@@ -1,9 +1,8 @@
 /**
  * Every live subscription the client holds is registered on a newly
- * authenticated socket exactly once: standard queries, FTS hybrid queries,
- * topics, live searches and live hybrid searches. A real SyncEngine runs over
- * SingleServerProvider and a mock WebSocket; "frames" are the decoded frames
- * the mock socket received.
+ * authenticated socket exactly once: queries, topics, live searches and live
+ * hybrid searches. A real SyncEngine runs over SingleServerProvider and a mock
+ * WebSocket; "frames" are the decoded frames the mock socket received.
  */
 
 import { serialize, deserialize } from '@topgunbuild/core';
@@ -14,7 +13,6 @@ import { SyncState } from '../SyncState';
 import { SearchHandle } from '../SearchHandle';
 import { HybridSearchHandle } from '../HybridSearchHandle';
 import { QueryHandle } from '../QueryHandle';
-import { HybridQueryHandle } from '../HybridQueryHandle';
 import { TopicHandle } from '../TopicHandle';
 import { logger } from '../utils/logger';
 
@@ -93,7 +91,7 @@ function createStorage(): jest.Mocked<IStorageAdapter> {
 
 const MAP = 'articles';
 const SEARCH_TYPES = ['SEARCH_SUB', 'HYBRID_SEARCH_SUB'];
-const SUB_TYPES = ['QUERY_SUB', 'HYBRID_QUERY_SUBSCRIBE', ...SEARCH_TYPES, 'TOPIC_SUB'];
+const SUB_TYPES = ['QUERY_SUB', ...SEARCH_TYPES, 'TOPIC_SUB'];
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- decoded frames
 function framesOf(ws: MockWebSocket, type: string): any[] {
@@ -276,9 +274,6 @@ describe('Live subscription restore on reconnect', () => {
     const first = await connect(engine, true);
 
     new QueryHandle(engine, MAP, {}).subscribe(() => {});
-    new HybridQueryHandle(engine, MAP, {
-      predicate: { op: 'match', attribute: 'title', value: 'alpha' },
-    }).subscribe(() => {});
     const search = new SearchHandle(engine, MAP, 'alpha');
     const hybrid = new HybridSearchHandle(engine, MAP, 'alpha', { methods: ['fullText'] });
     new TopicHandle(engine, 'news').subscribe(() => {});
@@ -294,7 +289,6 @@ describe('Live subscription restore on reconnect', () => {
       const ws = await reconnect(engine, true);
       expect(countByType(ws)).toEqual({
         QUERY_SUB: 1,
-        HYBRID_QUERY_SUBSCRIBE: 1,
         SEARCH_SUB: 1,
         HYBRID_SEARCH_SUB: 1,
         TOPIC_SUB: 1,
@@ -339,7 +333,6 @@ describe('Live subscription restore on reconnect', () => {
 
     const ONE_EACH = {
       QUERY_SUB: 1,
-      HYBRID_QUERY_SUBSCRIBE: 0,
       SEARCH_SUB: 1,
       HYBRID_SEARCH_SUB: 1,
       TOPIC_SUB: 1,
@@ -594,7 +587,6 @@ describe('Live subscription restore on reconnect', () => {
     await ack(ws, true);
     expect(countByType(ws)).toEqual({
       QUERY_SUB: 1,
-      HYBRID_QUERY_SUBSCRIBE: 0,
       SEARCH_SUB: 1,
       HYBRID_SEARCH_SUB: 1,
       TOPIC_SUB: 1,

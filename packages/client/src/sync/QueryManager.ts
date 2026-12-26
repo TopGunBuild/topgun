@@ -3,7 +3,6 @@
  *
  * This module extracts query management from SyncEngine:
  * - Standard query subscriptions (QueryHandle)
- * - Hybrid query subscriptions (HybridQueryHandle with FTS)
  * - Local query execution against storage adapter
  */
 
@@ -13,7 +12,6 @@ import { QueryError } from '../errors/QueryError';
 import type { QueryErrorCode } from '../errors/QueryError';
 import { matchesFilter, projectFields, sortedRows } from '../QueryHandle';
 import type { OwnWrite, OwnWriteCover, QueryFilter, QueryHandle } from '../QueryHandle';
-import type { HybridQueryHandle, HybridQueryFilter } from '../HybridQueryHandle';
 import type { IQueryManager, LiveSearchSubscription, QueryManagerConfig } from './types';
 
 const SNAPSHOT_OVERFLOW = 'QUERY_SNAPSHOT_OVERFLOW';
@@ -74,7 +72,7 @@ const wireWhere = (where: Record<string, any>) =>
 
 /**
  * QueryManager handles all query-related operations for SyncEngine.
- * It owns the queries and hybridQueries Maps (single source of truth).
+ * It owns the queries (single source of truth).
  */
 export class QueryManager implements IQueryManager {
   private readonly config: QueryManagerConfig;
@@ -86,10 +84,6 @@ export class QueryManager implements IQueryManager {
   /** The same handles by map, so an own write visits the queries of its map only. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
   private queriesByMap: Map<string, Set<QueryHandle<any>>> = new Map();
-
-  /** Hybrid queries with FTS support (single source of truth) */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
-  private hybridQueries: Map<string, HybridQueryHandle<any>> = new Map();
 
   /** Live search and live hybrid search handles, restored by resubscribeAll. */
   private liveSearches: Set<LiveSearchSubscription> = new Set();
@@ -135,22 +129,6 @@ export class QueryManager implements IQueryManager {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at the manager interface; individual handles are typed at creation
   public getQueries(): Map<string, QueryHandle<any>> {
     return this.queries;
-  }
-
-  /**
-   * Get all hybrid queries.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at the manager interface
-  public getHybridQueries(): Map<string, HybridQueryHandle<any>> {
-    return this.hybridQueries;
-  }
-
-  /**
-   * Get a hybrid query by ID.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- hybrid query type parameter erased at lookup time; caller narrows the result
-  public getHybridQuery(queryId: string): HybridQueryHandle<any> | undefined {
-    return this.hybridQueries.get(queryId);
   }
 
   // ============================================
@@ -496,71 +474,6 @@ export class QueryManager implements IQueryManager {
   }
 
   // ============================================
-  // Hybrid Query Methods
-  // ============================================
-
-  /**
-   * Subscribe to a hybrid query (FTS + filter combination).
-   */
-  public subscribeToHybridQuery<T>(query: HybridQueryHandle<T>): void {
-    this.hybridQueries.set(query.id, query);
-
-    const filter = query.getFilter();
-    const mapName = query.getMapName();
-
-    // If query has FTS predicate and authenticated, send to server
-    if (query.hasFTSPredicate() && this.config.isAuthenticated()) {
-      this.sendHybridQuerySubscription(query.id, mapName, filter);
-    }
-
-    // Load initial local data
-    this.runLocalHybridQuery<T>(mapName, filter).then(
-      (results) => query.onResult(results, 'local'),
-      (err) => logger.error({ err }, 'QueryManager: the local read of a hybrid query failed'),
-    );
-  }
-
-  /**
-   * Unsubscribe from a hybrid query.
-   */
-  public unsubscribeFromHybridQuery(queryId: string): void {
-    const query = this.hybridQueries.get(queryId);
-    if (query) {
-      this.hybridQueries.delete(queryId);
-
-      // Notify server to unsubscribe
-      if (this.config.isAuthenticated() && query.hasFTSPredicate()) {
-        this.config.sendMessage({
-          type: 'HYBRID_QUERY_UNSUBSCRIBE',
-          payload: { subscriptionId: queryId },
-        });
-      }
-    }
-  }
-
-  /**
-   * Send hybrid query subscription message to server.
-   */
-  private sendHybridQuerySubscription(
-    queryId: string,
-    mapName: string,
-    filter: HybridQueryFilter,
-  ): void {
-    this.config.sendMessage({
-      type: 'HYBRID_QUERY_SUBSCRIBE',
-      payload: {
-        subscriptionId: queryId,
-        mapName,
-        predicate: filter.predicate,
-        where: filter.where && wireWhere(filter.where),
-        sort: filter.sort,
-        limit: filter.limit,
-        cursor: filter.cursor,
-      },
-    });
-  }
-
-  // ============================================
   // Local Query Execution
   // ============================================
 
@@ -626,51 +539,6 @@ export class QueryManager implements IQueryManager {
     }
   }
 
-  /**
-   * Run a local hybrid query (FTS + filter combination).
-   * For FTS predicates, returns results with score = 0 (local-only mode).
-   * Server provides actual FTS scoring.
-   */
-  public async runLocalHybridQuery<T>(
-    mapName: string,
-    filter: HybridQueryFilter,
-  ): Promise<Array<{ key: string; value: T; score?: number; matchedTerms?: string[] }>> {
-    const results: Array<{ key: string; value: T; score?: number; matchedTerms?: string[] }> = [];
-
-    // Get all entries from the map using storage adapter
-    const allKeys = await this.config.storageAdapter.getAllKeys();
-    const mapPrefix = `${mapName}:`;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- raw storage entries before type narrowing; value type determined per-record after deserialization
-    const entries: Array<[string, any]> = [];
-
-    for (const fullKey of allKeys) {
-      if (fullKey.startsWith(mapPrefix)) {
-        const key = fullKey.substring(mapPrefix.length);
-        const record = await this.config.storageAdapter.get(fullKey);
-        if (record) {
-          entries.push([key, record]);
-        }
-      }
-    }
-
-    for (const [key, record] of entries) {
-      if (record.value === null || record.value === undefined) continue;
-
-      const value = record.value as T;
-      if (!matchesFilter(filter, key, value)) continue;
-
-      results.push({
-        key,
-        value,
-        score: 0, // Local doesn't have FTS scoring
-        matchedTerms: [],
-      });
-    }
-
-    // The cursor is the server's to apply.
-    return sortedRows(results, filter);
-  }
-
   // ============================================
   // Re-subscription (after auth)
   // ============================================
@@ -683,7 +551,6 @@ export class QueryManager implements IQueryManager {
     logger.debug(
       {
         queryCount: this.queries.size,
-        hybridCount: this.hybridQueries.size,
         liveSearchCount: this.liveSearches.size,
       },
       'QueryManager: resubscribing all queries',
@@ -708,13 +575,6 @@ export class QueryManager implements IQueryManager {
             rootHash: query.merkleRootHash,
           },
         });
-      }
-    });
-
-    // Re-subscribe hybrid queries with FTS predicates
-    this.eachLogged(this.hybridQueries.values(), (query) => {
-      if (query.hasFTSPredicate()) {
-        this.sendHybridQuerySubscription(query.id, query.getMapName(), query.getFilter());
       }
     });
 

@@ -485,8 +485,6 @@ describe('own writes in live queries, through the client (TG-LIVE-008)', () => {
       await scene.write('stored', { v: 'жук' });
       const predicate: PredicateNode = { op: 'regex', attribute: 'v', value: '^\\p{Cyrillic}+$' };
       const broken = scene.view({ predicate });
-      const hybrid: unknown[] = [];
-      scene.client.hybridQuery(MAP, { predicate }).subscribe((rows) => hybrid.push(rows));
       await turns();
       // The first list: none from the device, and the failed read is told to whoever asks.
       expect(broken.emissions).toEqual([]);
