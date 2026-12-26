@@ -198,6 +198,25 @@ describe('useHybridSearch', () => {
     });
   });
 
+  it('keeps the rows while a new run is loading and drops them when it fails', async () => {
+    const rows = [{ key: 'doc-1', score: 0.9, methodScores: {} }];
+    let fail: (reason: Error) => void;
+    mockHybridSearch
+      .mockResolvedValueOnce(rows)
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+    const { result, rerender } = renderHook(({ text }) => useHybridSearch('docs', text), {
+      wrapper,
+      initialProps: { text: 'a' },
+    });
+    await waitFor(() => expect(result.current.results).toEqual(rows));
+
+    rerender({ text: 'b' });
+    expect(result.current).toEqual({ results: rows, loading: true, error: null });
+
+    await act(async () => fail(new Error('refused')));
+    expect(result.current).toEqual({ results: [], loading: false, error: new Error('refused') });
+  });
+
   it('should re-fire when queryText changes', async () => {
     mockHybridSearch.mockResolvedValue([]);
 

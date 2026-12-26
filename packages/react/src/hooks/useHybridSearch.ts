@@ -122,6 +122,7 @@ export function useHybridSearch(
       })
       .catch((err: unknown) => {
         if (!cancelled && isMounted.current) {
+          setResults([]);
           setError(err instanceof Error ? err : new Error(String(err)));
           setLoading(false);
         }

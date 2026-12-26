@@ -86,6 +86,7 @@ const kinds: { name: string; hook: Hook; type: string }[] = [
 ];
 
 let client: TopGunClient;
+let mapName: string;
 
 function connect(): void {
   const none = async () => undefined;
@@ -107,6 +108,7 @@ const pass = (ms: number) =>
 beforeEach(async () => {
   jest.useFakeTimers();
   FakeSocket.down = false;
+  mapName = 'docs';
   connect();
   await pass(50);
   expect(client.getConnectionState()).toBe('CONNECTED');
@@ -162,14 +164,14 @@ function mount(
   strict = false,
 ) {
   const renders: Shown[] = [];
-  const View = ({ text, options }: { text: string; options: unknown }) => {
-    renders.push(hook('docs', text, options));
+  const View = ({ map, text, options }: { map: string; text: string; options: unknown }) => {
+    renders.push(hook(map, text, options));
     return null;
   };
   const tree = (text: string) => {
     const view = (
       <TopGunProvider client={client}>
-        <View text={text} options={optionsOf()} />
+        <View map={mapName} text={text} options={optionsOf()} />
       </TopGunProvider>
     );
     return strict ? <React.StrictMode>{view}</React.StrictMode> : view;
@@ -400,6 +402,72 @@ describe.each(kinds)('$name', ({ hook, type }) => {
     expect(after[0]).not.toBe(before[0]);
     expect(after[1]).toBe(before[1]);
     expect(before.map((r) => r.value)).toEqual([{ n: 1 }, { n: 1 }]);
+  });
+
+  it('waits for the end of the typing, not for each text', async () => {
+    const view = mount(hook, 'a', () => ({ debounceMs: 300 }));
+    view.type('ab');
+    await pass(100);
+    view.type('abc');
+    await pass(299);
+    expect(sent()).toEqual(['sub:a']);
+    await pass(1);
+    expect(sent()).toEqual(['sub:a', 'unsub', 'sub:abc']);
+  });
+
+  it('hears nothing of the connection for a text that was left', () => {
+    const view = mount(hook, 'a');
+    view.type('ab');
+    answer(type, idOf('ab'), [row('x')]);
+    const before = view.last;
+    act(() => FakeSocket.last.close());
+    expect(view.last).toBe(before);
+  });
+
+  it('shows nothing of another client', async () => {
+    const view = mount(hook, 'a');
+    answer(type, idOf('a'), [row('x')]);
+    const old = client;
+    connect();
+    await pass(50);
+    for (const shown of view.type('a')) expect(shown).toEqual(WAITING);
+    await old.close();
+  });
+
+  it('takes a bigint and its text as two searches', () => {
+    let n: unknown = 1n;
+    const view = mount(hook, 'a', () => ({ predicate: Predicates.equal('n', n) }));
+    n = '1';
+    view.type('a');
+    expect(sent()).toEqual(['sub:a', 'unsub', 'sub:a']);
+  });
+
+  it('sends a text still kept by the delay to no other client', async () => {
+    const view = mount(hook, 'secret', () => ({ debounceMs: 300 }));
+    const old = client;
+    connect();
+    await pass(50);
+    const from = FakeSocket.frames.length;
+    for (const shown of view.type('')) expect(shown).toEqual(IDLE);
+    await pass(300);
+    expect(sent(from)).toEqual(['unsub']);
+    await old.close();
+  });
+
+  it('sends a text still kept by the delay to no other map', async () => {
+    const view = mount(hook, 'a', () => ({ debounceMs: 300 }));
+    const from = FakeSocket.frames.length;
+    mapName = 'other';
+    for (const shown of view.type('b')) expect(shown).toEqual(WAITING);
+    expect(sent(from)).toEqual(['unsub', 'sub:b']);
+    expect(FakeSocket.frames.pop().payload.mapName).toBe('other');
+
+    // From here on the delay holds in the new map.
+    view.type('bc');
+    await pass(299);
+    expect(sent(from)).toEqual(['unsub']);
+    await pass(1);
+    expect(sent(from)).toEqual(['unsub', 'unsub', 'sub:bc']);
   });
 });
 

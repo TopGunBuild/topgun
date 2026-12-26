@@ -42,14 +42,18 @@ export function useLiveSearch<O>(
 ): LiveSearch {
   const client = useClient();
 
-  const [settledText, setSettledText] = useState(text);
+  // The text whose delay is over, with what it was typed for: a text kept from another client
+  // or map is not sent to this one, which may be the session of another user.
+  const [settled, setSettled] = useState({ text, client, mapName });
+  const delayed = debounceMs > 0 && settled.client === client && settled.mapName === mapName;
   useEffect(() => {
+    const settle = () => setSettled({ text, client, mapName });
     // Without a delay it is kept up too: a delay added later starts from the text of then.
-    if (!(debounceMs > 0)) return setSettledText(text);
-    const timer = setTimeout(() => setSettledText(text), debounceMs);
+    if (!delayed) return settle();
+    const timer = setTimeout(settle, debounceMs);
     return () => clearTimeout(timer);
-  }, [text, debounceMs]);
-  const current = debounceMs > 0 ? settledText : text;
+  }, [text, debounceMs, client, mapName]);
+  const current = delayed ? settled.text : text;
   const query = enabled !== false && current.trim() ? current : '';
 
   // Its identity stands for the search: the same text typed again later is another one.
