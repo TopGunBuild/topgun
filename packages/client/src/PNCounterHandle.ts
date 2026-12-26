@@ -77,23 +77,29 @@ export class PNCounterHandle implements PNCounter {
   /**
    * Merge what the storage holds: the counts of earlier sessions, and of other tabs
    * that share it. News may be unknown to the server too, so it is asked again; what
-   * its answer lacks is then sent.
+   * its answer lacks is then sent. Resolves with whether the storage could be read.
    */
-  private async readStored(): Promise<void> {
+  private async readStored(): Promise<boolean> {
+    let read = false;
     try {
       const stored = await this.storageAdapter?.getMeta(COUNTER_STORAGE_PREFIX + this.name);
-      if (!stored?.p || !stored.n) return;
-      const before = this.counter.getState();
-      this.counter.merge(PNCounterImpl.objectToState(stored as PNCounterStateObject));
-      if (higherThan(this.counter.getState(), before)) this.syncEngine.requestCounter(this.name);
+      read = true;
+      if (stored?.p && stored.n) {
+        const before = this.counter.getState();
+        this.counter.merge(PNCounterImpl.objectToState(stored as PNCounterStateObject));
+        if (higherThan(this.counter.getState(), before)) this.syncEngine.requestCounter(this.name);
+      }
     } catch (err) {
       logger.error({ err, name: this.name }, 'Failed to restore PNCounter from storage');
     }
+    return read;
   }
 
   /**
    * Store the state, one step at a time; a change during a step causes one more. A step
-   * reads first, because another tab may have stored counts that are not known here.
+   * reads first, because the storage may hold counts that are not known here, such as
+   * those of another tab. If it cannot be read, nothing is written over them: the state
+   * is still here, and the next step stores it.
    */
   private async store(): Promise<void> {
     this.storeAgain = true;
@@ -101,7 +107,7 @@ export class PNCounterHandle implements PNCounter {
     this.storing = true;
     while (this.storeAgain) {
       this.storeAgain = false;
-      await this.readStored();
+      if (!(await this.readStored())) continue;
       try {
         const stateObj = PNCounterImpl.stateToObject(this.counter.getState());
         await this.storageAdapter.setMeta(COUNTER_STORAGE_PREFIX + this.name, stateObj);

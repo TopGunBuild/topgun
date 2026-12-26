@@ -284,15 +284,75 @@ describe('PNCounterHandle (TG-CNT-001)', () => {
       expect(steps.length).toBeLessThanOrEqual(2);
     });
 
-    test('a read that fails does not keep the own state from being stored', async () => {
-      const { client, storage } = open(new Disk());
-      storage.gate = ({ op, key }) => {
+    describe('a stored entry that cannot be read is not overwritten', () => {
+      const total = () => {
+        const { p } = disk.meta.get(KEY) as PNCounterStateObject;
+        return Object.values(p).reduce((sum, count) => sum + count, 0);
+      };
+      const unreadable = ({ op, key }: { op: string; key: string }) => {
         if (op === 'getMeta' && key === KEY) throw new Error('unreadable');
       };
-      client.getPNCounter(NAME).addAndGet(3);
-      await flush(200);
-      const state = storage.disk.meta.get(KEY) as PNCounterStateObject;
-      expect(Object.values(state.p)).toEqual([3]);
+      let disk: Disk;
+
+      /** A session whose reads fail while its writes succeed, as with a wrong passphrase. */
+      async function openUnreadable() {
+        const { client, storage } = await connect(disk);
+        storage.gate = unreadable;
+        const counter = client.getPNCounter(NAME);
+        await flush(200);
+        return { client, storage, counter };
+      }
+
+      beforeEach(() => {
+        disk = stored({ old: 7 });
+      });
+
+      test('by opening the counter alone', async () => {
+        const { counter } = await openUnreadable();
+        expect(counter.get()).toBe(0);
+        await flush();
+        expect(total()).toBe(7);
+      });
+
+      test('by an answer or an update of the server', async () => {
+        await openUnreadable();
+        await answer('COUNTER_RESPONSE', { p: {}, n: {} });
+        await answer('COUNTER_UPDATE', { p: { z: 1 }, n: {} });
+        await flush(200);
+
+        const next = open(disk).client.getPNCounter(NAME);
+        await flush();
+        expect(next.get()).toBe(7);
+      });
+
+      test('by a change, which reaches the server all the same', async () => {
+        const { client, counter } = await openUnreadable();
+        counter.addAndGet(2);
+        await flush(200);
+        const { state } = counterFrames().at(-1)!.payload;
+        expect(Object.values(state.p)).toEqual([2]);
+        await client.close();
+
+        const next = (await connect(disk)).client.getPNCounter(NAME);
+        await flush();
+        expect(next.get()).toBe(7);
+        await answer('COUNTER_RESPONSE', state);
+        expect(next.get()).toBe(9);
+        expect(counterFrames().at(-1)!.payload.state).toEqual({ p: { old: 7 }, n: {} });
+      });
+
+      test('and the first step that can read stores everything', async () => {
+        const { storage, counter } = await openUnreadable();
+        counter.increment();
+        await flush(200);
+        expect(total()).toBe(7);
+
+        storage.gate = () => undefined;
+        counter.increment();
+        await flush();
+        expect(counter.get()).toBe(9);
+        expect(total()).toBe(9);
+      });
     });
   });
 });
