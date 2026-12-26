@@ -302,7 +302,9 @@ When you need **relevance-ranked** results — not just "does it contain these t
 
 `client.search()` requires a reachable server — it is not an offline path.
 
-export const bm25Code = `import { TopGunClient } from '@topgunbuild/client';
+{/* doctest run reason="a search result holds the record" */}
+```typescript
+import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
 interface Article {
@@ -317,21 +319,24 @@ const client = new TopGunClient({
 
 await client.start();
 
-// BM25-ranked search, scored and sorted server-side
-const results = await client.search<Article>('articles', 'machine learning', {
-  limit: 20,
-  minScore: 0.5,
-  boost: { title: 2.0, body: 1.0 }, // weight title matches higher than body
+client.getMap<string, Article>('articles').set('intro', {
+  title: 'Machine learning, briefly',
+  body: 'What a model learns from data.',
 });
+await client.confirmWrite('articles', 'intro'); // the server has it now
+
+// BM25-ranked search, scored and sorted on the server
+const results = await client.search<Article>('articles', 'machine learning', { limit: 20 });
 
 for (const r of results) {
-  // each result carries the BM25 relevance score and the terms that matched
-  console.log(\`\${r.key}: \${r.value.title} (score: \${r.score})\`, r.matchedTerms);
-}`;
+  // the record, its relevance score and the terms that matched
+  console.log(`${r.key}: ${r.value.title} (score: ${r.score})`, r.matchedTerms);
+}
+```
 
-<div className="not-prose">
-  <CodeBlock title="src/lib/bm25-search.ts" language="typescript" code={bm25Code} />
-</div>
+- **Each result holds the record** in `value`, as `map.get` returns it. For a key of an OR-Map, which has several values, `value` is `null`.
+- **`limit` is 10 if you give none, and at most 10,000.** The records travel with the answer, so ask for what you show.
+- `minScore` leaves out results below a score.
 
 For a live, auto-updating ranked result set, use `client.searchSubscribe()` with the same options — see the [Client API reference](/docs/reference/client).
 

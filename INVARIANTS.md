@@ -9,7 +9,7 @@ an explicit `NAKED` marker; the gate is "the NAKED count never grows silently", 
 Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW, MRK merkle,
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
-indexes, VEC vector indexes, TTL record expiry, VAL values, LIVE live queries, QRY queries,
+indexes, VEC vector indexes, SRCH searches, TTL record expiry, VAL values, LIVE live queries, QRY queries,
 PRED filters, EPH ephemeral class, LOCK named locks). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
@@ -4086,7 +4086,8 @@ weaker than a test.
   ack; SPEC-381a.
 - **Status:** decided, **enforced**. Stated limit, not a gap in the invariant: on the
   single-message paths the refusal sends no frame (tracker TODO-744), except a refused
-  `QUERY_SUB`, answered `QUERY_FAILED` (`TG-LIVE-006`).
+  `QUERY_SUB`, answered `QUERY_FAILED` (`TG-LIVE-006`), and a refused search, answered with an
+  error (`TG-SRCH-001`).
 
 ### TG-AUTHZ-001: A client operation that names a map or a topic is authorized against it, and a journal event reaches a principal only for a map it may read
 
@@ -4546,7 +4547,8 @@ weaker than a test.
   but not their sequence numbers, so the gaps show when and how much other tenants write. A refusal
   on a single-message WebSocket path sends no frame (as in TG-NAME-002), except a refused
   `QUERY_SUB`, answered with one `QUERY_RESP { queryId, code: QUERY_FAILED }` whose text names no
-  map and no tenant (`TG-LIVE-006`; at the wire, `tenant-delete.test.ts`). A refreshed token would
+  map and no tenant (`TG-LIVE-006`; at the wire, `tenant-delete.test.ts`), and a refused search,
+  answered with an error the same way (`TG-SRCH-001`). A refreshed token would
   carry no tenant and be refused (token refresh is not wired in production).
 - **Maintaining code:** `service/middleware/authorization.rs` `tenant_violation` and its call in
   `call_with_principal`; `service/domain/journal.rs` `JournalStore::visible`;
@@ -4832,7 +4834,7 @@ weaker than a test.
   - **An answer to what the envelope does not accept.** A `DeviceHello`, a `ClientApplyAck` or a
     nested `BATCH` inside an envelope is dropped with a log line and the client gets no frame.
     The same holds for an inner item that does not decode, except a `QUERY_SUB` answered by
-    `TG-LIVE-006` (d), and for a truncated tail: the rest of
+    `TG-LIVE-006` (d) and a search answered by `TG-SRCH-001`, and for a truncated tail: the rest of
     a truncated envelope is not dispatched and nothing says so. Tracker TODO-785.
   - **That nothing can build a batch without a partition.** An operation can still be constructed
     by hand with no partition and passed to a service directly; simulation and unit tests do. The
@@ -4900,8 +4902,8 @@ weaker than a test.
   partition and the cut, escaped panic message; the operation itself is never formatted, but that
   message may hold a value of it. Its load-shed permit is released. The worker serves the next request, one already queued included.
 - **Not claimed:**
-  - **A frame for a single-message request that failed** (tracker TODO-1089), except a `QUERY_SUB`,
-    which is answered (`TG-LIVE-006`), or progress of a frame that holds an operation panicking
+  - **A frame for a single-message request that failed** (tracker TODO-1089), except a `QUERY_SUB`
+    and a search, which are answered (`TG-LIVE-006`, `TG-SRCH-001`), or progress of a frame that holds an operation panicking
     every time (tracker TODO-1090).
   - **That an LWW op is applied once**, or the fan-out a panic skipped. An OR add sent again
     after a panic that came behind its mutation changes nothing (TG-OR-009), and nothing tells a
@@ -5395,15 +5397,35 @@ weaker than a test.
 - **Statement:** once writes stop and the batch tasks and the notifier are idle, the set of keys in
   the view equals the key set of a fresh search, whatever the interleaving of the subscribe with
   writes, removes, a clear, writes skipped for lack of a subscription, and a population of the
-  map's full-text index. The mechanism:
+  map's full-text index. In a full-text view each row also holds the record and the score of the
+  last write of its key since the snapshot, and the record the fresh search returns
+  (`TG-SRCH-001`). Until then a record may be newer than the score beside it, and right after the
+  subscribe an update may show, for the length of one batch, an older record than the snapshot did.
+  The mechanism:
   - **Full-text: register, capture, close.** The handler registers the subscription before its
-    snapshot, with a capture. Until the close, phase 3 of the batch processor records each key it
-    processes for that subscription (and a clear) instead of scoring and sending. The close,
+    snapshot, with a capture. Until the close, phase 3 of the batch processor records, for that
+    subscription, the last write of each key it processes, a remove as such, instead of scoring and
+    sending; a clear drops what was recorded before it and is recorded itself. The close,
     under the `indexes` read guard and then the capture lock, seeds the cache from the snapshot,
-    applies a captured clear, and re-scores every captured key against the current index through
-    the live per-key path, with a non-`LEAVE` change so a removed key gives `LEAVE` and a present
-    one `ENTER` or `UPDATE` against the seeded cache. Nothing of the registration is sent before
-    the close.
+    applies a captured clear, and passes every captured write to the live per-key path, scored
+    against the current index: a write that matches gives `ENTER` or `UPDATE` against the seeded
+    cache, with the captured record. A captured remove is no match, whatever the index says by then:
+    if it holds the key again, the write that brought it back is still to be notified and follows by
+    itself. Nothing of the registration is sent before the close.
+  - **Nobody takes an event it already holds.** A write raises the map's write generation once the
+    engine holds it, and its event carries that generation. The index and the replay log keep the
+    generation their population started at, read before its scan; a live search keeps its
+    `covered_since`, read before its snapshot. So each holds every write up to its value, or a later
+    one of the same key (but for the row with an older timestamp of `TG-READ-001`, which a queued
+    event no longer repairs), and leaves out an event at or below it: in phase 2, in the log, at the
+    close and live. Such an event can still be queued when a later write of its key was skipped, and
+    no event would correct what it brings back. A write above the value of a live search is never
+    skipped; one above that of the index is queued, or marks the map for a new population.
+  - **The record is shared and expires.** A write's value is converted once and held once (`Arc`)
+    by its event, the replay log and all captures, and encoded once, for the first update that
+    sends it. It carries its expiry and the kind of its map;
+    when an update is built, an LWW record that has expired by the store's clock counts as no match
+    (`TG-TTL-001`).
   - **Hybrid: register unseeded, seed, reconcile.** The handler registers the subscription
     unseeded. A notifier pass skips an unseeded subscription and marks it as missed (one
     compare-and-swap). After the snapshot the handler seeds the cache and swaps the state to
@@ -5431,22 +5453,28 @@ weaker than a test.
     observer, so a pass started by a write's batch can read the vector index before that write's
     upsert (TODO-1030).
   - Cross-node writes: a search subscription sees only the writes of its own node.
-  - Score values of keys not written since the snapshot (BM25 statistics move).
+  - Score values of keys not written since the snapshot (BM25 statistics move). With `minScore` the
+    set of keys can differ too: a key that was not written is not scored again, so it stays out, or
+    in, although its score in a fresh search is now on the other side of `minScore`.
   - The full-text `limit` on the live path: live deltas are not windowed.
-  - A key written during the subscribe whose record has already expired: it is delivered as the
-    live path delivers it, until the sweep's `LEAVE` (`TG-TTL-001`).
+  - An OR-Map key whose entries have all expired: a write of it is delivered, without a value, until
+    the sweep's `LEAVE` (`TG-TTL-001`).
   - The registration of an update that was lost: an update lost on a full outbound queue disconnects the connection
     (`TG-LIVE-003`); the subscription ends and the client's resubscribe is a new one.
   - Index events dropped on a full index queue (the observer's `try_send` of its 10 000-event
-    channel).
+    channel). A dropped event also leaves the older record in the view.
   - Clients without the pre-response hold of a resubscribe.
-  - Frames of a replaced registration of the same `(connection, id)`.
+  - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
+    opened again under its id.
   - A `Clear` whose phase 3 runs after another partition's batch indexed a key after the clear:
     the close (or, for a closed subscription, the live clear path, as before) sends `LEAVE` for
-    that key. `Clear` has no production caller.
-  - Bounds on the capture and the replay log: the capture holds at most the distinct keys of the
-    map written during one subscribe, the replay log the distinct keys written during one
-    population with their values; neither has an overflow policy (TODO-931, TODO-933).
+    that key. Nor a `Clear` made just before a population or a subscribe reads its generation: the
+    store raises the generation before it empties the engine, unlike a write (`TG-READ-001`). `Clear`
+    has no production caller.
+  - Bounds on the capture and the replay log: the capture holds the last write of each distinct key
+    of the map written during one subscribe, matching or not, the replay log that of each distinct
+    key written during one population. The values stay in memory until the close, once for all
+    subscribers, without a limit; neither has an overflow policy (TODO-931, TODO-933).
   - Under writes that overlap every population, a subscribe still populates each time: a
     population a write overlapped does not record the map as populated (`TG-READ-001`, TODO-901).
   - The first subscriber of one kind (text or hybrid) on a map covered only by the other kind
@@ -5462,19 +5490,25 @@ weaker than a test.
   never takes it.
   No path takes `indexes` while it holds a `capture` lock, and `replay` is never held while
   another lock is taken. Verified by review: a deadlock cannot be made deterministic in a test.
-- **Maintaining code:** `service/domain/search/mod.rs` — `SearchSubscription::capture`,
+- **Maintaining code:** `service/domain/search/mod.rs` — `SearchSubscription::capture`, `WrittenValue`,
   `HybridSearchSubscription::seed`, `notify_key_subscriptions`, `notify_clear_subscriptions`,
   `notify_key`, `SearchService::close_subscribe`, the `SearchSubscribe` arm of
   `SearchService::handle`, `handle_hybrid_search_subscribe`, `notify_hybrid_subscriptions_for_map`,
-  `RegistrationGuard`, `Populations::ensure` / `start` / `run`, `PopGuard`, `replay_onto` and
-  phase 2 of `process_batch`; `service/domain/search/registry.rs` — `MapCoverage`, `CoverToken`,
+  `RegistrationGuard`, `TantivyMapIndex::covers`, `ReplayLog::record`,
+  `SearchSubscription::covered_since`, `last_op_per_key`, `Populations::ensure` / `start` / `run`,
+  `PopGuard`, `replay_onto` and `process_batch`; `service/domain/search/registry.rs` — `MapCoverage`, `CoverToken`,
   `SubscriptionRegistry::register` / `covered_since` / `unregister_if_same` /
-  `has_subscriptions_for_map`; the observer's generation bump (`note_write`). Citations are
+  `has_subscriptions_for_map`; the observer's generation bump (`note_write`) and `skip_write`. Citations are
   line-number-free.
 - **Enforcing test:** `live_search_write_in_the_window_reaches_the_subscriber`,
   `live_search_remove_in_the_window_leaves_the_view`,
   `live_search_write_in_both_snapshot_and_capture_is_idempotent`,
   `live_search_clear_in_the_window_empties_the_view`,
+  `search_answers_and_updates_hold_the_last_written_record`,
+  `live_search_captured_remove_leaves_whatever_the_index_says`,
+  `live_search_captured_clear_drops_the_writes_before_it`,
+  `live_search_write_between_ranking_and_read_ends_in_the_last_value`,
+  `live_search_never_sends_a_record_that_has_expired`,
   `live_search_skipped_write_before_registration_is_in_the_snapshot`,
   `live_search_population_during_subscribe_keeps_writes_indexed_meanwhile`,
   `live_hybrid_write_in_the_window_reaches_the_subscriber`,
@@ -5486,7 +5520,13 @@ weaker than a test.
   `live_search_resubscribe_after_the_last_unsubscribe_populates`,
   `live_search_racing_first_subscribers_both_see_a_skipped_write`,
   `live_hybrid_subscribe_on_a_quiet_map_runs_no_pass`,
-  `live_search_rejects_a_populated_index_older_than_its_coverage`, and the replay-log checks of
+  `live_search_rejects_a_populated_index_older_than_its_coverage`,
+  `queued_events_older_than_a_skipped_write_change_nothing`,
+  `a_queued_clear_older_than_a_skipped_write_empties_nothing`,
+  `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close`,
+  `a_queued_event_the_population_holds_is_not_replayed_onto_it`,
+  `a_clear_the_receiver_holds_is_neither_replayed_nor_applied_at_the_close`,
+  `an_event_of_an_unattached_observer_is_never_left_out`, and the replay-log checks of
   `tg_read_001_a_failed_population_answers_errors_and_registers_nothing` and
   `tg_read_001_a_panicked_population_releases_the_map` (`search/mod.rs`). Each was shown red on
   the mutant the table below names. Holds (`DrainHold`) stop the subscribe and the population at
@@ -5507,6 +5547,11 @@ weaker than a test.
 | `live_search_remove_in_the_window_leaves_the_view` | full-text: a remove in the window takes the key out. Shown red on the tree that registers first with no capture (the `LEAVE` is suppressed against the empty cache and the seeding puts the key back) | CI (`cargo test`) |
 | `live_search_write_in_both_snapshot_and_capture_is_idempotent` | full-text: a write both in the snapshot and captured gives one `UPDATE` and no `ENTER`. Shown red on the tree that registers first with no capture and on the tree whose close re-scores before it seeds | CI (`cargo test`) |
 | `live_search_clear_in_the_window_empties_the_view` | full-text: a clear in the window empties the view. Shown red on the tree whose close ignores a captured clear | CI (`cargo test`) |
+| `search_answers_and_updates_hold_the_last_written_record` | the records: of the snapshot, of writes captured during the subscribe (the second of two wins) and of writes after it. Shown red on the tree that sent no record and on the tree whose capture keeps the first write of a key | CI (`cargo test`) |
+| `live_search_captured_remove_leaves_whatever_the_index_says` | a captured remove whose key the index holds again gives `LEAVE` at the close, and the write that brought it back its own `ENTER`. Shown red on the tree whose close takes a captured remove for a match | CI (`cargo test`) |
+| `live_search_captured_clear_drops_the_writes_before_it` | write, clear, write again: the last record; a key written before the clear and indexed again since is not sent with its old record. Shown red on the tree that sent no record | CI (`cargo test`) |
+| `live_search_write_between_ranking_and_read_ends_in_the_last_value` | a write between the ranking and the read of a hit ends in its record once the batch has run. Shown red on the tree that sent no record | CI (`cargo test`) |
+| `live_search_never_sends_a_record_that_has_expired` | a captured and a live record that has expired is not sent and leaves the rows it was in; at the last millisecond of its TTL it is sent. Shown red on the tree without the check at the close | CI (`cargo test`) |
 | `live_search_skipped_write_before_registration_is_in_the_snapshot`, `live_hybrid_skipped_write_before_registration_is_in_the_snapshot` | coverage: a write skipped after an in-flight population's scan is in the snapshot; the subscribe waits for that population and populates once more. Shown red on the tree whose `ensure` ignores the minimum generation (it joins), and the hybrid one also on the tree whose hybrid handler skips the covering population | CI (`cargo test`) |
 | `live_search_population_during_subscribe_keeps_writes_indexed_meanwhile` | replay: a write applied to the old index during a population is in the swapped-in index and in the view. Shown red on the tree whose swap applies no log | CI (`cargo test`) |
 | `live_hybrid_write_in_the_window_reaches_the_subscriber`, `live_hybrid_exact_write_in_the_window_reaches_the_subscriber` | hybrid, the `fullText` and the `exact` leg: a write while the subscription is unseeded reaches the view, and no update is sent before the seeding. Shown red on the tree whose handler never starts the reconciling pass and on the tree whose notifier ignores the seed state | CI (`cargo test`) |
@@ -5516,6 +5561,12 @@ weaker than a test.
 | `live_search_racing_first_subscribers_both_see_a_skipped_write` | coverage, two subscribers racing the 0→1 and 1→2 transitions: neither reads the previous era's `covered_since`. Shown red on the tree whose 0→1 transition does not reset `covered_since`, and on the tree whose `ensure` ignores the minimum generation | CI (`cargo test`) |
 | `live_hybrid_subscribe_on_a_quiet_map_runs_no_pass` | cost: a hybrid subscribe on a quiet map runs no notifier pass. Shown red on the tree whose handler always starts the reconciling pass | CI (`cargo test`) |
 | `live_search_rejects_a_populated_index_older_than_its_coverage` | coverage, the `Populated` arm alone: with the flag clear (as between a skipping write's bump and its flag store), an index populated before the coverage began is not accepted. Shown red on the tree that drops the `covered_since` check from that arm | CI (`cargo test`) |
+| `queued_events_older_than_a_skipped_write_change_nothing` | a write and a remove still queued when a later write of the key is skipped: neither the rows nor a fresh search of a subscription opened before the batch go back to them. Shown red on the tree whose phase 2 and on the tree whose live path takes an event it holds | CI (`cargo test`) |
+| `a_queued_clear_older_than_a_skipped_write_empties_nothing` | the same for a clear, and a clear nobody holds yet still empties the view. Shown red on the tree whose index and on the tree whose live path takes a clear it holds | CI (`cargo test`) |
+| `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close` | an older write of a key captured beside a snapshot that holds the newer one, while the writer of another key is held before it looks for a subscription. Shown red on the tree whose close applies every captured write | CI (`cargo test`) |
+| `a_queued_event_the_population_holds_is_not_replayed_onto_it` | a remove and an old text processed while a population that holds the later writes waits for its swap; the map then counts as populated. Shown red on the tree whose log takes every event | CI (`cargo test`) |
+| `a_clear_the_receiver_holds_is_neither_replayed_nor_applied_at_the_close` | the same two for a clear, which also takes no later write with it, captured or in its batch. Shown red on four trees: the log or the close takes the clear; a captured clear, or one in a batch, drops the later writes | CI (`cargo test`) |
+| `an_event_of_an_unattached_observer_is_never_left_out` | an observer without the service's generation still reaches the index and the subscriber. Shown red on the tree where it gives 0 | CI (`cargo test`) |
 | `tg_read_001_a_failed_population_answers_errors_and_registers_nothing`, `tg_read_001_a_panicked_population_releases_the_map` | replay-log bound: a population that ends without a swap leaves no log. Shown red on the tree that keeps it | CI (`cargo test`) |
 
 ### TG-LIVE-003: A client connection that loses a live event it is owed is disconnected at that loss
@@ -5961,7 +6012,8 @@ weaker than a test.
 
 - **Scope:** a `QUERY_SUB` (live or one-shot) a WebSocket client sends to one node, from
   `dispatch_one_message` through the global worker to its answer; the order in which the global
-  worker receives one connection's `QUERY_SUB`s and `QUERY_UNSUB`s; and the re-snapshots of
+  worker receives one connection's `QUERY_SUB`s and `QUERY_UNSUB`s, and its `SEARCH_SUB`s,
+  `SEARCH_UNSUB`s, `HYBRID_SEARCH_SUB`s and `HYBRID_SEARCH_UNSUB`s; and the re-snapshots of
   `TG-LIVE-004`, which share the scan permits.
 - **Statement:**
   (a) **Prefix.** On the global worker, inside the future the query service returns (never in its
@@ -6014,7 +6066,9 @@ weaker than a test.
   refused by it (`Overloaded`, closed), or failed its classification; a `QUERY_UNSUB` takes no slot
   and never waits for one. The global worker runs its inbox in order, one request at a time, so it
   runs one connection's `QUERY_SUB`s and `QUERY_UNSUB`s in the order the client sent them, and any
-  later frame's global-worker operation after them. Because a `QUERY_SUB` waits for a slot, a burst
+  later frame's global-worker operation after them. The read loop waits in the same way for a
+  `SEARCH_SUB`, `SEARCH_UNSUB`, `HYBRID_SEARCH_SUB` and `HYBRID_SEARCH_UNSUB`, which take no slot, so
+  a live search that is left in the turn it was opened in does not stay registered. Because a `QUERY_SUB` waits for a slot, a burst
   of one connection waits and is never refused by the node bound unless other connections hold more than 224
   node permits. Re-snapshots take no slot. The waiting `QUERY_SUB`s are metered node-wide, summed
   over the connections, by depth (`topgun_query_subscribe_slot_waiters`) and by the age of the
@@ -6062,7 +6116,8 @@ weaker than a test.
     reused id shares (the TypeScript client uses a fresh id per send).
   - A distinct, retryable answer for a transiently failed `QUERY_SUB`: `QUERY_FAILED` is terminal
     for `QueryManager` (TODO-1110).
-  - A frame for the other single-message request kinds that fail (TODO-1089); `SEARCH_SUB`,
+  - A frame for the other single-message request kinds that fail (TODO-1089), except searches
+    (`TG-SRCH-001`); `SEARCH_SUB`,
     `HYBRID_SEARCH_SUB` and the sync requests still run on the global worker.
   - Fairness between connections inside the admission bound and the scan-permit queue; DAG
     fragments a peer runs for a coordinator take no scan permit. A shed at the node bound is
@@ -6070,11 +6125,11 @@ weaker than a test.
   - Frames behind a waiting `QUERY_SUB` wait with it, heartbeats included, and so does a frame
     that carries a `QUERY_UNSUB`, though the `QUERY_UNSUB` itself takes no slot. A connection whose
     32 subscribe tasks all outlast the reaper's idle bound can be reaped.
-  - After an envelope that carries a `QUERY_SUB` or a `QUERY_UNSUB`, the read loop also waits until
-    every inner message before the envelope's last `QUERY_SUB` or `QUERY_UNSUB` has finished
-    dispatching (envelope dispatch is sequential), for example an `OP_BATCH` under `per_op` fsync;
-    so an envelope whose last counted message is a `QUERY_UNSUB` makes the read loop wait for every
-    inner message before it. Only raw clients are affected: the TypeScript SDK sends no `BATCH`.
+  - After an envelope that carries a `QUERY_SUB`, a `QUERY_UNSUB` or one of the four live search
+    messages of (c), the read loop also waits until every inner message before the envelope's last
+    one of these has finished dispatching (envelope dispatch is sequential), for example an
+    `OP_BATCH` under `per_op` fsync or a one-shot search; so an envelope whose last counted message
+    is an unsubscribe makes the read loop wait for every inner message before it. Only raw clients are affected: the TypeScript SDK sends no `BATCH`.
   - A `PING` behind a waiting `QUERY_SUB` gets no `PONG` until the `QUERY_SUB` holds a slot. The
     SDK drops a socket whose heartbeat is unanswered for 15 s and resends every live query on the
     next connection, so a reconnect burst whose subscribes, all but the last 32, need more than
@@ -6086,10 +6141,12 @@ weaker than a test.
   - A socket closed by the client while its read loop waits is noticed only on the next read, a
     failed write or the reaper.
   - The order among a connection's frames that carry neither a `QUERY_SUB` nor a `QUERY_UNSUB`:
-    they are not waited for, and their operations run concurrently (TODO-478); nor the order of a
+    they are not waited for, and their operations run concurrently (TODO-478), those of a live search
+    named in (c) excepted; nor the order of a
     `QUERY_SUB` or `QUERY_UNSUB` against partition-routed frames (`OP_BATCH`, `CLIENT_OP`), which
     other workers run and which the reservations of (a) and `TG-LIVE-001` govern.
-  - A `QUERY_UNSUB` that is refused leaves its subscription live: when its `enqueue` returns
+  - A `QUERY_UNSUB`, `SEARCH_UNSUB` or `HYBRID_SEARCH_UNSUB` that is refused leaves its subscription
+    live: when its `enqueue` returns
     `Overloaded` (answered with the generic 429 `ERROR`, which carries no query id) or `Internal`,
     and when the op-rate limiter drops its frame (TODO-1089, TODO-1110).
   - Room for owed events: each live subscribe of a connection, at most 32, and each running
@@ -6137,8 +6194,8 @@ weaker than a test.
   `subscribes_past_the_task_bound_are_answered_at_the_transport`,
   `a_query_unsub_in_the_next_frame_reaches_the_worker_after_its_subscribe`,
   `a_query_sub_after_an_unsub_of_the_same_id_is_not_removed_by_it`,
-  `a_query_frame_wakes_the_read_loop_before_its_task_ends_and_an_unsub_takes_no_slot`
-  (`websocket.rs`);
+  `a_query_frame_wakes_the_read_loop_before_its_task_ends_and_an_unsub_takes_no_slot`,
+  `live_search_frames_are_counted_and_take_no_subscribe_slot` (`websocket.rs`);
   `a_cancelled_connection_ends_its_subscribe_task`,
   `an_unsubscribe_after_a_held_subscribe_leaves_no_registration`,
   `a_refused_pattern_releases_what_the_subscribe_held`,
@@ -6155,7 +6212,8 @@ weaker than a test.
   `a_stalled_reader_holds_no_node_permit`,
   `a_one_shot_answer_parked_on_a_full_queue_holds_no_node_permit` (`query.rs`);
   `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
-  at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `map-name-refusal.test.ts`,
+  at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `search-values.test.ts` (a live
+  search left in the turn it was opened in), `map-name-refusal.test.ts`,
   `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
   `query-snapshot-overflow.test.ts` (liveness suite).
 - **Violation consequence:** a heartbeat and every sync request of the node stall behind one slow
@@ -6526,6 +6584,69 @@ weaker than a test.
 | `tg_live_008_a_snapshot_after_a_cover_stamp_holds_the_replayed_op` (`crdt.rs`) | (c), the snapshot sentence: a replay parked before the key's writer while a subscribe mints its watermark and the earlier copy is applied; every snapshot whose watermark is above `r` holds the op's value, and a subscribe after the ack has a watermark above `r`. Shown red on the tree that mints `r` before the writer is acquired (M7c) | CI (`cargo test`) |
 | `tg_live_008_a_replay_ack_carries_replay_stamps_through_the_fold` (`websocket.rs`) | (c), the acknowledgement: `r` is in `replayStamps`, not in `stamps`, of the aggregated WebSocket `OP_ACK` and of the partial one sent beside a permanent refusal. Shown red on the tree whose fold forwards `stamps` only (M7i) and on M7a | CI (`cargo test`) |
 | `sim_a_replayed_op_is_confirmed_at_its_cover_stamp_under_a_partition` (`tests/sim_own_confirm.rs`) | (c) under a fault: on node 0 of three, nodes 1–2 partitioned, a writer's connection drops after another writer wrote the same keys, half of them always after it, and its client replays its writes on a new connection with the lanes parked; each replay ends at a frame of its key stamped at least `r`, and exactly one frame is stamped `r` itself: an UPDATE with the row stored before the replays on a query that shows the key, a LEAVE on one no row matches; the replays change no row. Shown red on M7j, M7k and M7l | CI (`pnpm test:sim`) |
+
+### TG-SRCH-001: A search result holds the record a query returns, and every search the server reads is answered
+
+- **Scope:** `SEARCH` and `SEARCH_SUB` with their answers and updates, on one node; for the answer
+  to a failure also `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB`.
+- **Statement:**
+  (a) **The record.** The `value` of a result of a one-shot search, of the first answer of a live
+  one, and of an ENTER or UPDATE is the stored record, converted as a query converts it
+  (`value_to_rmpv`); the key is beside it, not in it. A first answer takes it from the point read
+  that decides whether the hit is visible, an update from the write that caused it, without a read.
+  For a key of an OR-Map, which has several values and is no row of a query, `value` is nil, and so
+  it is in a LEAVE. An update of an LWW key never carries nil unless the record itself is `null`.
+  A write of a matching record sends its new record, also when neither score nor terms changed: an
+  ENTER if the key was not among the rows, else an UPDATE. Writes of one key that fall into one
+  batch, or that are made while the subscribe runs, may arrive as one update with the last record.
+  The record is encoded once for each write, and its bytes go into the frame of every live search it
+  is sent to.
+  (b) **`limit`.** 10 if none is given; `0` gives an empty first answer; more than 10 000 counts as
+  10 000, the number a query stops at (`TG-QRY-001`).
+  (c) **An answer to every search.** A `SEARCH`, `SEARCH_SUB`, `HYBRID_SEARCH` or `HYBRID_SEARCH_SUB`
+  that fails after it was read (refused, overloaded, timed out, panicked) gets exactly one
+  `SEARCH_RESP` or `HYBRID_SEARCH_RESP` with `error` and no results under its request or
+  subscription id. So does one that is well formed but does not decode, top-level or inside a
+  `BATCH`, for the cost of one operation. The text is fixed, `the search could not be served:
+  {kind}` or `the search could not be read by this server`: it holds no map name, tenant, policy id or
+  text of an error, so a refusal reads the same for a map that exists and one that does not. For
+  an overloaded search it replaces the generic 429.
+  A search is authorized as a query is, `(Read, map)` with no record (`TG-AUTHZ-001`), so it hands
+  out no record a query of the same caller would not.
+- **Stated limits:**
+  - a frame that is malformed or too deep gets no answer, and one over the op budget gets a 429 that
+    names no request: its caller waits until its own timeout or the end of the connection;
+  - the `limit` holds for the first answer: later matches enter without a window, also with `limit: 0`;
+  - the outbound queue counts frames, not bytes: a client that does not read can hold a full queue of
+    updates with their records, as with `HYBRID_SEARCH_UPDATE`;
+  - a live search is authorized when it is made, as a live query is;
+  - in every answer and update the record may be newer than the score and the terms beside it, and
+    may then no longer hold the searched text. A live search corrects itself with the next batch
+    (`TG-LIVE-002`); a one-shot answer does not;
+  - the fixed text of (c) is that of the answers the transport gives. An error the search service
+    itself answers keeps its own text (`store scan failed`), and a hybrid search sends the text of
+    its error, also what an embedding provider reported;
+  - an envelope with too many messages gets a 413 that names no request: its searches get no answer.
+- **Maintaining code:** `service/domain/search/mod.rs` — `SearchService::visible_entries`,
+  `WrittenValue`, `encode_search_update`, `notify_key`, `TantivyMapIndex::search` (`MAX_SEARCH_RESULTS`);
+  `network/handlers/websocket.rs` — `SearchId`, `Unreadable`, `decode_message`, the search arm of
+  `dispatch_one_message`.
+- **Enforcing test:** `search_answers_and_updates_hold_the_last_written_record`,
+  `live_search_captured_remove_leaves_whatever_the_index_says`,
+  `queued_events_older_than_a_skipped_write_change_nothing`,
+  `a_captured_write_the_snapshot_holds_is_not_applied_at_the_close`,
+  `the_spliced_search_update_equals_the_named_encoding`,
+  `a_write_is_encoded_once_for_all_live_searches`,
+  `tantivy_index_search_with_limit_zero_is_empty` (`search/mod.rs`);
+  `a_failed_search_is_answered_once_under_its_own_id`,
+  `a_search_the_server_cannot_read_is_answered_once_and_charged_once` (`websocket.rs`); at the wire,
+  `tests/integration-rust/search-values.test.ts` and case C of
+  `tests/integration-rust/large-response.test.ts`; the example of the search guide, which
+  `pnpm test:docs` runs.
+- **Violation consequence:** an app reads `result.value.title` and throws; a list shows an old
+  record; a refused search leaves its caller waiting for 30 s, a live one for ever.
+- **Discovered by:** TODO-1217 (every result without its record); TODO-1220; TODO-1218.
+- **Status:** decided, **enforced**.
 
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
@@ -7698,7 +7819,8 @@ weaker than a test.
   the resident records only and calls no backend, so rows a backend holds under that name are
   deliberately not emitted.
 - **Precondition:** a key's HLC timestamps rise in write order (server-stamped writes).
-- **Stated limits:** an unsanitized write of a trusted origin with a lower timestamp than the stored
+- **Stated limits:** an unsanitized write of a trusted origin, or a client write after a restart with
+  the wall clock set back, until the clock passes the stored stamps, with a lower timestamp than the stored
   row loses to that row between its engine put and its staging. Each data-store batch is its own
   snapshot, so there is no point-in-time read. A search that joins a population may miss a write
   acknowledged before it; that population then does not record "populated". `Clear` / `reset`
@@ -7914,8 +8036,9 @@ weaker than a test.
   - the DataFusion SQL path (`service/domain/table_provider.rs:244`, disabled, `FEATURE_DISABLED`)
     is not covered;
   - a live query window keeps an expired row until the sweep's LEAVE (TG-TTL-002);
-  - a live search delivers a key written during its subscribe as the live path does, so an
-    already-expired one is removed by the sweep's LEAVE (`TG-LIVE-002`);
+  - a live search delivers a write of an OR-Map key, without a value, also when its entries have all
+    expired; the sweep's LEAVE removes it. An LWW record that has expired is not delivered, but one
+    already in the rows stays until the sweep (`TG-LIVE-002`);
   - the Event Journal is history, not a read of the map: it keeps, and `JournalRead` /
     `getEventJournal` return, the PUT event of a record after it expired, followed by the expiry
     DELETE once swept;
@@ -7947,7 +8070,8 @@ weaker than a test.
   `entry_is_live_boundaries` (`storage/expiry.rs`); `scan_merged_hides_expired_non_resident`
   (`storage/factory.rs`); `scan_processor_bounded_hides_expired_resident`,
   `scan_processor_bounded_hides_expired_stored`, `scan_processor_unbounded_hides_expired_stored`
-  (`dag/processors.rs`); `fts_search_hides_expired_hit` (`search/mod.rs`),
+  (`dag/processors.rs`); `fts_search_hides_expired_hit`,
+  `live_search_never_sends_a_record_that_has_expired` (`search/mod.rs`),
   `hybrid_search_hides_expired_with_include_value` (`search/hybrid.rs`),
   `vector_search_hides_expired_resident`, `vector_search_hides_expired_non_resident`,
   `vector_search_skips_invisible_candidates_before_the_k_cut` (`query.rs`);

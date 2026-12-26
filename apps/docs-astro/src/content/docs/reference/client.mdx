@@ -495,9 +495,10 @@ One-shot BM25 full-text search, ranked server-side via tantivy. The server index
 const results = await client.search<Article>('articles', 'machine learning', {
   limit: 20,
   minScore: 0.5,
-  boost: { title: 2.0, body: 1.0 },
 });
 ```
+
+`value` is the record; for a key of an OR-Map it is `null`. `limit` is 10 if you give none, and at most 10,000. A search the server refuses or cannot read rejects at once.
 
 ### `searchSubscribe(mapName, query, options?)`
 
@@ -509,7 +510,7 @@ public searchSubscribe<T>(
 ): SearchHandle<T>
 ```
 
-Live BM25 subscription. The handle receives ENTER/UPDATE/LEAVE deltas as documents change.
+Live BM25 subscription. The handle receives ENTER/UPDATE/LEAVE deltas as documents change: a write of a matching record sends its new record, also when neither its score nor its terms changed. Quick writes of one key may arrive as one update with the last record. `limit` holds for the first answer only; later matches are added to it, also with `limit: 0`.
 On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
 
 ```typescript

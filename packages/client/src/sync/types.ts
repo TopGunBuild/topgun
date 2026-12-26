@@ -724,6 +724,10 @@ export interface CounterManagerConfig {
  */
 export interface SearchResult<T> {
   key: string;
+  /**
+   * The record. It is `null` at runtime for a key of an OR-Map, for a record
+   * that is `null` itself, and in every result of a 2.x server.
+   */
   value: T;
   score: number;
   matchedTerms: string[];

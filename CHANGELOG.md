@@ -54,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stayed `true` until `unlock()`. A `ttl` that is not above 0 is refused without asking the server.
   Clients of 2.x still believe that they hold a refused lock: update them all.
   `SyncEngine.requestLock()` now rejects when the lock is refused; it resolved with `false`.
+- **Fixed (server): results of `client.search`, `client.searchSubscribe` and `useSearch` hold the record
+  (`TG-SRCH-001`).** `value` was always `null`, so `result.value.title` threw. Live updates bring the
+  record too. With a 2.x server it stays `null`: upgrade the server first. For a key of an OR-Map it is
+  `null`. Answers are larger now: set `limit` to what you show. A `limit` above 10,000 counts as 10,000.
+- **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
+  was no answer and `client.search` failed after 30 s.
+- **Fixed (server): a live search that was left right after it was opened could go on being served**
+  until the connection ended.
 - **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
   types or missing fields the local list could keep other rows, and with a `limit` but no `sort` it
   kept the first ones of the storage instead of the first by key. `limit: 0` gives no row offline;

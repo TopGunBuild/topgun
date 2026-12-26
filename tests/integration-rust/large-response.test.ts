@@ -199,11 +199,10 @@ describe('Integration: responses above the WebSocket write buffer (Rust Server)'
           200,
         );
         expect(hits.map((h) => h.key).sort()).toEqual(expectedKeys(4000));
-        // A one-shot search hit carries no value (`null`), so its answer stays
-        // below the boundary; only a hit list with values is held to it.
-        if (hits.every((h) => h.value != null)) {
-          expect(encodedSize(hits)).toBeGreaterThan(4_000_000);
-        }
+        // Each hit holds its record, which is what brings the answer above the
+        // boundary.
+        expect(hits.every((h) => (h.value as { pad?: string } | null)?.pad === PAD)).toBe(true);
+        expect(encodedSize(hits)).toBeGreaterThan(4_000_000);
         expect(c.disconnects).toBe(0);
       } finally {
         await c.close();
