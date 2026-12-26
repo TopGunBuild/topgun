@@ -4157,8 +4157,8 @@ weaker than a test.
   released by the new connection. A subscription that names a map (`QuerySubscribe`, `SearchSubscribe`,
   `HybridSearchSubscribe`, `JournalSubscribe`, `TopicSubscribe`) is authorized when it is made; a
   later policy change does not revoke it. Record-level policy conditions are evaluated against no
-  record on every read path — `Search`, `VectorSearch` and the journal alike — so a condition on
-  `data` does not filter the events or hits a read returns. The resolver list is always empty, so
+  record on every read path — `Search`, `VectorSearch` and the journal alike — so a comparison with
+  `data` is unknown there (`TG-AUTHZ-003`): it filters nothing and opens nothing. The resolver list is always empty, so
   `ListResolvers` without a map has nothing to filter. The journal decides without waiting
   (`PolicyEvaluator::may_read_now`); a policy store that cannot answer at once denies. A journal
   read or subscription without a map withholds events of unreadable maps but not their sequence
@@ -4291,6 +4291,18 @@ weaker than a test.
   `auth.kind == 'admin'` holds for nobody and is well-formed. An order between `auth.…` on the left and
   `data.…` on the right of a `conditionExpr` is stored with its sides swapped and its operator turned,
   so it means what is written, and `auth.roles contains data.x` is stored as `data.x in auth.roles`.
+  *A record field* is an attribute that is not empty and is not `auth`, `auth.…`, `resource` or
+  `resource.…` (so `data.author` is one), or a `valueRef` `data` or `data.…`. Where an operation does not
+  show its record, a comparison with a record field and a null check on one are unknown, decided before
+  the rest of the leaf. No record is shown by: every read, the journal's per event included; an OR add
+  and an entry of an `ORMapPushDiff`; an entry processor; a topic message, a counter update and a resolver
+  registration. A single write is shown by the class the CRDT service applies it as (`classify_op`),
+  whatever else the message holds: a put shows its value, or a record without fields when the value is
+  null or there is none; a remove and an OR remove show a record without fields. A put is judged twice, on
+  the value as sent and on the value as stored (`rmpv_to_value`, read back with `value_to_rmpv`, a null
+  taken as a record without fields), and is allowed only if both verdicts allow it. In both forms an object
+  or a list equals one of the same content, whatever the order of the names. A record that lacks the field
+  is shown: a comparison with the field is false there, `neq` too, and `isNull` true.
   (5) Upsert refuses (400, naming the field) a brace outside a
   whole placeholder, an unknown placeholder, a partial-star segment, `{auth.tenant}` while
   tenancy is off, and a condition reference that is unknown whatever the resource: a `value_ref`
@@ -4300,7 +4312,9 @@ weaker than a test.
   with an empty list, in one line with the policy's id, the path in the tree, the operator, the
   attribute, the value and the reason; a `conditionExpr` with more than 64 `!` and `(` open at the same
   time, before the parser goes deeper (the decoder limits a JSON condition to 63 nested nodes), so no
-  accepted condition is deeper than the store reads back; a `conditionExpr` with a character the parser
+  accepted condition is deeper than the store reads back; a condition that names a record field at any
+  depth on a policy for `read`, `all` or `remove`, in such a line with what to write instead, after the
+  malformed nodes; a `conditionExpr` with a character the parser
   does not know anywhere, so nothing after it is dropped; and a request with a field it does not know (422, naming it),
   which could be a misspelt `condition`. (6) A policy that uses a
   placeholder or a `keyPattern` is persisted with `scopedMapPattern` instead of `mapPattern`, so
@@ -4309,7 +4323,10 @@ weaker than a test.
   pattern grammar or the `keyPattern` rule refuses, stop the start. A stored condition whose
   meaning this rule changes loads with one startup `WARN` naming the policy and the reference; one
   with a malformed node loads with one that names the first such node, and an `and` or `or` with an
-  empty list keeps its answer (true, false) and is named by one of its own.
+  empty list keeps its answer (true, false) and is named by one of its own. A stored policy for `read`,
+  `all` or `remove` that names a record field loads and is named by one too. When a deny for `write`
+  applies to an operation that shows no record and would not apply to a record without fields, the server
+  names the policy and the map in one `WARN` per policy and process.
 - **Stated limits:** an id with a `.` (`a.b`) never fills a map placeholder, so a deny
   `t.{auth.id}.secret` covers `t.x.secret` but not that principal's own `t.a.b.secret`; an id with
   a `:` never fills a key placeholder, and one outside the topic charset never fills a topic
@@ -4321,12 +4338,20 @@ weaker than a test.
   field is not known at upsert and its author chooses it: `!(auth.id == data.blocked)` holds where
   `blocked` is a number. An order that an earlier version stored with `auth.…` written on the left of
   `data.…` keeps its reversed meaning and is not found. A stored condition is not measured: one nested
-  deeper than the store reads (some 500 nodes) stops the start. Single-node only.
+  deeper than the store reads (some 500 nodes) stops the start. A condition sees the record that is
+  written and never the stored one, so it protects no stored record from being overwritten or removed:
+  whoever passes it with a record without fields may also write `{}` under the key. The value of an OR
+  add is not shown, so a deny on a record field refuses every add under its pattern and an allow on one
+  alone admits none; an allow that no longer matches for that reason is not logged. A put is judged in two
+  forms because live queries, synced maps and the journal hand out the value as sent, and later queries
+  and sync the value as stored; the two differ in names sent twice, names that are no text, integers above
+  2^63-1 and extension values, and the client chooses the bytes. Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
   `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
-  conversions, `condition_meaning_change`, `find_node`, `malformed_warnings`;
-  `service/domain/predicate.rs`
-  `evaluate_policy_condition_on`, `malformed`, `wrong_kind`, `evaluate_scoped`, `evaluate_leaf`,
+  conversions, `condition_meaning_change`, `find_node`, `condition_warnings`, `unseen_record_field`,
+  `MapRules::decide`, `log_unseen`; `service/middleware/authorization.rs` `extract_op_data`;
+  `service/domain/crdt.rs` `classify_op`, `rmpv_to_value`; `service/domain/predicate.rs`
+  `evaluate_policy_condition_on`, `names_record_field`, `same_content`, `malformed`, `wrong_kind`, `evaluate_scoped`, `evaluate_leaf`,
   `evaluate_null_check`, `resource_field`, `Patterns`; `service/policy/expr_parser.rs` `MAX_DEPTH`,
   `open_level`, `build_comparison_node`, `build_contains_node`;
   `network/handlers/admin.rs` `create_policy`, `admin_types.rs` `CreatePolicyRequest`.
@@ -4362,19 +4387,29 @@ weaker than a test.
   for `auth.roles`, refuse `containsAny` with a mixed
   list, do not judge a `valueRef`, forget `resource.key`, and let a bare `data` pass),
   `a_malformed_condition_opens_nothing` (Shown red on the tree where such a comparison is false) and
-  `policy_upsert_refuses_a_comparison_with_another_kind` (`admin.rs`); for the parser
+  `policy_upsert_refuses_a_comparison_with_another_kind` (`admin.rs`); for record fields
+  `without_a_record_a_record_field_is_unknown` (`agreement_tests.rs`),
+  `a_record_that_is_not_shown_never_decides_for_access` (`predicate.rs`, generated, fixed seed),
+  `a_record_that_is_not_shown_opens_nothing` and `a_put_is_judged_as_sent_and_as_stored`
+  (`authorization.rs`), `what_a_condition_judges_is_what_the_service_stores` (`crdt.rs`, generated, fixed
+  seed), `a_stored_condition_on_a_record_field_loads_with_a_warning` and
+  `a_deny_that_cannot_see_the_record_says_so_once` (`mod.rs`) and
+  `policy_upsert_takes_record_fields_for_writes_only` (`admin.rs`), each shown red on the tree before the
+  rule; for the parser
   `auth_roles_contains_asks_for_a_role` (Shown red on the tree that keeps the sides of
   `auth.roles contains data.x`), `an_order_means_what_is_written_on_either_side`,
   `an_expression_nests_64_levels_and_no_more`, `a_million_nested_signs_are_refused`,
   `an_expression_is_read_to_its_end` (Shown red on the tree that ends at such a character) and
   `an_error_text_cuts_no_character` (`expr_parser.rs`), `the_deepest_condition_survives_a_restart`
   (`durable.rs`) and `a_json_condition_nests_63_levels_and_no_more` (`admin.rs`); at the wire
-  `tests/integration-rust/rbac.test.ts` (a malformed condition, an unknown field, and a role),
+  `tests/integration-rust/rbac.test.ts` (a malformed condition, an unknown field, a role, and a record
+  field),
   `tests/integration-rust/policy-templating.test.ts` and, two-binary,
   `tests/integration-rust/policy-rollback.test.ts`.
 - **Violation consequence:** a visitor reads or writes another visitor's or another tenant's map
   or topic; a policy that cannot be filled grants access or stops denying; a typo in a condition
-  opens a map to everybody under `not`, or silences a deny; a forged record field
+  opens a map to everybody under `not`, or silences a deny; a condition on a record field opens a whole
+  map to readers, or a write goes past it; a forged record field
   `resource` decides a condition; an older binary reads a templated policy as a literal and
   serves wider access than was stored.
 - **Status:** decided, **enforced**.
@@ -4389,7 +4424,7 @@ weaker than a test.
   not covered by that rule, and one denied key refuses the whole operation. An `ORMapPushDiff` is
   the exception: the domain service receives exactly the entries whose key the rules allow, in
   their order, and never learns of the others; with none left it is refused and the service is not
-  called. The verdict on a key is that of an OR op on it. The rules of the map are read once for the
+  called. The verdict on a key is that of an OR add on it. The rules of the map are read once for the
   push, so a read that fails denies all of it. The sender is not told; the denied entries count in
   `topgun_or_push_entries_refused_total{reason="policy"}`. The checks of the map's name (reserved,
   admissible, the tenant's) and a policy gate that fails refuse the push whole. A write that names no
@@ -6797,10 +6832,11 @@ weaker than a test.
   the row that carries it, so a record that is not an object has no field `_value`. Over HTTP `/sync`, in
   the filters of vector and hybrid search, in a policy and in a direct call without a key `_key` is a
   field.
-  (h) *Policies.* A condition answers as before (a) to (g) were stated: objects are compared with the
-  order of their names, a null element of a list equals a null, `auth` is the caller, every pattern is
-  compiled, and a malformed node is unknown (`TG-AUTHZ-003`), which opens nothing. An allow that began
-  to match would admit what it refused.
+  (h) *Policies.* A condition answers as before (a) to (g) were stated, but that objects are compared as
+  in (c), whatever the order of their names, because the store sorts them: a null element of a list
+  equals a null, `auth` is the caller, every pattern is compiled, and a malformed node, and a record field
+  where no record is shown, are unknown (`TG-AUTHZ-003`), which opens nothing. An allow that began to match
+  would admit what it refused.
 - **Not claimed:**
   - What differs between the two engines of regular expressions. The `differences` of the vectors give
     examples with both answers and are not a complete list; among them `\w`, `\d`, `\s`, `\b` beyond
