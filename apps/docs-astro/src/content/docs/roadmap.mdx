@@ -89,7 +89,7 @@ Single-node APIs are stable for development and self-hosted evaluation today.
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">RBAC authorization</td>
-        <td className="py-3 px-4 text-green-600 dark:text-green-400">Stable — per-collection allow/deny policies enforced server-side (roles, deny-wins, predicate conditions). Policies are held in memory and are not yet durable across restart.</td>
+        <td className="py-3 px-4 text-green-600 dark:text-green-400">Stable — per-collection allow/deny policies enforced server-side (roles, deny-wins, predicate conditions). Policies are stored durably with the default store.</td>
         <td className="py-3 px-4 text-yellow-600 dark:text-yellow-400">Enforced on every node; the policy store is not yet replicated across nodes</td>
         <td className="py-3 px-4 text-neutral-500">Raft-replicated policy store — planned</td>
       </tr>

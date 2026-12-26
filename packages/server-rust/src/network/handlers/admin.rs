@@ -3820,6 +3820,132 @@ mod tenant_tests {
         }
     }
 
+    /// TG-AUTHZ-003: only a `write` policy may have a condition on record fields.
+    /// Any other is refused with what to write instead, and nothing is stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn policy_upsert_takes_record_fields_for_writes_only() {
+        use topgun_core::messages::base::PredicateNode;
+        use PermissionAction::{All, Read, Remove, Write};
+
+        const READS: &str = "a read is decided for the whole map and sees no record. Do not just \
+             drop the record field from an allow: it would then open every record. To keep records \
+             apart, give them maps of their own, such as `{auth.id}.notes`";
+        const ALL: &str = "only a write shows its record. Send this condition in a policy for \
+             `write`. Reads need a policy of their own that asks about the caller or the map only; \
+             an allow without a condition opens every record of the map";
+        const REMOVES: &str = "a remove shows no record";
+
+        async fn create(
+            action: PermissionAction,
+            effect: PolicyEffect,
+            source: &str,
+        ) -> (Option<ErrorResponse>, usize) {
+            let json: Option<PredicateNode> =
+                (source.starts_with('{')).then(|| serde_json::from_str(source).unwrap());
+            let expr = json.is_none().then_some(source);
+            let state = policy_state(false);
+            let request = CreatePolicyRequest {
+                id: Some("p1".to_string()),
+                effect,
+                condition: json,
+                ..policy_request("t.p", None, action, expr)
+            };
+            let refusal = match create_policy(claims(), State(state.clone()), Json(request)).await {
+                Ok((code, _)) => {
+                    assert_eq!(code, StatusCode::CREATED);
+                    None
+                }
+                Err((code, Json(body))) => {
+                    assert_eq!(code, StatusCode::BAD_REQUEST);
+                    Some(body)
+                }
+            };
+            let stored = state.policy_store.unwrap().list_policies().await.unwrap();
+            (refusal, stored.len())
+        }
+
+        for (source, place) in [
+            ("data.x == 1", "condition: `eq` on `x` with `1`"),
+            (
+                "!(data.x == 1)",
+                "condition.children[0]: `eq` on `x` with `1`",
+            ),
+            ("data.x == null", "condition: `isNull` on `x`"),
+            (
+                "resource.key == data.x",
+                "condition: `eq` on `resource.key`",
+            ),
+            (
+                "data.author == 'b'",
+                "condition: `eq` on `author` with `\"b\"`",
+            ),
+            (
+                "!(data.resourceId == 'b')",
+                "condition.children[0]: `eq` on `resourceId` with `\"b\"`",
+            ),
+            (
+                "auth.id == 'a' || data.y == 1",
+                "condition.children[1]: `eq` on `y` with `1`",
+            ),
+            (
+                r#"{"op":"eq","attribute":"resource.key","valueRef":"data.x"}"#,
+                "condition: `eq` on `resource.key`",
+            ),
+            (
+                r#"{"op":"or","children":[
+                    {"op":"eq","attribute":"auth.id","value":"a"},
+                    {"op":"and","children":[
+                        {"op":"eq","attribute":"auth.kind","value":"user"},
+                        {"op":"not","children":[{"op":"isNotNull","attribute":"x"}]}]}]}"#,
+                "condition.children[1].children[1].children[0]: `isNotNull` on `x`",
+            ),
+        ] {
+            let json = source.starts_with('{');
+            for effect in [PolicyEffect::Allow, PolicyEffect::Deny] {
+                for (action, reason) in [(Read, READS), (All, ALL), (Remove, REMOVES)] {
+                    let label = format!("{action:?} {effect:?} {source}");
+                    let (refusal, stored) = create(action, effect, source).await;
+                    let body = refusal.unwrap_or_else(|| panic!("{label} must be refused"));
+                    let field = if json { "condition" } else { "conditionExpr" };
+                    assert_eq!(body.field.as_deref(), Some(field), "{label}");
+                    assert_eq!(
+                        body.message,
+                        format!("policy p1: {place}: {reason}"),
+                        "{label}"
+                    );
+                    assert_eq!(stored, 0, "{label}");
+                }
+                let (refusal, stored) = create(Write, effect, source).await;
+                assert!(refusal.is_none() && stored == 1, "{source}: {refusal:?}");
+            }
+        }
+
+        for source in [
+            "auth.id == 'a'",
+            "!(auth.roles contains 'banned') && auth.tenant != null",
+            "resource.map == 'm' || resource.key == auth.id",
+        ] {
+            for action in [Read, Write, Remove, All] {
+                let (refusal, stored) = create(action, PolicyEffect::Allow, source).await;
+                assert!(
+                    refusal.is_none() && stored == 1,
+                    "{action:?} {source}: {refusal:?}"
+                );
+            }
+        }
+
+        // What means nothing at all is named before what the action does not take.
+        let both = "data.x == 1 && data.y > true";
+        let (refusal, _) = create(Read, PolicyEffect::Allow, both).await;
+        let message = refusal.expect("a malformed node").message;
+        assert!(
+            message.starts_with("policy p1: condition.children[1]: `gt` on `y`"),
+            "{message}"
+        );
+        assert!(message.contains("a number or a text"), "{message}");
+    }
+
     /// TG-AUTHZ-003: a misspelt field beside the condition would store the policy
     /// without it. What `GET` returns can be posted back.
     #[tokio::test]

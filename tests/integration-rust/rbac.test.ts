@@ -22,10 +22,15 @@ import {
   createRustTestClient,
   createTestToken,
   createLWWRecord,
+  createORRecord,
   waitForSync,
+  waitUntil,
+  MemoryStorageAdapter,
   SpawnedServer,
   TestClient,
 } from './helpers';
+import { TopGunClient } from '@topgunbuild/client';
+import { serialize } from '@topgunbuild/core';
 
 // Admin JWT token — uses the "admin" role so it can call /api/admin/policies.
 // The test server uses "test-e2e-secret" as the JWT secret.
@@ -608,6 +613,189 @@ describe('Integration: RBAC Policy Enforcement (Rust Server)', () => {
     } finally {
       banned.close();
       member.close();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // A read sees no record, so a condition on a record field could hide nothing
+  // there. On a write it judges what is stored: whatever else the message holds,
+  // and whichever way a field is written.
+  // -------------------------------------------------------------------------
+  test('a condition on a record field is for writes, and no write goes past it', async () => {
+    const mapPattern = 'vault.**';
+    const conditionExpr = 'data.secret == true';
+    const refused = await fetch(`http://localhost:${server.port}/api/admin/policies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ mapPattern, action: 'read', effect: 'deny', conditionExpr }),
+    });
+    expect(refused.status).toBe(400);
+    const refusal = (await refused.json()) as { field: string; message: string };
+    expect(refusal.field).toBe('conditionExpr');
+    expect(refusal.message).toContain('a read is decided for the whole map and sees no record');
+
+    for (const action of ['read', 'write']) {
+      await createPolicy(server.port, {
+        id: `p-vault-${action}`,
+        mapPattern,
+        action,
+        effect: 'allow',
+      });
+    }
+    await createPolicy(server.port, {
+      id: 'p-vault-no-secrets',
+      mapPattern,
+      action: 'write',
+      effect: 'deny',
+      conditionExpr,
+    });
+
+    const client = await createRustTestClient(server.port, {
+      userId: 'vault-user',
+      roles: ['user'],
+    });
+    try {
+      await client.waitForMessage('AUTH_ACK', 8000);
+      const batch = (mapName: string, key: string, op: object) => ({
+        type: 'OP_BATCH',
+        payload: { ops: [{ id: `vault-${key}`, mapName, key, ...op }] },
+      });
+      const put = (key: string, value: object) =>
+        batch('vault.docs', key, { opType: 'PUT', record: createLWWRecord(value) });
+      const add = (key: string, beside: object) =>
+        batch('vault.tags', key, {
+          opType: 'OR_ADD',
+          orRecord: createORRecord({ secret: true }),
+          ...beside,
+        });
+
+      expectDenied(await sendAndWaitForResponse(client, put('secret', { secret: true })));
+      expectDenied(await sendAndWaitForResponse(client, add('added', {})));
+      expectDenied(
+        await sendAndWaitForResponse(
+          client,
+          add('beside', { record: createLWWRecord({ secret: false }) }),
+        ),
+      );
+
+      // No encoder writes a name twice, so the second one is put right in the bytes.
+      const twice = Buffer.from(serialize(put('twice', { secret: false, secreX: true })));
+      twice.write('secret', twice.indexOf('secreX'));
+      const before = client.messages.length;
+      client.ws.send(twice);
+      await waitUntil(() => client.messages.length > before);
+      expectDenied(client.messages[before]);
+
+      const open = await sendAndWaitForResponse(client, put('open', { secret: false }));
+      expect(open.type).toBe('OP_ACK');
+      const gone = await sendAndWaitForResponse(client, put('gone', { title: 'a draft' }));
+      expect(gone.type).toBe('OP_ACK');
+      const remove = batch('vault.docs', 'gone', { opType: 'REMOVE', record: null });
+      expect((await sendAndWaitForResponse(client, remove)).type).toBe('OP_ACK');
+
+      client.send({
+        type: 'QUERY_SUB',
+        payload: { queryId: 'q-vault', mapName: 'vault.docs', query: {} },
+      });
+      const { payload: found } = await client.waitForMessage('QUERY_RESP');
+      expect(found.results.map(({ key }: { key: string }) => key)).toEqual(['open']);
+
+      client.send({
+        type: 'ORMAP_DIFF_REQUEST',
+        payload: { mapName: 'vault.tags', keys: ['added', 'beside'] },
+      });
+      const { payload: tags } = await client.waitForMessage('ORMAP_DIFF_RESPONSE');
+      const records = tags.entries.flatMap(({ records }: { records: unknown[] }) => records);
+      expect(records).toEqual([]);
+    } finally {
+      client.close();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // The condition, the store and a client each read a name sent twice, an
+  // extension or a name that is no text in their own way. Whichever way a client
+  // reads it, a value the condition refuses must not reach it.
+  // -------------------------------------------------------------------------
+  test('a live query never shows a value that a condition on a record field refuses', async () => {
+    const mapPattern = 'limits';
+    for (const action of ['read', 'write']) {
+      await createPolicy(server.port, {
+        id: `p-limits-${action}`,
+        mapPattern,
+        action,
+        effect: 'allow',
+      });
+    }
+    for (const [id, conditionExpr] of [
+      ['p-limits-over', 'data.x > 1000'],
+      ['p-limits-null', "data.null == 'bad'"],
+    ]) {
+      await createPolicy(server.port, {
+        id,
+        mapPattern,
+        action: 'write',
+        effect: 'deny',
+        conditionExpr,
+      });
+    }
+
+    const reader = new TopGunClient({
+      serverUrl: `ws://localhost:${server.port}/ws`,
+      storage: new MemoryStorageAdapter(),
+      auth: { getToken: async () => createTestToken('limits-reader', ['user']) },
+    });
+    const writer = await createRustTestClient(server.port, {
+      userId: 'limits-writer',
+      roles: ['user'],
+    });
+    try {
+      await writer.waitForMessage('AUTH_ACK', 8000);
+      const live = reader.query<Record<string, unknown>>(mapPattern, {});
+      const shown: Record<string, unknown>[] = [];
+      live.subscribe((rows) => shown.push(...rows.map(({ _key, ...row }) => row)));
+      await live.whenSettled();
+
+      const put = (value: object) => makeValueWriteBatch(mapPattern, 'k', value);
+      expect((await sendAndWaitForResponse(writer, put({ x: 1 }))).type).toBe('OP_ACK');
+      await waitUntil(() => shown.length > 0);
+
+      // No encoder of ours writes these, so they are put right in the bytes.
+      const placed = (value: object, ...swaps: [string, number[]][]) =>
+        swaps.reduce(
+          (bytes, [text, by]) => {
+            const at = bytes.indexOf(serialize(text));
+            expect(at).toBeGreaterThan(0);
+            const rest = bytes.subarray(at + serialize(text).length);
+            return Buffer.concat([bytes.subarray(0, at), Buffer.from(by), rest]);
+          },
+          Buffer.from(serialize(put(value))),
+        );
+      const x = [...serialize('x')];
+      const above = [0xcf, ...Array(8).fill(0xff)];
+      const answers: { type: string; payload?: any }[] = [];
+      for (const bytes of [
+        placed({ x: 0, other: 'above' }, ['other', x], ['above', above]),
+        placed({ x: 'extension' }, ['extension', [0xd7, 0x42, 0, 0, 0, 0, 0, 0, 0x13, 0x88]]),
+        placed({ 'no text': 'bad' }, ['no text', [0xc0]]),
+      ]) {
+        const before = writer.messages.length;
+        writer.ws.send(bytes);
+        await waitUntil(() => writer.messages.length > before);
+        answers.push(writer.messages[before]);
+      }
+
+      // The last write is the control: by the time it is shown, the others would be.
+      expect((await sendAndWaitForResponse(writer, put({ x: 2 }))).type).toBe('OP_ACK');
+      await waitUntil(() => shown.some((row) => row.x === 2));
+      expect(shown.filter((row) => row.x !== 1 && row.x !== 2)).toEqual([]);
+      for (const answer of answers) expectDenied(answer);
+    } finally {
+      writer.close();
+      await reader.close();
     }
   });
 });

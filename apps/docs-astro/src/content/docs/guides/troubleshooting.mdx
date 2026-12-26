@@ -284,16 +284,27 @@ This guide covers common issues you may encounter when using TopGun, organized b
 
 **Solution:** if the new meaning is not what the policy intends, send the policy again with the same `id` and a corrected [condition](/docs/guides/rbac#conditions) (`POST /api/admin/policies`). It replaces the stored one; if the call is refused, the stored one stays. Do not delete a `deny` first: until it is back, what it forbade is open. The line repeats at every start while the policy is stored.
 
-### A policy is named at startup with `it is now unknown` or `without children holds for`
+### A policy is named at startup with `it is now unknown`, `without children holds for` or `names a record field`
 
 **Symptom:** a `WARN` line at startup, after an upgrade perhaps with clients that are suddenly refused:
 
 - ``policy <id>: condition.children[0]: `regex` on `title` with `"("`: error: unclosed group; it is now unknown: it cannot make an allow match, nor keep a deny from applying``;
-- ``policy <id>: condition: `and` without children holds for everybody`` (for `or`: `for nobody`).
+- ``policy <id>: condition: `and` without children holds for everybody`` (for `or`: `for nobody`);
+- ``policy <id>: condition: `eq` on `secret` with `true`: names a record field, and the policy is for `read`: where an operation shows no record this is unknown; it cannot make an allow match, nor keep a deny from applying. …`` (or for `all`, `remove`).
 
-**Cause:** an earlier version stored a condition with a part that means nothing: a value the operator cannot use, a pattern that does not compile, a comparison with `null`, a missing `attribute` or `children`, or a comparison of the caller or the resource with a kind it never has, such as `auth.roles != 'banned'` (a list with a text) or `auth.id != 42`; for these the line says which kind the field has. The line gives the place in the condition and the reason. Before, such a part was simply false or true, so an `allow` with it could apply to everybody, and a `deny` with it could do nothing. Now it fails closed: a `deny` that did nothing until now can shut out clients. The second line names an empty `and` or `or`; its answer is unchanged.
+**Cause:** an earlier version stored a condition with a part that means nothing: a value the operator cannot use, a pattern that does not compile, a comparison with `null`, a missing `attribute` or `children`, or a comparison of the caller or the resource with a kind it never has, such as `auth.roles != 'banned'` (a list with a text) or `auth.id != 42`; for these the line says which kind the field has. The line gives the place in the condition and the reason. Before, such a part was simply false or true, so an `allow` with it could apply to everybody, and a `deny` with it could do nothing. Now it fails closed: a `deny` that did nothing until now can shut out clients. The second line names an empty `and` or `or`; its answer is unchanged. The third names a condition on a record field in a policy that is not for `write`. A read is decided for a whole map and sees no record, so such a `deny` hid nothing and such an `allow` could open the map to everybody. Now such a `deny` refuses all reads of the map and such an `allow` opens none, unless another part of the condition decides.
 
 **Solution:** send the policy again with the same `id` and a corrected [condition](/docs/guides/rbac#conditions) (`POST /api/admin/policies`). It replaces the stored one; if the call is refused, the stored one stays. Do not delete a `deny` first: until it is back, what it forbade is open. The admin API is not subject to policies, so this also works when a `deny` shuts out every client. The line repeats at every start while the policy is stored. After a rollback to an earlier version these policies open access again; replace them first.
+
+For the third line look at the action it names. **`all`:** send the policy again with the same `id` and the action `write`. If it was a `deny`, its refusal of reads ends with that: to keep it, first store a `deny` for `read` under another `id`. Add a policy for `read` only if these callers may read the whole map. **`read`:** decide who may read the whole map, and name them by a condition on `auth` or by the `mapPattern`. Do not just remove the record field from an `allow`: it would then open every record to everybody. **`remove`:** the policy has no effect; delete it. To keep records apart for readers, give them maps of their own, such as `{auth.id}.notes`.
+
+### A policy is named with `refused a write on … that shows no record`
+
+**Symptom:** a `WARN` line, once per policy and process: ``policy <id>: refused a write on tags that shows no record: a condition on a record field cannot judge OR-Map values, topic messages and counters. Name the maps it is meant for in `mapPattern` ``. OR-Map adds are refused, records that a device pushes stay on that device, and topic messages and counter updates have no effect; their sender gets no answer.
+
+**Cause:** a `deny` for `write` has a condition on a record field, and its `mapPattern` also covers OR-Maps, topics or counters. Their values are not shown to a condition, so the `deny` applies to every such write that the rest of its condition does not rule out. Before, it applied to none.
+
+**Solution:** send the policy again with the same `id` and a `mapPattern` that covers only the maps the condition is meant for. For OR-Maps, topics and counters use policies without record fields.
 
 ### Upgrading to the RocksDB store and rolling back
 

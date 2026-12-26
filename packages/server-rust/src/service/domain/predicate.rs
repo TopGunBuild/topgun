@@ -73,10 +73,10 @@ impl<'a> EvalContext<'a> {
 /// predicate contains a `value_ref` pointing to the `auth` namespace.
 ///
 /// Query scope: an attribute `auth.…` is a record path, because the client
-/// evaluates the same predicate locally against the record. Three more answers
+/// evaluates the same predicate locally against the record. Two more answers
 /// are a query's alone, so that a stored policy keeps the ones it has
-/// (`TG-PRED-001`): equality by content, a null value that matches nothing, and
-/// the search for a literal pattern as text.
+/// (`TG-PRED-001`): a null value that matches nothing, and the search for a
+/// literal pattern as text.
 #[must_use]
 pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
     evaluate_scoped(predicate, ctx, None, None)
@@ -144,6 +144,11 @@ pub fn evaluate_policy_condition(
 /// A malformed node ([`malformed`]) is unknown too, and so is a leaf whose
 /// `value_ref` names a pattern that does not compile, whatever the record holds
 /// and also without one: were it false, `Not` would open access.
+///
+/// `ctx.data` is `Nil` exactly where the operation does not show its record: a
+/// read, which is decided for a whole map, or the value of an OR-Map add. A leaf
+/// or a null check on a record field ([`names_record_field`]) is unknown there. A
+/// record without fields is an empty map.
 #[must_use]
 pub fn evaluate_policy_condition_on(
     predicate: &PredicateNode,
@@ -180,7 +185,9 @@ fn evaluate_scoped(
     // Before the record is read: a writer could leave the field out, and a read
     // has no record.
     if let Some(scope) = scope {
-        if malformed(predicate, |pattern| PATTERNS.get(pattern)).is_some() {
+        if malformed(predicate, |pattern| PATTERNS.get(pattern)).is_some()
+            || ctx.data.is_nil() && names_record_field(predicate)
+        {
             return scope.unknown;
         }
     }
@@ -406,10 +413,10 @@ fn evaluate_leaf(
         return actual.as_str().is_some_and(|text| pattern.is_match(text));
     }
 
-    // A stored policy is evaluated as it always was: an allow that begins to
-    // match admits what it refused.
+    // By content in a policy too: a client chooses the order of the names in an
+    // object, and the store sorts them. A null keeps the answer it had there.
     let equal: Equal = if scope.is_some() {
-        values_equal
+        same_content
     } else {
         query_equal
     };
@@ -948,6 +955,23 @@ fn record_field<'a>(
 /// `auth.a.b`, a path inside it.
 fn is_auth_ref(path: &str) -> bool {
     path == "auth" || path.starts_with("auth.")
+}
+
+/// Whether a leaf or a null check of a policy condition asks about a field of the
+/// record, on either side. A field `author` or `resourceId` is one; only the names
+/// `auth` and `resource` themselves, and paths in them, are not (`TG-AUTHZ-003`).
+pub(crate) fn names_record_field(node: &PredicateNode) -> bool {
+    if matches!(
+        node.op,
+        PredicateOp::And | PredicateOp::Or | PredicateOp::Not
+    ) {
+        return false;
+    }
+    let of_record =
+        |name: &str| !name.is_empty() && !is_auth_ref(name) && resource_field(name).is_none();
+    node.attribute.as_deref().is_some_and(of_record)
+        || (node.value_ref.as_deref())
+            .is_some_and(|reference| reference == "data" || reference.starts_with("data."))
 }
 
 /// Resolves an `auth` reference; `None` without a principal.
@@ -3730,6 +3754,84 @@ mod tests {
         let counts = (allows_matched.get(), denies_spared.get());
         eprintln!("allows matched, denies spared: {counts:?}");
         assert!(counts.0 >= 100 && counts.1 >= 100, "{counts:?}");
+    }
+
+    // ---- Generated: no record shown opens nothing ----
+
+    fn asks_a_record(node: &PredicateNode) -> bool {
+        let of_record = |name: &str| ["ownerId", "role", "level", "public"].contains(&name);
+        node.attribute.as_deref().is_some_and(of_record)
+            || (node.value_ref.as_deref())
+                .and_then(|reference| reference.strip_prefix("data."))
+                .is_some_and(of_record)
+            || node.children.iter().flatten().any(asks_a_record)
+    }
+
+    /// TG-AUTHZ-003 over generated condition trees: an allow that matches where no
+    /// record is shown matches whatever the record is, and a deny that does not
+    /// apply there applies to none.
+    #[test]
+    fn a_record_that_is_not_shown_never_decides_for_access() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        use std::cell::Cell;
+
+        let allows_matched = Cell::new(0_u32);
+        let denies_spared = Cell::new(0_u32);
+        let on_a_record = Cell::new(0_u32);
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 4096,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        let case = (
+            gen_condition(),
+            gen_auth_principal(),
+            proptest::collection::vec(gen_base_record(), 6),
+        );
+        runner
+            .run(&case, |(condition, principal, records)| {
+                let auth = principal.as_ref().map(auth_value);
+                let resource = resource_value("m", Some("k"));
+                let verdict = |data: &rmpv::Value, unknown| {
+                    let ctx = EvalContext {
+                        auth: auth.as_ref(),
+                        data,
+                    };
+                    evaluate_policy_condition_on(&condition, &ctx, unknown, &resource)
+                };
+                if asks_a_record(&condition) {
+                    on_a_record.set(on_a_record.get() + 1);
+                }
+                for (unknown, count) in [(false, &allows_matched), (true, &denies_spared)] {
+                    // An allow that does not match and a deny that applies open nothing.
+                    if verdict(&rmpv::Value::Nil, unknown) == unknown {
+                        continue;
+                    }
+                    count.set(count.get() + 1);
+                    for data in &records {
+                        let data = record(data, &[]);
+                        proptest::prop_assert_eq!(
+                            verdict(&data, unknown),
+                            !unknown,
+                            "unknown {}, {:?} on {:?}",
+                            unknown,
+                            condition,
+                            data
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let counts = (allows_matched.get(), denies_spared.get(), on_a_record.get());
+        eprintln!("allows matched, denies spared, on a record field: {counts:?}");
+        assert!(
+            counts.0 >= 100 && counts.1 >= 100 && counts.2 >= 100,
+            "{counts:?}"
+        );
     }
 
     #[test]

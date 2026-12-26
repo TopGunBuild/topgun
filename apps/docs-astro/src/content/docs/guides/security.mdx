@@ -102,10 +102,10 @@ Key management is the integrator's responsibility — derive from a password, fe
 
 ## Authorization (RBAC)
 
-Per-map, per-operation RBAC **is enforced server-side today** — not planned. A Tower middleware layer checks every client read, write, and remove against the policy store before it reaches the domain services, using allow/deny rules with deny-wins semantics and optional predicate conditions. You do **not** need to re-implement authorization in your application code; server-side enforcement is the authoritative gate. App-layer claim checks are fine as optional defense-in-depth, but they are not a substitute and should not replace it.
+Per-map, per-operation RBAC **is enforced server-side today** — not planned. A Tower middleware layer checks every client read, write, and remove against the policy store before it reaches the domain services, using allow/deny rules with deny-wins semantics and optional predicate conditions on the caller, and for writes on the record. You do **not** need to re-implement authorization in your application code; server-side enforcement is the authoritative gate. App-layer claim checks are fine as optional defense-in-depth, but they are not a substitute and should not replace it.
 
-See the [RBAC guide](/docs/guides/rbac) for the policy model, the admin API used to define policies, role conditions, and the current persistence caveat (policies are in-memory and must be re-applied after a restart).
+See the [RBAC guide](/docs/guides/rbac) for the policy model, the admin API used to define policies, role conditions, and how policies are stored (durably with the default store; in memory only with `STORAGE_BACKEND=null`).
 
 ## Planned
 
-Cluster mTLS, mutual auth for the cluster transport, durable (restart-surviving) policy storage, and field-level redaction are on the [roadmap](/docs/roadmap). Until they ship, rely on edge TLS for transport security and re-apply RBAC policies after a server restart.
+Cluster mTLS, mutual auth for the cluster transport, and field-level redaction are on the [roadmap](/docs/roadmap). Until they ship, rely on edge TLS for transport security.

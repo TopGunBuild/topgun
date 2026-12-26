@@ -64,7 +64,7 @@ A policy is a single rule binding a map pattern + action to an allow/deny effect
 | `keyPattern` | string (optional) | Write rules only: the keys of the map the rule covers, split at `:` (`{auth.id}:*`). Omitted, the rule covers every key. |
 | `action` | `read` \| `write` \| `remove` \| `all` | The operation governed. `all` covers every action. |
 | `effect` | `allow` \| `deny` | Whether a match grants or denies access. |
-| `condition` | predicate (optional) | Rule only applies when the condition evaluates true against the record data and auth context. |
+| `condition` | predicate (optional) | Rule only applies when the condition evaluates true against the auth context and the record; record fields: `write` only (see [conditions](#conditions)). |
 
 ### Map patterns
 
@@ -209,9 +209,17 @@ curl -X POST https://api.example.com/api/admin/policies \
   }'
 ```
 
-**Conditions on record fields are for `write` policies only.** They see the record that is being written. A read is allowed or refused for a whole map: queries, searches, sync and the journal look at no record.
+**Conditions on record fields are for `write` policies only.** They see the record that is being written. A read is allowed or refused for a whole map: queries, searches, sync and the journal look at no record. The admin API refuses such a condition for `read`, `all` and `remove`.
 
-More expression examples:
+**To keep records apart, keep them in maps of their own.** With `mapPattern: "{auth.id}.**"` every user reads and writes only the maps that begin with their id. Put what everybody may read in a map such as `public.articles`.
+
+**What a write condition does not do.** It does not look at the record already stored, so `data.locked == true` does not protect a locked record: use a `keyPattern`. A delete is judged as a record without fields: `auth.id == data.ownerId` does not allow it, and `data.status == 'published'` does not stop it. The values of an OR-Map, topic messages and counters are not shown either: there a comparison with a record field counts neither as true nor as false: alone it never lets an `allow` match and always lets a `deny` apply. So name the maps it is meant for, not `*`. Entry processors and conflict resolvers, which the server does not run yet, show no record either.
+
+**What such a policy also refuses.** In the maps of its `mapPattern`, whatever its `keyPattern`, a `write` policy with a condition on a record field refuses to store a record in an LWW-Map that clients and the server could read differently: a field name sent twice or that is no text, a MessagePack extension (a date is one), an integer above 2^63-1. The TopGun client sends none of these; a sender that writes the MessagePack itself has to avoid them.
+
+**A field the record lacks.** A comparison with it is false, `!=` too, and the client chooses what it leaves out. `deny if data.status != 'draft'` lets a record without `status` pass; to demand a value write `!(data.status == 'draft')`.
+
+More expression examples, all three in a `write` policy:
 
 ```text
 auth.id == data.ownerId
@@ -225,7 +233,7 @@ data.status == 'draft' && auth.id == 'alice'
 
 Supported operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `in`, `contains`, `containsAll`, `containsAny`, `startsWith`, `endsWith`, combined with `&&`, `||`, `!`, and parentheses. At most 64 `!` and `(` may be nested in each other; `a || b || c` needs no parentheses. Values are strings (`'...'`), numbers, or booleans. `contains` finds an element of an array only, a `data.…` field or `auth.roles`, never a part of a text. If you prefer to pass a structured predicate directly, send a `condition` JSON object instead — it takes precedence over `conditionExpr`.
 
-In a JSON `condition` a record field is written without `data.` in `attribute` and with it in `valueRef`; `"attribute": "data.status"` looks for a field named `data`:
+In a JSON `condition` a record field is written without `data.` in `attribute` and with it in `valueRef`; `"attribute": "data.status"` looks for a field named `data`. In a `write` policy:
 
 ```json
 {
@@ -246,7 +254,7 @@ auth.roles contains 'banned'
 !(auth.roles contains 'banned')
 ```
 
-In a JSON `condition` the same is `{"op":"in","attribute":"auth.roles","value":"banned"}`, and `{"op":"containsAny","attribute":"auth.roles","value":["admin","editor"]}` asks for one of several roles. For a role that the record names write `data.role in auth.roles` (JSON: `{"op":"in","attribute":"role","valueRef":"auth.roles"}`); `auth.roles contains data.role` is the same. `==` and `!=` with one role are refused: a list never equals a text, so `auth.roles != 'banned'` would hold for everybody.
+In a JSON `condition` the same is `{"op":"in","attribute":"auth.roles","value":"banned"}`, and `{"op":"containsAny","attribute":"auth.roles","value":["admin","editor"]}` asks for one of several roles. For a role that the record names write, in a `write` policy, `data.role in auth.roles` (JSON: `{"op":"in","attribute":"role","valueRef":"auth.roles"}`); `auth.roles contains data.role` is the same. `==` and `!=` with one role are refused: a list never equals a text, so `auth.roles != 'banned'` would hold for everybody.
 
 A value is not checked against what can occur: `auth.kind == 'admin'` is accepted and holds for nobody, because the only kinds are `'user'` and `'guest'`.
 
@@ -262,11 +270,11 @@ A value is not checked against what can occur: `auth.kind == 'admin'` is accepte
 
 A field the request does not have, such as a misspelt `conditon`, is refused with 422.
 
-A malformed condition stored by an earlier version loads with one startup `WARN` that names the policy. Its malformed part is unknown: it cannot make an `allow` match, nor keep a `deny` from applying. An `and` or `or` with an empty list keeps its answer (everybody, nobody) and is named as well. See [Troubleshooting](/docs/guides/troubleshooting#a-policy-is-named-at-startup-with-it-is-now-unknown-or-without-children-holds-for).
+A malformed condition stored by an earlier version loads with one startup `WARN` that names the policy. Its malformed part is unknown: it cannot make an `allow` match, nor keep a `deny` from applying. An `and` or `or` with an empty list keeps its answer (everybody, nobody) and is named as well. See [Troubleshooting](/docs/guides/troubleshooting#a-policy-is-named-at-startup-with-it-is-now-unknown-without-children-holds-for-or-names-a-record-field).
 
 ## Roles
 
-Roles come from the authenticated principal (the JWT validated on the WebSocket handshake — see [Authentication](/docs/guides/authentication)). A role claim never bypasses policies, `admin` included: only users whose subject is listed in the server's `TOPGUN_ADMIN_SUBJECTS` skip policy evaluation, never a guest token with the same `sub`. `auth.kind == 'guest'` lets a policy hold guests to their own rules (e.g. a `deny` of writes with that condition). Roles are matched inside conditions via `auth.roles` (e.g. `data.role in auth.roles`).
+Roles come from the authenticated principal (the JWT validated on the WebSocket handshake — see [Authentication](/docs/guides/authentication)). A role claim never bypasses policies, `admin` included: only users whose subject is listed in the server's `TOPGUN_ADMIN_SUBJECTS` skip policy evaluation, never a guest token with the same `sub`. `auth.kind == 'guest'` lets a policy hold guests to their own rules (e.g. a `deny` of writes with that condition). Roles are matched inside conditions via `auth.roles` (e.g. `auth.roles contains 'editor'`, or in a `write` policy `data.role in auth.roles`).
 
 ## Persistence
 

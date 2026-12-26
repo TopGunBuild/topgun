@@ -5959,7 +5959,11 @@ mod tests {
         let removed = |key: &str| format!("removed tag-{key}");
         // Both tags are tombstones before their adds arrive.
         let fixture = |shed: Option<String>| async {
-            let fx = build_fold_fixture_shedding(deny_blocked_records(), None, shed).await;
+            // An OR add shows no record, so a deny on a record field would refuse
+            // the adds too if it covered their keys (TG-AUTHZ-003).
+            let mut policies = deny_blocked_records();
+            policies[1].key_pattern = Some(pools[0][1].clone());
+            let fx = build_fold_fixture_shedding(policies, None, shed).await;
             let ops = vec![or_op("1", a, false), or_op("2", b, false)];
             let msgs = decode_frames(&dispatch_batch_frames(&fx, ops).await);
             assert_eq!(frame_words(&msgs), ["ack 2"], "fixture");
