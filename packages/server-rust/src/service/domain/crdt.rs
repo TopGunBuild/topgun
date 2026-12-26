@@ -10822,8 +10822,8 @@ mod tests {
                 let ctx = EvalContext { auth: None, data };
                 evaluate_policy_condition_on(&condition, &ctx, deny, &resource) != deny
             };
-            let same = content(&as_sent) == content(&as_stored);
-            let expected = same && allows(&as_stored);
+            let unaltered = content(&as_sent) == content(&as_stored);
+            let expected = unaltered && allows(&as_stored);
 
             let policies = Arc::new(InMemoryPolicyStore::new());
             let rule = |id: &str, effect, condition| PermissionPolicy {
@@ -10847,7 +10847,7 @@ mod tests {
 
             let label = format!("case {case}: {effect:?} if {condition:?} on {op:?}");
             let stored = read(factory).await;
-            if same {
+            if unaltered {
                 assert_eq!(allows(&as_sent), allows(&as_stored), "{label}");
             }
             if expected {
@@ -10862,7 +10862,7 @@ mod tests {
                 assert!(stored.is_none(), "{label}: {stored:?}");
                 refused += 1;
             }
-            altered += u32::from(!same);
+            altered += u32::from(!unaltered);
             unseen += u32::from(as_sent.is_nil());
             let put_of_a_value =
                 matches!(&applied, Some(RecordValue::Lww { value, .. }) if *value != Value::Null);
