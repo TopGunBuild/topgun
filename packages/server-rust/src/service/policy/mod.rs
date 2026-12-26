@@ -2957,10 +2957,20 @@ mod tests {
 
     // -- Conditions on record fields (TG-AUTHZ-003) --
 
+    #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn a_stored_condition_on_a_record_field_loads_with_a_warning() {
         use PermissionAction::{All, Read, Remove, Write};
         use PolicyEffect::{Allow, Deny};
+
+        /// Id, action, effect, condition, and its lines as place and text.
+        type Row<'a> = (
+            &'a str,
+            PermissionAction,
+            PolicyEffect,
+            PredicateNode,
+            Vec<(&'a str, &'a str)>,
+        );
 
         const READS: &str = "names a record field, and the policy is for `read`: ";
         const ALL: &str = "names a record field, and the policy is for `all`: ";
@@ -2980,13 +2990,7 @@ mod tests {
         };
         let on_secret = "condition: `eq` on `secret` with `true`: ";
         let inside = "condition.children[1].children[0]: `eq` on `secret` with `true`: ";
-        let rows: Vec<(
-            &str,
-            PermissionAction,
-            PolicyEffect,
-            PredicateNode,
-            Vec<(&str, &str)>,
-        )> = vec![
+        let rows: Vec<Row> = vec![
             ("f-read", Read, Deny, secret(), vec![(on_secret, READS)]),
             ("f-all", All, Deny, secret(), vec![(on_secret, ALL)]),
             (
