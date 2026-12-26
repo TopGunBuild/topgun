@@ -522,12 +522,13 @@ describe('Live subscription restore on reconnect', () => {
       expect(keysOf(handle)).toEqual(['a']);
     });
 
-    it('an error response leaves the rows and notifies nobody', async () => {
+    it('an error response leaves the rows and tells the listeners', async () => {
       const { handle, ws, listener } = await restored();
       ws.simulateMessage(kind.resp(currentId(handle), [], { error: 'search failed' }));
       await flushMicrotasks();
       expect(keysOf(handle)).toEqual(['a', 'b']);
-      expect(listener).not.toHaveBeenCalled();
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(handle.getSnapshotMeta().error).toEqual(new Error('search failed'));
     });
   });
 

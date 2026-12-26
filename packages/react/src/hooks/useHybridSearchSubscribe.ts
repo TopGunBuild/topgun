@@ -1,13 +1,17 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type {
-  HybridSearchHandle,
   HybridSearchHandleResult,
   HybridSearchSubscribeOptions,
+  TopGunClient,
 } from '@topgunbuild/client';
-import { useClient } from './useClient';
-import { useLocalStore } from './internal/useExternalStore';
+import { hybridKeyOf } from './internal/filterKey';
+import { useLiveSearch } from './internal/useLiveSearch';
 
-const EMPTY_HYBRID_SEARCH_RESULTS: HybridSearchHandleResult<unknown>[] = [];
+const open = (
+  client: TopGunClient,
+  mapName: string,
+  queryText: string,
+  options: HybridSearchSubscribeOptions,
+) => client.hybridSearchSubscribe(mapName, queryText, options);
 
 /**
  * Options for the useHybridSearchSubscribe hook.
@@ -33,9 +37,9 @@ export interface UseHybridSearchSubscribeOptions extends HybridSearchSubscribeOp
 export interface UseHybridSearchSubscribeResult<T> {
   /** Live results sorted by score descending. */
   results: HybridSearchHandleResult<T>[];
-  /** True while waiting for the initial HYBRID_SEARCH_RESP snapshot. */
+  /** True until the server has answered this query, while there is a connection to answer on. */
   loading: boolean;
-  /** Error if the subscription setup failed, or null. */
+  /** Why the server refused the search, or why it could not start; null after a good answer. */
   error: Error | null;
 }
 
@@ -48,8 +52,8 @@ export interface UseHybridSearchSubscribeResult<T> {
  * Returns empty results (without subscribing) when queryText is empty/whitespace-only
  * or enabled is false.
  *
- * Uses element-wise dep keys so that new Float32Array or string[] references with
- * identical values do NOT cause re-subscription.
+ * Options are compared by content: a new array or object with the same values does not
+ * subscribe again.
  *
  * @param mapName - Name of the map to search
  * @param queryText - Search query text
@@ -84,150 +88,14 @@ export function useHybridSearchSubscribe<T = unknown>(
   queryText: string,
   options?: UseHybridSearchSubscribeOptions,
 ): UseHybridSearchSubscribeResult<T> {
-  const client = useClient();
-
-  // Results live in a ref read through useSyncExternalStore (no isMounted ref).
-  const resultsRef = useRef<HybridSearchHandleResult<T>[]>(
-    EMPTY_HYBRID_SEARCH_RESULTS as HybridSearchHandleResult<T>[],
-  );
-  const getResultsSnapshot = useCallback(() => resultsRef.current, []);
-  const [results, notifyResults] = useLocalStore(getResultsSnapshot);
-
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
-
-  // Store HybridSearchHandle for reuse across query/options changes
-  const handleRef = useRef<HybridSearchHandle<T> | null>(null);
-
-  // Store unsubscribe function returned by handle.subscribe()
-  const unsubscribeRef = useRef<(() => void) | null>(null);
-
-  // Store debounce timer
-  const debounceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Track the debounced query text
-  const [debouncedQueryText, setDebouncedQueryText] = useState(queryText);
-
-  // Extract hook-level controls
-  const debounceMs = options?.debounceMs;
-  const enabled = options?.enabled !== false;
-
-  // Derive a stable string key from methods array to avoid re-subscription on
-  // new array references with identical values.
-  const methodsKey = (options?.methods ?? []).join(',');
-
-  // Derive a stable string key from queryVector content to avoid re-subscription on
-  // new Float32Array references with identical values.
-  //
-  // Array.from(queryVector).join(',') is O(n) in vector dimension on every render
-  // where queryVector identity changes. For typical embedding sizes (e.g. 1536-dim)
-  // this is acceptable for search-on-change workloads. If this becomes a bottleneck,
-  // switch to a (length + FNV-1a hash) key to reduce allocation while staying O(n).
-  const queryVectorKey = options?.queryVector ? Array.from(options.queryVector).join(',') : '';
-
-  // Memoize search options (excluding debounceMs and enabled) for stable identity
-  const searchOptions = useMemo<HybridSearchSubscribeOptions>(() => {
-    if (!options) return {};
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { debounceMs: _d, enabled: _e, ...rest } = options; // destructure-to-exclude: _d and _e are intentionally discarded so rest omits those flags
-    return rest;
-  }, [
-    options?.k,
-    options?.minScore,
-    options?.includeValue,
-    methodsKey,
-    queryVectorKey,
-    options?.predicate,
-  ]);
-
-  // Debounce queryText changes when debounceMs is configured
-  useEffect(() => {
-    if (debounceMs != null && debounceMs > 0) {
-      if (debounceTimeoutRef.current) {
-        clearTimeout(debounceTimeoutRef.current);
-      }
-      debounceTimeoutRef.current = setTimeout(() => {
-        setDebouncedQueryText(queryText);
-      }, debounceMs);
-      return () => {
-        // Clearing the pending timer on unmount/dep-change prevents a setState
-        // after unmount — no isMounted ref needed.
-        if (debounceTimeoutRef.current) {
-          clearTimeout(debounceTimeoutRef.current);
-        }
-      };
-    } else {
-      // No debounce — propagate immediately
-      setDebouncedQueryText(queryText);
-    }
-  }, [queryText, debounceMs]);
-
-  // Effect 1 — handle lifecycle: dispose and reset on mapName/client change or
-  // unmount. useSyncExternalStore handles unmount safety for the results read.
-  useEffect(() => {
-    return () => {
-      if (unsubscribeRef.current) {
-        unsubscribeRef.current();
-        unsubscribeRef.current = null;
-      }
-      if (handleRef.current) {
-        handleRef.current.dispose();
-        handleRef.current = null;
-      }
-    };
-  }, [client, mapName]);
-
-  // Effect 2 — query/options change: create or update subscription
-  useEffect(() => {
-    const isSkip = !enabled || !debouncedQueryText.trim();
-
-    if (isSkip) {
-      // Dispose live handle when subscription should be inactive
-      if (unsubscribeRef.current) {
-        unsubscribeRef.current();
-        unsubscribeRef.current = null;
-      }
-      if (handleRef.current) {
-        handleRef.current.dispose();
-        handleRef.current = null;
-      }
-      resultsRef.current = EMPTY_HYBRID_SEARCH_RESULTS as HybridSearchHandleResult<T>[];
-      notifyResults();
-      setLoading(false);
-      setError(null);
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      if (handleRef.current) {
-        // Reuse existing handle — update query and options without creating a new subscription
-        handleRef.current.setOptions(searchOptions);
-        handleRef.current.setQuery(debouncedQueryText);
-      } else {
-        // Create fresh subscription
-        const handle = client.hybridSearchSubscribe<T>(mapName, debouncedQueryText, searchOptions);
-        handleRef.current = handle;
-
-        let hasReceivedFirstData = false;
-
-        unsubscribeRef.current = handle.subscribe((newResults) => {
-          resultsRef.current =
-            typeof handle.getSnapshot === 'function' ? handle.getSnapshot() : newResults;
-          notifyResults();
-          if (!hasReceivedFirstData) {
-            hasReceivedFirstData = true;
-            setLoading(false);
-          }
-        });
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err : new Error(String(err)));
-      setLoading(false);
-    }
-  }, [client, mapName, debouncedQueryText, searchOptions, enabled, notifyResults]);
-
-  return useMemo(() => ({ results, loading, error }), [results, loading, error]);
+  const { debounceMs, enabled, ...searchOptions } = options ?? {};
+  return useLiveSearch(
+    open,
+    mapName,
+    queryText,
+    searchOptions,
+    hybridKeyOf(searchOptions),
+    debounceMs,
+    enabled,
+  ) as UseHybridSearchSubscribeResult<T>;
 }

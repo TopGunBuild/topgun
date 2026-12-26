@@ -1243,8 +1243,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * @example
    * ```typescript
    * const results = await client.search<Article>('articles', 'machine learning', {
-   *   limit: 20,
-   *   minScore: 0.5
+   *   limit: 20
    * });
    *
    * for (const result of results) {
@@ -1365,8 +1364,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * @example
    * ```typescript
    * const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
-   *   limit: 20,
-   *   minScore: 0.5
+   *   limit: 20
    * });
    *
    * // Subscribe to result changes

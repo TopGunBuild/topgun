@@ -16,6 +16,15 @@ import { logger } from './utils/logger';
  */
 export type SearchResultsCallback<T> = (results: SearchResult<T>[]) => void;
 
+/** What a live search handle knows of the answer to its current search. */
+export interface SearchSnapshotMeta {
+  readonly answered: boolean;
+  readonly error: Error | null;
+}
+
+export const NOT_ANSWERED: SearchSnapshotMeta = { answered: false, error: null };
+export const ANSWERED: SearchSnapshotMeta = { answered: true, error: null };
+
 /**
  * SearchHandle manages a live search subscription.
  *
@@ -28,8 +37,7 @@ export type SearchResultsCallback<T> = (results: SearchResult<T>[]) => void;
  * @example
  * ```typescript
  * const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
- *   limit: 20,
- *   minScore: 0.5
+ *   limit: 20
  * });
  *
  * // Subscribe to results
@@ -81,6 +89,8 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
   // between mutations is what keeps React's useSyncExternalStore from looping.
   private resultsSnapshot: SearchResult<T>[] = [];
   private resultsSnapshotDirty = true;
+
+  private meta = NOT_ANSWERED;
 
   /** Reference to SyncEngine */
   private syncEngine: SyncEngine;
@@ -184,6 +194,16 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
   }
 
   /**
+   * Whether the server has answered the current search, with rows, without any or with an
+   * error, and the error of its last answer. Another query or other options start anew; a
+   * reconnect does not. Listeners are also called when only this changes, and the object
+   * stays the same while nothing in it does.
+   */
+  getSnapshotMeta(): SearchSnapshotMeta {
+    return this.meta;
+  }
+
+  /**
    * Get result count.
    */
   get size(): number {
@@ -210,6 +230,7 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
 
     // Clear current results
     this.results.clear();
+    this.meta = NOT_ANSWERED;
 
     // Update query and generate new subscription ID
     this._query = query;
@@ -237,6 +258,7 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
 
     // Clear current results
     this.results.clear();
+    this.meta = NOT_ANSWERED;
 
     // Update options and generate new subscription ID
     this._options = options;
@@ -334,12 +356,10 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
     const held = this.pendingDeltas ?? [];
     this.pendingDeltas = null;
 
-    // An error response registered nothing on the server: keep the rows as they are.
-    if (error != null) {
-      return;
-    }
+    this.meta = error != null ? { answered: true, error: new Error(error) } : ANSWERED;
 
-    if (Array.isArray(results)) {
+    // An error response registered nothing on the server: keep the rows as they are.
+    if (error == null && Array.isArray(results)) {
       // The response is the whole result set: rows it lacks are gone.
       this.results.clear();
       for (const result of results) {
@@ -354,9 +374,9 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
       for (const delta of held) {
         this.applyDelta(delta);
       }
-
-      this.notifyListeners();
     }
+
+    this.notifyListeners();
   }
 
   /**
@@ -395,13 +415,15 @@ export class SearchHandle<T = unknown> implements LiveSearchSubscription {
         break;
 
       case 'UPDATE':
-        // Document score changed
-        const existing = this.results.get(key);
-        if (existing) {
-          existing.score = score;
-          existing.matchedTerms = matchedTerms || [];
-          // Value may have changed too
-          existing.value = value as T;
+        // A new object: the old one is in arrays already handed out, and a memoized row
+        // would not see a change inside it.
+        if (this.results.has(key)) {
+          this.results.set(key, {
+            key,
+            value: value as T,
+            score,
+            matchedTerms: matchedTerms || [],
+          });
         }
         break;
 

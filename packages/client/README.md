@@ -96,7 +96,6 @@ A lock is advisory: it keeps two clients from doing the same work twice, but Top
 ```typescript
 const results = await client.search('articles', 'distributed crdts', {
   limit: 10,
-  minScore: 0.5,
 });
 ```
 

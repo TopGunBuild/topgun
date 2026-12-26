@@ -2187,7 +2187,6 @@ One-shot BM25 full-text search, ranked server-side via tantivy. The server index
 ```typescript
 const results = await client.search<Article>('articles', 'machine learning', {
   limit: 20,
-  minScore: 0.5,
 });
 ```
 
@@ -2209,7 +2208,6 @@ On a WebSocket connection to a single server the handle is subscribed again on e
 ```typescript
 const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
   limit: 20,
-  minScore: 0.5,
 });
 const unsubscribe = handle.subscribe((results) => setResults(results));
 handle.dispose();
@@ -2934,7 +2932,6 @@ function ArticleSearch() {
   const [q, setQ] = useState('');
   const { results, loading } = useSearch<Article>('articles', q, {
     limit: 20,
-    minScore: 0.5,
   });
 
   return (
@@ -2952,9 +2949,14 @@ function ArticleSearch() {
 function useSearch<T = unknown>(
   mapName: string,
   query: string,
-  options?: SearchOptions,
+  options?: SearchOptions & { debounceMs?: number },
 ): { results: SearchResult<T>[]; loading: boolean; error: Error | null }
 ```
+
+- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. Without a connection it is `false`, also for a text typed then, and stays so until the answer: no rows and `loading: false` do not always mean that nothing matches. A client made without a `serverUrl` shows `loading: true` for any text that is not empty.
+- **`error`** holds the server's refusal, for example when a policy does not let the user read the map.
+- An empty text gives no rows and asks nobody. With `debounceMs` the old text and its rows stay until the delay is over.
+- Options are compared by content, so you can write them in the call.
 
 ### `useHybridQuery<T>`
 
@@ -3000,10 +3002,14 @@ Tri-hybrid search (exact + full-text + semantic, fused via Reciprocal Rank Fusio
 ```typescript
 function useHybridSearch(
   mapName: string,
-  queryText: string,
-  options?: HybridSearchClientOptions,
+  queryText: string | null,
+  options?: HybridSearchClientOptions & { enabled?: boolean },
 ): { results: HybridSearchClientResult[]; loading: boolean; error: Error | null }
 ```
+
+`null`, an empty text and `enabled: false` search nothing.
+
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
 ### `useHybridSearchSubscribe<T>`
 
@@ -3013,9 +3019,13 @@ Live tri-hybrid search subscription with ENTER/UPDATE/LEAVE deltas. Pair with op
 function useHybridSearchSubscribe<T = unknown>(
   mapName: string,
   queryText: string,
-  options?: HybridSearchSubscribeOptions,
+  options?: HybridSearchSubscribeOptions & { debounceMs?: number; enabled?: boolean },
 ): { results: HybridSearchHandleResult<T>[]; loading: boolean; error: Error | null }
 ```
+
+`loading`, `error`, an empty text and the options behave as in [`useSearch`](#usesearcht). `enabled: false` acts as an empty text, at once.
+
+The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
 ---
 

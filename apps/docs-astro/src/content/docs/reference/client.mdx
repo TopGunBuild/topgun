@@ -494,7 +494,6 @@ One-shot BM25 full-text search, ranked server-side via tantivy. The server index
 ```typescript
 const results = await client.search<Article>('articles', 'machine learning', {
   limit: 20,
-  minScore: 0.5,
 });
 ```
 
@@ -516,7 +515,6 @@ On a WebSocket connection to a single server the handle is subscribed again on e
 ```typescript
 const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
   limit: 20,
-  minScore: 0.5,
 });
 const unsubscribe = handle.subscribe((results) => setResults(results));
 handle.dispose();
