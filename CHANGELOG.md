@@ -177,7 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and filter with `evaluatePredicate`.
 - **Removed (breaking, client, react and core): `client.hybridQuery()`, `useHybridQuery` and the
   full-text predicates.** With a full-text condition no server ever answered a hybrid query, so the list
-  stayed empty. Without one it showed only what the device held, read once.
+  was empty or wrong. Without one it showed only what the device held, read once.
   - **Use instead:** without a text, `client.query` or `useQuery` with the same `where`, `predicate`,
     `sort` and `limit`; a row is the record itself with `_key`, not `{ value, _key }`. With a text,
     `client.search` or `useSearch` with a `limit`, and a filter over `result.value`: see "Search and
@@ -190,7 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Gone from `@topgunbuild/core`: `Predicates.match`, `matchPhrase`, `matchPrefix` and `multiMatch`, the
     type `MatchOptions` and the fields of `PredicateNode` for them. No query accepted them: the server
     answered with an error, and offline `not(match(…))` returned every row. For words in a text use
-    `client.search`, or `Predicates.contains` and `like`, which also work offline.
+    `client.search`. Offline, `Predicates.contains('title', 'Machine')` finds a part of a text, and case
+    counts; `like('title', '%machine%')` ignores case, needs the `%` and matches within one line.
   - `query`, `search`, `hybridSearch`, `hybridSearchSubscribe` and their hooks are unchanged.
 - **Removed (breaking, client and core): `executeOnKey` and `executeOnKeys`,** with `BuiltInProcessors`,
   `EntryProcessorDef`, `EntryProcessorDefSchema`, `EntryProcessorFn`, `EntryProcessorResult`,
