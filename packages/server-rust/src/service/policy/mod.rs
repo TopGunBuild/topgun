@@ -583,7 +583,7 @@ fn unseen_record_field(policy: &PermissionPolicy) -> Option<(String, String)> {
 
 /// Whether the condition, the store and every client read the same in `value`.
 ///
-/// Of a name sent twice the condition takes the first and the others the last; a
+/// Of a name sent twice the condition takes the first, the store and a client the last; a
 /// name that is no text, an extension and an integer above `i64::MAX` are each
 /// another thing to one of them. What else differs, the order of the names and the
 /// width of a float, is no difference to a condition.
@@ -781,9 +781,10 @@ fn condition_warnings(policy: &PermissionPolicy) -> [Option<String>; 3] {
                     "No operation is judged as `remove`: this policy has no effect and can be deleted"
                 }
                 PermissionAction::All | PermissionAction::Write => {
-                    "For writes, send it with the action `write`. A policy for `read` can ask about \
-                     the caller and the map only; an allow without a condition opens every record \
-                     of the map to every caller"
+                    "For writes, send it with the action `write`. A deny then no longer refuses \
+                     reads: to keep that, first store a deny for `read` under another id. A policy \
+                     for `read` can ask about the caller and the map only; an allow without a \
+                     condition opens every record of the map to every caller"
                 }
             };
             format!(
@@ -3002,9 +3003,10 @@ mod tests {
             ),
             (
                 ALL,
-                "For writes, send it with the action `write`. A policy for `read` can ask about \
-                 the caller and the map only; an allow without a condition opens every record of \
-                 the map to every caller",
+                "For writes, send it with the action `write`. A deny then no longer refuses reads: \
+                 to keep that, first store a deny for `read` under another id. A policy for `read` \
+                 can ask about the caller and the map only; an allow without a condition opens \
+                 every record of the map to every caller",
             ),
             (
                 REMOVES,

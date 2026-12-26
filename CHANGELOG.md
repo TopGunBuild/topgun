@@ -130,8 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `allow read if !(data.secret == true)` or `if data.deletedAt == null` let everybody read the whole map.
   The admin API now accepts a condition on record fields for `write` only and answers 400 for `read`,
   `all` and `remove`.
-  - **What to write instead:** for `all`, one policy for `write` with the condition. Add one for `read`
-    only for callers who may read the whole map: without a condition it opens every record. To keep
+  - **What to write instead:** for `all`, one policy for `write` with the condition. A `deny` for `all`
+    no longer refuses reads then: to keep that, first store a `deny` for `read` under another id. Add an
+    `allow` for `read` only for callers who may read the whole map: without a condition it opens every
+    record. To keep
     records apart, use maps of their own: `mapPattern: "{auth.id}.**"`.
   - **Check the answer in a script that creates policies.** 2.x answered 201. A refused policy is not
     stored: a refused `deny all` no longer protects writes, **under an id that exists the earlier policy

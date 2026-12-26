@@ -4303,8 +4303,8 @@ weaker than a test.
   record field, a put is refused, whatever the effect of that policy, when its value holds at any depth a
   field name twice, a field name that is no text, an extension value, or an integer above 2^63-1: the
   condition, the store and a client can each read such a value differently, and the client chooses the
-  bytes. Any other value says the same to all of them, because an object or a list equals one of the same
-  content, whatever the order of the names. A record that lacks the field
+  bytes. Any other value says the same to all of them, but for the two limits of the client's decoder
+  below, because an object or a list equals one of the same content, whatever the order of the names. A record that lacks the field
   is shown: a comparison with the field is false there, `neq` too, and `isNull` true.
   (5) Upsert refuses (400, naming the field) a brace outside a
   whole placeholder, an unknown placeholder, a partial-star segment, `{auth.tenant}` while
@@ -4344,13 +4344,15 @@ weaker than a test.
   deeper than the store reads (some 500 nodes) stops the start. A condition sees the record that is
   written and never the stored one, so it protects no stored record from being overwritten or removed:
   whoever passes it with a record without fields may also write `{}` under the key. The value of an OR
-  add is not shown, so a deny on a record field refuses every add under its pattern and an allow on one
-  alone admits none; an allow that no longer matches for that reason is not logged. The refusal
+  add is not shown, so a deny on a record field refuses every add under its pattern that the rest of its
+  condition does not rule out, and an allow on one alone admits none; an allow that no longer matches for that reason is not logged. The refusal
   of a value that can be read in two ways is per map and action: it holds for every key, also for one that
   the policy's `keyPattern` does not match, and is not logged. Without a condition on a record field such a
   value is accepted, and live queries, synced maps and the journal hand it out as sent while later queries
   and sync hand out what was stored (TODO-1227). The TypeScript client reads a field `__proto__` as
-  `__proto_`, live and stored, and a condition sees the name that was sent. Single-node only.
+  `__proto_`, live and stored, and a condition sees the name that was sent. In a browser the client drops a
+  U+FEFF at the start of a text or name longer than 64 bytes, live and stored; the condition and the store
+  keep it (TODO-1238). Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
   `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
   conversions, `condition_meaning_change`, `find_node`, `condition_warnings`, `unseen_record_field`,
