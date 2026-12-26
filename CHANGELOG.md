@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
   dropping a query it cannot read.
+- **Security (server, breaking): `POST /sync` requires a token when the server has a `JWT_SECRET`
+  (`TG-AUTH-003`).** Before, a request without a valid token was served as an anonymous caller and could
+  read and write every map that no policy closed to it. This holds for every 2.x server: until you
+  upgrade, block `/sync` at your proxy if you do not use it. A client with a missing or expired token
+  now gets 401, also one whose `Authorization` scheme is not written `Bearer`; the reason is in the
+  server's log at `DEBUG`. For visitors without an account, mint guest tokens. `TOPGUN_NO_AUTH` servers
+  are unchanged.
 - **Changed (breaking, core and client): a filter means the same offline and on the server
   (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
   unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished

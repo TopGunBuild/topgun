@@ -2774,7 +2774,8 @@ weaker than a test.
 
 - **Scope:** the `OR_ADD` branch of `apply_single_op` (`service/domain/crdt.rs`) on the three
   client branches of `handle_client_op` and `handle_op_batch` — a WebSocket connection, HTTP
-  `/sync` with a principal, anonymous HTTP `/sync` (`StampPolicy::Mint`). The trusted branch keeps
+  `/sync` with a principal, anonymous HTTP `/sync` (only without a secret, `TG-AUTH-003`;
+  `StampPolicy::Mint`). The trusted branch keeps
   the caller's stamp and tag and replaces an entry of that tag, so a forwarded op converges on
   every node.
 - **Statement:** the server mints the add's stamp and keeps the op's tag, value and TTL; the TTL
@@ -3792,7 +3793,8 @@ weaker than a test.
   (b) *Scope.* Evidence is kept and looked up under the scope `(tenant, principal id, kind)` of the
   op's authenticated principal together with the origin, never under the origin alone; roles are not
   part of the scope. Only a WebSocket op or an authenticated HTTP op that carries a principal has a
-  scope. An anonymous HTTP op, a WebSocket op on a `TOPGUN_NO_AUTH` server, an op of a trusted
+  scope. An op on a `TOPGUN_NO_AUTH` server, WebSocket or HTTP (an anonymous HTTP caller exists only
+  without a secret, `TG-AUTH-003`), an op of a trusted
   origin (cluster forward, backup, WAN) and the expiry sweep have none: they are applied as before,
   and floors they carry are ignored.
   (c) *Evidence,* in memory only. A *floor* `F(s, o)` is the largest floor this node received for
@@ -3869,7 +3871,7 @@ weaker than a test.
     TODO-1069, durable evidence).
   - A cluster: evidence is node-local, a re-send that reaches another node is applied there, and a
     floors frame reaches one node.
-  - Unauthenticated callers (`TOPGUN_NO_AUTH`, anonymous HTTP): no de-duplication.
+  - Unauthenticated callers (a `TOPGUN_NO_AUTH` server, WebSocket or HTTP): no de-duplication.
   - An acknowledged write that a backup restore, an engine or data-directory rollback or a wiped
     data directory removed, or that was lost in the `batched` fsync window (`TG-WAL-002`): it stays
     absent even when a stale copy arrives below a re-reported floor, because a floor proves the op
@@ -4494,7 +4496,7 @@ weaker than a test.
 - **Scope:** an authenticated client WebSocket connection on a server with a JWT secret
   (`handle_socket`), from its handshake `AUTH` to its end. **Excluded:** connections on a NO_AUTH
   server (no token, no deadline; an `AUTH` frame there is dropped as before); HTTP `/sync`, which
-  verifies `exp` on every request and serves a refused token as an anonymous caller; cluster peer
+  verifies the token on every request and answers a refused one 401 (`TG-AUTH-003`); cluster peer
   connections.
 - **Statement:** a connection's principal (tenant, id, set of roles, kind) is fixed by its handshake
   and never replaced. With `TOPGUN_CLOSE_ON_TOKEN_EXPIRY` on (the default, also for an embedder's
@@ -4563,6 +4565,38 @@ weaker than a test.
 - **Violation consequence:** every page view of a visitor without storage writes a durable row that
   is never reclaimed, or one visitor's credential re-binds under another tenant or kind and takes
   over its device identity.
+- **Status:** decided, **enforced**.
+
+### TG-AUTH-003: With a secret, `POST /sync` serves only a request whose token verifies
+
+- **Scope:** `http_sync_handler`, the handler of `POST /sync`, in the server binary and in every
+  router an embedder builds with it. **Excluded:** a server without a secret (`TOPGUN_NO_AUTH`),
+  where the caller is anonymous whatever header it sends, unless the embedder set `require_auth`.
+- **Statement:** when the state holds a `jwt_secret`, or `require_auth` is set, a request without a
+  verified principal is answered HTTP 401 before its body is decoded, before the op budget is charged
+  (`TG-RATE-002` (d)) and before anything is dispatched: nothing of it is applied, and no query of it
+  reads a store. A missing header, a scheme other than `Bearer `, an unreadable token, one signed
+  with another secret, one past its `exp` plus the leeway, and one that the `iss`, `aud`, `sub`,
+  tenant, guest or `tg_link` rule or the custom validator refuses are one case. The token is
+  verified as the WebSocket handshake verifies it. So an operation of origin
+  `CallerOrigin::Anonymous` exists only without a secret, and policies are never asked about a caller
+  whose token was refused.
+- **Stated limits:** the body, at most 2 MiB, is received before the answer; a larger one is
+  answered 413 with or without a token. The token's verification, custom validator included, is work
+  before the refusal and is not charged. The reason of a refusal is in the server's log at `DEBUG`
+  only. A request is checked once: one admitted just before its token expires is served to its end.
+- **Maintaining code:** `network/handlers/http_sync.rs` `http_sync_handler`, `enforce_auth`,
+  `ClientClaims`; `network/handlers/auth.rs` `AuthHandler::verify_token`.
+- **Enforcing test:** `auth_missing_token_rejected_when_a_secret_is_set`,
+  `a_secret_refuses_every_header_that_verifies_to_no_principal`,
+  `a_secret_answers_401_before_the_decoding_and_any_charge`,
+  `require_auth_without_a_secret_stays_401`,
+  `http_tenancy_on_refuses_every_invalid_tenant_before_the_validator` (`http_sync.rs`);
+  `an_anonymous_sync_request_is_keyed_by_its_address` (`tests/rate_limit_subject_integration.rs`);
+  `tests/integration-rust/http-sync-auth.test.ts`, whose WebSocket reader finds no record of a
+  refused request, without policies and with one that allows everything.
+- **Violation consequence:** anyone who reaches the port reads and writes every map that no policy
+  closes to a caller without a principal, while the WebSocket of the same server refuses them.
 - **Status:** decided, **enforced**.
 
 ### TG-TEN-001: With tenancy on, a client reaches only the names its tenant owns
@@ -6987,8 +7021,8 @@ weaker than a test.
   after the handshake, from the principal the handshake fixed; an in-band refresh, which cannot
   change the principal (`TG-AUTH-001`), is charged to that budget like any frame. A `/sync`
   request resolves its budget once, from the principal its token was verified to and its client
-  address; a request whose token is refused, on a server that does not require one, is a caller
-  without a token.
+  address. A caller without a token exists only on a server without a secret: with one, the request
+  is refused 401 before the charge (`TG-AUTH-003`).
   (c) *Guest charge.* A guest's frame or request is charged to both of its budgets or to neither:
   a charge one of them does not cover takes nothing from the other.
   (d) *Refusal.* A frame its budget does not cover is answered as `TG-RATE-001` (e) says — one
@@ -7032,8 +7066,8 @@ weaker than a test.
     proxy addresses: with `TOPGUN_TRUSTED_PROXY=1`, a client that reaches the port directly,
     not through the proxy, can forge the header, mint address keys and dodge the address and
     guest budgets — as with the admin governor. Tracker TODO-1075.
-  - **One budget per person.** On a server that accepts requests without a verified token, a
-    caller may also draw on its address's budget, by sending none.
+  - **One budget per person.** A server without a secret cannot tell persons apart: a caller has
+    the budget of each address it sends from.
   - **IPv6 keying differs from the governor:** the budget keys IPv6 by its /64, the admin
     governor by the full address.
   - **No client address** (an embedder that serves the router itself without connect info):
@@ -7125,9 +7159,9 @@ weaker than a test.
 | `a_sync_request_costs_its_operations_and_queries`, `an_empty_poll_costs_one`, `a_huge_request_cost_saturates` (`network/handlers/http_sync.rs`) | (f): one per operation and per query, at least one, saturating; `sync_maps` and `searches` cost nothing. Shown red on the mutants that cost the operations only, that drop the floor, and that wrap instead of saturating, in that order | CI (`cargo test`) |
 | `a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing` (`network/handlers/http_sync.rs`) | **(d) on `/sync`**: 429, `Retry-After` of the deficit, the JSON body, no operation recorded and no store scanned, no token taken. Shown red on the mutants that charge after the operations' dispatch, after both dispatches, and that answer 200 with an in-body error | CI (`cargo test`) |
 | `a_sync_requests_floors_entries_are_charged`, `a_sync_requests_floors_entries_drain_the_budget` (`network/handlers/http_sync.rs`) | (f) for floors: 64 entries cost 64, 2 operations + 1 query + 3 entries cost 6, an empty floors map costs 1; with paused time and a 64-token budget, a request of 64 entries is answered 200 and the next request of one operation 429, with nothing dispatched. Shown red on the tree before the floors charge (1, 3; 200) and on the mutant that leaves the floors out of `sync_cost` | CI (`cargo test`) |
-| `require_auth_answers_401_before_any_charge`, `a_malformed_body_is_not_charged`, `a_router_without_connect_info_still_answers` (`network/handlers/http_sync.rs`) | (d): 401 and 400 are answered before the charge; a router served without connect info answers. Shown red on the mutants that charge before `enforce_auth`, that charge before the decode, and that make the peer address a mandatory extractor, in that order | CI (`cargo test`) |
+| `require_auth_answers_401_before_any_charge`, `a_secret_answers_401_before_the_decoding_and_any_charge`, `a_malformed_body_is_not_charged`, `a_router_without_connect_info_still_answers` (`network/handlers/http_sync.rs`) | (d): 401 and 400 are answered before the charge; a router served without connect info answers. Shown red on the mutants that charge before `enforce_auth` (the first two), that charge before the decode, and that make the peer address a mandatory extractor, in that order | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `websocket_and_sync_of_one_principal_share_one_budget`, `a_sync_flood_is_throttled` | **(b) across the transports**: `/sync` finds what the socket spent and the socket what `/sync` spent; another `sub` does not; a flood gets the burst plus the refill. Shown red on the mutant with a separate table for HTTP (the first) and on the one that answers 200 (both) | CI (`cargo test`) |
-| `tests/rate_limit_subject_integration.rs` :: `an_anonymous_sync_request_is_keyed_by_its_address`, `an_untrusted_forwarded_header_does_not_split_the_sync_budget`, `a_trusted_forwarded_header_is_the_sync_client_address` | **(a) at `/sync`**: an anonymous or refused-token request is its client address, the one an anonymous socket is; a forwarding header counts only when trusted. Shown red on the mutants that pass no peer, that always trust the header, and that never trust it, in that order | CI (`cargo test`) |
+| `tests/rate_limit_subject_integration.rs` :: `an_anonymous_sync_request_is_keyed_by_its_address`, `an_untrusted_forwarded_header_does_not_split_the_sync_budget`, `a_trusted_forwarded_header_is_the_sync_client_address` | **(a) at `/sync`**: on a server without a secret a request is its client address, the one an anonymous socket is; with a secret a missing and a refused token are 401, however many are sent; a forwarding header counts only when trusted. Shown red on the mutants that pass no peer, that always trust the header, and that never trust it, in that order | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `a_guest_sync_request_is_charged_to_the_guest_address_budget` | **(c) at `/sync`**: a second guest `sub` of the tenant from the address is refused what the first spent on a socket. Shown red on the mutant that passes no address for a guest | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `a_sync_refusal_is_counted` | (d): one refused request renders `topgun_op_rate_refusals_total{transport="http"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
 | `op_rate_unset_is_the_default`, `op_rate_set_reaches_the_connection_settings`, `op_rate_unparseable_warns_and_falls_back`, `op_rate_zero_disables` (`bin/topgun_server.rs`) | the two variables: default, parse rule, `0`. The boot line's fields are in `the_boot_summary_carries_the_effective_stall_bound_and_delta_framing_switch`. Shown red on the mutants that ignore the variables (the second to fourth and the boot line), that fall back without a warning (the third), that read `0` as the default (the fourth), and that print the wrong value on the boot line | CI (`cargo test`) |
