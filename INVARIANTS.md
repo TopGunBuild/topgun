@@ -9030,7 +9030,9 @@ weaker than a test.
   configured `nodeId`, of which only the highest total arrives. Two tabs that store within the same
   few milliseconds can overwrite each other: only the next store step of the tab whose counts were
   overwritten, or its sync, heals that, and they are lost if that tab closes first. While the entry
-  cannot be read, the counts of the session are not stored on the device. A request or a push that
+  cannot be read, the counts of the session are not stored on the device. An entry that stays
+  unreadable, such as one first written under a wrong passphrase, is never replaced: that counter is
+  then not stored on the device any more (TODO-1243). A request or a push that
   the server refuses, as above the op rate, is not repeated on the same connection: what it was for
   waits for the next change or connection. A push above 2 MB, at about 35 000 entries, is not sent
   (TODO-1214). A counter opened again after its `dispose()` gets no updates and asks for nothing on a
