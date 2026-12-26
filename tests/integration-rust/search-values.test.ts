@@ -6,7 +6,8 @@
  * search hands out no record `queryOnce` refuses the same caller; a search
  * that is refused or cannot be read is answered at once; and a live search
  * that is left in the turn it was opened in is not served any longer
- * (TG-LIVE-006).
+ * (TG-LIVE-006). And the advice of the guide on search holds: a search with a
+ * limit and a filter over the records of its results.
  */
 
 import * as jwt from 'jsonwebtoken';
@@ -381,5 +382,71 @@ describe('Integration: a search hands out only what a query does (Rust Server)',
     expect(await expectNoMoreThanAQuery(owner, 'x.docs')).toBe(1);
     expect((await readBoth(stranger, 'x.docs')).query.error).toBeDefined();
     expect(await expectNoMoreThanAQuery(stranger, 'x.docs')).toBe(0);
+  });
+});
+
+describe('Integration: search and filter together (Rust Server)', () => {
+  type Doc = { text: string; category: string };
+  const MAP = 'together';
+  const isTech = (hit: { value: Doc }) => hit.value.category === 'tech';
+  const keys = (hits: { key: string }[]) => hits.map((hit) => hit.key);
+  const ranked = Array.from({ length: 10 }, (_, i) => `tech-${i}`);
+  let writer: TopGunClient;
+  let reader: TopGunClient;
+
+  const write = async (key: string, doc: Doc) => {
+    writer.getMap<string, Doc>(MAP).set(key, doc);
+    expect(await writer.confirmWrite(MAP, key)).toBe('synced');
+  };
+
+  beforeAll(async () => {
+    const port = await startServer();
+    writer = await connect(port, createTestToken('together-writer'));
+    reader = await connect(port, createTestToken('together-reader'));
+    for (let i = 0; i < 20; i++) await write(`news-${i}`, { text: 'needle', category: 'news' });
+    // The longer the text around the word, the lower the rank.
+    for (const [i, key] of ranked.entries()) {
+      await write(key, { text: `needle ${'hay '.repeat(20 * (i + 1))}`, category: 'tech' });
+    }
+    await waitUntil(
+      async () => (await reader.search(MAP, 'needle', { limit: 200 })).length === 30,
+      10_000,
+      50,
+    );
+  });
+
+  test('once: all of the category, in the order of the search', async () => {
+    const hits = await reader.search<Doc>(MAP, 'needle', { limit: 200 });
+    expect(keys(hits.filter(isTech))).toEqual(ranked);
+    // They rank last, so the ten results of a search without a limit hold none of them.
+    expect((await reader.search<Doc>(MAP, 'needle')).filter(isTech)).toEqual([]);
+  });
+
+  test('live: a record is shown while its text and its category both match', async () => {
+    await write('x', { text: 'hay', category: 'tech' });
+    const live = reader.searchSubscribe<Doc>(MAP, 'needle', { limit: 200 });
+    let hits: { key: string; value: Doc }[] = [];
+    live.subscribe((results) => (hits = results));
+    const found = () => keys(hits.filter(isTech));
+    const shows = (...extra: string[]) =>
+      waitUntil(() => found().length === ranked.length + extra.length, 10_000, 10).then(() =>
+        expect(found().sort()).toEqual([...ranked, ...extra].sort()),
+      );
+    await shows();
+    const both = { text: 'needle and hay', category: 'tech' };
+
+    await write('x', both);
+    await shows('x');
+    await write('x', { ...both, category: 'news' });
+    await shows();
+    // Only the filter left it out.
+    expect(keys(hits)).toContain('x');
+
+    await write('x', both);
+    await shows('x');
+    await write('x', { ...both, text: 'hay' });
+    await shows();
+    expect(keys(hits)).not.toContain('x');
+    live.dispose();
   });
 });
