@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use tower::{Layer, Service};
 
+use crate::service::domain::crdt::{classify_op, OpClass};
 use crate::service::domain::sync::{PushRefusal, RefusedPushLog, REFUSED_PUSH_LOG};
 use crate::service::operation::{
     CallerOrigin, Operation, OperationContext, OperationError, OperationResponse,
@@ -230,7 +231,8 @@ where
 // ---------------------------------------------------------------------------
 
 /// One resource an operation touches: the map (or topic, counter) it names,
-/// the key it writes when it names one, and the record value conditions see.
+/// the key it writes when it names one, and the record conditions see, `Nil`
+/// where the operation shows none.
 struct Target {
     map_name: String,
     key: Option<String>,
@@ -280,7 +282,7 @@ fn extract_targets(op: &Operation, map_name: &str) -> Vec<Target> {
 }
 
 /// The push without the entries whose key the policy denies, each judged as an
-/// OR write op on its key is; `Forbidden` when none is left.
+/// OR add on its key is; `Forbidden` when none is left.
 ///
 /// The denied entries are counted and reported here: the sender is not told,
 /// and the domain service never learns of them.
@@ -771,16 +773,22 @@ fn optional_map_scope(
     }
 }
 
-/// Extracts the LWW record value from a single `ClientOp`.
+/// The record a policy condition sees of a single write (`TG-AUTHZ-003`): the
+/// value of a put, `Nil` for an OR add, whose value is not shown, and a record
+/// without fields for a remove and for a put that stores none.
 ///
-/// Returns the record's value if present, or `Nil` for tombstones (deleted
-/// records where value is `None`) and operations without record data.
+/// It goes by the class the CRDT service applies the op as. A message can carry
+/// more than its class uses, and a condition asked about that part would judge
+/// another record than the one that is stored.
 fn extract_op_data(op: &topgun_core::messages::base::ClientOp) -> rmpv::Value {
-    op.record
-        .as_ref()
-        .and_then(|outer| outer.as_ref())
-        .and_then(|r| r.value.clone())
-        .unwrap_or(rmpv::Value::Nil)
+    let value = match classify_op(op) {
+        OpClass::OrAdd => return rmpv::Value::Nil,
+        OpClass::Remove | OpClass::OrRemove => None,
+        OpClass::Lww => (op.record.iter().flatten()).find_map(|record| record.value.clone()),
+    };
+    value
+        .filter(|value| !value.is_nil())
+        .unwrap_or_else(|| rmpv::Value::Map(Vec::new()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2672,6 +2680,566 @@ mod tests {
                 vec![connection]
             );
         }
+
+        fn op_of(op: base::ClientOp) -> Operation {
+            Operation::ClientOp {
+                ctx: user_ctx(service_names::CRDT),
+                payload: sync::ClientOpMessage { payload: op },
+            }
+        }
+
+        fn batch_of(ops: Vec<base::ClientOp>) -> Operation {
+            Operation::OpBatch {
+                ctx: user_ctx(service_names::CRDT),
+                payload: sync::OpBatchMessage {
+                    payload: sync::OpBatchPayload {
+                        ops,
+                        ..Default::default()
+                    },
+                },
+            }
+        }
+
+        /// Every operation but the single writes and the batch, on the map `m` where
+        /// it names one: none of them shows its record.
+        fn operations_without_a_record() -> Vec<(&'static str, Operation)> {
+            let ctx = || user_ctx(service_names::PERSISTENCE);
+            let keyless = Operation::EntryProcessBatch {
+                ctx: ctx(),
+                payload: messaging::EntryProcessBatchData {
+                    request_id: "r".to_string(),
+                    map_name: "m".to_string(),
+                    keys: Vec::new(),
+                    processor: noop_processor(),
+                },
+            };
+            let push = Operation::ORMapPushDiff {
+                ctx: ctx(),
+                payload: ORMapPushDiff {
+                    payload: sync::ORMapPushDiffPayload {
+                        map_name: "m".to_string(),
+                        entries: vec![push_entry("k")],
+                    },
+                },
+            };
+            let topic = Operation::TopicPublish {
+                ctx: ctx(),
+                payload: messaging::TopicPubPayload {
+                    topic: "m".to_string(),
+                    data: rmpv::Value::Nil,
+                },
+            };
+            let resume = Operation::QuerySyncInit {
+                ctx: ctx(),
+                payload: query::QuerySyncInitMessage {
+                    payload: query::QuerySyncInitPayload {
+                        query_id: "q".to_string(),
+                        root_hash: 0,
+                    },
+                },
+            };
+            let sql = Operation::SqlQuery {
+                ctx: ctx(),
+                payload: query::SqlQueryPayload {
+                    sql: "SELECT 1".to_string(),
+                    query_id: "q".to_string(),
+                },
+            };
+            let mut ops = checked_family_ops("m", CallerOrigin::Client);
+            ops.retain(|(family, _)| !matches!(*family, "ClientOp" | "OpBatch"));
+            ops.extend([
+                ("EntryProcessBatch, no keys", keyless),
+                ("ORMapPushDiff, an entry", push),
+                ("TopicPublish", topic),
+                ("QuerySyncInit", resume),
+                ("SqlQuery", sql),
+                ("TopicSubscribe", topic_subscribe("m")),
+                ("CounterRequest", counter_request("m", ConnectionId(1))),
+                ("CounterSync", counter_sync("m")),
+                ("RegisterResolver", register_resolver("m")),
+                ("UnregisterResolver", unregister_resolver("m")),
+                ("ListResolvers", list_resolvers(Some("m"))),
+                ("JournalRead", journal_read(Some("m"))),
+                (
+                    "JournalSubscribe",
+                    journal_subscribe(Some("m"), ConnectionId(1)),
+                ),
+            ]);
+            ops
+        }
+
+        fn push_entry(key: &str) -> sync::ORMapEntry {
+            sync::ORMapEntry {
+                key: key.to_string(),
+                records: vec![or_record(record_of(&[("x", 1)]))],
+                tombstones: Vec::new(),
+            }
+        }
+
+        fn record_of(fields: &[(&str, i64)]) -> rmpv::Value {
+            let fields = fields.iter().map(|(name, n)| ((*name).into(), (*n).into()));
+            rmpv::Value::Map(fields.collect())
+        }
+
+        fn or_record(value: rmpv::Value) -> topgun_core::ORMapRecord<rmpv::Value> {
+            topgun_core::ORMapRecord {
+                value,
+                timestamp: make_timestamp(),
+                tag: "1:0:c".to_string(),
+                ttl_ms: None,
+            }
+        }
+
+        fn lww_record(value: Option<rmpv::Value>) -> topgun_core::LWWRecord<rmpv::Value> {
+            topgun_core::LWWRecord {
+                value,
+                timestamp: make_timestamp(),
+                ttl_ms: None,
+            }
+        }
+
+        /// The policies of `(effect, action, condition)` on every map, a deny beside
+        /// an allow of everything. They go past the admin API, as stored ones do.
+        async fn conditional(
+            effect: PolicyEffect,
+            action: PermissionAction,
+            key_pattern: Option<&str>,
+            condition: &str,
+        ) -> Arc<PolicyEvaluator> {
+            let store = Arc::new(InMemoryPolicyStore::new());
+            let policy = PermissionPolicy {
+                id: "conditional".to_string(),
+                map_pattern: "*".to_string(),
+                key_pattern: key_pattern.map(str::to_string),
+                action,
+                effect,
+                condition: Some(
+                    crate::service::policy::expr_parser::parse_permission_expr(condition).unwrap(),
+                ),
+            };
+            if effect == PolicyEffect::Deny {
+                store
+                    .upsert_policy(PermissionPolicy {
+                        id: "allow-all".to_string(),
+                        key_pattern: None,
+                        action: PermissionAction::All,
+                        effect: PolicyEffect::Allow,
+                        condition: None,
+                        ..policy.clone()
+                    })
+                    .await
+                    .unwrap();
+            }
+            store.upsert_policy(policy).await.unwrap();
+            Arc::new(PolicyEvaluator::new(store))
+        }
+
+        /// Whether `op` passes the layer; a refusal must be one of the policy.
+        async fn admitted(policy: &Arc<PolicyEvaluator>, op: Operation) -> bool {
+            let mut svc = AuthorizationLayer::new(Arc::clone(policy)).layer(AlwaysOkService);
+            match ServiceExt::ready(&mut svc).await.unwrap().call(op).await {
+                Ok(_) => true,
+                Err(OperationError::Forbidden { .. }) => false,
+                Err(other) => panic!("not a policy's refusal: {other:?}"),
+            }
+        }
+
+        /// TG-AUTHZ-003: an operation whose record is not shown is refused under a
+        /// condition on a record field, whatever it asks; a put is judged by its
+        /// value, and a remove as a record without fields, whatever else the message
+        /// holds.
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)] // every operation, and what single writes can hold
+        async fn a_record_that_is_not_shown_opens_nothing() {
+            use PermissionAction::{All, Read, Write};
+            use PolicyEffect::{Allow, Deny};
+
+            let policies = [
+                conditional(Allow, All, None, "!(data.x == 1)").await,
+                conditional(Allow, All, None, "data.x == null").await,
+                conditional(Deny, All, None, "data.x == 1").await,
+            ];
+
+            let unseen = operations_without_a_record();
+            let mut variants: std::collections::HashSet<_> = (unseen.iter())
+                .map(|(_, op)| std::mem::discriminant(op))
+                .collect();
+            variants.insert(std::mem::discriminant(&op_of(base::ClientOp::default())));
+            variants.insert(std::mem::discriminant(&batch_of(Vec::new())));
+            assert_eq!(variants.len(), 27, "every operation a policy judges");
+            for (n, policy) in policies.iter().enumerate() {
+                for (label, op) in operations_without_a_record() {
+                    assert!(classify_operation(&op).0.is_some(), "{label}");
+                    assert!(!admitted(policy, op).await, "{label}, policy {n}");
+                }
+            }
+
+            let write = || base::ClientOp {
+                map_name: "m".to_string(),
+                key: "k".to_string(),
+                ..Default::default()
+            };
+            let put = |value| base::ClientOp {
+                record: Some(Some(lww_record(value))),
+                ..write()
+            };
+            let of = |fields: &[(&str, i64)]| Some(record_of(fields));
+            let add = |beside: Option<rmpv::Value>| base::ClientOp {
+                record: beside.map(|value| Some(lww_record(Some(value)))),
+                or_record: Some(Some(or_record(record_of(&[("x", 1)])))),
+                or_tag: Some(Some("1:0:c".to_string())),
+                ..write()
+            };
+            let remove = |record| base::ClientOp {
+                op_type: Some("REMOVE".to_string()),
+                record,
+                ..write()
+            };
+            let or_remove = |record| base::ClientOp {
+                or_tag: Some(Some("1:0:c".to_string())),
+                record,
+                ..write()
+            };
+            let beside = |fields| Some(Some(lww_record(of(fields))));
+            let (always, never) = ([true; 3], [false; 3]);
+            let rows: Vec<(&str, base::ClientOp, [bool; 3])> = vec![
+                ("a put with x: 1", put(of(&[("x", 1)])), never),
+                ("a put with x: 2", put(of(&[("x", 2)])), [true, false, true]),
+                ("a put without x", put(of(&[("y", 1)])), always),
+                ("a put of null", put(None), always),
+                ("a put of nil", put(Some(rmpv::Value::Nil)), always),
+                ("a put without a record", write(), always),
+                ("a remove", remove(None), always),
+                (
+                    "a tombstone",
+                    base::ClientOp {
+                        record: Some(None),
+                        ..write()
+                    },
+                    always,
+                ),
+                ("a remove with a value", remove(beside(&[("x", 1)])), always),
+                (
+                    "a remove with an add",
+                    base::ClientOp {
+                        op_type: Some("REMOVE".to_string()),
+                        ..add(None)
+                    },
+                    always,
+                ),
+                ("an OR remove", or_remove(None), always),
+                (
+                    "an OR remove with a value",
+                    or_remove(beside(&[("x", 1)])),
+                    always,
+                ),
+                ("an OR add", add(None), never),
+                ("an OR add beside {}", add(of(&[])), never),
+                ("an OR add beside x: 2", add(of(&[("x", 2)])), never),
+            ];
+            for (label, op, expected) in rows {
+                for (n, (policy, expected)) in policies.iter().zip(expected).enumerate() {
+                    let single = admitted(policy, op_of(op.clone())).await;
+                    assert_eq!(single, expected, "{label}, policy {n}");
+                    // In a batch each op is judged by itself, and one refuses it all.
+                    let good = put(of(&[("y", 1)]));
+                    let batch = batch_of(vec![good.clone(), op.clone(), good]);
+                    let batch = admitted(policy, batch).await;
+                    assert_eq!(batch, expected, "{label}, in a batch, policy {n}");
+                }
+            }
+
+            // The caller is `user`; a remove cannot name its owner.
+            let owner = conditional(Allow, Write, None, "auth.id == data.ownerId").await;
+            let mine = rmpv::Value::Map(vec![("ownerId".into(), "user".into())]);
+            let mine = || Some(lww_record(Some(mine.clone())));
+            let own_put = base::ClientOp {
+                record: Some(mine()),
+                ..write()
+            };
+            assert!(admitted(&owner, op_of(own_put)).await);
+            for op in [remove(Some(mine())), or_remove(Some(mine()))] {
+                assert!(!admitted(&owner, op_of(op.clone())).await, "{op:?}");
+            }
+
+            // A push loses the entries the condition is asked about, and only those.
+            let deny = conditional(Deny, Write, Some("no:*"), "data.x == 1").await;
+            let reached = push_entries::Reached::default();
+            let mut svc = AuthorizationLayer::new(deny).layer(reached.clone());
+            let push = Operation::ORMapPushDiff {
+                ctx: user_ctx(service_names::SYNC),
+                payload: ORMapPushDiff {
+                    payload: sync::ORMapPushDiffPayload {
+                        map_name: "m".to_string(),
+                        entries: ["no:1", "ok:1", "no:2"].map(push_entry).to_vec(),
+                    },
+                },
+            };
+            let result = ServiceExt::ready(&mut svc).await.unwrap().call(push).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(reached.entries(), Some(vec![push_entry("ok:1")]));
+
+            // The journal without a map judges the map of each event.
+            for policy in [
+                conditional(Allow, Read, None, "!(data.x == 1)").await,
+                conditional(Allow, Read, None, "data.x == null").await,
+                conditional(Deny, Read, None, "data.x == 1").await,
+            ] {
+                let (mut svc, journal) = journal_pipeline(policy);
+                assert_eq!(read_keys(&mut svc).await, Vec::<String>::new());
+                ServiceExt::ready(&mut svc)
+                    .await
+                    .unwrap()
+                    .call(journal_subscribe(None, ConnectionId(9)))
+                    .await
+                    .unwrap();
+                let subscribers = journal.subscribers_for("public", &JournalEventType::PUT);
+                assert!(subscribers.is_empty(), "{subscribers:?}");
+            }
+        }
+
+        /// TG-AUTHZ-003: a put is allowed only if its value is allowed both as it was
+        /// sent and as it is stored.
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)] // one row for each way the two differ
+        async fn a_put_is_judged_as_sent_and_as_stored() {
+            use base::{PredicateNode, PredicateOp as Op};
+            use rmpv::Value as V;
+
+            let s = |text: &str| V::from(text);
+            let map = |fields: &[(V, V)]| V::Map(fields.to_vec());
+            let x = |value: V| map(&[(s("x"), value)]);
+            let is = |op: Op, attribute: &str, value: V| PredicateNode {
+                op,
+                attribute: Some(attribute.to_string()),
+                value: Some(value),
+                ..Default::default()
+            };
+            let not = |node| PredicateNode {
+                op: Op::Not,
+                children: Some(vec![node]),
+                ..Default::default()
+            };
+            let refers = |op: Op, attribute: &str, value_ref: &str| PredicateNode {
+                op,
+                attribute: Some(attribute.to_string()),
+                value_ref: Some(value_ref.to_string()),
+                ..Default::default()
+            };
+            let is_bad = |attribute: &str| is(Op::Eq, attribute, s("bad"));
+            let twice = |first: V, last: V| map(&[(s("x"), first), (s("x"), last)]);
+            let (ok, bad) = (|| s("ok"), || s("bad"));
+            let date = || V::Ext(-1, vec![0, 0, 0, 1]);
+            let above = || V::from(u64::MAX);
+            let ab = |a: V, b: V| map(&[(s("a"), a), (s("b"), b)]);
+            let ba = |a: V, b: V| map(&[(s("b"), b), (s("a"), a)]);
+            let one_two = || ab(V::from(1), V::from(2));
+            let null = |op: Op| PredicateNode {
+                op,
+                attribute: Some("x".to_string()),
+                ..Default::default()
+            };
+
+            // The condition, the value, and whether a put of it is admitted: under
+            // the condition as an allow, and as a deny beside an allow of everything.
+            let (neither, allow, deny) = ((false, false), (true, false), (false, true));
+            let rows: Vec<(&str, PredicateNode, V, (bool, bool))> = vec![
+                ("x once", is_bad("x"), x(bad()), allow),
+                ("x once, another", is_bad("x"), x(ok()), deny),
+                (
+                    "x twice, bad last",
+                    is_bad("x"),
+                    twice(ok(), bad()),
+                    neither,
+                ),
+                (
+                    "x twice, bad first",
+                    is_bad("x"),
+                    twice(bad(), ok()),
+                    neither,
+                ),
+                (
+                    "a.x twice, bad last",
+                    is_bad("a.x"),
+                    map(&[(s("a"), twice(ok(), bad()))]),
+                    neither,
+                ),
+                (
+                    "a.x twice, bad first",
+                    is_bad("a.x"),
+                    map(&[(s("a"), twice(bad(), ok()))]),
+                    neither,
+                ),
+                (
+                    "the name 5",
+                    is_bad("5"),
+                    map(&[(V::from(5), bad())]),
+                    neither,
+                ),
+                (
+                    "the name true",
+                    is_bad("true"),
+                    map(&[(V::from(true), bad())]),
+                    neither,
+                ),
+                (
+                    "the name nil",
+                    is_bad("nil"),
+                    map(&[(V::Nil, bad())]),
+                    neither,
+                ),
+                (
+                    "the text true, then true",
+                    is_bad("true"),
+                    map(&[(s("true"), ok()), (V::from(true), bad())]),
+                    neither,
+                ),
+                (
+                    "a name of bytes forges no other",
+                    is_bad("x"),
+                    map(&[(V::Binary(b"x".to_vec()), bad())]),
+                    deny,
+                ),
+                (
+                    "2^64-1 < 0",
+                    is(Op::Lt, "x", V::from(0)),
+                    x(above()),
+                    neither,
+                ),
+                (
+                    "2^64-1 > 1000",
+                    is(Op::Gt, "x", V::from(1000)),
+                    x(above()),
+                    neither,
+                ),
+                ("a date is null", null(Op::IsNull), x(date()), neither),
+                (
+                    "a date is not null",
+                    null(Op::IsNotNull),
+                    x(date()),
+                    neither,
+                ),
+                ("null is null", null(Op::IsNull), x(V::Nil), allow),
+                ("a date as the whole value", null(Op::IsNull), date(), allow),
+                (
+                    "not, a date as the whole value",
+                    not(is(Op::Eq, "x", V::from(1))),
+                    date(),
+                    allow,
+                ),
+                (
+                    "F32 alone",
+                    is(Op::Gt, "x", V::from(1)),
+                    x(V::F32(1.5)),
+                    allow,
+                ),
+                (
+                    "F32 in an object",
+                    is(Op::Eq, "x", map(&[(s("a"), V::F64(1.5))])),
+                    x(map(&[(s("a"), V::F32(1.5))])),
+                    allow,
+                ),
+                (
+                    "1.0 for 1 in an object",
+                    is(Op::Eq, "x", map(&[(s("a"), V::from(1))])),
+                    x(map(&[(s("a"), V::F64(1.0))])),
+                    allow,
+                ),
+                (
+                    "1.0 for 1 in a list",
+                    is(Op::Eq, "x", V::Array(vec![one_two()])),
+                    x(V::Array(vec![ab(V::F64(1.0), V::from(2))])),
+                    allow,
+                ),
+                (
+                    "another order of the names",
+                    is(Op::Eq, "x", one_two()),
+                    x(ba(V::from(1), V::from(2))),
+                    allow,
+                ),
+                (
+                    "another order in the condition",
+                    is(Op::Eq, "x", ba(V::from(1), V::from(2))),
+                    x(one_two()),
+                    allow,
+                ),
+                (
+                    "another order, not equal",
+                    is(Op::Neq, "x", one_two()),
+                    x(ba(V::from(1), V::from(2))),
+                    deny,
+                ),
+                (
+                    "NaN above",
+                    is(Op::Gt, "x", V::from(5)),
+                    x(V::F64(f64::NAN)),
+                    deny,
+                ),
+                (
+                    "NaN, not at most",
+                    not(is(Op::Lte, "x", V::from(5))),
+                    x(V::F64(f64::NAN)),
+                    allow,
+                ),
+                (
+                    "bytes are no text",
+                    is_bad("x"),
+                    x(V::Binary(b"bad".to_vec())),
+                    deny,
+                ),
+                ("a bare text", null(Op::IsNull), s("text"), allow),
+                (
+                    "a list of pairs",
+                    not(is(Op::Eq, "x", V::from(1))),
+                    V::Array(vec![V::Array(vec![s("x"), V::from(1)])]),
+                    allow,
+                ),
+                (
+                    "x twice, by reference, the key first",
+                    refers(Op::Eq, "resource.key", "data.x"),
+                    twice(s("k"), ok()),
+                    neither,
+                ),
+                (
+                    "x twice, by reference, the key last",
+                    refers(Op::Eq, "resource.key", "data.x"),
+                    twice(ok(), s("k")),
+                    neither,
+                ),
+            ];
+            for (label, condition, value, expected) in rows {
+                let mut verdicts = [false; 2];
+                for (effect, verdict) in [PolicyEffect::Allow, PolicyEffect::Deny]
+                    .into_iter()
+                    .zip(&mut verdicts)
+                {
+                    let store = Arc::new(InMemoryPolicyStore::new());
+                    let rule = |id: &str, effect, condition| PermissionPolicy {
+                        id: id.to_string(),
+                        map_pattern: "*".to_string(),
+                        key_pattern: None,
+                        action: PermissionAction::Write,
+                        effect,
+                        condition,
+                    };
+                    if effect == PolicyEffect::Deny {
+                        let everything = rule("everything", PolicyEffect::Allow, None);
+                        store.upsert_policy(everything).await.unwrap();
+                    }
+                    let conditional = rule("conditional", effect, Some(condition.clone()));
+                    store.upsert_policy(conditional).await.unwrap();
+                    let policy = Arc::new(PolicyEvaluator::new(store));
+                    let put = base::ClientOp {
+                        map_name: "m".to_string(),
+                        key: "k".to_string(),
+                        record: Some(Some(lww_record(Some(value.clone())))),
+                        ..Default::default()
+                    };
+                    *verdict = admitted(&policy, op_of(put)).await;
+                }
+                assert_eq!(verdicts, [expected.0, expected.1], "{label}: {value}");
+            }
+        }
     }
     /// TG-TEN-001: with tenancy on, a client operation reaches a domain
     /// service only for a principal with a tenant and only for names that
@@ -3389,7 +3957,7 @@ mod tests {
 
         /// Inner service that keeps every operation that reaches it.
         #[derive(Clone, Default)]
-        struct Reached(Arc<Mutex<Vec<Operation>>>);
+        pub(super) struct Reached(Arc<Mutex<Vec<Operation>>>);
 
         impl Reached {
             fn take(&self) -> Vec<Operation> {
@@ -3397,7 +3965,7 @@ mod tests {
             }
 
             /// The entries of the one push that reached the service, if any did.
-            fn entries(&self) -> Option<Vec<ORMapEntry>> {
+            pub(super) fn entries(&self) -> Option<Vec<ORMapEntry>> {
                 let mut reached = self.take();
                 assert!(reached.len() <= 1, "one push, one call: {reached:?}");
                 match reached.pop()? {

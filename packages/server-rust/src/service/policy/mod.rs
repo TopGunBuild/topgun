@@ -15,7 +15,10 @@ use topgun_core::messages::base::{PredicateNode, PredicateOp};
 use topgun_core::types::PrincipalKind;
 use utoipa::ToSchema;
 
-use crate::service::domain::predicate::{compile_pattern, malformed};
+use crate::service::domain::crdt::rmpv_to_value;
+use crate::service::domain::predicate::{
+    compile_pattern, malformed, names_record_field, value_to_rmpv,
+};
 
 // rmpv is used for auth context construction in PolicyEvaluator::evaluate.
 
@@ -112,7 +115,9 @@ pub struct PermissionPolicy {
     pub action: PermissionAction,
     pub effect: PolicyEffect,
     /// Optional predicate condition. When present, policy only applies if
-    /// condition evaluates to true against record data and auth context.
+    /// condition evaluates to true against the auth context and, for a write,
+    /// the record; one on record fields is accepted for `write` only
+    /// (`TG-AUTHZ-003`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     #[schema(value_type = Object, nullable = true)]
     pub condition: Option<PredicateNode>,
@@ -167,8 +172,9 @@ impl TryFrom<StoredPolicy> for PermissionPolicy {
     /// Applies the pattern grammar and the `keyPattern`/action rule to a
     /// stored row (not the tenancy or condition-namespace rules, so a policy
     /// stored under other settings still loads), and logs a condition whose
-    /// meaning this version changes, and a malformed one: a typo in one policy
-    /// must not keep a node down.
+    /// meaning this version changes, a malformed one, and one on record fields
+    /// for an action that shows no record: a typo in one policy must not keep a
+    /// node down.
     fn try_from(row: StoredPolicy) -> Result<Self, String> {
         let map_pattern = match (row.map_pattern, row.scoped_map_pattern) {
             (Some(plain), None) => {
@@ -197,7 +203,7 @@ impl TryFrom<StoredPolicy> for PermissionPolicy {
         validate_patterns(&policy, None).map_err(|refusal| refusal.message)?;
         for warning in [condition_meaning_change(&policy)]
             .into_iter()
-            .chain(malformed_warnings(&policy))
+            .chain(condition_warnings(&policy))
             .flatten()
         {
             tracing::warn!("{warning}");
@@ -508,8 +514,8 @@ fn validate_patterns(
 
 /// The one rule an upserted policy must pass (`TG-AUTHZ-003`, `TG-AUTHZ-004`):
 /// the pattern grammar, `keyPattern` on write rules only, `{auth.tenant}` only
-/// while tenancy is on, and a condition whose references are all known and
-/// whose every node says something.
+/// while tenancy is on, and a condition whose references are all known, whose
+/// every node says something, and which names record fields on write rules only.
 ///
 /// # Errors
 ///
@@ -548,8 +554,37 @@ pub fn validate_policy(policy: &PermissionPolicy, tenancy: bool) -> Result<(), P
             let message = format!("policy {}: {place}: {reason}", policy.id.escape_debug());
             return Err(PolicyRefusal::new("condition", message));
         }
+        if let Some((place, reason)) = unseen_record_field(policy) {
+            let message = format!("policy {}: {place}: {reason}", policy.id.escape_debug());
+            return Err(PolicyRefusal::new("condition", message));
+        }
     }
     Ok(())
+}
+
+/// Where a condition names a record field although the policy's action shows no
+/// record, and what to write instead.
+fn unseen_record_field(policy: &PermissionPolicy) -> Option<(String, String)> {
+    let reason = match policy.action {
+        PermissionAction::Write => return None,
+        PermissionAction::Read => {
+            "a read is decided for the whole map and sees no record. Leave the record field \
+             out; to keep records apart, give them maps of their own, such as `{auth.id}.notes`"
+        }
+        PermissionAction::All => {
+            "only a write shows its record. Write one policy for `write` with this condition, \
+             and one for `read` without record fields"
+        }
+        PermissionAction::Remove => "a remove shows no record",
+    };
+    find_node(policy.condition.as_ref()?, "condition", &|node| {
+        names_record_field(node).then(|| reason.to_string())
+    })
+}
+
+/// Whether any node of a condition names a record field.
+fn asks_the_record(condition: &PredicateNode) -> bool {
+    names_record_field(condition) || condition.children.iter().flatten().any(asks_the_record)
 }
 
 /// The first node of a condition, in tree order, that `fault` finds fault with:
@@ -686,9 +721,10 @@ fn condition_meaning_change(policy: &PermissionPolicy) -> Option<String> {
     })
 }
 
-/// The startup warnings for a stored policy with a malformed node, and for one
-/// with an empty combinator (`TG-AUTHZ-003`).
-fn malformed_warnings(policy: &PermissionPolicy) -> [Option<String>; 2] {
+/// The startup warnings for a stored policy with a malformed node, for one with
+/// an empty combinator, and for one on a record field that its action does not
+/// show (`TG-AUTHZ-003`).
+fn condition_warnings(policy: &PermissionPolicy) -> [Option<String>; 3] {
     let first = |fault: &dyn Fn(&PredicateNode) -> Option<String>| {
         find_node(policy.condition.as_ref()?, "condition", fault)
     };
@@ -709,6 +745,15 @@ fn malformed_warnings(policy: &PermissionPolicy) -> [Option<String>; 2] {
             Some(whom.to_string())
         })
         .map(|(place, whom)| format!("policy {id}: {place} without children holds for {whom}")),
+        unseen_record_field(policy).map(|(place, _)| {
+            let action = format!("{:?}", policy.action).to_lowercase();
+            format!(
+                "policy {id}: {place}: names a record field, and the policy is for `{action}`: \
+                 where an operation shows no record this is unknown; it cannot make an allow \
+                 match, nor keep a deny from applying. Write a policy for `write` with it, and \
+                 one for `read` without"
+            )
+        }),
     ]
 }
 
@@ -790,6 +835,11 @@ impl PolicyStore for InMemoryPolicyStore {
 /// Process-wide, not per evaluator, because HTTP `/sync` builds an evaluator
 /// per request: each policy is logged once, not on every request.
 static UNFILLED_LOGGED: std::sync::LazyLock<DashMap<String, ()>> =
+    std::sync::LazyLock::new(DashMap::new);
+
+/// Policies that have already logged a refused write whose record they were not
+/// shown. Process-wide for the same reason.
+static UNSEEN_LOGGED: std::sync::LazyLock<DashMap<String, ()>> =
     std::sync::LazyLock::new(DashMap::new);
 
 /// Evaluates permission policies for a given principal, action, and map.
@@ -900,8 +950,9 @@ impl PolicyEvaluator {
     /// Whether `principal` may read `map_name`, decided without waiting: the
     /// gate and the evaluation as the authorization middleware runs them, for
     /// a caller that must not await (the journal's delivery runs under a key
-    /// writer). Record conditions see no record, as on every read path. A
-    /// store that cannot answer at once denies, as a store that fails does.
+    /// writer). No record is shown, as on every read path, so a condition on a
+    /// record field is unknown: it opens no map and spares none from a deny
+    /// (`TG-AUTHZ-003`). A store that cannot answer at once denies, as a store that fails does.
     #[must_use]
     pub fn may_read_now(&self, principal: Option<&topgun_core::Principal>, map_name: &str) -> bool {
         use futures_util::FutureExt;
@@ -923,7 +974,8 @@ impl PolicyEvaluator {
     }
 
     /// Evaluates whether the given principal may perform `action` on
-    /// `map_name`, for an operation that names no key.
+    /// `map_name`, for an operation that names no key. `data` is `Nil` where the
+    /// operation shows no record.
     pub async fn evaluate(
         &self,
         principal: Option<&topgun_core::Principal>,
@@ -943,7 +995,8 @@ impl PolicyEvaluator {
     /// Policy conditions see the principal as `auth` (`id`, `roles`, `kind`
     /// and, for a tenanted principal, `tenant`), the record as `data`, and the
     /// evaluated resource `{map, key?}` as `resource` (`TG-AUTHZ-002`,
-    /// `TG-AUTHZ-003`).
+    /// `TG-AUTHZ-003`). `data` is the value of a put, an empty map for a record
+    /// without fields, and `Nil` where the operation shows no record.
     pub async fn evaluate_key(
         &self,
         principal: Option<&topgun_core::Principal>,
@@ -969,10 +1022,13 @@ impl PolicyEvaluator {
         action: PermissionAction,
         map_name: &'a str,
     ) -> MapRules<'a> {
-        let rules = |verdict, policies| MapRules {
+        let rules = |verdict, policies: Vec<PermissionPolicy>| MapRules {
             principal,
             map_name,
             verdict,
+            on_record: (policies.iter())
+                .filter_map(|policy| policy.condition.as_ref())
+                .any(asks_the_record),
             policies,
             auth: None,
         };
@@ -1043,16 +1099,21 @@ pub(crate) struct MapRules<'a> {
     verdict: Option<PolicyDecision>,
     /// The policies on the action whose map pattern matches.
     policies: Vec<PermissionPolicy>,
+    /// Whether the condition of one of them names a record field.
+    on_record: bool,
     auth: Option<rmpv::Value>,
 }
 
 impl MapRules<'_> {
     /// The decision for one `key`, `None` for an operation that names none, and
     /// the record `data`; see [`PolicyEvaluator::evaluate_key`].
+    ///
+    /// A put is judged on its value as it was sent, which live queries, synced
+    /// maps and the journal hand out, and as it is stored, which queries and sync
+    /// hand out later; both must be allowed. The two can differ (a name sent
+    /// twice, a number out of range), and the client chooses the bytes.
     #[must_use]
     pub(crate) fn decide(&self, key: Option<&str>, data: &rmpv::Value) -> PolicyDecision {
-        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
-
         if let Some(verdict) = self.verdict {
             return verdict;
         }
@@ -1068,6 +1129,32 @@ impl MapRules<'_> {
         }
         let resource_value = rmpv::Value::Map(resource_value);
 
+        let as_sent = self.judge(key, data, &resource_value);
+        let has_a_value = match data {
+            rmpv::Value::Nil => false,
+            rmpv::Value::Map(fields) => !fields.is_empty(),
+            _ => true,
+        };
+        if as_sent == PolicyDecision::Deny || !has_a_value || !self.on_record {
+            return as_sent;
+        }
+        let as_stored = match value_to_rmpv(&rmpv_to_value(data)) {
+            // Stored as null, but shown: `Nil` would say that it is not.
+            rmpv::Value::Nil => rmpv::Value::Map(Vec::new()),
+            value => value,
+        };
+        self.judge(key, &as_stored, &resource_value)
+    }
+
+    /// The decision on `data` in one form.
+    fn judge(
+        &self,
+        key: Option<&str>,
+        data: &rmpv::Value,
+        resource: &rmpv::Value,
+    ) -> PolicyDecision {
+        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
+
         // Evaluate conditions and collect policies that pass.
         let mut effective: Vec<&PermissionPolicy> = Vec::new();
         for policy in &self.policies {
@@ -1075,15 +1162,27 @@ impl MapRules<'_> {
                 continue;
             }
             if let Some(ref condition) = policy.condition {
-                let ctx = EvalContext {
-                    auth: self.auth.as_ref(),
-                    data,
-                };
-                // An unknown reference must neither make an allow match nor
-                // keep a deny from applying (TG-AUTHZ-002, TG-AUTHZ-003).
+                // What is unknown must neither make an allow match nor keep a
+                // deny from applying (TG-AUTHZ-002, TG-AUTHZ-003).
                 let unknown = policy.effect == PolicyEffect::Deny;
-                if !evaluate_policy_condition_on(condition, &ctx, unknown, &resource_value) {
+                let applies = |data: &rmpv::Value| {
+                    let ctx = EvalContext {
+                        auth: self.auth.as_ref(),
+                        data,
+                    };
+                    evaluate_policy_condition_on(condition, &ctx, unknown, resource)
+                };
+                if !applies(data) {
                     continue;
+                }
+                if unknown
+                    && self.on_record
+                    && data.is_nil()
+                    && policy.action == PermissionAction::Write
+                {
+                    log_unseen(policy, self.map_name, || {
+                        !asks_the_record(condition) || applies(&rmpv::Value::Map(Vec::new()))
+                    });
                 }
             }
             effective.push(policy);
@@ -1155,6 +1254,23 @@ fn log_unfilled(policy: &PermissionPolicy, unfilled: Option<Placeholder>) {
                 placeholder.token()
             );
         }
+    }
+}
+
+/// Says once per policy and process that a deny on `write` refused a write only
+/// because it is not shown the record: not when it `applies_anyway`.
+fn log_unseen(policy: &PermissionPolicy, map_name: &str, applies_anyway: impl FnOnce() -> bool) {
+    if UNSEEN_LOGGED.contains_key(&policy.id) || applies_anyway() {
+        return;
+    }
+    if UNSEEN_LOGGED.insert(policy.id.clone(), ()).is_none() {
+        tracing::warn!(
+            "policy {}: refused a write on {} that shows no record: a condition on a record \
+             field cannot judge OR-Map values, topic messages and counters. Name the maps it is \
+             meant for in `mapPattern`",
+            policy.id.escape_debug(),
+            map_name.escape_debug()
+        );
     }
 }
 
@@ -2690,13 +2806,14 @@ mod tests {
             (combined(Op::Not, vec![is_abc()]), false, true),
         ] {
             for (shape, condition, says) in shapes(&p) {
-                let holds = [with, without, without, without].map(says);
+                // A read and an entry of a push show no record.
+                let [allow, deny] = [true, false].map(|when| {
+                    let decide = |holds| if holds == when { Allowed } else { Denied };
+                    [decide(says(with)), decide(says(without)), Denied, Denied]
+                });
                 assert_eq!(
                     decisions(&condition, None, &record).await,
-                    [
-                        holds.map(|holds| if holds { Allowed } else { Denied }),
-                        holds.map(|holds| if holds { Denied } else { Allowed }),
-                    ],
+                    [allow, deny],
                     "{p:?}, as {shape}"
                 );
             }
@@ -2806,7 +2923,7 @@ mod tests {
                 let bytes = rmp_serde::to_vec_named(&EarlierPolicy {
                     id: (*id).to_string(),
                     map_pattern: "m".to_string(),
-                    action: PermissionAction::All,
+                    action: PermissionAction::Write,
                     effect: *effect,
                     condition: Some(condition.clone()),
                 })
@@ -2831,13 +2948,207 @@ mod tests {
         let record = rec(vec![("f", s("abc"))]);
         let deny = configured(vec![allow_all(), loaded.remove("deny-bad").unwrap()]);
         assert_eq!(write(&deny, None, &record).await, Denied);
-        assert_eq!(read(&deny, None, "m").await, Denied);
         let member = principal("alice", &["user"]);
         let role = configured(vec![loaded.remove("role-compared").unwrap()]);
         assert_eq!(write(&role, Some(&member), &record).await, Denied);
         let allow = configured(vec![loaded.remove("allow-and-of-nothing").unwrap()]);
         assert_eq!(write(&allow, None, &record).await, Allowed);
-        assert_eq!(read(&allow, None, "m").await, Allowed);
+    }
+
+    // -- Conditions on record fields (TG-AUTHZ-003) --
+
+    #[tokio::test]
+    async fn a_stored_condition_on_a_record_field_loads_with_a_warning() {
+        use PermissionAction::{All, Read, Remove, Write};
+        use PolicyEffect::{Allow, Deny};
+
+        const READS: &str = "names a record field, and the policy is for `read`: ";
+        const ALL: &str = "names a record field, and the policy is for `all`: ";
+        const REMOVES: &str = "names a record field, and the policy is for `remove`: ";
+        const RULE: &str = "where an operation shows no record this is unknown; it cannot make \
+             an allow match, nor keep a deny from applying. Write a policy for `write` with it, \
+             and one for `read` without";
+        let secret = || leaf(Op::Eq, "secret", true.into());
+        let by_reference = PredicateNode {
+            value: None,
+            value_ref: Some("data.owner".to_string()),
+            ..leaf(Op::Eq, "auth.id", s(""))
+        };
+        let nested = |node| {
+            let by_role = leaf(Op::In, "auth.roles", s("admin"));
+            combined(Op::Or, vec![by_role, combined(Op::Not, vec![node])])
+        };
+        let on_secret = "condition: `eq` on `secret` with `true`: ";
+        let inside = "condition.children[1].children[0]: `eq` on `secret` with `true`: ";
+        let rows: Vec<(
+            &str,
+            PermissionAction,
+            PolicyEffect,
+            PredicateNode,
+            Vec<(&str, &str)>,
+        )> = vec![
+            ("f-read", Read, Deny, secret(), vec![(on_secret, READS)]),
+            ("f-all", All, Deny, secret(), vec![(on_secret, ALL)]),
+            (
+                "f-remove",
+                Remove,
+                Allow,
+                secret(),
+                vec![(on_secret, REMOVES)],
+            ),
+            (
+                "f-nested",
+                All,
+                Allow,
+                nested(secret()),
+                vec![(inside, ALL)],
+            ),
+            (
+                "f-ref",
+                Read,
+                Allow,
+                by_reference.clone(),
+                vec![("condition: `eq` on `auth.id`: ", READS)],
+            ),
+            (
+                "f-malformed",
+                All,
+                Allow,
+                combined(Op::And, vec![secret(), leaf(Op::Regex, "auth.id", s("("))]),
+                vec![
+                    (
+                        "condition.children[1]: `regex` on `auth.id` with `\"(\"`: ",
+                        "unclosed group",
+                    ),
+                    ("condition.children[0]: `eq` on `secret` with `true`: ", ALL),
+                ],
+            ),
+            ("f-write", Write, Deny, secret(), vec![]),
+            ("f-write-ref", Write, Allow, by_reference, vec![]),
+            (
+                "f-caller",
+                All,
+                Allow,
+                leaf(Op::Eq, "auth.id", s("alice")),
+                vec![],
+            ),
+        ];
+        let mut loaded = std::collections::HashMap::new();
+        let log = logged_by(|| {
+            for (id, action, effect, condition, _) in &rows {
+                let bytes = rmp_serde::to_vec_named(&EarlierPolicy {
+                    id: (*id).to_string(),
+                    map_pattern: "m".to_string(),
+                    action: *action,
+                    effect: *effect,
+                    condition: Some(condition.clone()),
+                })
+                .unwrap();
+                let policy = decode(&bytes).unwrap_or_else(|e| panic!("{id} must load: {e}"));
+                loaded.insert(*id, policy);
+            }
+        });
+
+        let shut = configured(vec![allow_all(), loaded.remove("f-all").unwrap()]);
+        let secret = rec(vec![("secret", true.into())]);
+        let open = rec(vec![("secret", false.into())]);
+        assert_eq!(read(&shut, None, "m").await, Denied);
+        assert_eq!(write(&shut, None, &secret).await, Denied);
+        assert_eq!(write(&shut, None, &open).await, Allowed);
+        let writes = configured(vec![allow_all(), loaded.remove("f-write").unwrap()]);
+        assert_eq!(read(&writes, None, "m").await, Allowed);
+        assert_eq!(write(&writes, None, &secret).await, Denied);
+
+        for (id, _, _, _, expected) in &rows {
+            let lines: Vec<&str> = (log.lines())
+                .filter(|line| line.contains(&format!("policy {id}: ")))
+                .collect();
+            assert_eq!(lines.len(), expected.len(), "{id}: {log}");
+            for (line, (place, reason)) in lines.iter().zip(expected) {
+                assert!(line.contains(" WARN "), "{line}");
+                assert!(line.contains(&format!("policy {id}: {place}")), "{line}");
+                assert!(line.contains(reason), "{line}");
+                assert_eq!(line.contains(RULE), reason.starts_with("names a"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deny_that_cannot_see_the_record_says_so_once() {
+        use futures_util::FutureExt;
+        use PermissionAction::{All, Read, Write};
+        use PolicyEffect::Deny;
+
+        // The ids are used by no other test: the logged set is process-wide.
+        let on = |id: &str, map: &str, action, condition: &str| {
+            rule(id, map, None, action, Deny, Some(condition))
+        };
+        let secret = "data.secret == true";
+        let eval = configured(vec![
+            allow_all(),
+            on("blind-one", "*", Write, secret),
+            on("blind-two", "c.two", Write, secret),
+            on("blind-sees", "o.sees", Write, secret),
+            on("blind-empty", "o.empty", Write, "!(data.secret == false)"),
+            on("blind-null", "o.empty", Write, "data.secret == null"),
+            on("blind-caller", "o.caller", Write, "auth.tenant == 'acme'"),
+            on("blind-all", "o.all", All, secret),
+            on("blind-read", "o.read", Read, secret),
+        ]);
+        let alice = principal("alice", &[]);
+        let now = |decision: PolicyDecision, expected| assert_eq!(decision, expected);
+        let ask = |action, map: &str, key: Option<&str>, data: &rmpv::Value| {
+            eval.evaluate_key(Some(&alice), action, map, key, data)
+                .now_or_never()
+                .expect("an in-memory store answers at once")
+        };
+        let nil = rmpv::Value::Nil;
+        let [put, open, remove] = [
+            rec(vec![("secret", true.into())]),
+            rec(vec![("secret", false.into())]),
+            rec(vec![]),
+        ];
+
+        let quiet = logged_by(|| {
+            now(ask(Write, "o.sees", Some("k"), &put), Denied);
+            now(ask(Write, "o.sees", Some("k"), &open), Allowed);
+            now(ask(Write, "o.sees", Some("k"), &remove), Allowed);
+            now(ask(Read, "o.read", None, &nil), Denied);
+            now(ask(Read, "o.sees", None, &nil), Allowed);
+        });
+        assert_eq!(quiet.lines().count(), 0, "{quiet}");
+
+        let log = logged_by(|| {
+            // A topic message, an OR-Map add and a push of three entries.
+            now(ask(Write, "news\nforged", None, &nil), Denied);
+            now(ask(Write, "tags", Some("k"), &nil), Denied);
+            let rules = eval
+                .rules_for(Some(&alice), Write, "tags")
+                .now_or_never()
+                .expect("an in-memory store answers at once");
+            for key in ["a", "b", "c"] {
+                now(rules.decide(Some(key), &nil), Denied);
+            }
+            now(ask(Write, "c.two", None, &nil), Denied);
+            for map in ["o.empty", "o.caller", "o.all", "o.read"] {
+                now(ask(Write, map, Some("k"), &nil), Denied);
+            }
+        });
+        let line = |id: &str, map: &str| {
+            format!(
+                "policy {id}: refused a write on {map} that shows no record: a condition on a \
+                 record field cannot judge OR-Map values, topic messages and counters. Name the \
+                 maps it is meant for in `mapPattern`"
+            )
+        };
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines.iter().all(|line| line.contains(" WARN ")), "{log}");
+        assert!(
+            lines[0].ends_with(&line("blind-one", "news\\nforged")),
+            "{log}"
+        );
+        assert!(lines[1].ends_with(&line("blind-two", "c.two")), "{log}");
     }
 
     /// The store of patterns is seen through what is compiled here again: a

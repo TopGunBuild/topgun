@@ -1755,7 +1755,7 @@ impl CrdtService {
 /// What a `ClientOp` does to its key's slot, which decides both how it is
 /// applied and which of its tags (if any) it would store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpClass {
+pub(crate) enum OpClass {
     /// Whole-key remove: drops the slot and stores no tag.
     Remove,
     /// OR-Map add: stores one live record under a tag.
@@ -1911,7 +1911,7 @@ fn expiry_client_op(
 /// 4. anything else → [`OpClass::Lww`].
 ///
 /// Field inspection only: it runs once per op on the write hot path.
-fn classify_op(op: &ClientOp) -> OpClass {
+pub(crate) fn classify_op(op: &ClientOp) -> OpClass {
     if op.op_type.as_deref() == Some("REMOVE") || matches!(&op.record, Some(None)) {
         OpClass::Remove
     } else if matches!(&op.or_record, Some(Some(_))) {
@@ -10624,6 +10624,230 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    // -- What a policy condition is asked about --
+
+    /// TG-AUTHZ-003: the layer allows an op exactly if the condition allows both what
+    /// was sent and what the service stores of it, read back after the same op ran
+    /// without the layer.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn what_a_condition_judges_is_what_the_service_stores() {
+        use crate::service::domain::predicate::{evaluate_policy_condition_on, EvalContext};
+        use crate::service::middleware::authorization::AuthorizationLayer;
+        use crate::service::policy::{
+            InMemoryPolicyStore, PermissionAction, PermissionPolicy, PolicyEffect, PolicyEvaluator,
+            PolicyStore,
+        };
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        use rmpv::Value as V;
+        use topgun_core::messages::base::{PredicateNode, PredicateOp as Op};
+        use tower::Layer;
+
+        fn scalar(rng: &mut StdRng) -> V {
+            match rng.random_range(0..10) {
+                0..=2 => V::from(1),
+                3 => V::from("bad"),
+                4 => V::Nil,
+                5 => V::from(u64::MAX - rng.random_range(0..2)),
+                6 => V::Ext(-1, vec![0, 0, 0, 1]),
+                7 => V::F32(1.5),
+                8 => V::from(-3),
+                _ => V::Binary(b"bad".to_vec()),
+            }
+        }
+
+        /// A few names only, so that two of them often name one stored field.
+        fn object(rng: &mut StdRng, depth: u32) -> V {
+            let fields = (0..rng.random_range(0..5)).map(|_| {
+                let name = match rng.random_range(0..12) {
+                    0..=4 => V::from("x"),
+                    5 => V::from("o"),
+                    6 => V::from("5"),
+                    7 => V::from(5),
+                    8 => V::from("true"),
+                    9 => V::from(true),
+                    10 => V::Nil,
+                    _ => V::Binary(b"x".to_vec()),
+                };
+                (name, value(rng, depth + 1))
+            });
+            V::Map(fields.collect())
+        }
+
+        fn value(rng: &mut StdRng, depth: u32) -> V {
+            match rng.random_range(0..10) {
+                0..=1 if depth < 3 => object(rng, depth),
+                2 if depth < 3 => V::Array(vec![scalar(rng), scalar(rng)]),
+                _ => scalar(rng),
+            }
+        }
+
+        fn condition(rng: &mut StdRng) -> PredicateNode {
+            let attribute = ["x", "x", "x", "x.x", "o", "5", "true", "nil"][rng.random_range(0..8)];
+            let (op, given) = match rng.random_range(0..9) {
+                0 | 1 => (Op::Eq, V::from(1)),
+                2 => (Op::Eq, V::from("bad")),
+                3 => (Op::Lt, V::from(0)),
+                4 => (Op::Gt, V::from(1000)),
+                5 => (Op::In, V::Array(vec![V::from(1), V::from(1.5)])),
+                6 => (Op::Eq, V::Map(vec![("x".into(), V::from(1.5))])),
+                7 => (Op::IsNull, V::Nil),
+                _ => (Op::IsNotNull, V::Nil),
+            };
+            let node = PredicateNode {
+                op,
+                attribute: Some(attribute.to_string()),
+                value: Some(given),
+                ..Default::default()
+            };
+            if rng.random_bool(0.5) {
+                return node;
+            }
+            PredicateNode {
+                op: Op::Not,
+                children: Some(vec![node]),
+                ..Default::default()
+            }
+        }
+
+        const TAG: &str = "1:0:c";
+        let mut rng = StdRng::seed_from_u64(478);
+        let (mut only_sent, mut only_stored, mut refused, mut allowed) = (0, 0, 0, 0);
+        let mut unseen = 0;
+        for case in 0..6_000 {
+            // Mostly puts; else any mix of what decides the class of an op.
+            let plain_put = rng.random_bool(0.7);
+            let mut some = |chance: f64| !plain_put && rng.random_bool(chance);
+            let (typed, tombstone, with_add, with_tag) =
+                (some(0.3), some(0.1), some(0.4), some(0.4));
+            let no_record = some(0.4);
+            let sent = if rng.random_bool(0.9) {
+                object(&mut rng, 0)
+            } else {
+                value(&mut rng, 0)
+            };
+            let record = topgun_core::LWWRecord {
+                value: rng.random_bool(0.95).then(|| sent.clone()),
+                timestamp: make_timestamp(),
+                ttl_ms: None,
+            };
+            let add = topgun_core::ORMapRecord {
+                value: object(&mut rng, 0),
+                timestamp: make_timestamp(),
+                tag: TAG.to_string(),
+                ttl_ms: None,
+            };
+            let op = ClientOp {
+                id: Some(format!("op-{case}")),
+                map_name: "m".to_string(),
+                key: "k".to_string(),
+                op_type: typed.then(|| "REMOVE".to_string()),
+                record: match (tombstone, no_record) {
+                    (true, _) => Some(None),
+                    (false, true) => None,
+                    (false, false) => Some(Some(record.clone())),
+                },
+                or_record: with_add.then_some(Some(add)),
+                or_tag: with_tag.then(|| Some(TAG.to_string())),
+                ..Default::default()
+            };
+            let operation = || Operation::ClientOp {
+                ctx: make_ctx_for_key("k"),
+                payload: topgun_core::messages::ClientOpMessage {
+                    payload: op.clone(),
+                },
+            };
+
+            let (service, factory) = make_service_with_factory();
+            service.oneshot(operation()).await.unwrap();
+            let read = |factory: Arc<RecordStoreFactory>| async move {
+                let store = factory.get_or_create("m", hash_to_partition("k"));
+                store.get("k", false).await.unwrap().map(|r| r.value)
+            };
+            let without_fields = |value: V| {
+                if value.is_nil() {
+                    V::Map(Vec::new())
+                } else {
+                    value
+                }
+            };
+            let applied = read(factory).await;
+            let (as_sent, as_stored) = match &applied {
+                // An add: its value is not shown.
+                Some(RecordValue::OrMap { records, .. }) if !records.is_empty() => (V::Nil, V::Nil),
+                Some(RecordValue::Lww { value, .. }) => (
+                    without_fields(record.value.clone().unwrap_or(V::Nil)),
+                    without_fields(value_to_rmpv(value)),
+                ),
+                // A remove.
+                _ => (V::Map(Vec::new()), V::Map(Vec::new())),
+            };
+
+            let condition = condition(&mut rng);
+            let effect = if rng.random_bool(0.5) {
+                PolicyEffect::Allow
+            } else {
+                PolicyEffect::Deny
+            };
+            let deny = effect == PolicyEffect::Deny;
+            let resource = V::Map(vec![("map".into(), "m".into()), ("key".into(), "k".into())]);
+            let allows = |data: &V| {
+                let ctx = EvalContext { auth: None, data };
+                evaluate_policy_condition_on(&condition, &ctx, deny, &resource) != deny
+            };
+            let (sent_allows, stored_allows) = (allows(&as_sent), allows(&as_stored));
+
+            let policies = Arc::new(InMemoryPolicyStore::new());
+            let rule = |id: &str, effect, condition| PermissionPolicy {
+                id: id.to_string(),
+                map_pattern: "*".to_string(),
+                key_pattern: None,
+                action: PermissionAction::Write,
+                effect,
+                condition,
+            };
+            if deny {
+                let everything = rule("everything", PolicyEffect::Allow, None);
+                policies.upsert_policy(everything).await.unwrap();
+            }
+            let conditional = rule("generated", effect, Some(condition.clone()));
+            policies.upsert_policy(conditional).await.unwrap();
+            let (service, factory) = make_service_with_factory();
+            let layered =
+                AuthorizationLayer::new(Arc::new(PolicyEvaluator::new(policies))).layer(service);
+            let result = layered.oneshot(operation()).await;
+
+            let label = format!("case {case}: {effect:?} if {condition:?} on {op:?}");
+            let stored = read(factory).await;
+            if sent_allows && stored_allows {
+                assert!(result.is_ok(), "{label}: {result:?}");
+                assert_eq!(format!("{stored:?}"), format!("{applied:?}"), "{label}");
+                allowed += 1;
+            } else {
+                assert!(
+                    matches!(result, Err(OperationError::Forbidden { .. })),
+                    "{label}: {result:?}"
+                );
+                assert!(stored.is_none(), "{label}: {stored:?}");
+                refused += 1;
+            }
+            only_sent += u32::from(sent_allows && !stored_allows);
+            only_stored += u32::from(!sent_allows && stored_allows);
+            unseen += u32::from(as_sent.is_nil());
+        }
+        eprintln!(
+            "only as sent {only_sent}, only as stored {only_stored}, refused {refused}, \
+             allowed {allowed}, not shown {unseen}"
+        );
+        assert!(
+            only_sent >= 20 && only_stored >= 20,
+            "{only_sent}, {only_stored}"
+        );
+        assert!(only_sent + only_stored >= 100, "{only_sent}, {only_stored}");
+        assert!(refused >= 500 && allowed >= 500 && unseen >= 100);
     }
 
     // -- Tombstone-bytes gauge is residency-independent --

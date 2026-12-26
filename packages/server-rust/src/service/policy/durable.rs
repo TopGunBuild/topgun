@@ -551,7 +551,7 @@ mod tests {
                 id: "deep".to_string(),
                 map_pattern: "docs".to_string(),
                 key_pattern: None,
-                action: PermissionAction::Read,
+                action: PermissionAction::Write,
                 effect: PolicyEffect::Allow,
                 condition: Some(parse_permission_expr(&deepest_expression(last)).unwrap()),
             };
@@ -588,7 +588,7 @@ mod tests {
                 };
                 let data = rmpv::Value::Map(vec![("x".into(), x.into())]);
                 let decision = eval
-                    .evaluate(None, PermissionAction::Read, "docs", &data)
+                    .evaluate(None, PermissionAction::Write, "docs", &data)
                     .await;
                 assert_eq!(decision, expected, "x = {x}");
             }

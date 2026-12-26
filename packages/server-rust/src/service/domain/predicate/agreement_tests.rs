@@ -178,9 +178,9 @@ fn policy_matrix(op: &PredicateOp) -> String {
     out
 }
 
-/// What [`policy_matrix`] gave before queries got answers of their own, and `?`
-/// where the given value is malformed (TG-AUTHZ-003): in every row then, because
-/// the record is not asked.
+/// What [`policy_matrix`] gave before queries got answers of their own, but that
+/// objects are equal by content, and `?` where the given value is malformed
+/// (TG-AUTHZ-003): in every row then, because the record is not asked.
 const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
     (
         PredicateOp::Eq,
@@ -193,8 +193,8 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
             "?.........1.........",
             "?..........1........",
             "?...................",
-            "?...................",
-            "?...............1...",
+            "?.................1.",
+            "?...............11..",
             "?..................1",
         ],
     ),
@@ -209,8 +209,8 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
             "?111111111.111111111",
             "?1111111111.11111111",
             "?1111111111111111111",
-            "?1111111111111111111",
-            "?111111111111111.111",
+            "?11111111111111111.1",
+            "?111111111111111..11",
             "?111111111111111111.",
         ],
     ),
@@ -321,8 +321,8 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
             "?.............?.....",
             "?.............?.....",
             "?111.1........?.....",
-            "?.............?.1...",
-            "?.............?.....",
+            "?.............?.11..",
+            "?.............?...1.",
             "?.............?.....",
         ],
     ),
@@ -385,7 +385,7 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
             "?...................",
             "?..........1........",
             "?111.1.....11.11....",
-            "?..........1....1...",
+            "?..........1....111.",
             "?...................",
             "?...................",
         ],
@@ -401,7 +401,7 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
             "?...................",
             "?...................",
             "?111.1......1.11....",
-            "?...............1...",
+            "?...............111.",
             "?...................",
             "?...................",
         ],
@@ -442,8 +442,9 @@ const POLICY_ANSWERS: [(PredicateOp, [&str; 11]); 16] = [
 
 /// An allow that begins to match admits what it refused, and a deny that stops
 /// matching admits what it forbade: whatever changes in queries, a stored
-/// condition answers as it did (TG-PRED-001, TG-AUTHZ-002). Only a malformed
-/// node is unknown, which can do neither (TG-AUTHZ-003).
+/// condition answers as it did (TG-PRED-001, TG-AUTHZ-002), but that an object is
+/// one of the same content whatever the order of its names, as it is stored. Only
+/// a malformed node is unknown, which can do neither (TG-AUTHZ-003).
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -498,39 +499,38 @@ fn policy_conditions_keep_their_answers() {
     let unknown = (false, true);
 
     let table: Vec<Case> = vec![
-        // Objects are compared with the order of their names.
         ("eq, one order", given(Op::Eq, "o", xy()), None, yes),
-        ("eq, another order", given(Op::Eq, "o", yx()), None, no),
-        ("neq, another order", given(Op::Neq, "o", yx()), None, yes),
+        ("eq, another order", given(Op::Eq, "o", yx()), None, yes),
+        ("neq, another order", given(Op::Neq, "o", yx()), None, no),
         (
             "in, another order",
             given(Op::In, "o", V::Array(vec![yx()])),
             None,
-            no,
+            yes,
         ),
         (
             "in, an object of a list",
             given(Op::In, "list", yx()),
             None,
-            no,
+            yes,
         ),
         (
             "containsAll, another order",
             given(Op::ContainsAll, "list", V::Array(vec![yx()])),
             None,
-            no,
+            yes,
         ),
         (
             "containsAny, another order",
             given(Op::ContainsAny, "list", V::Array(vec![yx()])),
             None,
-            no,
+            yes,
         ),
         (
             "eq, another order inside",
             given(Op::Eq, "nested", object(&[("o", yx())])),
             None,
-            no,
+            yes,
         ),
         (
             "eq by reference",
@@ -806,6 +806,185 @@ fn policy_conditions_keep_their_answers() {
                 unknown,
                 "not of: {name}"
             );
+        }
+    }
+}
+
+// ---- No record shown ----
+
+/// Conditions on the record field `field`: the node, the record it is asked on,
+/// and what it says there and of a record without the field.
+fn record_field_nodes(field: &str) -> Vec<(PredicateNode, V, bool, bool)> {
+    use PredicateOp as Op;
+    let list = |items: &[&str]| V::Array(items.iter().map(|item| text(item)).collect());
+    let bounds = |low: i64, high: i64| V::Array(vec![V::from(low), V::from(high)]);
+    let reference = format!("data.{field}");
+    let mut nodes = Vec::new();
+
+    for (op, literal, value, holds) in [
+        (Op::Eq, text("b"), text("b"), true),
+        (Op::Neq, text("c"), text("b"), true),
+        (Op::Gt, V::from(1), V::from(5), true),
+        (Op::Gte, V::from(5), V::from(5), true),
+        (Op::Lt, V::from(9), V::from(5), true),
+        (Op::Lte, V::from(4), V::from(5), false),
+        (Op::Like, text("B%"), text("bob"), true),
+        (Op::Regex, text("^b"), text("bob"), true),
+        (Op::In, list(&["a", "b"]), text("b"), true),
+        (Op::In, text("b"), list(&["a", "b"]), true),
+        (Op::Between, bounds(1, 9), V::from(5), true),
+        (Op::ContainsAll, list(&["a"]), list(&["a", "b"]), true),
+        (Op::ContainsAny, list(&["z"]), list(&["a", "b"]), false),
+        (Op::StartsWith, text("b"), text("bob"), true),
+        (Op::EndsWith, text("x"), text("bob"), false),
+    ] {
+        nodes.push((
+            leaf(op, field, Some(literal)),
+            object(&[(field, value)]),
+            holds,
+            false,
+        ));
+    }
+    let present = object(&[(field, text("b"))]);
+    nodes.push((leaf(Op::IsNull, field, None), present.clone(), false, true));
+    nodes.push((leaf(Op::IsNotNull, field, None), present, true, false));
+
+    // The field on the right, and another one of the record on the left.
+    for (op, left, value, holds) in [
+        (Op::Eq, text("b"), text("b"), true),
+        (Op::Neq, text("b"), text("c"), true),
+        (Op::Gt, V::from(5), V::from(1), true),
+        (Op::Gte, V::from(5), V::from(6), false),
+        (Op::Lt, V::from(5), V::from(6), true),
+        (Op::Lte, V::from(5), V::from(5), true),
+        (Op::Like, text("bob"), text("B%"), true),
+        (Op::Regex, text("bob"), text("^b"), true),
+        (Op::In, text("b"), list(&["a", "b"]), true),
+        (Op::Between, V::from(5), bounds(1, 9), true),
+        (Op::ContainsAll, list(&["a", "b"]), list(&["a"]), true),
+        (Op::ContainsAny, list(&["a", "b"]), list(&["z"]), false),
+        (Op::StartsWith, text("bob"), text("b"), true),
+        (Op::EndsWith, text("bob"), text("b"), true),
+    ] {
+        nodes.push((
+            referring(op, "left", &reference),
+            object(&[("left", left), (field, value)]),
+            holds,
+            false,
+        ));
+    }
+    // The caller or the target on the left: `alice`, `k`, the role `admin`.
+    for (left, own) in [("auth.id", "alice"), ("resource.key", "k")] {
+        for (op, value, holds) in [
+            (Op::Eq, text(own), true),
+            (Op::Neq, text(own), false),
+            (Op::Gt, text("a"), true),
+            (Op::Gte, text("z"), false),
+            (Op::Lt, text("z"), true),
+            (Op::Lte, text(own), true),
+            (Op::Like, text("%"), true),
+            (Op::Regex, text(&format!("^{own}$")), true),
+            (Op::In, list(&["b", own]), true),
+            (Op::Between, list(&["a", "z"]), true),
+            (Op::StartsWith, text(own), true),
+            (Op::EndsWith, text("x"), false),
+        ] {
+            nodes.push((
+                referring(op, left, &reference),
+                object(&[(field, value)]),
+                holds,
+                false,
+            ));
+        }
+    }
+    for op in [Op::ContainsAll, Op::ContainsAny] {
+        nodes.push((
+            referring(op, "auth.roles", &reference),
+            object(&[(field, list(&["admin"]))]),
+            true,
+            false,
+        ));
+    }
+    // And on the right.
+    for (op, value_ref, value) in [
+        (Op::Eq, "auth.id", text("alice")),
+        (Op::In, "auth.roles", text("admin")),
+        (Op::Eq, "resource.key", text("k")),
+    ] {
+        nodes.push((
+            referring(op, field, value_ref),
+            object(&[(field, value)]),
+            true,
+            false,
+        ));
+    }
+    nodes
+}
+
+/// TG-AUTHZ-003: a policy condition on a record field is unknown, and so is its
+/// negation, where no record is shown. A record that lacks the field, and a value
+/// without any field, are shown and keep their answers; so do a condition on the
+/// caller or the target alone, and a query.
+#[test]
+fn without_a_record_a_record_field_is_unknown() {
+    use PredicateOp as Op;
+
+    let alice = object(&[
+        ("id", text("alice")),
+        ("roles", V::Array(vec![text("admin")])),
+    ]);
+    let answers = |node: &PredicateNode, data: &V| policy_answers(node, Some(&alice), data);
+    let unknown = (false, true);
+    let both = |holds: bool| (holds, holds);
+
+    let mut operators = [BTreeSet::new(), BTreeSet::new()];
+    for field in ["x", "author", "authorId", "resourceId"] {
+        for (node, record, with, without) in record_field_nodes(field) {
+            let negation = not(node.clone());
+            let label = shown(&node);
+            operators[usize::from(node.value_ref.is_some())].insert(name_of(&node.op));
+
+            assert_eq!(answers(&node, &V::Nil), unknown, "no record: {label}");
+            assert_eq!(
+                answers(&negation, &V::Nil),
+                unknown,
+                "no record: not {label}"
+            );
+            for (data, holds) in [
+                (&object(&[]), without),
+                (&text("a bare text"), without),
+                (&record, with),
+            ] {
+                assert_eq!(answers(&node, data), both(holds), "{data}: {label}");
+                assert_eq!(
+                    answers(&negation, data),
+                    both(!holds),
+                    "{data}: not {label}"
+                );
+            }
+
+            let is_null = node.op == Op::IsNull;
+            assert_eq!(answer(&node, &V::Nil), is_null, "a query: {label}");
+            assert_eq!(answer(&negation, &V::Nil), !is_null, "a query: not {label}");
+        }
+    }
+    // All but `and`, `or` and `not`; and of them all but the two tests for null.
+    assert_eq!(operators.map(|seen| seen.len()), [16, 14]);
+
+    for (node, expected) in [
+        (leaf(Op::Eq, "auth.id", Some(text("alice"))), both(true)),
+        (leaf(Op::Neq, "auth.id", Some(text("alice"))), both(false)),
+        (leaf(Op::In, "auth.roles", Some(text("admin"))), both(true)),
+        (leaf(Op::Eq, "auth.tenant", Some(text("t"))), unknown),
+        (leaf(Op::IsNull, "auth", None), both(false)),
+        (leaf(Op::IsNull, "auth.tenant", None), both(true)),
+        (leaf(Op::Eq, "resource.map", Some(text("m"))), both(true)),
+        (leaf(Op::IsNotNull, "resource.key", None), both(true)),
+        (referring(Op::Neq, "resource.key", "auth.id"), both(true)),
+        (referring(Op::Eq, "auth.id", "resource.map"), both(false)),
+    ] {
+        for data in [&V::Nil, &object(&[])] {
+            assert_eq!(answers(&node, data), expected, "{data}: {}", shown(&node));
         }
     }
 }

@@ -22,10 +22,13 @@ import {
   createRustTestClient,
   createTestToken,
   createLWWRecord,
+  createORRecord,
   waitForSync,
+  waitUntil,
   SpawnedServer,
   TestClient,
 } from './helpers';
+import { serialize } from '@topgunbuild/core';
 
 // Admin JWT token — uses the "admin" role so it can call /api/admin/policies.
 // The test server uses "test-e2e-secret" as the JWT secret.
@@ -608,6 +611,105 @@ describe('Integration: RBAC Policy Enforcement (Rust Server)', () => {
     } finally {
       banned.close();
       member.close();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // A read sees no record, so a condition on a record field could hide nothing
+  // there. On a write it judges what is stored: whatever else the message holds,
+  // and whichever way a field is written.
+  // -------------------------------------------------------------------------
+  test('a condition on a record field is for writes, and no write goes past it', async () => {
+    const mapPattern = 'vault.**';
+    const conditionExpr = 'data.secret == true';
+    const refused = await fetch(`http://localhost:${server.port}/api/admin/policies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ mapPattern, action: 'read', effect: 'deny', conditionExpr }),
+    });
+    expect(refused.status).toBe(400);
+    const refusal = (await refused.json()) as { field: string; message: string };
+    expect(refusal.field).toBe('conditionExpr');
+    expect(refusal.message).toContain('a read is decided for the whole map and sees no record');
+
+    for (const action of ['read', 'write']) {
+      await createPolicy(server.port, {
+        id: `p-vault-${action}`,
+        mapPattern,
+        action,
+        effect: 'allow',
+      });
+    }
+    await createPolicy(server.port, {
+      id: 'p-vault-no-secrets',
+      mapPattern,
+      action: 'write',
+      effect: 'deny',
+      conditionExpr,
+    });
+
+    const client = await createRustTestClient(server.port, {
+      userId: 'vault-user',
+      roles: ['user'],
+    });
+    try {
+      await client.waitForMessage('AUTH_ACK', 8000);
+      const batch = (mapName: string, key: string, op: object) => ({
+        type: 'OP_BATCH',
+        payload: { ops: [{ id: `vault-${key}`, mapName, key, ...op }] },
+      });
+      const put = (key: string, value: object) =>
+        batch('vault.docs', key, { opType: 'PUT', record: createLWWRecord(value) });
+      const add = (key: string, beside: object) =>
+        batch('vault.tags', key, {
+          opType: 'OR_ADD',
+          orRecord: createORRecord({ secret: true }),
+          ...beside,
+        });
+
+      expectDenied(await sendAndWaitForResponse(client, put('secret', { secret: true })));
+      expectDenied(await sendAndWaitForResponse(client, add('added', {})));
+      expectDenied(
+        await sendAndWaitForResponse(
+          client,
+          add('beside', { record: createLWWRecord({ secret: false }) }),
+        ),
+      );
+
+      // No encoder writes a name twice, so the second one is put right in the bytes.
+      const twice = Buffer.from(serialize(put('twice', { secret: false, secreX: true })));
+      twice.write('secret', twice.indexOf('secreX'));
+      const before = client.messages.length;
+      client.ws.send(twice);
+      await waitUntil(() => client.messages.length > before);
+      expectDenied(client.messages[before]);
+
+      const open = await sendAndWaitForResponse(client, put('open', { secret: false }));
+      expect(open.type).toBe('OP_ACK');
+      const gone = await sendAndWaitForResponse(client, put('gone', { title: 'a draft' }));
+      expect(gone.type).toBe('OP_ACK');
+      const remove = batch('vault.docs', 'gone', { opType: 'REMOVE', record: null });
+      expect((await sendAndWaitForResponse(client, remove)).type).toBe('OP_ACK');
+
+      client.send({
+        type: 'QUERY_SUB',
+        payload: { queryId: 'q-vault', mapName: 'vault.docs', query: {} },
+      });
+      const { payload: found } = await client.waitForMessage('QUERY_RESP');
+      expect(found.results.map(({ key }: { key: string }) => key)).toEqual(['open']);
+
+      client.send({
+        type: 'ORMAP_DIFF_REQUEST',
+        payload: { mapName: 'vault.tags', keys: ['added', 'beside'] },
+      });
+      const { payload: tags } = await client.waitForMessage('ORMAP_DIFF_RESPONSE');
+      const records = tags.entries.flatMap(({ records }: { records: unknown[] }) => records);
+      expect(records).toEqual([]);
+    } finally {
+      client.close();
     }
   });
 });
