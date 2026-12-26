@@ -10,6 +10,8 @@
 
 import { vectorToBytes } from '@topgunbuild/core';
 import type { SearchMethodType } from '@topgunbuild/core';
+import { ANSWERED, NOT_ANSWERED } from './SearchHandle';
+import type { SearchSnapshotMeta } from './SearchHandle';
 import type { SyncEngine } from './SyncEngine';
 import type { LiveSearchSubscription } from './sync/types';
 import { logger } from './utils/logger';
@@ -113,6 +115,8 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
   private resultsSnapshot: HybridSearchHandleResult<T>[] = [];
   private resultsSnapshotDirty = true;
 
+  private meta = NOT_ANSWERED;
+
   /** Reference to SyncEngine */
   private syncEngine: SyncEngine;
 
@@ -177,12 +181,10 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
     const held = this.pendingDeltas ?? [];
     this.pendingDeltas = null;
 
-    // An error response registered nothing on the server: keep the rows as they are.
-    if (error != null) {
-      return;
-    }
+    this.meta = error != null ? { answered: true, error: new Error(error) } : ANSWERED;
 
-    if (Array.isArray(results)) {
+    // An error response registered nothing on the server: keep the rows as they are.
+    if (error == null && Array.isArray(results)) {
       // The response is the whole result set: rows it lacks are gone.
       this.results.clear();
       for (const result of results) {
@@ -197,14 +199,14 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
       for (const delta of held) {
         this.applyDelta(delta);
       }
-
-      this.notifyListeners();
     }
+
+    this.notifyListeners();
   }
 
   /**
    * Handle HYBRID_SEARCH_UPDATE (live delta).
-   * ENTER adds a new key, UPDATE mutates score/methodScores/value, LEAVE removes the key.
+   * ENTER adds a new key, UPDATE replaces its row, LEAVE removes the key.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- message is a deserialized msgpack object; payload fields are accessed after type guard on message.type
   private handleSearchUpdate(message: any): void {
@@ -240,11 +242,14 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
       case 'UPDATE': {
         const existing = this.results.get(key);
         if (existing) {
-          existing.score = score;
-          existing.methodScores = methodScores ?? {};
-          if (value !== undefined) {
-            existing.value = value as T;
-          }
+          // A new object: the old one is in arrays already handed out, and a memoized row
+          // would not see a change inside it.
+          this.results.set(key, {
+            ...existing,
+            score,
+            methodScores: methodScores ?? {},
+            ...(value !== undefined ? { value: value as T } : {}),
+          });
         }
         break;
       }
@@ -320,6 +325,16 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
   }
 
   /**
+   * Whether the server has answered the current search, with rows, without any or with an
+   * error, and the error of its last answer. Another query or other options start anew; a
+   * reconnect does not. Listeners are also called when only this changes, and the object
+   * stays the same while nothing in it does.
+   */
+  getSnapshotMeta(): SearchSnapshotMeta {
+    return this.meta;
+  }
+
+  /**
    * Update the search query text.
    * Sends HYBRID_SEARCH_UNSUB for the current subscriptionId, clears local results,
    * regenerates subscriptionId, then subscribes again: at once when authenticated,
@@ -342,6 +357,7 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
 
     this.sendUnsubscribe();
     this.results.clear();
+    this.meta = NOT_ANSWERED;
     this.subscriptionId = crypto.randomUUID();
     this._queryText = queryText;
     this.syncEngine.subscribeToLiveSearch(this);
@@ -362,6 +378,7 @@ export class HybridSearchHandle<T = unknown> implements LiveSearchSubscription {
 
     this.sendUnsubscribe();
     this.results.clear();
+    this.meta = NOT_ANSWERED;
     this._options = options;
     this.subscriptionId = crypto.randomUUID();
     this.syncEngine.subscribeToLiveSearch(this);

@@ -217,7 +217,7 @@ describe('HybridSearchHandle', () => {
     handle.dispose();
   });
 
-  it('AC #5b: UPDATE mutates score, methodScores, and value in place', () => {
+  it('AC #5b: UPDATE changes score, methodScores, and value', () => {
     const handle = new HybridSearchHandle(syncEngine, 'docs', 'query');
     const subscriptionId = mockSendMessage.mock.calls[0][0].payload.subscriptionId;
     respondEmpty(subscriptionId);
@@ -259,6 +259,80 @@ describe('HybridSearchHandle', () => {
     expect((results[0].value as any).title).toBe('Updated');
     expect(callback).toHaveBeenCalledTimes(1);
 
+    handle.dispose();
+  });
+
+  const row = (key: string, n: number) => ({
+    key,
+    value: { n },
+    score: 1,
+    methodScores: { fullText: 1 },
+  });
+
+  function respond(subscriptionId: string, results: unknown[], error?: string): void {
+    (syncEngine as any).handleServerMessage({
+      type: 'HYBRID_SEARCH_RESP',
+      payload: { requestId: subscriptionId, results, searchTimeMs: 1, error },
+    });
+  }
+
+  const lastId = () => mockSendMessage.mock.calls.at(-1)![0].payload.subscriptionId;
+
+  it('gives an updated row as a new object and leaves what it handed out as it was', () => {
+    const handle = new HybridSearchHandle<{ n: number }>(syncEngine, 'articles', 'test');
+    respond(lastId(), [row('doc1', 1), row('doc2', 1)]);
+    const before = [handle.getSnapshot(), handle.getResults()];
+
+    (syncEngine as any).handleServerMessage({
+      type: 'HYBRID_SEARCH_UPDATE',
+      payload: { subscriptionId: lastId(), ...row('doc1', 2), changeType: 'UPDATE' },
+    });
+
+    const after = handle.getSnapshot();
+    expect(after.map((r) => r.value?.n)).toEqual([2, 1]);
+    for (const rows of before) {
+      expect(rows.map((r) => r.value?.n)).toEqual([1, 1]);
+      expect(after[0]).not.toBe(rows[0]);
+      expect(after[1]).toBe(rows[1]);
+    }
+    handle.dispose();
+  });
+
+  it('says whether the current search is answered, and with which error', () => {
+    const handle = new HybridSearchHandle(syncEngine, 'articles', 'test');
+    const metas: unknown[] = [];
+    handle.subscribe(() => metas.push(handle.getSnapshotMeta()));
+    const due = { answered: false, error: null };
+    const answered = { answered: true, error: null };
+    expect(handle.getSnapshotMeta()).toEqual(due);
+    expect(handle.getSnapshotMeta()).toBe(handle.getSnapshotMeta());
+
+    respond(lastId(), [row('doc1', 1)]);
+    expect(handle.getSnapshotMeta()).toEqual(answered);
+    const same = handle.getSnapshotMeta();
+    respond(lastId(), []);
+    expect(handle.getSnapshotMeta()).toBe(same);
+
+    // A reconnect subscribes anew; its answer may be an error, which leaves the rows.
+    respond(lastId(), [row('doc1', 1)]);
+    handle.resubscribe();
+    expect(handle.getSnapshotMeta()).toBe(same);
+    metas.length = 0;
+    respond(lastId(), [], 'refused');
+    expect(handle.getSnapshotMeta()).toEqual({ answered: true, error: new Error('refused') });
+    expect(metas).toEqual([handle.getSnapshotMeta()]);
+    expect(handle.getResults()).toHaveLength(1);
+    expect(handle.getSnapshotMeta()).toBe(handle.getSnapshotMeta());
+    handle.resubscribe();
+    respond(lastId(), []);
+    expect(handle.getSnapshotMeta()).toEqual(answered);
+
+    handle.setQuery('other');
+    expect(handle.getSnapshotMeta()).toEqual(due);
+    respond(lastId(), [], 'refused');
+    handle.setOptions({ k: 5 });
+    expect(handle.getSnapshotMeta()).toEqual(due);
+    expect(metas.at(-1)).toEqual(due);
     handle.dispose();
   });
 
