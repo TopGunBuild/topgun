@@ -6,7 +6,13 @@
  */
 
 import { serialize, deserialize } from '@topgunbuild/core';
-import { spawnRustServer, createRustTestClient, createLWWRecord, waitForSync } from './helpers';
+import {
+  spawnRustServer,
+  createRustTestClient,
+  createTestToken,
+  createLWWRecord,
+  waitForSync,
+} from './helpers';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -19,7 +25,10 @@ import { spawnRustServer, createRustTestClient, createLWWRecord, waitForSync } f
 async function postSync(port: number, body: Uint8Array | Buffer): Promise<Response> {
   return fetch(`http://127.0.0.1:${port}/sync`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/msgpack' },
+    headers: {
+      'Content-Type': 'application/msgpack',
+      Authorization: `Bearer ${createTestToken('http-writer')}`,
+    },
     body: Buffer.from(body),
   });
 }

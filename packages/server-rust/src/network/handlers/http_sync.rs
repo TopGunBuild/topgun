@@ -112,7 +112,7 @@ pub enum TokenPresence {
 /// - Does NOT require an `"admin"` role — any valid JWT with a `sub` claim is accepted.
 /// - Is intended for use as `Option<ClientClaims>` in the handler signature so
 ///   missing tokens return `None` rather than rejecting the request. The handler
-///   decides rejection based on `require_auth`.
+///   refuses such a request when the server has a secret or sets `require_auth`.
 ///
 /// When the `Authorization` header is present (valid or invalid), the extractor
 /// sets `TokenPresence::Present` in request extensions. When absent, it sets
@@ -678,8 +678,9 @@ fn rate_limited_response(retry_after: Duration) -> axum::response::Response {
 /// `HttpSyncResponse` with the server's current HLC timestamp and an ack for
 /// any submitted operations.
 ///
-/// Returns HTTP 401 with a JSON error body when authentication is required but
-/// no valid Bearer JWT is provided.
+/// Returns HTTP 401 with a JSON error body when the server has a `jwt_secret`,
+/// or sets `require_auth`, and the request carries no valid Bearer JWT
+/// (`TG-AUTH-003`).
 ///
 /// Returns HTTP 400 with a JSON error body when the request body is not valid
 /// `MsgPack` or cannot be decoded as `HttpSyncRequest`.
@@ -699,11 +700,13 @@ pub async fn http_sync_handler(
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    // Read require_auth from server_config. Defaults to false when not configured.
-    let require_auth = state
-        .server_config
-        .as_ref()
-        .is_some_and(|sc| sc.load().security.require_auth);
+    // A server with a secret asks for a token here as its WebSocket handshake
+    // does, or this route would be the way around it (`TG-AUTH-003`). An
+    // embedder can ask for one through `require_auth` as well; the server
+    // binary never sets it.
+    let config = state.server_config.as_ref();
+    let require_auth =
+        state.jwt_secret.is_some() || config.is_some_and(|sc| sc.load().security.require_auth);
 
     // Authentication enforcement: reject unauthenticated requests when required.
     if let Some(err_response) = enforce_auth(
@@ -1149,26 +1152,143 @@ mod tests {
         );
     }
 
-    /// AC4: No Authorization header + require_auth=false → HTTP 200 (backward compatible).
+    /// A secret alone asks for a token (TG-AUTH-003): `require_auth` is off, as
+    /// the server binary leaves it.
     #[tokio::test]
-    async fn auth_missing_token_allowed_when_not_required() {
+    async fn auth_missing_token_rejected_when_a_secret_is_set() {
         let state = test_state_with_auth(false);
-        let body = Bytes::from_static(b"");
-        let response = http_sync_handler(
-            State(state),
-            None,
-            axum::Extension(TokenPresence::Absent),
-            HeaderMap::new(),
-            None,
-            body,
-        )
-        .await
-        .into_response();
+        let response = post_anonymous(&state, TokenPresence::Absent, Bytes::new()).await;
         assert_eq!(
             response.status(),
-            axum::http::StatusCode::OK,
-            "missing token + require_auth=false must return HTTP 200"
+            axum::http::StatusCode::UNAUTHORIZED,
+            "missing token on a server with a secret must return HTTP 401"
         );
+    }
+
+    /// Every `Authorization` header that verifies to no principal is the same
+    /// case as none (TG-AUTH-003), through the router, so the extractor decides.
+    /// The accepted rows keep the refusals from passing for another reason.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one table of cases
+    async fn a_secret_refuses_every_header_that_verifies_to_no_principal() {
+        use axum::http::{header, HeaderValue, Request};
+        use tower::ServiceExt;
+
+        let encode = |secret: &str, claims: serde_json::Value| {
+            jsonwebtoken::encode(
+                &Header::default(),
+                &claims,
+                &EncodingKey::from_secret(secret.as_bytes()),
+            )
+            .expect("test token encoding should not fail")
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_secs();
+        let signed = |extra: serde_json::Value| {
+            let mut claims = serde_json::json!({ "sub": "u1", "org": "a", "exp": now + 3600 });
+            for (name, value) in extra.as_object().expect("an object") {
+                claims[name] = value.clone();
+            }
+            encode(TEST_SECRET, claims)
+        };
+        let valid = signed(serde_json::json!({}));
+        let text = |value: String| Some(HeaderValue::from_str(&value).expect("a header value"));
+        let bearer = |token: &str| text(format!("Bearer {token}"));
+
+        let refused = [
+            ("no header", None),
+            ("a scheme and nothing else", text("Bearer ".to_string())),
+            ("nonsense", bearer("not-a-token")),
+            ("another scheme", text(format!("Basic {valid}"))),
+            ("the scheme in lower case", text(format!("bearer {valid}"))),
+            (
+                "a header that is no text",
+                Some(HeaderValue::from_bytes(b"Bearer \xff").expect("opaque bytes")),
+            ),
+            (
+                "another secret",
+                bearer(&encode(
+                    "another-secret",
+                    serde_json::json!({ "sub": "u1", "org": "a", "exp": now + 3600 }),
+                )),
+            ),
+            (
+                "expired beyond the leeway",
+                bearer(&signed(serde_json::json!({ "exp": now - 120 }))),
+            ),
+            (
+                "a tenant claim no tenant can have",
+                bearer(&signed(serde_json::json!({ "org": "a.b" }))),
+            ),
+            (
+                "a guest claim that is no boolean",
+                bearer(&signed(serde_json::json!({ "guest": "true" }))),
+            ),
+            (
+                "a link claim that is no string",
+                bearer(&signed(serde_json::json!({ "tg_link": 1 }))),
+            ),
+            (
+                "a token the validator refuses",
+                bearer(&signed(serde_json::json!({ "sub": "revoked" }))),
+            ),
+        ];
+        let accepted = [
+            ("a user", bearer(&valid)),
+            (
+                "a guest",
+                bearer(&signed(serde_json::json!({ "guest": true }))),
+            ),
+            (
+                "expired within the leeway",
+                bearer(&signed(serde_json::json!({ "exp": now - 30 }))),
+            ),
+        ];
+
+        let mut config = NetworkConfig::default();
+        config.jwt_clock_skew_secs = 60;
+        config.tenant_claim = Some("org".to_string());
+        config.guest_claim = Some("guest".to_string());
+        let app = axum::Router::new()
+            .route("/sync", axum::routing::post(http_sync_handler))
+            .with_state(AppState {
+                config: Arc::new(config),
+                jwt_secret: Some(TEST_SECRET.to_owned()),
+                auth_validator: Some(Arc::new(
+                    |ctx: &crate::network::handlers::auth_validator::AuthValidationContext| {
+                        if ctx.user_id == "revoked" {
+                            Err("revoked".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )),
+                ..AppState::for_test()
+            });
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let cases = refused
+            .into_iter()
+            .map(|case| (case, StatusCode::UNAUTHORIZED))
+            .chain(accepted.into_iter().map(|case| (case, StatusCode::OK)));
+        for ((label, authorization), status) in cases {
+            let mut request = Request::post("/sync")
+                .body(axum::body::Body::from(encoded(&HttpSyncRequest::default())))
+                .expect("a valid request");
+            if let Some(value) = authorization {
+                request.headers_mut().insert(header::AUTHORIZATION, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("the router is infallible");
+            answers.push((label, response.status()));
+            expected.push((label, status));
+        }
+        assert_eq!(answers, expected);
     }
 
     /// AC5: Valid Bearer JWT + require_auth=false → HTTP 200.
@@ -3078,15 +3198,13 @@ mod tests {
                 "{label}: validator not called"
             );
 
-            // Auth optional: continues as Anonymous, as a missing `sub` does.
+            // `require_auth` off, as in the server binary: the secret alone
+            // refuses it.
             let (validator, calls) = tenant_cases::counting_validator();
             let (state, recorder) = tenant_state(false, Some(tenant_cases::CLAIM), Some(validator));
             let (status, seen) = sync_with_token(&state, &recorder, &token).await;
-            assert_eq!(status, axum::http::StatusCode::OK, "{label}");
-            assert!(
-                matches!(seen.as_slice(), [None]),
-                "{label}: dispatched once, without a principal"
-            );
+            assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{label}");
+            assert!(seen.is_empty(), "{label}: nothing dispatched");
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
@@ -3457,6 +3575,8 @@ mod tests {
         let store = Arc::new(TestStore::new(100));
         let state = limited(
             AppState {
+                // Without a secret, so that the anonymous request is served.
+                jwt_secret: None,
                 store_factory: Some(Arc::new(RecordStoreFactory::new(
                     StorageConfig::default(),
                     Arc::clone(&store) as Arc<dyn crate::storage::map_data_store::MapDataStore>,
@@ -3512,7 +3632,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_sync_requests_floors_entries_drain_the_budget() {
         let (state, recorder) = tenant_state(false, None, None);
-        let state = limited(state, 64);
+        // Without a secret, so that the anonymous request is served.
+        let state = limited(
+            AppState {
+                jwt_secret: None,
+                ..state
+            },
+            64,
+        );
 
         let floors_only = HttpSyncRequest {
             op_origin_floors: Some(n_floors(64)),
@@ -3546,6 +3673,64 @@ mod tests {
             let _ = post_anonymous(&state, TokenPresence::Absent, Bytes::new()).await;
         }
         assert_eq!(spend(&state, 10), Charge::Allowed);
+    }
+
+    /// `require_auth` unset, a secret set: the refusal comes before the body is
+    /// decoded, or the malformed one would be a 400, and before the charge, or
+    /// the drained budget would be a 429 and the full one would not stay full.
+    #[tokio::test(start_paused = true)]
+    async fn a_secret_answers_401_before_the_decoding_and_any_charge() {
+        let with_secret = || AppState {
+            jwt_secret: Some(TEST_SECRET.to_owned()),
+            ..test_state()
+        };
+        let malformed = Bytes::from_static(&[0xFF, 0xFF]);
+        let good = encoded(&sync_request(1, 0));
+
+        let drained = limited(with_secret(), 10);
+        assert_eq!(spend(&drained, 10), Charge::Allowed);
+        let full = limited(with_secret(), 10);
+        for state in [&drained, &full] {
+            for presence in [TokenPresence::Absent, TokenPresence::Present] {
+                for body in [&malformed, &good] {
+                    let response = post_anonymous(state, presence, body.clone()).await;
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presence:?}");
+                }
+            }
+        }
+        assert_eq!(spend(&full, 10), Charge::Allowed, "nothing was charged");
+    }
+
+    /// An embedder may serve the handler with `require_auth` and no secret: no
+    /// token can be verified there, so nobody is served (TG-AUTH-003). Over a
+    /// real socket, as such an embedder serves it.
+    #[tokio::test]
+    async fn require_auth_without_a_secret_stays_401() {
+        let app = axum::Router::new()
+            .route("/sync", axum::routing::post(http_sync_handler))
+            .with_state(AppState {
+                jwt_secret: None,
+                ..test_state_with_auth(true)
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/sync", listener.local_addr().expect("an address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = reqwest::Client::new();
+        let valid = make_token(Some("user-1"), 3600);
+        for token in [None, Some("not-a-token"), Some(valid.as_str())] {
+            let mut request = client
+                .post(&url)
+                .body(encoded(&HttpSyncRequest::default()).to_vec());
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await.expect("an answer");
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        server.abort();
     }
 
     #[tokio::test(start_paused = true)]

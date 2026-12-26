@@ -31,7 +31,13 @@
 
 import WebSocket from 'ws';
 import { serialize } from '@topgunbuild/core';
-import { spawnRustServer, createRustTestClient, createLWWRecord, waitForSync } from './helpers';
+import {
+  spawnRustServer,
+  createRustTestClient,
+  createTestToken,
+  createLWWRecord,
+  waitForSync,
+} from './helpers';
 import type { SpawnedServer } from './helpers';
 
 // Deep enough that BOTH our 256 scanner bound AND rmp_serde's own 1024 ceiling
@@ -256,7 +262,10 @@ describe('Integration: MsgPack decode depth defense (Rust Server)', () => {
     test('deeply-nested body returns HTTP 400 and the server stays alive', async () => {
       const resp = await fetch(`http://127.0.0.1:${port}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/msgpack' },
+        headers: {
+          'Content-Type': 'application/msgpack',
+          Authorization: `Bearer ${createTestToken('decode-dos')}`,
+        },
         body: new Uint8Array(deepFrame()),
       });
 
@@ -266,7 +275,10 @@ describe('Integration: MsgPack decode depth defense (Rust Server)', () => {
       // Negative control + liveness: a valid shallow /sync returns 200.
       const ok = await fetch(`http://127.0.0.1:${port}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/msgpack' },
+        headers: {
+          'Content-Type': 'application/msgpack',
+          Authorization: `Bearer ${createTestToken('decode-dos')}`,
+        },
         body: new Uint8Array(
           serialize({
             clientId: 'decode-dos-sync',
