@@ -58,9 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server, so no increment left the device. **After the update each device sends what it has counted
   since it was installed, so a counter can jump at first. This includes what earlier users of the same
   device counted.** Changes made offline are sent at the next connect. Two tabs no longer overwrite each
-  other's stored counts, and a configured `nodeId` no longer makes a counter lose increments. The server
-  keeps counters in memory: after a restart they come back from the clients that open them. Use them for
-  tens of clients at a time.
+  other's stored counts, except within the same few milliseconds, and a configured `nodeId` no longer
+  makes a counter lose increments. Stored counts that cannot be read, as with a wrong passphrase of the
+  `EncryptedStorageAdapter`, are no longer overwritten. The server keeps counters in memory: after a
+  restart they come back from the clients that open them. Use them for tens of clients at a time.
 - **Changed (core): `PNCounterImpl.addAndGet` throws a `TypeError` when the count would not be a finite
   number.**
 - **Fixed (server): results of `client.search`, `client.searchSubscribe` and `useSearch` hold the record

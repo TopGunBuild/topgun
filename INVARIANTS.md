@@ -9017,17 +9017,24 @@ weaker than a test.
   (c) *One writer per id.* Each `TopGunClient` counts under a random id of its own, never under the
   configured `nodeId` and never stored. Totals of earlier sessions stay in the state under their ids.
   (d) *Storage.* A store step reads the stored entry, merges it and writes the result; at most one
-  runs per counter, and a change during it causes one more. If the read fails, the own state is
-  written. A read that brings a higher entry causes a new request, so the answer to it brings the
-  entry to the server.
-  So while both permissions are given, every count known to a client with the counter open is on the
-  server after its next connection, and none is counted twice, however often it is sent.
+  runs per counter, and a change during it causes one more. If the read fails, the step writes
+  nothing, because the entry may hold counts that only the storage has; the next change, or the next
+  state from the server, tries again. A read that brings a higher entry causes a new request, so the
+  answer to it brings the entry to the server.
+  So while both permissions are given and the server takes the frames, every count known to a client
+  with the counter open is on the server after its next connection, and none is counted twice,
+  however often it is sent.
 - **Not claimed:** a count that survives a restart of the server without a client that knows it, opens
   the counter again and may write it (counters are kept in memory); one count over the nodes of a
   cluster; a refused change that leaves the local value; counts of 2.x devices that shared a
-  configured `nodeId`, of which only the highest total arrives; and two tabs that store within the
-  same few milliseconds, which can overwrite each other until the next store step of either. That is
-  lost only if both close first without having synced.
+  configured `nodeId`, of which only the highest total arrives. Two tabs that store within the same
+  few milliseconds can overwrite each other: only the next store step of the tab whose counts were
+  overwritten, or its sync, heals that, and they are lost if that tab closes first. While the entry
+  cannot be read, the counts of the session are not stored on the device. A request or a push that
+  the server refuses, as above the op rate, is not repeated on the same connection: what it was for
+  waits for the next change or connection. A push above 2 MB, at about 35 000 entries, is not sent
+  (TODO-1214). A counter opened again after its `dispose()` gets no updates and asks for nothing on a
+  connect: what it counted offline goes with its next change or the next page load (TODO-1215).
 - **Maintaining code:** `packages/client/src/PNCounterHandle.ts`,
   `packages/client/src/sync/CounterManager.ts`; `SyncEngine.handleAuthAck` (the request on connect);
   `TopGunClient.getPNCounter` (the writer id).
