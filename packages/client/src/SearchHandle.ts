@@ -18,8 +18,8 @@ export type SearchResultsCallback<T> = (results: SearchResult<T>[]) => void;
 
 /** What a live search handle knows of the answer to its current search. */
 export interface SearchSnapshotMeta {
-  answered: boolean;
-  error: Error | null;
+  readonly answered: boolean;
+  readonly error: Error | null;
 }
 
 export const NOT_ANSWERED: SearchSnapshotMeta = { answered: false, error: null };
@@ -37,8 +37,7 @@ export const ANSWERED: SearchSnapshotMeta = { answered: true, error: null };
  * @example
  * ```typescript
  * const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
- *   limit: 20,
- *   minScore: 0.5
+ *   limit: 20
  * });
  *
  * // Subscribe to results
