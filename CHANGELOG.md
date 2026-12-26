@@ -130,24 +130,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `allow read if !(data.secret == true)` or `if data.deletedAt == null` let everybody read the whole map.
   The admin API now accepts a condition on record fields for `write` only and answers 400 for `read`,
   `all` and `remove`.
-  - **What to write instead:** for `all`, one policy for `write` with the condition and one for `read`
-    without it. To keep records apart, use maps of their own: `mapPattern: "{auth.id}.**"`.
+  - **What to write instead:** for `all`, one policy for `write` with the condition. Add one for `read`
+    only for callers who may read the whole map: without a condition it opens every record. To keep
+    records apart, use maps of their own: `mapPattern: "{auth.id}.**"`.
   - **Check the answer in a script that creates policies.** 2.x answered 201. A refused policy is not
     stored: a refused `deny all` no longer protects writes, **under an id that exists the earlier policy
     stays in force,** and **a server on which no policy was ever stored allows everything.**
-  - **Policies stored by a build of `main` since June 2026** (2.x from npm keeps none) fail closed: as an
-    allow such a condition opens no read, as a deny it refuses all reads of the map. A `WARN` at the start
-    names each.
+  - **Policies stored by a build of `main` since June 2026** (2.x from npm keeps none) fail closed: the
+    comparison with the record field is unknown, so alone it opens no read as an allow and refuses all
+    reads of the map as a deny; beside `auth` or `resource` the other part still decides. A `WARN` at the
+    start names each.
 - **Security (server): a condition on record fields could be passed by a write (`TG-AUTHZ-003`).**
   `deny write if data.secret == true` let an OR-Map add through, and a client could show the condition
   another record than the one it stored. A client could also send a field name twice: the condition read
-  the first, the server stored the last. A put is now judged as sent and as stored, and both must be
-  allowed. An object or a list in a condition equals one with the same content, whatever the order of its
-  fields. Such a deny now refuses every OR-Map add, topic message and counter update under its
-  `mapPattern`, and an allow with a condition on a record field never admits them. **If your pattern also
-  covers OR-Maps, topics or counters, name the maps the condition is meant for;** a `WARN` names such a
-  policy once. The client is told of a refused OR-Map add, not of a refused topic message or counter
-  update. Deletes are judged as before.
+  the first, the server stored the last. Under a policy for `write` with a condition on a record field, a
+  put is now refused if its value holds a field name twice, a field name that is no text, an extension
+  value (a MessagePack date is one) or an integer above 2^63-1. This concerns senders that write the
+  MessagePack themselves, and a 2.x app that stores a `bigint` above 2^63-1. An object or a list in a
+  condition equals one with the same content, whatever the order of its fields. Such a deny now refuses
+  every OR-Map add, topic message and counter update under its `mapPattern`, unless another part of its
+  condition rules it out, and an allow whose condition needs the record field never admits them. **If your
+  pattern also covers OR-Maps, topics or counters, name the maps the condition is meant for;** a `WARN`
+  names such a policy once. The client is told of a refused OR-Map add, not of a refused topic message or
+  counter update. Deletes are judged as before.
 - **Changed (breaking, client): a value is stored as JSON would store it, as a copy, and a value that
   cannot be stored without loss is refused (`TG-VAL-001`).** It holds for `LWWMap.set`, `ORMap.add`,
   `topic.publish` and the values in a query's filter.

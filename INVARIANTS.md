@@ -4298,10 +4298,13 @@ weaker than a test.
   and an entry of an `ORMapPushDiff`; an entry processor; a topic message, a counter update and a resolver
   registration. A single write is shown by the class the CRDT service applies it as (`classify_op`),
   whatever else the message holds: a put shows its value, or a record without fields when the value is
-  null or there is none; a remove and an OR remove show a record without fields. A put is judged twice, on
-  the value as sent and on the value as stored (`rmpv_to_value`, read back with `value_to_rmpv`, a null
-  taken as a record without fields), and is allowed only if both verdicts allow it. In both forms an object
-  or a list equals one of the same content, whatever the order of the names. A record that lacks the field
+  null or there is none; a remove and an OR remove show a record without fields. A put is judged once,
+  on the value as sent. If a policy on the action whose map pattern matches has a condition that names a
+  record field, a put is refused, whatever the effect of that policy, when its value holds at any depth a
+  field name twice, a field name that is no text, an extension value, or an integer above 2^63-1: the
+  condition, the store and a client can each read such a value differently, and the client chooses the
+  bytes. Any other value says the same to all of them, because an object or a list equals one of the same
+  content, whatever the order of the names. A record that lacks the field
   is shown: a comparison with the field is false there, `neq` too, and `isNull` true.
   (5) Upsert refuses (400, naming the field) a brace outside a
   whole placeholder, an unknown placeholder, a partial-star segment, `{auth.tenant}` while
@@ -4342,15 +4345,17 @@ weaker than a test.
   written and never the stored one, so it protects no stored record from being overwritten or removed:
   whoever passes it with a record without fields may also write `{}` under the key. The value of an OR
   add is not shown, so a deny on a record field refuses every add under its pattern and an allow on one
-  alone admits none; an allow that no longer matches for that reason is not logged. A put is judged in two
-  forms because live queries, synced maps and the journal hand out the value as sent, and later queries
-  and sync the value as stored; the two differ in names sent twice, names that are no text, integers above
-  2^63-1 and extension values, and the client chooses the bytes. Single-node only.
+  alone admits none; an allow that no longer matches for that reason is not logged. The refusal
+  of a value that can be read in two ways is per map and action: it holds for every key, also for one that
+  the policy's `keyPattern` does not match, and is not logged. Without a condition on a record field such a
+  value is accepted, and live queries, synced maps and the journal hand it out as sent while later queries
+  and sync hand out what was stored (TODO-1227). The TypeScript client reads a field `__proto__` as
+  `__proto_`, live and stored, and a condition sees the name that was sent. Single-node only.
 - **Maintaining code:** `service/policy/mod.rs` `split_pattern`, `resolve_pattern`,
   `glob_matches`, `validate_policy`, `map_applies`, `key_applies`, `StoredPolicy` and its
   conversions, `condition_meaning_change`, `find_node`, `condition_warnings`, `unseen_record_field`,
-  `MapRules::decide`, `log_unseen`; `service/middleware/authorization.rs` `extract_op_data`;
-  `service/domain/crdt.rs` `classify_op`, `rmpv_to_value`; `service/domain/predicate.rs`
+  `MapRules::decide`, `one_reading`, `log_unseen`; `service/middleware/authorization.rs` `extract_op_data`;
+  `service/domain/crdt.rs` `classify_op`; `service/domain/predicate.rs`
   `evaluate_policy_condition_on`, `names_record_field`, `same_content`, `malformed`, `wrong_kind`, `evaluate_scoped`, `evaluate_leaf`,
   `evaluate_null_check`, `resource_field`, `Patterns`; `service/policy/expr_parser.rs` `MAX_DEPTH`,
   `open_level`, `build_comparison_node`, `build_contains_node`;
@@ -4390,7 +4395,7 @@ weaker than a test.
   `policy_upsert_refuses_a_comparison_with_another_kind` (`admin.rs`); for record fields
   `without_a_record_a_record_field_is_unknown` (`agreement_tests.rs`),
   `a_record_that_is_not_shown_never_decides_for_access` (`predicate.rs`, generated, fixed seed),
-  `a_record_that_is_not_shown_opens_nothing` and `a_put_is_judged_as_sent_and_as_stored`
+  `a_record_that_is_not_shown_opens_nothing` and `a_put_that_can_be_read_in_two_ways_is_refused`
   (`authorization.rs`), `what_a_condition_judges_is_what_the_service_stores` (`crdt.rs`, generated, fixed
   seed), `a_stored_condition_on_a_record_field_loads_with_a_warning` and
   `a_deny_that_cannot_see_the_record_says_so_once` (`mod.rs`) and
@@ -4402,8 +4407,8 @@ weaker than a test.
   `an_expression_is_read_to_its_end` (Shown red on the tree that ends at such a character) and
   `an_error_text_cuts_no_character` (`expr_parser.rs`), `the_deepest_condition_survives_a_restart`
   (`durable.rs`) and `a_json_condition_nests_63_levels_and_no_more` (`admin.rs`); at the wire
-  `tests/integration-rust/rbac.test.ts` (a malformed condition, an unknown field, a role, and a record
-  field),
+  `tests/integration-rust/rbac.test.ts` (a malformed condition, an unknown field, a role, a record
+  field, and a live query that is never shown a refused value),
   `tests/integration-rust/policy-templating.test.ts` and, two-binary,
   `tests/integration-rust/policy-rollback.test.ts`.
 - **Violation consequence:** a visitor reads or writes another visitor's or another tenant's map
@@ -4421,7 +4426,8 @@ weaker than a test.
 - **Statement:** a `keyPattern` is accepted only on a `write` rule (upsert refuses it on `read`,
   `remove` and `all`, and an empty one). Every key a write names (TG-AUTHZ-001 clause 1) is
   evaluated on its own against the rules of its map; a key a rule's `keyPattern` does not match is
-  not covered by that rule, and one denied key refuses the whole operation. An `ORMapPushDiff` is
+  not covered by that rule (a value that can be read in two ways is refused for every key,
+  TG-AUTHZ-003 (4)), and one denied key refuses the whole operation. An `ORMapPushDiff` is
   the exception: the domain service receives exactly the entries whose key the rules allow, in
   their order, and never learns of the others; with none left it is refused and the service is not
   called. The verdict on a key is that of an OR add on it. The rules of the map are read once for the
