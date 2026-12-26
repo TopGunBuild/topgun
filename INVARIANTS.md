@@ -6613,9 +6613,18 @@ weaker than a test.
   an overloaded search it replaces the generic 429.
   A search is authorized as a query is, `(Read, map)` with no record (`TG-AUTHZ-001`), so it hands
   out no record a query of the same caller would not.
+  (d) **`loading` of the live hooks.** `useSearch` and `useHybridSearchSubscribe` say `loading: true`
+  exactly while the text after the debounce is not empty (and the hook is `enabled`) and the server's
+  answer to this text and these options is due: until an answer, also an empty one or an error, and only
+  in the connection states `CONNECTING`, `AUTHENTICATING`, `SYNCING` and `CONNECTED`. Once `false` it
+  stays `false` until the text or the options change, also over a reconnect. No render shows the rows
+  of another text, and an empty text gives no rows and no error.
 - **Stated limits:**
   - a frame that is malformed or too deep gets no answer, and one over the op budget gets a 429 that
-    names no request: its caller waits until its own timeout or the end of the connection;
+    names no request: its caller waits until its own timeout or the end of the connection, and a live
+    hook is `loading` until then;
+  - a client made without a server address reports `CONNECTING` for ever, so a live hook is `loading`
+    there for any text that is not empty;
   - the `limit` holds for the first answer: later matches enter without a window, also with `limit: 0`;
   - the outbound queue counts frames, not bytes: a client that does not read can hold a full queue of
     updates with their records, as with `HYBRID_SEARCH_UPDATE`;
@@ -6630,7 +6639,8 @@ weaker than a test.
 - **Maintaining code:** `service/domain/search/mod.rs` — `SearchService::visible_entries`,
   `WrittenValue`, `encode_search_update`, `notify_key`, `TantivyMapIndex::search` (`MAX_SEARCH_RESULTS`);
   `network/handlers/websocket.rs` — `SearchId`, `Unreadable`, `decode_message`, the search arm of
-  `dispatch_one_message`.
+  `dispatch_one_message`; for (d) `packages/react/src/hooks/internal/useLiveSearch.ts` and
+  `getSnapshotMeta` of `SearchHandle` and `HybridSearchHandle` in `packages/client/src`.
 - **Enforcing test:** `search_answers_and_updates_hold_the_last_written_record`,
   `live_search_captured_remove_leaves_whatever_the_index_says`,
   `queued_events_older_than_a_skipped_write_change_nothing`,
@@ -6642,9 +6652,10 @@ weaker than a test.
   `a_search_the_server_cannot_read_is_answered_once_and_charged_once` (`websocket.rs`); at the wire,
   `tests/integration-rust/search-values.test.ts` and case C of
   `tests/integration-rust/large-response.test.ts`; the example of the search guide, which
-  `pnpm test:docs` runs.
+  `pnpm test:docs` runs; for (d), `packages/react/src/hooks/__tests__/useLiveSearch.test.tsx`.
 - **Violation consequence:** an app reads `result.value.title` and throws; a list shows an old
-  record; a refused search leaves its caller waiting for 30 s, a live one for ever.
+  record; a refused search leaves its caller waiting for 30 s, a live one for ever; a search field
+  shows a spinner that never ends, or "nothing found" before the answer.
 - **Discovered by:** TODO-1217 (every result without its record); TODO-1220; TODO-1218.
 - **Status:** decided, **enforced**.
 

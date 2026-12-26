@@ -309,6 +309,7 @@ function RefusedEdit() {
 Live BM25 full-text search. Re-runs when `query` changes.
 
 ```tsx
+import { useState } from 'react';
 import { useSearch } from '@topgunbuild/react';
 
 function ArticleSearch() {
@@ -333,9 +334,14 @@ function ArticleSearch() {
 function useSearch<T = unknown>(
   mapName: string,
   query: string,
-  options?: SearchOptions,
+  options?: SearchOptions & { debounceMs?: number },
 ): { results: SearchResult<T>[]; loading: boolean; error: Error | null }
 ```
+
+- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. A client made without a `serverUrl` shows `loading: true` for any text that is not empty.
+- **`error`** holds the server's refusal, for example when a policy does not let the user read the map.
+- An empty text gives no rows and asks nobody. With `debounceMs` the old text and its rows stay until the delay is over.
+- Options are compared by content, so you can write them in the call.
 
 ### `useHybridQuery<T>`
 
@@ -396,9 +402,11 @@ Live tri-hybrid search subscription with ENTER/UPDATE/LEAVE deltas. Pair with op
 function useHybridSearchSubscribe<T = unknown>(
   mapName: string,
   queryText: string,
-  options?: HybridSearchSubscribeOptions,
+  options?: HybridSearchSubscribeOptions & { debounceMs?: number; enabled?: boolean },
 ): { results: HybridSearchHandleResult<T>[]; loading: boolean; error: Error | null }
 ```
+
+`loading`, `error`, an empty text and the options behave as in [`useSearch`](#usesearcht). `enabled: false` acts as an empty text, at once.
 
 ---
 

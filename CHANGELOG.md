@@ -62,6 +62,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
   until the connection ended.
+- **Fixed (react): `useSearch` and `useHybridSearchSubscribe`.** `loading` stayed `true` for ever after
+  the text had changed, and was `false` before the first answer. An emptied field could show rows, and
+  the same text typed again none. Options written in the call that hold an object, such as `boost` or
+  `predicate`, crashed the component. A refused search is now in `error`. If your tests replace the
+  client by a fake, it now also needs `getConnectionState`, `onConnectionStateChange` and, on the search
+  handle, `getSnapshotMeta`.
+- **Fixed (client): a live search gives a changed row as a new object.** Before, it changed the object
+  you already had, so a memoized component kept the old one.
 - **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
   types or missing fields the local list could keep other rows, and with a `limit` but no `sort` it
   kept the first ones of the storage instead of the first by key. `limit: 0` gives no row offline;
