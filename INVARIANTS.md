@@ -5416,7 +5416,8 @@ weaker than a test.
     engine holds it, and its event carries that generation. The index and the replay log keep the
     generation their population started at, read before its scan; a live search keeps its
     `covered_since`, read before its snapshot. So each holds every write up to its value, or a later
-    one of the same key, and leaves out an event at or below it: in phase 2, in the log, at the
+    one of the same key (but for the row with an older timestamp of `TG-READ-001`, which a queued
+    event no longer repairs), and leaves out an event at or below it: in phase 2, in the log, at the
     close and live. Such an event can still be queued when a later write of its key was skipped, and
     no event would correct what it brings back. A write above the value of a live search is never
     skipped; one above that of the index is queued, or marks the map for a new population.
@@ -5463,7 +5464,8 @@ weaker than a test.
   - Index events dropped on a full index queue (the observer's `try_send` of its 10 000-event
     channel). A dropped event also leaves the older record in the view.
   - Clients without the pre-response hold of a resubscribe.
-  - Frames of a replaced registration of the same `(connection, id)`.
+  - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
+    opened again under its id.
   - A `Clear` whose phase 3 runs after another partition's batch indexed a key after the clear:
     the close (or, for a closed subscription, the live clear path, as before) sends `LEAVE` for
     that key. Nor a `Clear` made just before a population or a subscribe reads its generation: the
@@ -7817,7 +7819,8 @@ weaker than a test.
   the resident records only and calls no backend, so rows a backend holds under that name are
   deliberately not emitted.
 - **Precondition:** a key's HLC timestamps rise in write order (server-stamped writes).
-- **Stated limits:** an unsanitized write of a trusted origin with a lower timestamp than the stored
+- **Stated limits:** an unsanitized write of a trusted origin, or a client write after a restart with
+  the wall clock set back, until the clock passes the stored stamps, with a lower timestamp than the stored
   row loses to that row between its engine put and its staging. Each data-store batch is its own
   snapshot, so there is no point-in-time read. A search that joins a population may miss a write
   acknowledged before it; that population then does not record "populated". `Clear` / `reset`
