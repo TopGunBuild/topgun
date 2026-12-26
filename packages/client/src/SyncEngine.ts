@@ -1,6 +1,12 @@
 import { HLC, LWWMap, ORMap, deserialize } from '@topgunbuild/core';
 import type { SearchOptions } from '@topgunbuild/core';
-import type { LWWRecord, ORMapRecord, Timestamp, WriteRejection } from '@topgunbuild/core';
+import type {
+  LWWRecord,
+  ORMapRecord,
+  PNCounterState,
+  Timestamp,
+  WriteRejection,
+} from '@topgunbuild/core';
 import type {
   AuthFailMessage,
   AuthMessage,
@@ -70,6 +76,7 @@ import {
   MessageRouter,
   registerClientMessageHandlers,
 } from './sync';
+import type { CounterListener } from './sync/types';
 import { OpOrigins } from './sync/OpOrigins';
 import { MAX_OP_BYTES, orderSlot } from './sync/opFrames';
 import { OutgoingOps } from './sync/OutgoingOps';
@@ -2779,6 +2786,8 @@ export class SyncEngine {
       this.queryManager.resubscribeAll();
       // Re-subscribe topics via TopicManager
       this.topicManager.resubscribeAll();
+      // Ask for the open counters again via CounterManager
+      this.counterManager.requestAll();
     }
 
     // After initial sync setup, transition to CONNECTED
@@ -3704,9 +3713,6 @@ export class SyncEngine {
     // No disconnect event reports this end of the connection.
     this.lockManager.onConnectionLost();
 
-    // Clean up CounterManager
-    this.counterManager.close();
-
     // Clean up SearchClient
     this.searchClient.close(new Error('SyncEngine closed'));
 
@@ -4084,13 +4090,11 @@ export class SyncEngine {
    * Subscribe to counter updates from server.
    * Delegates to CounterManager.
    * @param name Counter name
-   * @param listener Callback when counter state is updated
+   * @param listener Callback when counter state is updated. It may return the entries
+   *   that are higher here, which are sent if the state answered a request
    * @returns Unsubscribe function
    */
-  public onCounterUpdate(
-    name: string,
-    listener: (state: { positive: Map<string, number>; negative: Map<string, number> }) => void,
-  ): () => void {
+  public onCounterUpdate(name: string, listener: CounterListener): () => void {
     return this.counterManager.onCounterUpdate(name, listener);
   }
 
@@ -4109,10 +4113,7 @@ export class SyncEngine {
    * @param name Counter name
    * @param state Counter state to sync
    */
-  public syncCounter(
-    name: string,
-    state: { positive: Map<string, number>; negative: Map<string, number> },
-  ): void {
+  public syncCounter(name: string, state: PNCounterState): void {
     this.counterManager.syncCounter(name, state);
   }
 

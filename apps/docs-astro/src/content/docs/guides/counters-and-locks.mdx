@@ -39,20 +39,20 @@ const client = new TopGunClient({
 await client.start();
 
 // Get a counter instance — namespaced by entity type and ID
-const likes = client.getPNCounter('likes:post-123');
+const votes = client.getPNCounter('votes:retro-42');
 
 // Increment (+1)
-likes.increment();
+votes.increment();
 
 // Decrement (-1)
-likes.decrement();
+votes.decrement();
 
 // Add arbitrary amount (positive or negative)
-likes.addAndGet(10);   // +10
-likes.addAndGet(-5);   // -5
+votes.addAndGet(10);   // +10
+votes.addAndGet(-5);   // -5
 
 // Get current value (reads from local state — no network round-trip)
-console.log('Likes:', likes.get());`;
+console.log('Votes:', votes.get());`;
 
 <div className="not-prose">
   <CodeBlock title="src/lib/counters.ts" language="typescript" code={counterBasicCode} />
@@ -60,11 +60,11 @@ console.log('Likes:', likes.get());`;
 
 ### Subscribing to changes
 
-export const counterSubscribeCode = `const likes = client.getPNCounter('likes:post-123');
+export const counterSubscribeCode = `const votes = client.getPNCounter('votes:retro-42');
 
 // Callback fires on local operations AND on remote updates
-const unsubscribe = likes.subscribe((value) => {
-  console.log('Current likes:', value);
+const unsubscribe = votes.subscribe((value) => {
+  console.log('Current votes:', value);
   updateUI(value);
 });
 
@@ -79,20 +79,20 @@ unsubscribe();`;
 
 export const counterReactCode = `import { usePNCounter } from '@topgunbuild/react';
 
-function LikeButton({ postId }: { postId: string }) {
-  const { value, increment, decrement, loading } = usePNCounter(\`likes:\${postId}\`);
+function VoteButton({ retroId }: { retroId: string }) {
+  const { value, increment, decrement } = usePNCounter(\`votes:\${retroId}\`);
 
   return (
     <div>
-      <button onClick={decrement} disabled={loading}>-</button>
+      <button onClick={decrement}>-</button>
       <span>{value}</span>
-      <button onClick={increment} disabled={loading}>+</button>
+      <button onClick={increment}>+</button>
     </div>
   );
 }`;
 
 <div className="not-prose">
-  <CodeBlock title="components/LikeButton.tsx" language="tsx" code={counterReactCode} />
+  <CodeBlock title="components/VoteButton.tsx" language="tsx" code={counterReactCode} />
 </div>
 
 ### PNCounterHandle API
@@ -102,16 +102,16 @@ function LikeButton({ postId }: { postId: string }) {
 | `get()` | `number` | Current counter value (local read) |
 | `increment()` | `number` | Increment by 1, returns new value |
 | `decrement()` | `number` | Decrement by 1, returns new value |
-| `addAndGet(delta)` | `number` | Add delta, returns new value |
+| `addAndGet(delta)` | `number` | Add delta, returns new value. Throws a `TypeError` if the count would not be a finite number |
 | `subscribe(fn)` | `() => void` | Subscribe to changes, returns unsubscribe |
 
 ### Use cases
 
 ```typescript
-// Like / upvote counter
-const likes = client.getPNCounter('likes:post-123');
-likes.increment(); // user liked
-likes.decrement(); // user unliked
+// Votes in a team meeting
+const votes = client.getPNCounter('votes:retro-42');
+votes.increment(); // vote given
+votes.decrement(); // vote taken back
 
 // Inventory tracking across locations
 const stock = client.getPNCounter('inventory:sku-abc');
@@ -124,7 +124,17 @@ score.addAndGet(100);  // points earned
 score.addAndGet(-20);  // penalty applied
 ```
 
+A counter can go below zero, and it does not stop two clients from selling the last item. Let your backend decide where that matters.
+
 PN-Counter operations work offline — changes persist to IndexedDB and sync when the connection is restored.
+
+### What to know before you use one
+
+- **The server keeps counters in memory.** After a restart a counter has what the clients that open it again, and may write it, bring back: everything they knew, also of others. What only clients knew that do not come back is lost. For a number that must survive, store it in a map or a database.
+- **Use counters for tens of clients at a time,** not for the likes of a public page. Every page load that changes a counter adds one entry to it, and each change sends the whole counter to everybody who has it open.
+- **Counters need a WebSocket connection to sync,** which `TopGunClient` always uses. In a cluster the nodes do not share counters.
+- **Permissions:** following a counter needs read permission, changing it write permission. To send what was counted offline, a client needs both. A change the server refused stays in the local value and is sent again later, also when another user signs in on the same device.
+- **Shared devices:** if users share a device, give each a storage of its own: call `adapter.initialize('my-app-' + userId)` before you create the client. See [choosing the database name](/docs/reference/adapters#choosing-the-database-name).
 
 ---
 

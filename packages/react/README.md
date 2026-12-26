@@ -106,7 +106,7 @@ useTopic('notifications', (msg) => toast(msg.text));
 Reactive distributed counter.
 
 ```tsx
-const { value, increment, decrement, add } = usePNCounter('likes');
+const { value, increment, decrement, add } = usePNCounter('votes:retro-42');
 return <button onClick={increment}>👍 {value}</button>;
 ```
 

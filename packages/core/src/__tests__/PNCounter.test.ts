@@ -384,6 +384,54 @@ describe('PNCounter', () => {
     });
   });
 
+  describe('finite numbers', () => {
+    it.each([NaN, Infinity, -Infinity])('refuses to add %p and changes nothing', (delta) => {
+      const counter = new PNCounterImpl({ nodeId: 'A' });
+      counter.addAndGet(5);
+      const listener = jest.fn();
+      counter.subscribe(listener);
+      const before = counter.getState();
+
+      expect(() => counter.addAndGet(delta)).toThrow(TypeError);
+      expect(counter.getState()).toEqual(before);
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([1, -1])('refuses a total that is not finite (sign %p)', (sign) => {
+      const counter = new PNCounterImpl({ nodeId: 'A' });
+      counter.addAndGet(sign * Number.MAX_VALUE);
+      const before = counter.getState();
+
+      expect(() => counter.addAndGet(sign * Number.MAX_VALUE)).toThrow(TypeError);
+      expect(counter.getState()).toEqual(before);
+    });
+
+    it('ignores what is no count in a state it merges', () => {
+      const counter = new PNCounterImpl({ nodeId: 'A' });
+      counter.addAndGet(5);
+      counter.addAndGet(-2);
+      const bad = new Map([
+        ['A', Infinity],
+        ['B', Infinity],
+        ['C', NaN],
+        ['D', -4],
+        ['E', 1],
+      ]);
+      counter.merge({ positive: bad, negative: new Map(bad) });
+
+      expect(counter.getState()).toEqual({
+        positive: new Map([
+          ['A', 5],
+          ['E', 1],
+        ]),
+        negative: new Map([
+          ['A', 2],
+          ['E', 1],
+        ]),
+      });
+    });
+  });
+
   describe('initial state', () => {
     it('should restore from initial state', () => {
       const initial = {

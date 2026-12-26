@@ -2157,12 +2157,12 @@ public getPNCounter(name: string): PNCounterHandle
 Returns a PN-Counter (positive-negative) for offline-capable increment/decrement. See [Counters & locks](/docs/guides/counters-and-locks) for a canonical example.
 
 ```typescript
-const likes = client.getPNCounter('likes:post-123');
-likes.increment();
-likes.decrement();
-likes.addAndGet(10);
-likes.subscribe((value) => {
-  console.log('Current likes:', value);
+const votes = client.getPNCounter('votes:retro-42');
+votes.increment();
+votes.decrement();
+votes.addAndGet(10);
+votes.subscribe((value) => {
+  console.log('Current votes:', value);
 });
 ```
 
@@ -2845,8 +2845,8 @@ PN-Counter handle with reactive value.
 
 ```tsx
 
-function LikeButton() {
-  const { value, increment } = usePNCounter('likes:post-123');
+function VoteButton() {
+  const { value, increment } = usePNCounter('votes:retro-42');
   return <button onClick={increment}>👍 {value}</button>;
 }
 ```
@@ -2855,7 +2855,7 @@ function LikeButton() {
 function usePNCounter(name: string): UsePNCounterResult
 ```
 
-`UsePNCounterResult` exposes `value` plus `increment`, `decrement`, and `addAndGet` callbacks.
+`UsePNCounterResult` exposes `value`, the callbacks `increment`, `decrement` and `add(delta)`, and `loading`. `loading` is `false` right after mounting; it does not say that the server has answered.
 
 ## Server-Side Logic
 

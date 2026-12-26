@@ -28,10 +28,6 @@ interface Difference {
  * reason.
  */
 const EXCEPTIONS: (Difference & { todo: string })[] = [
-  { type: 'COUNTER_SYNC', path: 'payload.state.n', kind: 'invalid value', todo: 'TODO-1211' },
-  { type: 'COUNTER_SYNC', path: 'payload.state.p', kind: 'invalid value', todo: 'TODO-1211' },
-  { type: 'COUNTER_SYNC', path: 'payload.state.negative', kind: 'unknown key', todo: 'TODO-1211' },
-  { type: 'COUNTER_SYNC', path: 'payload.state.positive', kind: 'unknown key', todo: 'TODO-1211' },
   { type: 'OP_BATCH', path: 'payload.ops.*.synced', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'OP_BATCH', path: 'payload.ops.*.timestamp', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'ORMAP_SYNC_INIT', path: 'claimedEpoch', kind: 'unknown key', todo: 'TODO-1216' },

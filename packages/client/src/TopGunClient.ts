@@ -190,6 +190,12 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   private readonly maps: Map<string, LWWMap<any, any> | ORMap<any, any>> = new Map();
   private readonly topicHandles: Map<string, TopicHandle> = new Map();
   private readonly counters: Map<string, PNCounterHandle> = new Map();
+  /**
+   * The id this client counts under. New for every client and never the configured
+   * node id: an id with two writers, such as two tabs or a client and the one before
+   * a reload, loses counts.
+   */
+  private counterWriterId?: string;
   private readonly clusterClient?: ClusterClient;
   private readonly isClusterMode: boolean;
   private readonly clusterConfig?: Required<Omit<TopGunClusterConfig, 'seeds'>> & {
@@ -652,25 +658,32 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * PN Counters support increment and decrement operations that work offline
    * and sync to server when connected.
    *
-   * @param name The name of the counter (e.g., 'likes:post-123')
+   * @param name The name of the counter (e.g., 'votes:retro-42')
    * @returns A PNCounterHandle instance
    *
    * @example
    * ```typescript
-   * const likes = client.getPNCounter('likes:post-123');
-   * likes.increment(); // +1
-   * likes.decrement(); // -1
-   * likes.addAndGet(10); // +10
+   * const votes = client.getPNCounter('votes:retro-42');
+   * votes.increment(); // +1
+   * votes.decrement(); // -1
+   * votes.addAndGet(10); // +10
    *
-   * likes.subscribe((value) => {
-   *   console.log('Current likes:', value);
+   * votes.subscribe((value) => {
+   *   console.log('Current votes:', value);
    * });
    * ```
    */
   public getPNCounter(name: string): PNCounterHandle {
     let counter = this.counters.get(name);
     if (!counter) {
-      counter = new PNCounterHandle(name, this.nodeId, this.syncEngine, this.syncEngine.storage);
+      // Unlike crypto.randomUUID, this source exists outside a secure context too.
+      this.counterWriterId ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
+      counter = new PNCounterHandle(
+        name,
+        this.counterWriterId,
+        this.syncEngine,
+        this.syncEngine.storage,
+      );
       this.counters.set(name, counter);
     }
     return counter;

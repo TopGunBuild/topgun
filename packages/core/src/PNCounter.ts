@@ -119,17 +119,18 @@ export class PNCounterImpl implements PNCounter {
   /**
    * Add a delta (positive or negative) and return the new value.
    * @param delta The amount to add (can be negative)
+   * @throws TypeError if the count would not be a finite number. Merging keeps the
+   *   highest count for ever, so such a count could never be corrected.
    */
   addAndGet(delta: number): number {
     if (delta === 0) return this.get();
 
-    if (delta > 0) {
-      const current = this.state.positive.get(this.nodeId) ?? 0;
-      this.state.positive.set(this.nodeId, current + delta);
-    } else {
-      const current = this.state.negative.get(this.nodeId) ?? 0;
-      this.state.negative.set(this.nodeId, current + Math.abs(delta));
+    const side = delta > 0 ? this.state.positive : this.state.negative;
+    const total = (side.get(this.nodeId) ?? 0) + Math.abs(delta);
+    if (!Number.isFinite(total)) {
+      throw new TypeError(`PNCounter: adding ${delta} does not give a finite count`);
     }
+    side.set(this.nodeId, total);
 
     const newValue = this.get();
     this.notifyListeners(newValue);
@@ -150,6 +151,7 @@ export class PNCounterImpl implements PNCounter {
    * Merge remote state into this counter.
    * Takes the maximum value for each node in both positive and negative counters.
    * This operation is commutative, associative, and idempotent (CRDT properties).
+   * A count that is not finite is ignored.
    *
    * @param remote The remote state to merge
    */
@@ -159,7 +161,7 @@ export class PNCounterImpl implements PNCounter {
     // Merge positive: take max for each node
     for (const [nodeId, value] of remote.positive) {
       const current = this.state.positive.get(nodeId) ?? 0;
-      if (value > current) {
+      if (value > current && Number.isFinite(value)) {
         this.state.positive.set(nodeId, value);
         changed = true;
       }
@@ -168,7 +170,7 @@ export class PNCounterImpl implements PNCounter {
     // Merge negative: take max for each node
     for (const [nodeId, value] of remote.negative) {
       const current = this.state.negative.get(nodeId) ?? 0;
-      if (value > current) {
+      if (value > current && Number.isFinite(value)) {
         this.state.negative.set(nodeId, value);
         changed = true;
       }

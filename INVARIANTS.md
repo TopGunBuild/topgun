@@ -10,7 +10,7 @@ Conventions: IDs are `TG-<DOMAIN>-<NNN>` (domains: WAL, WB write-behind, OR, LWW
 EVI eviction, SYNC, NAME map names, KEY per-key writer, DISP dispatch, ENG byte engine, AUTH
 authentication, AUTHZ authorization, ENC encryption at rest, READ whole-map reads, IDX scalar
 indexes, VEC vector indexes, SRCH searches, TTL record expiry, VAL values, LIVE live queries, QRY queries,
-PRED filters, EPH ephemeral class, LOCK named locks). Cite the ID
+PRED filters, EPH ephemeral class, LOCK named locks, CNT PN counters). Cite the ID
 verbatim in code comments and test names. Statuses:
 `decided` (holds by design) · `open (SPEC/TODO-nnn)` (not yet true / not yet wired) ·
 `aspirational`. Precedent: omnigraph `docs/invariants.md` (structure) — improved here with the
@@ -8999,4 +8999,53 @@ weaker than a test.
   free again after a release, the time, a closed holder and a restart of the server).
 - **Violation consequence:** two clients do the same work at once, each sure that it is alone.
 - **Discovered by:** TODO-1066: the client took a refusal for a grant (SPEC-475).
+- **Status:** decided, **enforced**.
+
+### TG-CNT-001: What a client counts reaches the server and everyone who has the counter open, once
+
+- **Scope:** `client.getPNCounter(name)` of clients of **one** server, against `CounterRegistry`
+  (`packages/server-rust/src/service/domain/counter.rs`). A state is a total per writer id, for
+  increments (`p`) and for decrements (`n`), and merging takes the higher total of each writer.
+- **Statement:**
+  (a) *Wire.* Counter frames carry `{p, n}` both ways, as the schema and the server name them.
+  (b) *Sending.* A change sends the client's own totals after 50 ms, if there is a connection. On
+  each new authenticated connection, also after `resetConnection()`, and when a handle is created,
+  the client asks for each open counter, which also subscribes it. An answer is met with the entries
+  that are higher here, if there are any; an update never is, or two clients could go on answering
+  each other. One counter whose request cannot be sent keeps neither the others nor the restore of
+  the connection from going on.
+  (c) *One writer per id.* Each `TopGunClient` counts under a random id of its own, never under the
+  configured `nodeId` and never stored. Totals of earlier sessions stay in the state under their ids.
+  (d) *Storage.* A store step reads the stored entry, merges it and writes the result; at most one
+  runs per counter, and a change during it causes one more. If the read fails, the step writes
+  nothing, because the entry may hold counts that only the storage has; the next change, or the next
+  state from the server, tries again. A read that brings a higher entry causes a new request, so the
+  answer to it brings the entry to the server.
+  So while both permissions are given and the server takes the frames, every count known to a client
+  with the counter open is on the server after its next connection, and none is counted twice,
+  however often it is sent.
+- **Not claimed:** a count that survives a restart of the server without a client that knows it, opens
+  the counter again and may write it (counters are kept in memory); one count over the nodes of a
+  cluster; a refused change that leaves the local value; counts of 2.x devices that shared a
+  configured `nodeId`, of which only the highest total arrives. Two tabs that store within the same
+  few milliseconds can overwrite each other: only the next store step of the tab whose counts were
+  overwritten, or its sync, heals that, and they are lost if that tab closes first. While the entry
+  cannot be read, the counts of the session are not stored on the device. An entry that stays
+  unreadable, such as one first written under a wrong passphrase, is never replaced: that counter is
+  then not stored on the device any more (TODO-1243). A request or a push that
+  the server refuses, as above the op rate, is not repeated on the same connection: what it was for
+  waits for the next change or connection. A push above 2 MB, at about 35 000 entries, is not sent
+  (TODO-1214). A counter opened again after its `dispose()` gets no updates and asks for nothing on a
+  connect: what it counted offline goes with its next change or the next page load (TODO-1215).
+- **Maintaining code:** `packages/client/src/PNCounterHandle.ts`,
+  `packages/client/src/sync/CounterManager.ts`; `SyncEngine.handleAuthAck` (the request on connect);
+  `TopGunClient.getPNCounter` (the writer id).
+- **Enforcing test:** `packages/client/src/__tests__/PNCounterHandle.test.ts` (the client as it is,
+  with a fake socket, storage and clock: (b) to (d));
+  `tests/integration-rust/counters.test.ts` (clients and the real server: a live change, changes made
+  offline, a restart of the server, two tabs with one storage, a user who may only read);
+  `tests/integration-rust/wire-contract.test.ts` ((a)).
+- **Violation consequence:** counts stay on a device, are lost, or differ between clients for good.
+- **Discovered by:** TODO-1211: client and server named the fields of the state differently
+  (SPEC-475).
 - **Status:** decided, **enforced**.
