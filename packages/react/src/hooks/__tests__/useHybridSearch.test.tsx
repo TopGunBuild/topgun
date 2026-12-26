@@ -182,6 +182,22 @@ describe('useHybridSearch', () => {
     });
   });
 
+  it('runs again for a predicate with another content, not for an equal new one', () => {
+    mockHybridSearch.mockReturnValue(new Promise(() => {}));
+    const { rerender } = renderHook(
+      ({ n }) => useHybridSearch('docs', 'query', { predicate: { op: 'eq', value: n } }),
+      { wrapper, initialProps: { n: 1 } },
+    );
+    rerender({ n: 1 });
+    expect(mockHybridSearch).toHaveBeenCalledTimes(1);
+
+    rerender({ n: 2 });
+    expect(mockHybridSearch).toHaveBeenCalledTimes(2);
+    expect(mockHybridSearch).toHaveBeenLastCalledWith('docs', 'query', {
+      predicate: { op: 'eq', value: 2 },
+    });
+  });
+
   it('should re-fire when queryText changes', async () => {
     mockHybridSearch.mockResolvedValue([]);
 

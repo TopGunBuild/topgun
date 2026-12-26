@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import type { SearchHandle, SearchResult } from '@topgunbuild/client';
+import type { SearchResult, TopGunClient } from '@topgunbuild/client';
 import type { SearchOptions } from '@topgunbuild/core';
-import { useClient } from './useClient';
-import { useLocalStore } from './internal/useExternalStore';
+import { filterKeyOf } from './internal/filterKey';
+import { useLiveSearch } from './internal/useLiveSearch';
 
-const EMPTY_SEARCH_RESULTS: SearchResult<unknown>[] = [];
+const open = (client: TopGunClient, mapName: string, query: string, options: SearchOptions) =>
+  client.searchSubscribe(mapName, query, options);
 
 /**
  * Extended search options for useSearch hook.
@@ -24,9 +24,9 @@ export interface UseSearchOptions extends SearchOptions {
 export interface UseSearchResult<T> {
   /** Current search results sorted by relevance */
   results: SearchResult<T>[];
-  /** True while waiting for initial results */
+  /** True until the server has answered this query, while there is a connection to answer on */
   loading: boolean;
-  /** Error if search failed */
+  /** Why the server refused the search, or why it could not be started; null after an answer */
   error: Error | null;
 }
 
@@ -39,7 +39,7 @@ export interface UseSearchResult<T> {
  *
  * @param mapName - Name of the map to search
  * @param query - Search query text
- * @param options - Search options (limit, minScore, boost, debounceMs)
+ * @param options - Search options (limit, minScore, debounceMs); an object in them may be written in the call
  * @returns Object containing results, loading state, and error
  *
  * @example Basic usage
@@ -47,8 +47,7 @@ export interface UseSearchResult<T> {
  * function SearchResults() {
  *   const [searchTerm, setSearchTerm] = useState('');
  *   const { results, loading } = useSearch<Article>('articles', searchTerm, {
- *     limit: 20,
- *     boost: { title: 2.0 }
+ *     limit: 20
  *   });
  *
  *   if (loading) return <Spinner />;
@@ -98,151 +97,13 @@ export function useSearch<T = unknown>(
   query: string,
   options?: UseSearchOptions,
 ): UseSearchResult<T> {
-  const client = useClient();
-
-  // Results live in a ref and are read through useSyncExternalStore for
-  // tearing-/unmount-safety (no isMounted ref). The ref holds a
-  // referentially-stable array between notifies; notify() schedules re-renders.
-  const resultsRef = useRef<SearchResult<T>[]>(EMPTY_SEARCH_RESULTS as SearchResult<T>[]);
-  const getResultsSnapshot = useCallback(() => resultsRef.current, []);
-  const [results, notifyResults] = useLocalStore(getResultsSnapshot);
-
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
-
-  // Store handle ref for reuse
-  const handleRef = useRef<SearchHandle<T> | null>(null);
-
-  // Store unsubscribe function
-  const unsubscribeRef = useRef<(() => void) | null>(null);
-
-  // Store timeout ref for debounce
-  const debounceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Extract debounceMs from options
-  const debounceMs = options?.debounceMs;
-
-  // Memoize search options (without debounceMs) to avoid unnecessary re-renders
-  const searchOptions = useMemo<SearchOptions>(() => {
-    if (!options) return {};
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { debounceMs: _, ...opts } = options; // destructure-to-exclude: _ is intentionally discarded so opts omits debounceMs
-    return opts;
-  }, [options?.limit, options?.minScore, options?.boost]);
-
-  // Track the debounced query
-  const [debouncedQuery, setDebouncedQuery] = useState(query);
-
-  // Track if this is the first query (for initial handle creation)
-  const isFirstQuery = useRef(true);
-
-  // Debounce the query if debounceMs is set
-  useEffect(() => {
-    if (debounceMs != null && debounceMs > 0) {
-      // Clear any pending timeout
-      if (debounceTimeoutRef.current) {
-        clearTimeout(debounceTimeoutRef.current);
-      }
-
-      debounceTimeoutRef.current = setTimeout(() => {
-        setDebouncedQuery(query);
-      }, debounceMs);
-
-      return () => {
-        // Clearing the pending timeout on unmount/dep-change prevents a
-        // setState after unmount — no isMounted ref needed.
-        if (debounceTimeoutRef.current) {
-          clearTimeout(debounceTimeoutRef.current);
-        }
-      };
-    } else {
-      // No debounce, update immediately
-      setDebouncedQuery(query);
-    }
-  }, [query, debounceMs]);
-
-  // Effect for creating/disposing handle when mapName changes
-  useEffect(() => {
-    isFirstQuery.current = true;
-
-    // Cleanup on mapName change or unmount. useSyncExternalStore handles
-    // unmount safety for the results read, so no isMounted ref is needed.
-    return () => {
-      if (unsubscribeRef.current) {
-        unsubscribeRef.current();
-        unsubscribeRef.current = null;
-      }
-      if (handleRef.current) {
-        handleRef.current.dispose();
-        handleRef.current = null;
-      }
-    };
-  }, [client, mapName]);
-
-  // Effect for handling query changes
-  useEffect(() => {
-    // Don't subscribe for empty queries
-    if (!debouncedQuery.trim()) {
-      resultsRef.current = EMPTY_SEARCH_RESULTS as SearchResult<T>[];
-      notifyResults();
-      setLoading(false);
-      setError(null);
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      // If we have an existing handle, use setQuery() for efficiency
-      if (handleRef.current && !isFirstQuery.current) {
-        handleRef.current.setQuery(debouncedQuery);
-      } else {
-        // First query or no handle - create new subscription
-        if (handleRef.current) {
-          // Cleanup old handle if exists
-          if (unsubscribeRef.current) {
-            unsubscribeRef.current();
-          }
-          handleRef.current.dispose();
-        }
-
-        const handle = client.searchSubscribe<T>(mapName, debouncedQuery, searchOptions);
-        handleRef.current = handle;
-        isFirstQuery.current = false;
-
-        // Flag to track if we've received initial results
-        let hasReceivedResults = false;
-
-        // Subscribe to result updates. The handle delivers a sorted array;
-        // prefer its cached getSnapshot() for referential stability when
-        // available, falling back to the delivered array.
-        unsubscribeRef.current = handle.subscribe((newResults) => {
-          resultsRef.current =
-            typeof handle.getSnapshot === 'function' ? handle.getSnapshot() : newResults;
-          notifyResults();
-          if (!hasReceivedResults) {
-            hasReceivedResults = true;
-            setLoading(false);
-          }
-        });
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err : new Error(String(err)));
-      setLoading(false);
-    }
-  }, [client, mapName, debouncedQuery, searchOptions, notifyResults]);
-
-  // Effect for handling options changes (use setOptions)
-  useEffect(() => {
-    // Skip if no handle or if this is the initial render
-    if (!handleRef.current || isFirstQuery.current) {
-      return;
-    }
-
-    // Use setOptions() for efficient options update
-    handleRef.current.setOptions(searchOptions);
-  }, [searchOptions]);
-
-  return useMemo(() => ({ results, loading, error }), [results, loading, error]);
+  const { debounceMs, ...searchOptions } = options ?? {};
+  return useLiveSearch(
+    open,
+    mapName,
+    query,
+    searchOptions,
+    filterKeyOf(searchOptions),
+    debounceMs,
+  ) as UseSearchResult<T>;
 }
