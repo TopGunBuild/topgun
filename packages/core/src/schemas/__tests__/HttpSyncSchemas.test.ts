@@ -21,7 +21,7 @@ describe('HttpSyncSchemas', () => {
             mapName: 'users',
             query: {
               where: { name: 'Alice' },
-              sort: { name: 'asc' },
+              sort: [{ field: 'name', direction: 'asc' }],
               limit: 10,
             },
             fields: ['name'],
@@ -59,6 +59,9 @@ describe('HttpSyncSchemas', () => {
         }).success;
       expect(withItem({ queryId: 'q1', mapName: 'users', query: {} })).toBe(true);
       expect(withItem({ queryId: 'q1', mapName: 'users', filter: null })).toBe(false);
+      // The order of the fields counts, and a record promises none.
+      const query = { sort: { name: 'asc' } };
+      expect(withItem({ queryId: 'q1', mapName: 'users', query })).toBe(false);
     });
 
     it('validates an empty request (heartbeat/probe)', () => {

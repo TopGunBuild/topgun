@@ -46,7 +46,6 @@ describe('HttpSyncProvider', () => {
       authToken: 'test-token',
       pollIntervalMs: 100,
       requestTimeoutMs: 5000,
-      syncMaps: ['users'],
       fetchImpl: mockFetch,
     });
   });
@@ -128,26 +127,28 @@ describe('HttpSyncProvider', () => {
     expect(parsed.operations).toBeUndefined();
   });
 
-  it('send() queues QUERY_SUB as one-shot query', async () => {
+  it('send() passes the payload of a QUERY_SUB on as it is', async () => {
     await provider.connect();
 
-    const querySubMsg = serialize({
-      type: 'QUERY_SUB',
-      payload: {
-        requestId: 'q-1',
-        mapName: 'users',
-        query: { where: { active: true } },
+    const payload = {
+      queryId: 'q-1',
+      mapName: 'users',
+      query: {
+        where: { active: true },
+        predicate: { op: 'gt', attribute: 'age', value: 1 },
+        sort: [{ field: 'age', direction: 'desc' }],
+        limit: 7,
+        cursor: 'c',
       },
-    });
-    provider.send(querySubMsg);
+      fields: ['age'],
+    };
+    provider.send(serialize({ type: 'QUERY_SUB', payload }));
 
     await new Promise((r) => setTimeout(r, 150));
 
     const lastCallBody = mockFetch.mock.calls[mockFetch.mock.calls.length - 1][1].body;
     const parsed = deserialize<any>(new Uint8Array(lastCallBody));
-    expect(parsed.queries).toBeDefined();
-    expect(parsed.queries.length).toBe(1);
-    expect(parsed.queries[0].queryId).toBe('q-1');
+    expect(parsed.queries).toEqual([expect.objectContaining(payload)]);
   });
 
   it('send() queues CLIENT_OP operations for next poll', async () => {
@@ -183,41 +184,10 @@ describe('HttpSyncProvider', () => {
     expect(mockFetch.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('emits message events for deltas received', async () => {
-    const messageHandler = jest.fn();
-    provider.on('message', messageHandler);
-
-    mockFetch.mockResolvedValue(
-      createMockResponse(
-        defaultSyncResponse({
-          deltas: [
-            {
-              mapName: 'users',
-              records: [
-                {
-                  key: 'user-1',
-                  record: { value: { name: 'Alice' }, timestamp: hlc.now() },
-                  eventType: 'PUT',
-                },
-              ],
-              serverSyncTimestamp: hlc.now(),
-            },
-          ],
-        }),
-      ),
-    );
-
-    await provider.connect();
-
-    // One SERVER_EVENT message for the delta record
-    expect(messageHandler).toHaveBeenCalled();
-  });
-
   it('translates only errors[] entries naming an operation this request sent', async () => {
-    // A /sync response carries both halves of the request. The queries half has
-    // written a query id into `errors[].context` since long before per-op
-    // refusals existed, so a provider that branches on presence alone reports a
-    // denied READ as a refusal of a write that was never refused.
+    // A 2.x server names a refused query in `errors[].context` too, so a provider
+    // that branches on presence alone reports a denied READ as a refusal of a write
+    // that was never refused.
     const frames: WireFrame[] = [];
     provider.on('message', (_nodeId: string, data: ArrayBuffer | Uint8Array) => {
       frames.push(
@@ -245,7 +215,7 @@ describe('HttpSyncProvider', () => {
     provider.send(
       serialize({
         type: 'QUERY_SUB',
-        payload: { requestId: 'q-1788000000000', mapName: 'users', query: { where: {} } },
+        payload: { queryId: 'q-1788000000000', mapName: 'users', query: { where: {} } },
       }),
     );
 
@@ -286,54 +256,6 @@ describe('HttpSyncProvider', () => {
     const ackIndex = frames.findIndex((f) => f.type === 'OP_ACK');
     expect(ackIndex).toBeGreaterThan(-1);
     expect(rejectedIndex).toBeLessThan(ackIndex);
-  });
-
-  it('never retires an id claimed by both the operations and the queries half', async () => {
-    // Op ids and query ids are disjoint by convention, not by type. An id in
-    // both sets is ambiguous, so it is warned about and never translated.
-    const frames: WireFrame[] = [];
-    provider.on('message', (_nodeId: string, data: ArrayBuffer | Uint8Array) => {
-      frames.push(
-        deserialize<WireFrame>(data instanceof ArrayBuffer ? new Uint8Array(data) : data),
-      );
-    });
-
-    await provider.connect();
-
-    provider.send(
-      serialize({
-        type: 'OP_BATCH',
-        payload: {
-          ops: [
-            {
-              id: 'collide',
-              mapName: 'users',
-              key: 'user-9',
-              record: { value: { name: 'Bob' }, timestamp: hlc.now() },
-            },
-          ],
-        },
-      }),
-    );
-    provider.send(
-      serialize({
-        type: 'QUERY_SUB',
-        payload: { requestId: 'collide', mapName: 'users', query: { where: {} } },
-      }),
-    );
-
-    frames.length = 0;
-    mockFetch.mockResolvedValue(
-      createMockResponse(
-        defaultSyncResponse({
-          errors: [{ code: 403, message: 'access denied', context: 'collide' }],
-        }),
-      ),
-    );
-
-    await new Promise((r) => setTimeout(r, 150));
-
-    expect(frames.filter((f) => f.type === 'OP_REJECTED')).toHaveLength(0);
   });
 
   it('emits connected after first successful request', async () => {

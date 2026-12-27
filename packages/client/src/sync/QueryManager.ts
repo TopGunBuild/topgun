@@ -34,18 +34,15 @@ const KNOWN_QUERY_ERROR_CODES: ReadonlySet<string> = new Set<QueryErrorCode>([
  * overflow resubscribes below belong to the chain they were sent in.
  */
 interface QueryErrorState {
-  /** Incremented at every chain start; never reset, so "a later chain" stays comparable. */
-  chain: number;
   /** Snapshot overflows seen in the current chain. */
   overflows: number;
   timer: ReturnType<typeof setTimeout> | undefined;
   /**
    * How the handle's current error was raised: `overflow` when the resubscribe
    * bound ran out (cleared at the next chain start), `terminal` for any other
-   * error response (cleared by a clean response in a later chain).
+   * error response (cleared by the next clean response).
    */
   errorKind: 'overflow' | 'terminal' | null;
-  errorChain: number;
 }
 
 /**
@@ -370,11 +367,11 @@ export class QueryManager implements IQueryManager {
       return;
     }
 
-    // A refusal carries no snapshot, so a clean answer in a later chain than the
-    // refused one means the server now serves the query. Cleared before the
-    // rows apply, so this answer settles the handle for new awaiters.
+    // Only answers to the current send get here, so a clean one is newer than the
+    // refusal: over HTTP the same send is asked again with every poll. Cleared before
+    // the rows apply, so this answer settles the handle for new awaiters.
     const state = this.errorStates.get(query);
-    if (state && state.errorKind === 'terminal' && state.errorChain < state.chain) {
+    if (state && state.errorKind === 'terminal') {
       state.errorKind = null;
       query.clearServerError();
     }
@@ -413,7 +410,6 @@ export class QueryManager implements IQueryManager {
     if (code !== SNAPSHOT_OVERFLOW || query.isSnapshotOnly()) {
       this.cancelTimer(state);
       state.errorKind = 'terminal';
-      state.errorChain = state.chain;
       query.setServerError(queryError);
       return;
     }
@@ -441,15 +437,13 @@ export class QueryManager implements IQueryManager {
 
   /**
    * Start a subscription chain: the overflow bound resets and an overflow
-   * error clears. A terminal error stays until a clean response in a later
-   * chain than the one that raised it clears it.
+   * error clears. A terminal error stays until a clean response clears it.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased at the routing layer
   private startChain(query: QueryHandle<any>): void {
     const state = this.errorState(query);
     this.cancelTimer(state);
     state.overflows = 0;
-    state.chain += 1;
     if (state.errorKind === 'overflow') {
       state.errorKind = null;
       query.clearServerError();
@@ -460,7 +454,7 @@ export class QueryManager implements IQueryManager {
   private errorState(query: QueryHandle<any>): QueryErrorState {
     let state = this.errorStates.get(query);
     if (!state) {
-      state = { chain: 0, overflows: 0, timer: undefined, errorKind: null, errorChain: 0 };
+      state = { overflows: 0, timer: undefined, errorKind: null };
       this.errorStates.set(query, state);
     }
     return state;

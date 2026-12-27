@@ -6,19 +6,24 @@
  * once. The same query goes over both transports, as an item of `queries` and as
  * a one-shot `QUERY_SUB`, and must get the same rows in the same order, the same
  * `hasMore` and the same error. Then what only a request has: several queries
- * beside operations, items that cannot be read, and a query asked again.
+ * beside operations, items that cannot be read, and a query asked again. Last, the
+ * TypeScript client over HTTP, whose live queries follow what others write.
  */
 
 import * as fs from 'fs';
 import * as jwt from 'jsonwebtoken';
 import * as os from 'os';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 
-import { deserialize, serialize } from '@topgunbuild/core';
+import { HttpSyncProvider, QueryHandle, SyncEngine } from '@topgunbuild/client';
+import type { QueryFilter } from '@topgunbuild/client';
+import { deserialize, HLC, serialize } from '@topgunbuild/core';
 
 import {
   createLWWRecord,
   createRustTestClient,
+  MemoryStorageAdapter,
   spawnRustServer,
   SpawnedServer,
   TestClient,
@@ -326,6 +331,138 @@ describe('Integration: queries over POST /sync are answered as a QUERY_SUB is', 
     expect(await poll()).toEqual([[row('k', { open: false })], []]);
     await write([remove(mapName, 'k')]);
     expect(await poll()).toEqual([[], []]);
+  });
+
+  describe('the TypeScript client over HTTP', () => {
+    const POLL_MS = 200;
+    // Two polls, and room for a slow machine.
+    const SOON_MS = 2 * POLL_MS + 1_000;
+    const engines: SyncEngine[] = [];
+
+    afterEach(() => engines.splice(0).forEach((engine) => engine.close()));
+
+    /** An engine over HTTP; `polls` counts its requests, and `gate` holds one that carries ops. */
+    async function httpClient() {
+      const seen = { polls: 0, left: 0 };
+      const control: { gate?: Promise<void> } = {};
+      const hlc = new HLC('http-live');
+      const engine = new SyncEngine({
+        nodeId: 'http-live',
+        connectionProvider: new HttpSyncProvider({
+          url: `http://127.0.0.1:${server.port}`,
+          clientId: 'http-live',
+          hlc,
+          authToken: ALICE,
+          pollIntervalMs: POLL_MS,
+          fetchImpl: async (input, init) => {
+            seen.polls += 1;
+            const { operations } = deserialize<any>(new Uint8Array(init!.body as ArrayBuffer));
+            if (operations) await control.gate;
+            return fetch(input, init);
+          },
+        }),
+        storageAdapter: new MemoryStorageAdapter(),
+      });
+      engines.push(engine);
+      await waitUntil(() => engine.getConnectionState() === 'CONNECTED', WAIT_MS, 10);
+      engine.onConnectionStateChange(() => (seen.left += 1));
+      const open = (mapName: string, filter: QueryFilter = {}) => {
+        const handle = new QueryHandle<any>(engine, mapName, filter);
+        handle.subscribe(() => {});
+        return handle;
+      };
+      const set = (mapName: string, key: string, value: unknown) => {
+        const timestamp = hlc.now();
+        return engine.recordOperation(mapName, 'PUT', key, {
+          record: { value, timestamp },
+          timestamp,
+        });
+      };
+      return { engine, seen, control, open, set };
+    }
+    const rowsOf = (handle: QueryHandle<any>) =>
+      Object.fromEntries(handle.getSnapshot().map(({ _key, ...row }) => [_key, row]));
+    const becomes = async (handle: QueryHandle<any>, rows: object) => {
+      const arrived = waitUntil(() => isDeepStrictEqual(rowsOf(handle), rows), SOON_MS, 10);
+      // The comparison below says what is shown instead.
+      await arrived.catch(() => expect(rowsOf(handle)).toEqual(rows));
+    };
+
+    test('a live query follows what others write, and the connection stays', async () => {
+      const mapName = 'acme.live';
+      await write([put(mapName, 'a', { open: true, n: 1 })]);
+      const { seen, open } = await httpClient();
+      const all = open(mapName);
+      const some = open(mapName, { where: { open: true } });
+      await becomes(all, { a: { open: true, n: 1 } });
+      await becomes(some, { a: { open: true, n: 1 } });
+
+      await write([put(mapName, 'b', { open: true, n: 2 })]);
+      await becomes(all, { a: { open: true, n: 1 }, b: { open: true, n: 2 } });
+      await write([put(mapName, 'b', { open: true, n: 3 })]);
+      await becomes(some, { a: { open: true, n: 1 }, b: { open: true, n: 3 } });
+      await write([put(mapName, 'b', { open: false, n: 3 })]);
+      await becomes(some, { a: { open: true, n: 1 } });
+      await becomes(all, { a: { open: true, n: 1 }, b: { open: false, n: 3 } });
+      await write([remove(mapName, 'b')]);
+      await becomes(all, { a: { open: true, n: 1 } });
+
+      const [snapshot, polls] = [all.getSnapshot(), seen.polls];
+      await waitUntil(() => seen.polls >= polls + 6, WAIT_MS, 10);
+      expect(all.getSnapshot()).toBe(snapshot);
+      expect(seen.left).toBe(0);
+    });
+
+    test('a refused query tells its error, and a grouped one is served once', async () => {
+      const { engine, open } = await httpClient();
+      const refused = open('acme.closed');
+      await waitUntil(() => refused.getError() !== null, WAIT_MS, 10);
+      expect(refused.getError()?.message).toBe(
+        'QUERY_FAILED: the query could not be served: forbidden',
+      );
+      const grouped = new QueryHandle<any>(
+        engine,
+        'acme.people',
+        { groupBy: ['team'], predicate: { op: 'gt', attribute: 'age', value: 0 } },
+        { snapshotOnly: true },
+      );
+      grouped.subscribe(() => {});
+      await grouped.whenSettled();
+      expect(
+        grouped
+          .getSnapshot()
+          .map(({ team }) => team)
+          .sort(),
+      ).toEqual(['x', 'y']);
+    });
+
+    test("an own write shows at once, stays while it is on its way, and gives way to another's", async () => {
+      const mapName = 'acme.own';
+      await write([put(mapName, 'k', { v: 'before' })]);
+      const { engine, control, open, set } = await httpClient();
+      const handle = open(mapName);
+      await becomes(handle, { k: { v: 'before' } });
+      const shown: unknown[] = [];
+      handle.subscribe((rows) => shown.push(rows[0]?.v));
+      shown.length = 0;
+
+      let release = () => {};
+      control.gate = new Promise((resolve) => (release = resolve));
+      await set(mapName, 'k', { v: 'own' });
+      expect(rowsOf(handle)).toEqual({ k: { v: 'own' } });
+      // A poll was made meanwhile, or is held with the write: neither brings the old row.
+      await waitForSync(3 * POLL_MS);
+      expect(rowsOf(handle)).toEqual({ k: { v: 'own' } });
+      release();
+      await waitUntil(() => engine.getPendingOpsCount() === 0, WAIT_MS, 10);
+      await waitForSync(2 * POLL_MS);
+      expect(rowsOf(handle)).toEqual({ k: { v: 'own' } });
+      expect(new Set(shown)).toEqual(new Set(['own']));
+
+      // The value that was there before the own write, written again by the other client.
+      await write([put(mapName, 'k', { v: 'before' })]);
+      await becomes(handle, { k: { v: 'before' } });
+    });
   });
 
   test('a record that is stored but not in memory after a restart is in the answer', async () => {

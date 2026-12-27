@@ -5,7 +5,14 @@
  * connection and the provider's requests are asserted together, because each of
  * them alone looked healthy while the pair had stopped sending.
  */
-import { HLC, serialize, deserialize } from '@topgunbuild/core';
+import {
+  HLC,
+  HttpSyncRequestSchema,
+  LWWMap,
+  ORMap,
+  serialize,
+  deserialize,
+} from '@topgunbuild/core';
 import { HttpSyncProvider } from '../connection/HttpSyncProvider';
 import { QueryHandle } from '../QueryHandle';
 import { SyncEngine, SyncEngineConfig } from '../SyncEngine';
@@ -19,10 +26,12 @@ const RESEND_MS = 10_000;
 interface SentRequest {
   at: number;
   ops: string[];
+  /** The items of `queries` as they went over the wire. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- request body is the provider's dynamic msgpack object
+  asked: any[];
   queries: number;
   floors: unknown;
   bytes: number;
-  syncMaps: Array<{ mapName: string; lastSyncTimestamp: { millis: number } }>;
   /** True once a good answer to it was produced. */
   answered: boolean;
   aborted: () => boolean;
@@ -43,11 +52,23 @@ function response(body: unknown, status = 200): Response {
 
 const serverHlc = () => ({ millis: Date.now(), counter: 0, nodeId: 'server' });
 
+type Row = { key: string; value: unknown };
+
+/** A 3.0 server's answers of the queries of a request, each with the same rows. */
+const answers = (request: SentRequest, rows: Row[] = []) => ({
+  queryResults: request.asked.map(({ queryId }) => ({
+    queryId,
+    results: rows,
+    cursorStatus: 'none',
+  })),
+});
+
 /** The server's answer to a request whose operations were all accepted. */
 const accepted = (request: SentRequest, extra: Record<string, unknown> = {}) =>
   response({
     serverHlc: serverHlc(),
     ...(request.ops.length > 0 ? { ack: { lastId: request.ops[request.ops.length - 1] } } : {}),
+    ...(request.queries > 0 ? answers(request) : {}),
     ...extra,
   });
 
@@ -86,10 +107,10 @@ class FakeServer {
     const request: SentRequest = {
       at: Date.now(),
       ops: (body.operations ?? []).map((op: { id: string }) => op.id),
+      asked: body.queries ?? [],
       queries: (body.queries ?? []).length,
       floors: body.opOriginFloors,
       bytes: init.body.byteLength,
-      syncMaps: body.syncMaps ?? [],
       answered: false,
       aborted: () => init.signal.aborted,
     };
@@ -136,7 +157,8 @@ describe('recovery of the HTTP transport', () => {
   let engines: SyncEngine[];
 
   beforeEach(() => {
-    jest.useFakeTimers();
+    // A faked microtask would run in the same turn as the next timer.
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
     server = new FakeServer();
     storage = memoryStorage();
     hlc = new HLC('http-client');
@@ -270,13 +292,7 @@ describe('recovery of the HTTP transport', () => {
     const lateAnswer = () =>
       response({
         serverHlc: { millis: Date.now() + 5_000, counter: 0, nodeId: 'late-server' },
-        deltas: [
-          {
-            mapName: 'users',
-            records: [{ key: 'late', record: {}, eventType: 'PUT' }],
-            serverSyncTimestamp: serverHlc(),
-          },
-        ],
+        ack: { lastId: 'late' },
       });
 
     const stalls: Array<
@@ -553,16 +569,8 @@ describe('recovery of the HTTP transport', () => {
       provider.on('message', () => void provider.close());
       const events = record(provider);
       queueOp(provider, '1');
-      server.next((r) =>
-        accepted(r, {
-          deltas: [
-            {
-              mapName: 'users',
-              records: [{ key: 'a', record: {}, eventType: 'PUT' }],
-              serverSyncTimestamp: serverHlc(),
-            },
-          ],
-        }),
+      provider.send(
+        serialize({ type: 'QUERY_SUB', payload: { queryId: 'q', mapName: 'users', query: {} } }),
       );
       await advance(POLL_MS);
 
@@ -782,18 +790,19 @@ describe('recovery of the HTTP transport', () => {
     });
   });
 
-  describe('11. a registered query is asked for once per connection', () => {
+  describe('11. a registered query is subscribed once per connection, and asked with every poll', () => {
     it('(i) when it was in a failed request', async () => {
       const { engine } = await boot();
       server.next(networkError);
       new QueryHandle(engine, 'users', {}).subscribe(() => {});
 
-      await advance(4 * POLL_MS);
+      await advance(3 * POLL_MS);
       expect(server.requests.map((r) => [r.queries, r.answered])).toEqual([
         [1, false],
         [0, true],
         [1, true],
-        [0, true],
+        [1, true],
+        [1, true],
       ]);
     });
 
@@ -803,38 +812,23 @@ describe('recovery of the HTTP transport', () => {
       provider.forceReconnect();
 
       await advance(3 * POLL_MS);
-      expect(server.requests.map((r) => r.queries)).toEqual([0, 1, 0, 0]);
+      expect(server.requests.map((r) => r.queries)).toEqual([0, 1, 1, 1, 1]);
     });
   });
 
   describe('12. an exception while an answer is translated', () => {
-    it('(i) in one delta leaves the ack and the other deltas in force', async () => {
-      const { engine, events } = await boot({ syncMaps: ['broken'] });
-      const delta = (mapName: string, records: unknown) => ({
-        mapName,
-        records,
-        serverSyncTimestamp: { millis: 7, counter: 0, nodeId: 'server' },
-      });
-      const rows = [{ key: 'a', record: { value: 1, timestamp: hlc.now() }, eventType: 'PUT' }];
+    it('(i) in the answers of the queries leaves the ack in force', async () => {
+      const { engine, events } = await boot();
+      new QueryHandle(engine, 'users', {}).subscribe(() => {});
+      await advance(0);
+      events.length = 0;
       await write(engine, 'written');
-      server.next((r) =>
-        accepted(r, {
-          deltas: [delta('first', rows), delta('broken', null), delta('second', rows)],
-        }),
-      );
+      server.next((r) => accepted(r, { queryResults: 7 }));
 
       await advance(POLL_MS);
-      expect(events).toEqual(['OP_ACK', 'SERVER_EVENT', 'SERVER_EVENT']);
+      expect(events).toEqual(['OP_ACK']);
       expect(engine.getPendingOpsCount()).toBe(0);
       expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
-
-      await advance(3 * RESEND_MS);
-      expect(server.opRequests()).toEqual([['1']]);
-      expect(events).toHaveLength(3);
-      // Its records reached nobody, so the next poll asks for them again.
-      expect(server.requests[1].syncMaps).toEqual([
-        { mapName: 'broken', lastSyncTimestamp: { millis: 0, counter: 0, nodeId: '' } },
-      ]);
     });
 
     it('(ii) in the clock update leaves the ack in force', async () => {
@@ -1010,10 +1004,10 @@ describe('recovery of the HTTP transport', () => {
     it('(iv) an op of 1.9 MiB goes alone, and the queries queued beside it in the next request', async () => {
       const { provider, acks } = await connected();
       provider.send(
-        serialize({ type: 'QUERY_SUB', payload: { requestId: 'q', mapName: 'users', query: {} } }),
+        serialize({ type: 'QUERY_SUB', payload: { queryId: 'q', mapName: 'users', query: {} } }),
       );
       provider.send(frameOf('1', 1.9 * 1024 * 1024));
-      await advance(POLL_MS);
+      await advance(0);
       expect(server.requests.map(({ ops, queries }) => [ops, queries])).toEqual([
         [['1'], 0],
         [[], 1],
@@ -1107,27 +1101,260 @@ describe('recovery of the HTTP transport', () => {
       expect(rejections).toHaveLength(1);
       expect(engine.getPendingOpsCount()).toBe(0);
     });
+  });
 
-    it('(x) an op that fits without the sync maps beside it is not refused for them', async () => {
-      const syncMaps = Array.from({ length: 1_500 }, (_, n) => `tenant-map-with-a-name-${n}`);
-      const { engine } = await boot({ syncMaps });
-      const rejections: string[] = [];
-      engine.onWriteRejected(({ key }) => rejections.push(key));
+  describe('16. queries', () => {
+    const shown = (handle: QueryHandle<unknown>) =>
+      handle.getSnapshot().map(({ _key }: { _key: string }) => _key);
+    const askedOf = (request: SentRequest) => request.asked.map(({ mapName }) => mapName);
+    const askedMaps = () => server.requests.map(askedOf);
+    const query = (engine: SyncEngine, mapName: string, options = {}) =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the rows of a test are of any shape
+      new QueryHandle<any>(engine, mapName, {}, options);
+
+    /** Answers each query with the rows `server` holds for its map. */
+    const withRows =
+      (rows: Record<string, Row[]>): Reply =>
+      (r) =>
+        accepted(r, {
+          queryResults: r.asked.map(({ queryId, mapName }) => ({
+            queryId,
+            results: rows[mapName] ?? [],
+            cursorStatus: 'none',
+          })),
+        });
+    const failed =
+      (error: string): Reply =>
+      (r) =>
+        accepted(r, {
+          queryResults: r.asked.map(({ queryId }) => ({
+            queryId,
+            results: [],
+            code: 'QUERY_FAILED',
+            error,
+          })),
+        });
+
+    it('those of one turn go in one request, at once, and their rows reach their handles', async () => {
+      const { engine } = await boot({ pollIntervalMs: 60_000 });
+      server.next(withRows({ a: [{ key: 'a1', value: {} }], b: [{ key: 'b1', value: { n: 1 } }] }));
+      const [a, b] = [query(engine, 'a'), query(engine, 'b')];
+      a.subscribe(() => {});
+      b.subscribe(() => {});
+      await advance(0);
+      expect(askedMaps()).toEqual([['a', 'b']]);
+      expect([shown(a), shown(b)]).toEqual([['a1'], ['b1']]);
+    });
+
+    it('what goes over the wire for a query with every option is what the request schema takes', async () => {
+      const { engine } = await boot();
+      const filter = {
+        where: { open: true },
+        predicate: { op: 'gt' as const, attribute: 'age', value: 1 },
+        sort: { age: 'desc' as const, name: 'asc' as const },
+        limit: 5,
+        cursor: 'c',
+        fields: ['name'],
+      };
+      new QueryHandle(engine, 'users', filter).subscribe(() => {});
+      await advance(0);
+      const { asked } = server.requests[0];
+      const { queries } = HttpSyncRequestSchema.parse({
+        clientId: 'http-client',
+        clientHlc: serverHlc(),
+        queries: asked,
+      });
+      const { fields, sort, ...rest } = filter;
+      const order = Object.entries(sort).map(([field, direction]) => ({ field, direction }));
+      expect(queries).toMatchObject([
+        { mapName: 'users', query: { ...rest, sort: order }, fields },
+      ]);
+    });
+
+    it('one made during a request goes right after it, alone; a poll asks them all', async () => {
+      const { engine } = await boot({ pollIntervalMs: 60_000 });
+      const answer = deferred<Response>();
+      server.next(() => answer.promise);
+      query(engine, 'old').subscribe(() => {});
+      await advance(0);
+      query(engine, 'new').subscribe(() => {});
+      await advance(10);
+      expect(askedMaps()).toEqual([['old']]);
+      answer.resolve(accepted(server.requests[0]));
+      await advance(0);
+      expect(askedMaps()).toEqual([['old'], ['new']]);
+      await advance(60_000);
+      expect(askedMaps()).toEqual([['old'], ['new'], ['old', 'new']]);
+    });
+
+    it('a one-shot query goes once', async () => {
+      const { engine } = await boot();
+      query(engine, 'once', { snapshotOnly: true }).subscribe(() => {});
+      await advance(2 * POLL_MS);
+      expect(askedMaps()).toEqual([['once'], [], []]);
+    });
+
+    it('one that is left is in no later request, and an answer that is late changes nothing', async () => {
+      const { engine } = await boot();
+      const answer = deferred<Response>();
+      server.next(() => answer.promise);
+      const handle = query(engine, 'users');
+      const seen: unknown[] = [];
+      const leave = handle.subscribe((rows) => seen.push(rows));
+      await advance(0);
+      leave();
+      const before = seen.length;
+      answer.resolve(
+        accepted(server.requests[0], answers(server.requests[0], [{ key: 'x', value: {} }])),
+      );
+      await advance(3 * POLL_MS);
+      expect(askedMaps()).toEqual([['users'], [], [], []]);
+      expect(seen).toHaveLength(before);
+      expect(shown(handle)).toEqual([]);
+    });
+
+    it('after a failed request the next one asks nothing, and each is asked once the connection is back', async () => {
+      const { engine } = await boot();
+      query(engine, 'a').subscribe(() => {});
+      query(engine, 'b').subscribe(() => {});
+      await advance(0);
       server.requests.length = 0;
+      server.next(networkError);
+      await advance(2 * POLL_MS);
+      expect(askedMaps()).toEqual([['a', 'b'], [], ['a', 'b']]);
+      expect(server.requests[2].at).toBe(server.requests[1].at);
+    });
+
+    it('an op with a 413 is found although a live query is open', async () => {
+      const { engine } = await boot();
+      const rejections: Array<[string, string]> = [];
+      engine.onWriteRejected(({ key, cause }) => rejections.push([key, cause]));
+      query(engine, 'users').subscribe(() => {});
+      await advance(0);
+      server.bodyLimit = 500_000;
       const timestamp = hlc.now();
       await engine.recordOperation('users', 'PUT', 'large', {
-        record: { value: 'x'.repeat(1.93 * 1024 * 1024), timestamp },
+        record: { value: 'x'.repeat(1_000_000), timestamp },
         timestamp,
       });
-      // Not even by a failure of another kind in between.
-      await advance(POLL_MS);
-      server.next(networkError);
       await advance(3 * POLL_MS);
-      expect(server.opRequests()).toEqual([['1'], ['1'], ['1']]);
-      expect(server.requests.map((r) => r.syncMaps.length > 0)).toEqual([true, false, false, true]);
-      expect(server.requests[0].bytes).toBeGreaterThan(server.bodyLimit);
-      expect(rejections).toEqual([]);
+      expect(rejections).toEqual([['large', 'value_too_large']]);
       expect(engine.getPendingOpsCount()).toBe(0);
+      await advance(POLL_MS);
+      expect(askedOf(server.requests[server.requests.length - 1])).toEqual(['users']);
+    });
+
+    it('a poll that has room for one large op only asks the open queries right after it', async () => {
+      const { provider, engine } = await boot();
+      query(engine, 'users').subscribe(() => {});
+      await advance(0);
+      server.requests.length = 0;
+      provider.send(
+        serialize({
+          type: 'OP_BATCH',
+          payload: { ops: [{ id: '9', mapName: 'm', key: 'k', value: 'x'.repeat(1_900_000) }] },
+        }),
+      );
+      await advance(POLL_MS);
+      expect(server.requests.map((r) => [r.ops, askedOf(r)])).toEqual([
+        [['9'], []],
+        [[], ['users']],
+      ]);
+    });
+
+    it('an error keeps the rows, is told once however often it comes, and a good answer clears it', async () => {
+      const { engine } = await boot();
+      const handle = query(engine, 'users');
+      const told: Array<string | null> = [];
+      handle.subscribe(() => {});
+      handle.onError((error) => told.push(error?.message ?? null));
+      const one = { key: 'one', value: {} };
+      server.next(
+        withRows({ users: [one] }),
+        failed('overloaded'),
+        failed('overloaded'),
+        withRows({ users: [one, { key: 'two', value: {} }] }),
+      );
+      await advance(0);
+      expect(shown(handle)).toEqual(['one']);
+      await advance(POLL_MS);
+      const error = handle.getError();
+      expect(error?.code).toBe('QUERY_FAILED');
+      await advance(POLL_MS);
+      expect(handle.getError()).toBe(error);
+      expect(shown(handle)).toEqual(['one']);
+      await advance(POLL_MS);
+      expect(told).toEqual([null, 'QUERY_FAILED: overloaded', null]);
+      expect(shown(handle)).toEqual(['one', 'two']);
+    });
+
+    it('a 2.x server: each query ends in an error that says so, and a write beside it is acknowledged', async () => {
+      const { engine } = await boot();
+      // What that server does: a query without `filter` makes it refuse the whole request,
+      // rows come without keys, and one it refuses is named in `errors` only.
+      const old: Reply = (r) =>
+        r.asked.some((item) => !('filter' in item))
+          ? response({}, 400)
+          : response({
+              serverHlc: serverHlc(),
+              ...(r.ops.length > 0 ? { ack: { lastId: r.ops[r.ops.length - 1] } } : {}),
+              queryResults: r.asked
+                .filter(({ mapName }) => mapName !== 'closed')
+                .map(({ queryId, limit }) => ({
+                  queryId,
+                  results: [{ n: 1 }, { n: 2 }].slice(0, limit),
+                  hasMore: limit === 0,
+                })),
+              errors: r.asked
+                .filter(({ mapName }) => mapName === 'closed')
+                .map(({ queryId }) => ({ code: 403, message: 'no', context: queryId })),
+            });
+      server.next(...Array.from({ length: 4 }, () => old));
+      const [open, closed] = [query(engine, 'open'), query(engine, 'closed')];
+      open.subscribe(() => {});
+      closed.subscribe(() => {});
+      await write(engine, 'beside');
+      await advance(2 * POLL_MS);
+      for (const handle of [open, closed]) {
+        expect(handle.getError()?.message).toBe(
+          'QUERY_FAILED: queries over HTTP need a 3.x server',
+        );
+        expect(shown(handle)).toEqual([]);
+      }
+      expect(server.requests[0].asked).toMatchObject([{ limit: 0 }, { limit: 0 }]);
+      expect(engine.getPendingOpsCount()).toBe(0);
+      expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
+    });
+  });
+
+  describe('17. what HTTP does not carry', () => {
+    const warned = () =>
+      (logger.warn as jest.Mock).mock.calls
+        .map((args) => args[args.length - 1])
+        .filter((text) => String(text).includes('over HTTP'));
+
+    it('is said once for each kind of frame', async () => {
+      const { engine } = await boot();
+      jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      engine.subscribeToTopic('news', { onMessage: () => {} } as never);
+      engine.subscribeToTopic('more', { onMessage: () => {} } as never);
+      expect(warned()).toEqual([
+        'TOPIC_SUB is not sent over HTTP; it needs a WebSocket connection',
+      ]);
+    });
+
+    it('is not said of what an engine sends unasked', async () => {
+      jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      const provider = newProvider();
+      const engine = newEngine(provider, {});
+      engine.registerMap('lww', new LWWMap(hlc));
+      engine.registerMap('or', new ORMap(hlc));
+      new QueryHandle(engine, 'lww', {}).subscribe(() => {});
+      await advance(60_000);
+      server.next(networkError);
+      await advance(60_000);
+      expect(engine.getConnectionState()).toBe(SyncState.CONNECTED);
+      expect(warned()).toEqual([]);
     });
   });
 });

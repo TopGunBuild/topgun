@@ -105,7 +105,8 @@ export type Aggregation = z.infer<typeof AggregationSchema>;
 export const QuerySchema = z.object({
   where: z.record(z.string(), z.any()).optional(),
   predicate: PredicateNodeSchema.optional(),
-  sort: z.record(z.string(), z.enum(['asc', 'desc'])).optional(),
+  // In the order the fields count, which a record does not promise on the wire
+  sort: z.array(z.object({ field: z.string(), direction: z.enum(['asc', 'desc']) })).optional(),
   limit: z.number().optional(),
   cursor: z.string().optional(), // Replaces offset for pagination
   groupBy: z.array(z.string()).optional(),

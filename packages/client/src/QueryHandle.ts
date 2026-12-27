@@ -522,12 +522,16 @@ export class QueryHandle<T> {
 
   /**
    * Record a server error. Rows and result subscribers are untouched; an
-   * awaiter of whenSettled() is rejected if the query has not settled.
+   * awaiter of whenSettled() is rejected if the query has not settled. The
+   * error that is set already, as a refused query gets it at every poll over
+   * HTTP, keeps its object and is not told again.
    *
    * @internal
    */
   public setServerError(error: QueryError): void {
-    this.serverError = error;
+    const { code, message } = this.serverError ?? {};
+    const isNew = code !== error.code || message !== error.message;
+    if (isNew) this.serverError = error;
     if (!this.settled) {
       this.settledReject?.(error);
       this.settledResolve = null;
@@ -542,7 +546,7 @@ export class QueryHandle<T> {
       if (change) changes.push(change);
     }
     if (changes.length > 0) this.publish(changes);
-    this.notifyErrorListeners();
+    if (isNew) this.notifyErrorListeners();
   }
 
   /**
