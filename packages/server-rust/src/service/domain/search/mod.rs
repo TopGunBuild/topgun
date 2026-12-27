@@ -1568,7 +1568,9 @@ impl SearchService {
     /// Handle a hybrid search subscription request.
     ///
     /// Executes an initial hybrid search, registers the subscription, and
-    /// returns the initial snapshot as a `HybridSearchRespPayload`.
+    /// returns the initial snapshot as a `HybridSearchRespPayload`. A search that
+    /// fails is answered with its error and registers nothing: it would fail in
+    /// every later pass as well, and the client would take silence for no match.
     #[allow(clippy::too_many_lines)]
     async fn handle_hybrid_search_subscribe(
         &self,
@@ -1638,7 +1640,18 @@ impl SearchService {
                         }
                         results
                     }
-                    Err(_) => vec![],
+                    Err(error) => {
+                        return Ok(OperationResponse::Message(Box::new(
+                            Message::HybridSearchResp {
+                                payload: HybridSearchRespPayload {
+                                    request_id: payload.subscription_id.clone(),
+                                    results: vec![],
+                                    search_time_ms: elapsed_ms(start),
+                                    error: Some(error.to_string()),
+                                },
+                            },
+                        )));
+                    }
                 }
             } else {
                 vec![]
@@ -2879,5 +2892,51 @@ mod tests {
         assert_eq!(count(1), 1);
         assert_eq!(count(MAX_SEARCH_RESULTS), 10_000);
         assert_eq!(count(MAX_SEARCH_RESULTS + 1), 10_000);
+    }
+
+    /// A hybrid subscription whose first search fails gets the error, not an
+    /// empty answer, and is not registered.
+    #[tokio::test]
+    async fn a_hybrid_subscription_that_fails_is_refused_with_its_error() {
+        use topgun_core::vector::DistanceMetric;
+
+        let (svc, _rx, _conn_id) = make_service_with_connection();
+        wire_engine_and_index(&svc, "m", &[]);
+        svc.index_observer_factory
+            .register_map("m")
+            .add_vector_index("v", 3, DistanceMetric::Cosine);
+
+        let cases: [(&[f32], Option<&str>); 3] = [
+            (
+                &[1.0, 0.0],
+                Some("the query vector does not have the length of this map's vector index"),
+            ),
+            (
+                &[1.0, 0.0, f32::NAN],
+                Some("the query vector holds a value that is not a finite number"),
+            ),
+            (&[1.0, 0.0, 0.0], None),
+        ];
+        for (vector, error) in cases {
+            let mut op = make_hybrid_sub_op("m", "hello", "sub");
+            if let Operation::HybridSearchSubscribe { payload, .. } = &mut op {
+                payload.methods = vec![WireSearchMethod::Semantic];
+                payload.query_vector = Some(vector.iter().flat_map(|v| v.to_le_bytes()).collect());
+            }
+            let answer = Arc::clone(&svc).oneshot(op).await.expect("an answer");
+            let OperationResponse::Message(message) = answer else {
+                panic!("expected a message, got {answer:?}");
+            };
+            let Message::HybridSearchResp { payload } = *message else {
+                panic!("expected HybridSearchResp");
+            };
+            assert_eq!(payload.request_id, "sub");
+            assert_eq!(payload.error.as_deref(), error);
+            assert_eq!(
+                svc.hybrid_registry.has_subscriptions_for_map("m"),
+                error.is_none(),
+                "{vector:?}"
+            );
+        }
     }
 }
