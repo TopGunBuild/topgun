@@ -6708,6 +6708,8 @@ mod tests {
                 })
                 .await;
                 assert_eq!(found(&h).await, want, "{case}");
+                // A search leaves out a hit without a record, so the index tells.
+                assert_eq!(old_index_has(&h, "s0"), case == "write", "{case}");
             }
         }
 
@@ -6829,27 +6831,39 @@ mod tests {
 
         /// A search that needs a population does not wait for a filling that runs,
         /// and that one, which is the older, no longer takes the index's place.
+        /// The search finds a write that was skipped, before the filling or
+        /// during it.
         #[tokio::test]
         async fn a_population_takes_the_place_of_a_running_refill() {
-            let h = harness();
-            store_rows(&h, 1);
-            let observer = observer_by_hand(&h);
-            text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
-            wear_out(&h);
-            let mut hold = h.svc.populations.swap_hold.arm(M);
-            h.svc.populations.refill(M);
-            hold.wait_reached().await;
-            unsubscribe(&h, "t").await;
-            write_by_hand(&h, &observer, "x", Some("x"));
-            assert!(observer.skip_write());
-            assert_eq!(found(&h).await, vec!["s0", "x"]);
-            assert_eq!(started(&h), 3);
+            for skipped_first in [true, false] {
+                let h = harness();
+                store_rows(&h, 1);
+                let observer = observer_by_hand(&h);
+                text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+                unsubscribe(&h, "t").await;
+                let skip = || {
+                    write_by_hand(&h, &observer, "x", Some("x"));
+                    assert!(observer.skip_write());
+                };
+                if skipped_first {
+                    skip();
+                }
+                wear_out(&h);
+                let mut hold = h.svc.populations.swap_hold.arm(M);
+                h.svc.populations.refill(M);
+                hold.wait_reached().await;
+                if !skipped_first {
+                    skip();
+                }
+                assert_eq!(found(&h).await, vec!["s0", "x"], "{skipped_first}");
+                assert_eq!(started(&h), 3);
 
-            hold.release();
-            // The refill has nothing left to wait for.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(found(&h).await, vec!["s0", "x"]);
-            assert_eq!(started(&h), 3);
+                hold.release();
+                // The refill has nothing left to wait for.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(found(&h).await, vec!["s0", "x"], "{skipped_first}");
+                assert_eq!(started(&h), 3);
+            }
         }
 
         /// The writes made during a scan go into the new index before its swap,
