@@ -25,8 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An unsafe or malformed secret, host or port exits with code 1 and one line on stderr.
   - Library: `HTTPServerConfig.bearerToken` is required, `host` defaults to `127.0.0.1` and
     `corsOrigins` to `[]`; the constructor throws `HTTPTransportConfigError` on an unsafe setting.
-  - A malformed `Host` header no longer crashes the process.
-  - `--debug` logs only named config fields, never the auth token.
+  - A malformed `Host` header or request path no longer ends the process.
+  - `GET /mcp` reports `"transport": "http"` (it said `http+sse`) and no `eventPath`, because
+    sessions over the event stream are not supported.
+  - An empty `TOPGUN_MCP_PORT` is refused; it was read as 3000.
+  - The config line of `--debug` names its fields and leaves out the auth token. Tool calls are still
+    logged with their arguments under `--debug`, and the TopGun URL at every start, so put no secret
+    into that URL.
 
 ## [2.0.0] - 2026-05-23
 
