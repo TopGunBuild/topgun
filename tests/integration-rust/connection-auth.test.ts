@@ -1,5 +1,15 @@
 import WebSocket from 'ws';
-import { createRustTestClient, spawnRustServer, waitForSync, TestClient } from './helpers';
+
+import { serialize } from '@topgunbuild/core';
+
+import {
+  createLWWRecord,
+  createRustTestClient,
+  createTestToken,
+  spawnRustServer,
+  waitForSync,
+  TestClient,
+} from './helpers';
 
 describe('Integration: Connection & Auth (Rust Server)', () => {
   // ========================================
@@ -48,6 +58,46 @@ describe('Integration: Connection & Auth (Rust Server)', () => {
       expect(client.isAuthenticated).toBe(true);
 
       client.close();
+    });
+
+    test('a message above 64 KiB is dropped before the login and served after it', async () => {
+      const LIMIT = 64 * 1024;
+      const send = (client: TestClient, size: number, message: (padding: string) => object) => {
+        const encode = (length: number) => serialize(message('p'.repeat(length)));
+        const bytes = encode(1000 + size - encode(1000).length);
+        expect(bytes.length).toBe(size);
+        client.ws.send(bytes);
+      };
+      // Both tokens are valid, so the answer tells which of the messages was read.
+      const auth = (userId: string) => {
+        const token = createTestToken(userId, ['r'.repeat(16 * 1024)]);
+        return (padding: string) => ({ type: 'AUTH', token, padding });
+      };
+      const client = await createRustTestClient(port, { autoAuth: false });
+      try {
+        await client.waitForMessage('AUTH_REQUIRED');
+        send(client, LIMIT + 1, auth('above'));
+        send(client, LIMIT, auth('at'));
+        expect((await client.waitForMessage('AUTH_ACK')).userId).toBe('at');
+
+        send(client, LIMIT + 1, (padding) => ({
+          type: 'OP_BATCH',
+          payload: {
+            ops: [
+              {
+                id: 'large-op',
+                mapName: 'large',
+                opType: 'PUT',
+                key: 'k',
+                record: createLWWRecord(padding),
+              },
+            ],
+          },
+        }));
+        expect((await client.waitForMessage('OP_ACK')).payload.lastId).toBe('large-op');
+      } finally {
+        client.close();
+      }
     });
 
     test('client sends invalid JWT, receives AUTH_FAIL', async () => {

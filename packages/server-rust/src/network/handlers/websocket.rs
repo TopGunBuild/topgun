@@ -44,6 +44,13 @@ use topgun_core::Principal;
 /// accumulating an unbounded backlog.
 const MAX_IN_FLIGHT: usize = 32;
 
+/// The largest message decoded before the login.
+///
+/// A decoded message can take many times its size on the wire, and until the
+/// login anybody can send one. Only a token is expected there; it goes into an
+/// HTTP header elsewhere, so a real one is far smaller than this.
+const MAX_LOGIN_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Upgrades an HTTP connection to a WebSocket connection.
 ///
 /// Configures write buffer sizes from the connection config, then hands
@@ -112,6 +119,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         'auth: loop {
             match receiver.next().await {
                 Some(Ok(Message::Binary(data))) => {
+                    if data.len() > MAX_LOGIN_MESSAGE_BYTES {
+                        debug!(
+                            "dropping message of {} bytes from unauthenticated connection {:?}",
+                            data.len(),
+                            conn_id
+                        );
+                        continue;
+                    }
                     let tg_msg = match rmp_serde::from_slice::<TopGunMessage>(&data) {
                         Ok(msg) => msg,
                         Err(e) => {
@@ -778,4 +793,80 @@ async fn send_outbound_message(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    use super::*;
+
+    const SECRET: &str = "a-secret-of-the-login-tests";
+
+    /// An `AUTH` message of exactly `size` bytes with a valid token for `user`.
+    fn auth_of(size: usize, user: &str) -> Vec<u8> {
+        let claims = serde_json::json!({
+            "sub": user,
+            "exp": 4_102_444_800_u64,
+            // Longer than the headers of common servers allow a token to be.
+            "groups": "g".repeat(16 * 1024),
+        });
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap();
+        let encode = |padding: usize| {
+            let message = serde_json::json!({
+                "type": "AUTH", "token": token, "padding": "p".repeat(padding),
+            });
+            rmp_serde::to_vec_named(&message).unwrap()
+        };
+        let padding = 1_000 + size - encode(1_000).len();
+        let message = encode(padding);
+        assert_eq!(message.len(), size);
+        message
+    }
+
+    /// The message above the limit carries a token as valid as the other one, so
+    /// the user of the first answer tells which of the two was read.
+    #[tokio::test]
+    async fn a_message_above_the_login_limit_is_dropped_and_the_login_goes_on() {
+        let state = AppState {
+            jwt_secret: Some(SECRET.to_string()),
+            ..AppState::for_test()
+        };
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_upgrade_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+            .await
+            .unwrap();
+        for (size, user) in [
+            (MAX_LOGIN_MESSAGE_BYTES + 1, "above"),
+            (MAX_LOGIN_MESSAGE_BYTES, "at"),
+        ] {
+            let message = ClientMessage::Binary(auth_of(size, user).into());
+            client.send(message).await.unwrap();
+        }
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(Ok(message)) = client.next().await {
+                match rmp_serde::from_slice(&message.into_data()) {
+                    Ok(TopGunMessage::AuthRequired(_)) => {}
+                    Ok(TopGunMessage::AuthAck(ack)) => return ack.user_id,
+                    other => panic!("not the answer to a login: {other:?}"),
+                }
+            }
+            None
+        })
+        .await
+        .expect("no answer to the login");
+        assert_eq!(answer.as_deref(), Some("at"));
+        server.abort();
+    }
 }
