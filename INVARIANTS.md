@@ -6769,6 +6769,59 @@ weaker than a test.
 - **Discovered by:** TODO-1217 (every result without its record); TODO-1220; TODO-1218.
 - **Status:** decided, **enforced**.
 
+### TG-SRCH-003: One search costs a bounded amount for the records it reads, and a search that fails ends its own turn only
+
+- **Scope:** the text of `SEARCH`, `SEARCH_SUB`, `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB`, the query
+  vector of the two hybrid ones, the passes of a live hybrid search, and the allocations of a
+  `VECTOR_SEARCH`, on one node.
+- **Statement:**
+  (a) **The text.** A text of more than 4,096 bytes is answered with `the search text is too long`
+  and registers nothing; a hybrid search without `fullText` only embeds its text and takes any
+  length. A text goes to the query parser only if it holds none of `( ) [ ] { } < > : ^ ~ * + \ ' ’`
+  or a backtick, no word `NOT`, and at most 16 words, counted by the tokenizer of the index. So the
+  parser never calls itself, and `"a phrase"`, `-word`, `AND` and `OR` keep their meaning. Any other
+  text, and one the parser cannot read, is searched as its words: the terms the tokenizer of the
+  index makes of it, each once, the first 64 at most, joined by "or"; they are the `matchedTerms`. A
+  text that only leaves out finds nothing, without an error. Ranking the records and scoring one
+  document for a live search read a text through the same function, so a live search and its first
+  answer mean the same.
+  (b) **The vector.** A query vector, the caller's or the embedding provider's, that has not the
+  length of the map's vector index, or holds a value that is `NaN` or infinite, is an error of that
+  search. It is checked on the index handle that is searched, in every search and every pass,
+  because an index can be made again with another length while a live search runs.
+  (c) **A live hybrid search that fails.** In a notifier pass the shared scan of `exact` and the
+  evaluation of each subscription end on their own, also by a panic. A subscription whose part
+  failed gets nothing in that pass and keeps its rows, the others and the other maps are served,
+  and one line at `ERROR` names the map until the subscription succeeds again. A list of the shared
+  scan is found by its subscription, never by its place among those that are left.
+  (d) **A client's number sizes no allocation.** A `VECTOR_SEARCH` reserves room for the candidates
+  it has, whatever its `k`.
+- **Stated limits:**
+  - the cost grows with the records, their length and the words of the text, as in every full-text
+    search, and nothing ends a search that is computing. Measured on 200,021 records, 21 of them of
+    1 MB, no text took a second (`every_search_text_takes_less_than_a_second`);
+  - one worker serves every search and hybrid search of a node, so each waits for the ones before
+    it; the number of live searches of one connection is not limited (TODO-1114);
+  - a phrase and `-word` lose their meaning in a text that is searched as its words, without a sign
+    to the caller;
+  - a subscriber is not told that its live search fails; only the log says so;
+  - the list of signs is that of `tantivy-query-grammar` 0.25. A new version of `tantivy` needs a
+    look at its grammar.
+- **Maintaining code:** `service/domain/search/mod.rs` — `TantivyMapIndex::text_query`,
+  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`;
+  `search/hybrid.rs` — `run_semantic`; `service/domain/query.rs` — `handle_vector_search`.
+- **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
+  `a_panic_ends_the_turn_of_one_live_hybrid_search`,
+  `a_panic_in_the_shared_scan_ends_the_turn_of_the_exact_searches` (`search/mod.rs`);
+  `a_query_vector_that_does_not_fit_the_index_is_an_error` (`search/hybrid.rs`); by hand, because
+  they need a release build, `every_search_text_takes_less_than_a_second` (`search/mod.rs`) and
+  `count_alloc_vector_search_reserves_for_its_candidates` (`query.rs`); at the wire,
+  `tests/integration-rust/search-limits.test.ts`.
+- **Violation consequence:** one search stops the node, or holds up every other client's searches;
+  live hybrid searches stand still until a restart.
+- **Discovered by:** TODO-1218, TODO-1230.
+- **Status:** decided, **enforced**.
+
 ### TG-QRY-001: A query returns every matching row up to max_query_records, and says has_more when it clamps
 
 - **Scope:** a query served by one node through `QueryService::subscribe_tail` and

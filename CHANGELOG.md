@@ -99,6 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TG-SRCH-001`).** `value` was always `null`, so `result.value.title` threw. Live updates bring the
   record too. With a 2.x server it stays `null`: upgrade the server first. For a key of an OR-Map it is
   `null`. Answers are larger now: set `limit` to what you show. A `limit` above 10,000 counts as 10,000.
+- **Changed (server): what a search text may hold (`TG-SRCH-003`).** Words, `"a phrase"`, `-word`, `AND`
+  and `OR` keep their meaning. A text with another operator sign (brackets, `:`, `*`, `~`, `^`, `+`),
+  with `NOT` or with more than 16 words is searched as its words; until now that was undocumented
+  syntax, or found nothing. So `machine's` and a half-typed `"machine learn` now find records. A text
+  above 4,096 bytes is refused.
+- **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.**
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
