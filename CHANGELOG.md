@@ -8,6 +8,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
+## [2.2.2] - Unreleased
+
+### Security
+
+- **Records pushed by a reconnecting client go to subscribers only** — the
+  OR-Map records a client pushes when it reconnects were sent to every open
+  WebSocket, also to one that had not logged in and to one the policies allow no
+  read. They now go to the connections with a live query on that map, as
+  ordinary writes do, and not back to the client that pushed them. A client that
+  only holds an OR-Map (`client.getORMap(name)`) and has no query on it gets
+  such records with its next sync; subscribe to `client.query(name, {})` to get
+  them at once.
+- **Policies cover topic subscriptions, counter reads and vector searches** —
+  a server with policies let every client read every topic and every counter,
+  and decided a `VECTOR_SEARCH` message without looking at its map. Each is now a
+  `read` of the topic, the counter or the map by its name. **On a server with
+  policies, apps that use topics, counters or vector searches need a permission
+  to read them. Without it a client is told nothing: no message of the topic
+  arrives and the counter keeps its local value.** (The packaged server does not
+  answer `VECTOR_SEARCH` at all, before and after this release; hybrid searches
+  were decided by their map already.) Servers without policies
+  and clients with the role `admin` are not affected. The permission is an
+  ordinary policy whose `mapPattern` is the name, sent with a token of the role
+  `admin`:
+
+  ```bash
+  curl -X POST http://localhost:8080/api/admin/policies \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+    -d '{"id":"read-chat","mapPattern":"chat.*","action":"read","effect":"allow"}'
+  ```
+
+  A pattern is compared segment by segment, split at dots: `chat.*` covers
+  `chat.lobby`, but neither `chat`, `chat.lobby.eu` nor `chat/lobby`; `*` alone
+  covers every name, maps included. Publishing to a topic and changing a counter
+  need `write`, as before. Policies are kept in memory, so send this one again
+  after each restart, with the others, and before clients connect: it is checked
+  when a client subscribes, and a subscription made earlier stays.
+- **Large messages before the login are dropped** — on a server with a
+  `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
+  is dropped before it is decoded. Nothing changes after the login.
+
 ## [2.0.0] - 2026-05-23
 
 > First general-availability release of TopGun v2. Complete rewrite from the v1
