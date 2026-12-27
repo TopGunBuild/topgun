@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
+## @topgunbuild/mcp-server [2.0.3] - Unreleased
+
+- **Security (breaking for `topgun-mcp --http` and `HTTPTransport` users): the MCP HTTP transport
+  requires a bearer secret, binds loopback by default and refuses cross-origin requests.** Before,
+  anyone who reached the port ran every enabled tool, mutations included, with the server's TopGun
+  identity. stdio mode is unchanged and needs nothing new.
+  - `topgun-mcp --http` binds `127.0.0.1` (it bound `0.0.0.0`) and requires `TOPGUN_MCP_HTTP_TOKEN`,
+    read from the environment only: at least 32 characters of `A-Z a-z 0-9 - . _ ~ + /` with optional
+    trailing `=` (`openssl rand -base64 32`). Every request, `/health` included, must send
+    `Authorization: Bearer <secret>`; without it the answer is `401` and nothing runs.
+  - An authenticated request whose `Origin` is not allowlisted gets `403`. The default allowlist is
+    empty (it was `*`), and `*` is refused.
+  - New `--host <ip>` / `TOPGUN_MCP_HOST` and `--allow-public-bind` / `TOPGUN_MCP_ALLOW_PUBLIC_BIND=1`,
+    required for an address outside `127.0.0.0/8` and `::1`.
+  - An unsafe or malformed secret, host or port exits with code 1 and one line on stderr.
+  - Library: `HTTPServerConfig.bearerToken` is required, `host` defaults to `127.0.0.1` and
+    `corsOrigins` to `[]`; the constructor throws `HTTPTransportConfigError` on an unsafe setting.
+  - A malformed `Host` header no longer crashes the process.
+  - `--debug` logs only named config fields, never the auth token.
+
 ## [2.0.0] - 2026-05-23
 
 > First general-availability release of TopGun v2. Complete rewrite from the v1
