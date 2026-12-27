@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
 import type { VectorSearchClientOptions, VectorSearchClientResult } from '@topgunbuild/client';
-import { useClient } from './useClient';
+import { hybridKeyOf } from './internal/filterKey';
+import { useOneShotSearch } from './internal/useOneShotSearch';
 
 /**
  * Options for the useVectorSearch hook.
@@ -18,11 +18,14 @@ export interface UseVectorSearchOptions extends VectorSearchClientOptions {
  * Result type returned by the useVectorSearch hook.
  */
 export interface UseVectorSearchResult {
-  /** Ranked nearest-neighbour results, sorted by score descending. */
+  /**
+   * Ranked nearest-neighbour results, sorted by score descending. While another search of the same
+   * map is loading, those of the one before.
+   */
   results: VectorSearchClientResult[];
-  /** True while a request is in-flight. */
+  /** True until the search of this render is answered. */
   loading: boolean;
-  /** Error from the most recent request, or null. */
+  /** Why the search of this render failed, or null. */
   error: Error | null;
 }
 
@@ -76,81 +79,13 @@ export function useVectorSearch(
   query: Float32Array | number[] | null,
   options?: UseVectorSearchOptions,
 ): UseVectorSearchResult {
-  const client = useClient();
-  const [results, setResults] = useState<VectorSearchClientResult[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-
-  // Track mount state to ignore stale responses after unmount
-  const isMounted = useRef(true);
-  useEffect(() => {
-    isMounted.current = true;
-    return () => {
-      isMounted.current = false;
-    };
-  }, []);
-
-  // Derive a stable string key from the vector content to avoid re-firing on
-  // new Float32Array references with identical values.
-  const queryKey = useMemo<string | null>(() => {
-    if (query === null) return null;
-    return Array.from(query).join(',');
-  }, [query]);
-
-  // Extract enabled flag (default true)
-  const enabled = options?.enabled !== false;
-
-  // Build stable search options without enabled flag to pass to vectorSearch
-  const searchOptions = useMemo<VectorSearchClientOptions | undefined>(() => {
-    if (!options) return undefined;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { enabled: _enabled, ...rest } = options; // destructure-to-exclude: _enabled is intentionally discarded so rest omits the enabled flag
-    // Return undefined when the rest is effectively empty to keep message payloads lean
-    return Object.keys(rest).length > 0 ? rest : undefined;
-  }, [
-    options?.k,
-    options?.indexName,
-    options?.efSearch,
-    options?.includeValue,
-    options?.includeVectors,
-    options?.minScore,
-  ]);
-
-  useEffect(() => {
-    // Do nothing when query is absent or execution is disabled
-    if (queryKey === null || !enabled) {
-      setResults([]);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-
-    let cancelled = false;
-
-    setLoading(true);
-    setError(null);
-
-    client
-      .vectorSearch(mapName, query as Float32Array | number[], searchOptions)
-      .then((res) => {
-        if (!cancelled && isMounted.current) {
-          setResults(res);
-          setLoading(false);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled && isMounted.current) {
-          setError(err instanceof Error ? err : new Error(String(err)));
-          setLoading(false);
-        }
-      });
-
-    // Cancel flag prevents stale responses from updating state after the
-    // dependency has changed or the component has unmounted.
-    return () => {
-      cancelled = true;
-    };
-  }, [client, mapName, queryKey, enabled, searchOptions]);
-
-  return useMemo(() => ({ results, loading, error }), [results, loading, error]);
+  const { enabled, ...rest } = options ?? {};
+  const skip = !query || enabled === false;
+  return useOneShotSearch(
+    mapName,
+    skip,
+    hybridKeyOf({ ...rest, queryVector: query ?? undefined }),
+    (client) =>
+      client.vectorSearch(mapName, query!, Object.keys(rest).length > 0 ? rest : undefined),
+  );
 }

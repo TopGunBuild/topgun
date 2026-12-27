@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `predicate`, crashed the component. A refused search is now in `error`, and `useHybridSearch` drops the
   rows of the search before when a new one fails. If your tests replace the client by a fake, it now also
   needs `getConnectionState`, `onConnectionStateChange` and, on the search handle, `getSnapshotMeta`.
+- **Fixed (react): `useHybridSearch` and `useVectorSearch` no longer show the rows or the error of another
+  client or map.** After a new client in `TopGunProvider`, as at a change of user, the rows of the user
+  before stayed until the new answer, and for good when it did not come. Now they are gone in the same
+  render. `loading` is `true` from the first render on, an emptied text or vector shows nothing at once,
+  and a failed `useVectorSearch` drops its rows, as `useHybridSearch` does. While another search of the
+  same map is loading, the old rows stay, as before.
 - **Fixed (client): a live search gives a changed row as a new object.** Before, it changed the object
   you already had, so a memoized component kept the old one.
 - **Fixed (client): `sort` and `limit` offline** give the rows and the order the server gives. With mixed
