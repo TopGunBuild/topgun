@@ -5540,6 +5540,8 @@ weaker than a test.
     (`TG-LIVE-003`); the subscription ends and the client's resubscribe is a new one.
   - Index events dropped on a full index queue (the observer's `try_send` of its 10 000-event
     channel), as when an index cannot be written for long (`TG-SRCH-003` (f)). A dropped event also leaves the older record in the view.
+    A one-shot search finds the write: the drop marks the map as needing a population.
+  - A panic while the live searches of a map are told of a batch (`TG-SRCH-003`, stated limits).
   - Clients without the pre-response hold of a resubscribe.
   - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
     opened again under its id.
@@ -5557,7 +5559,8 @@ weaker than a test.
   - The first subscriber of one kind (text or hybrid) on a map covered only by the other kind
     populates once: each registry keeps its own coverage.
 - **Lock order:** `indexes` (read) → a subscription's `capture` (phase 3, the close); `indexes`
-  (write) → `replay` (phase 2, the swap); `states` → `replay` (starting a population); `reset()`:
+  (write) → `replay` (phase 2, the swap); `states` → `replay` (starting a population); `indexes`
+  (read) → `states` → `replay` (starting a refill); `reset()`:
   `indexes` (write) → a registry `owners` shard → a registry `subscriptions` shard → a coverage
   mutex (a dropped token), then `states` → `replay`; a registry `owners` shard → a registry
   `subscriptions` shard (every change of a registry entry, which holds the entry's `owners` entry)
@@ -6782,7 +6785,7 @@ weaker than a test.
   parser never calls itself, and `"a phrase"`, `-word`, `AND` and `OR` keep their meaning. Any other
   text, and one the parser cannot read, is searched as its words: the terms the tokenizer of the
   index makes of it, each once, the first 64 at most, joined by "or"; they are the `matchedTerms`. A
-  text that only leaves out finds nothing, without an error. Ranking the records and scoring one
+  text that the parser can read and that only leaves out finds nothing, without an error. Ranking the records and scoring one
   document for a live search read a text through the same function, so a live search and its first
   answer mean the same.
   (b) **The vector.** A query vector, the caller's or the embedding provider's, that has not the
@@ -6801,13 +6804,23 @@ weaker than a test.
   ends only after the merges it has started, because a merge that is cut short is not made up for
   and the segments would grow without end. A batch writes under the `indexes` write lock and at most
   four populations run at a time, the others wait in the order they came, so a node has at most five
-  writers. What is written under that lock merges only segments of at most 1,000 records.
+  writers. What is written under that lock merges only segments of at most 1,000 records. When batches
+  have added more than 100 segments to an index since it was last filled, the map is read into a new
+  one behind its searches. This **refill** is a population that no search waits for: the old index
+  answers until the swap, the map stays as populated as it is, and the refill counts among the four.
+  There is one population of a map at a time, but one that a search needs takes the place of a running
+  refill, which then swaps nothing. A refill that fails is tried again only after 100 more segments.
+  The writes made during any population go into the new index before the lock is taken while there are
+  more than 1,000 of them, for eight rounds at most, and the rest at the swap.
   (f) **A batch that cannot be written is not lost.** When no writer can be made or a write to the
   index fails, also by a panic, the batch notifies nobody, its events stay before those of the next
   one, and that one runs a second later. A newer event of a key takes the place of the older one. So
-  a live search gets these writes later, a `LEAVE` too, and `TG-LIVE-002` holds. One line at `ERROR`
-  names the map until a batch succeeds again. With 10,000 events held the task takes no more from its
-  queue. A failed merge after the commit is only logged. A population that fails is an error for the
+  a live search gets these writes later, a `LEAVE` too, and `TG-LIVE-002` holds. Each partition of a
+  map has its own batches: for each partition with writes to a map that has a live search, one line at
+  `ERROR` names the map until a batch of that partition succeeds again, and there is one try a second.
+  With 10,000 events held the task takes no more from its queue. An event that then finds the queue
+  full is dropped and marks the map as needing a population, so the next one-shot search reads it from
+  the store. A failed merge after the commit is only logged. A population that fails is an error for the
   searches that wait for it.
   (g) **A searched name leaves nothing behind.** A map whose scan gave no record, and that was not
   written since the start, gets no index. When its population ends, its entries in the population
@@ -6821,7 +6834,7 @@ weaker than a test.
   - one worker serves every search and hybrid search of a node, so each waits for the ones before
     it; the number of live searches of one connection is not limited (TODO-1114);
   - a phrase and `-word` lose their meaning in a text that is searched as its words, without a sign
-    to the caller;
+    to the caller. So `-zebra -`, which the parser cannot read, finds the records with `zebra`;
   - a subscriber is not told that its live search fails; only the log says so;
   - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
     that was made stays until the restart;
@@ -6834,16 +6847,31 @@ weaker than a test.
     (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 0.17 s for
     batches of 1 or 100 records. The policy counts records and not bytes: with records of 100 KB it
     was at most 0.3 s, with records of 1 MB 0.9 s;
-  - segments of more than 1,000 records stay as they are until the next population of the map, so an
-    index that is only written live grows by about one segment for each 1,000 new records;
+  - each batch opens every segment of the index under the lock. Measured on a busy Mac (load 9 to 14),
+    the median batch of one record took 3 to 6 ms with 100 segments, 6 to 12 ms with 300 and 18 to
+    41 ms with 1,000. Segments of more than 1,000 records are not merged by batches, so new records add
+    about one for each 1,000, and the refill bounds their number at about 100 more than a filling
+    leaves (`a_batch_stays_short_while_a_watched_map_grows`: 440,000 records written live, batches of one
+    record at 2.2 to 2.7 ms in the median and 56 ms at most, never more than 157 segments);
+  - a refill reads the whole map, so a map that grows by 100,000 records under an open live search is
+    read once more. It starts in the task that serves the live hybrid searches, so a long pass there
+    delays it. While it runs, both indexes are in memory;
+  - a panic while the live searches of a map are told of a batch is caught and logged at `ERROR`. The
+    batch is written and not told again, so a live search may then miss some of its changes, until the
+    keys are written again. No such panic is known;
+  - the server sets no panic hook, so Rust prints every caught panic to stderr too, each time and at
+    its full length, beside the one line in the log;
+  - while an index is filled, up to 10,000 texts may wait in memory for the one thread that indexes,
+    in each of the four populations. By reading, not measured;
   - while an index cannot be written, a one-shot search of a watched map does not find the writes that
-    wait. A write that would fail for ever holds up the live searches of its map and partition; none
+    wait, unless the map is populated again. A write that would fail for ever holds up the live searches of its map and partition; none
     is known;
   - the list of signs is that of `tantivy-query-grammar` 0.25. A new version of `tantivy` needs a
     look at its grammar.
 - **Maintaining code:** `service/domain/search/mod.rs` — `TantivyMapIndex::text_query`,
   `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`,
-  `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `Populations::run`,
+  `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `process_batch`,
+  `SearchMutationObserver::mark_needs_population`, `Populations::refill` / `start` / `run`,
   `PopGuard::settle`;
   `search/hybrid.rs` — `run_semantic`; `service/domain/query.rs` — `handle_vector_search`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
@@ -6857,11 +6885,18 @@ weaker than a test.
   `a_live_search_converges_whatever_fails_between`, `at_most_four_populations_run_at_a_time`,
   `a_search_of_a_name_without_a_record_leaves_nothing`,
   `a_search_of_an_empty_map_keeps_the_counter_its_writes_raise`,
-  `a_write_during_the_population_of_an_empty_map_is_found` (`search/mod.rs`);
+  `a_write_during_the_population_of_an_empty_map_is_found`,
+  `an_index_of_too_many_segments_is_filled_again_behind_its_searches`,
+  `a_failed_refill_is_not_started_again_by_each_batch`,
+  `a_population_takes_the_place_of_a_running_refill`,
+  `many_writes_during_a_scan_are_added_before_the_swap`,
+  `a_search_finds_what_a_full_queue_refused`,
+  `a_panic_in_a_notification_does_not_end_the_batches_of_the_map` (`search/mod.rs`);
   `a_vector_search_with_a_value_that_is_not_finite_is_an_error` (`query.rs`);
   `a_query_vector_that_does_not_fit_the_index_is_an_error` (`search/hybrid.rs`); by hand, because
-  they need a release build, `every_search_text_takes_less_than_a_second` and
-  `a_batch_holds_the_lock_for_a_short_time` (`search/mod.rs`) and
+  they need a release build, `every_search_text_takes_less_than_a_second`,
+  `a_batch_holds_the_lock_for_a_short_time` and
+  `a_batch_stays_short_while_a_watched_map_grows` (`search/mod.rs`) and
   `count_alloc_vector_search_reserves_for_its_candidates` (`query.rs`); at the wire,
   `tests/integration-rust/search-limits.test.ts`.
 - **Violation consequence:** one search stops the node, or holds up every other client's searches;
