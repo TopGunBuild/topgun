@@ -284,7 +284,7 @@ interface HttpSyncResponse {
 ```
 
 - **`queries`** are the payloads of [`QUERY_SUB`](/docs/reference/protocol) messages, with every option a query has: `where`, `predicate`, `sort`, `limit`, `cursor`, `groupBy`, `aggregations`, and `fields` beside `query`. Each is answered once, so `groupBy` and `aggregations` are served whatever `snapshotOnly` says. To follow a query, ask again.
-- **`queryResults`** are the payloads of `QUERY_RESP` messages: one for each query that has a `queryId`, in the order asked. It holds at most 10,000 rows, with `hasMore` and `nextCursor` when there are more. A query that was refused, failed or could not be read has `error` and `code: "QUERY_FAILED"` in its own result and harms no other.
+- **`queryResults`** are the payloads of `QUERY_RESP` messages: one for each query that has a `queryId`, in the order asked. It holds at most 10,000 rows, with `hasMore` when there are more, and `nextCursor` if the query has both a `sort` and a `limit`. A query that was refused, failed or could not be read has `error` and `code: "QUERY_FAILED"` in its own result and harms no other. Only a query nested more than 256 levels deep makes the whole request a 400.
 - Queries run after the operations of their request, one after the other, and **have 20 seconds together**. One that is not done by then gets an error; the operations are acknowledged all the same.
 - **`errors`** is about operations only.
 

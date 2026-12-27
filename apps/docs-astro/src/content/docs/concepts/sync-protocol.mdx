@@ -130,6 +130,7 @@ Each request carries all it needs, so it needs no session affinity. Authenticati
 - **Search, topics, counters, locks and the event journal need a WebSocket.** The client logs a warning when one of them is used over HTTP.
 - **It does not send only what changed.** Every poll sends the whole result again, changed or not. Ask with `where` and `limit`, keep live queries over HTTP few, and raise `pollIntervalMs`. A `where` makes the answer small, not the search: the server still reads the map.
 - **All queries of one request have 20 seconds together.** Those that are not done by then get an error and are asked again with the next poll. They run in the order they were opened, so it is always the last ones that go without.
+- **All queries of one request share its size limit,** 2 MiB on the server and maybe less on a proxy. If the open queries are larger together, every request is refused with a 413, and the client keeps disconnecting. Keep long lists of values out of filters.
 - **`loadMore` keeps its pages only until the next poll.** Ask for a larger `limit` instead.
 
 A live query that gets an error keeps its rows. The next poll asks again, and a good answer clears the error. Both the client and the server must be 3.0 or later: with an older server a query ends in an error that says so, and writes go on.

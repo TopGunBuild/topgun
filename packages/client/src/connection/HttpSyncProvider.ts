@@ -49,7 +49,11 @@ export interface HttpSyncProviderConfig {
   authToken?: string;
   /** Polling interval in milliseconds (default: 5000) */
   pollIntervalMs?: number;
-  /** HTTP request timeout in milliseconds (default: 30000) */
+  /**
+   * HTTP request timeout in milliseconds (default: 30000). Below the 20 s that the
+   * server gives the queries of a request, a slow query ends the whole request, and the
+   * writes beside it are sent again.
+   */
   requestTimeoutMs?: number;
   /** Custom fetch implementation for testing or platform compatibility */
   fetchImpl?: typeof fetch;
@@ -59,6 +63,10 @@ export interface HttpSyncProviderConfig {
 interface Session {
   /** The request in flight; a session has at most one. */
   inFlight?: Promise<void>;
+  /** Whether the request in flight is one made at once, not a poll. */
+  follows?: boolean;
+  /** A poll was due while such a request was in flight. */
+  due?: boolean;
   /** Fails the request in flight at once, whatever its `fetch` does. */
   endRequest?: (reason: Error) => void;
 }
@@ -369,6 +377,8 @@ export class HttpSyncProvider implements IConnectionProvider {
    * go first in the next request. One large op leaves no room for the queries.
    */
   private async doSyncRequest(session: Session, follows: boolean): Promise<void> {
+    session.follows = follows;
+    if (!follows) session.due = false;
     const isAlone = this.firstGoesAlone;
     let size = 0;
     const past = this.pendingFrames.findIndex(
@@ -448,7 +458,9 @@ export class HttpSyncProvider implements IConnectionProvider {
       if (recovered) this.emit(session, 'reconnected', 'http');
     }
     goesOn ||= this.unasked.size > 0;
-    if (goesOn && this.session === session && !session.inFlight) this.poll(session, true);
+    // Where requests follow one another without a gap, one of them is the poll that was
+    // due: a poll alone asks the live queries again.
+    if (goesOn && this.session === session && !session.inFlight) this.poll(session, !session.due);
   }
 
   /** Makes a request that nobody waits for. */
@@ -693,6 +705,8 @@ export class HttpSyncProvider implements IConnectionProvider {
     // clears it (stopPolling), and then nothing of this provider is left.
     this.pollTimer = setInterval(() => {
       if (!session.inFlight) this.poll(session);
+      // A slow poll is not made up for, or polls would follow one another without a pause.
+      else if (session.follows) session.due = true;
     }, this.pollIntervalMs);
   }
 

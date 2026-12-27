@@ -1213,6 +1213,68 @@ describe('recovery of the HTTP transport', () => {
       expect(shown(handle)).toEqual([]);
     });
 
+    it('one that is left while a request is out is never asked', async () => {
+      const { engine } = await boot({ pollIntervalMs: 60_000 });
+      const answer = deferred<Response>();
+      // A second one is never answered, or an id without a query would be asked for ever.
+      server.next(
+        () => answer.promise,
+        () => new Promise(() => {}),
+      );
+      query(engine, 'old').subscribe(() => {});
+      await advance(0);
+      query(engine, 'left').subscribe(() => {})();
+      answer.resolve(accepted(server.requests[0]));
+      await advance(POLL_MS);
+      expect(askedMaps()).toEqual([['old']]);
+    });
+
+    it('those of before a close() are not asked after the next connect()', async () => {
+      const { provider, engine } = await boot();
+      query(engine, 'old').subscribe(() => {});
+      await advance(0);
+      await provider.close();
+      server.requests.length = 0;
+      // Without the engine, which would subscribe its queries again.
+      jest
+        .spyOn(engine as never, 'handleConnectionEstablished' as never)
+        .mockImplementation(() => undefined as never);
+      await provider.connect();
+      await advance(POLL_MS);
+      expect(askedMaps()).toEqual([[], []]);
+    });
+
+    it('a live one is asked at every interval though requests follow one another without a gap', async () => {
+      const { engine } = await boot();
+      const slow: Reply = async (r) => {
+        await new Promise((resolve) => setTimeout(resolve, 0.17 * POLL_MS));
+        return accepted(r);
+      };
+      server.next(...Array.from({ length: 100 }, () => slow));
+      query(engine, 'live').subscribe(() => {});
+      // Each request finds a new one-shot when it is over, and no tick falls between two.
+      for (let i = 0; i < 50; i++) {
+        query(engine, `once-${i}`, { snapshotOnly: true }).subscribe(() => {});
+        await advance(POLL_MS / 10);
+      }
+      const polls = server.requests.filter((r) => askedOf(r).includes('live')).length;
+      expect(polls).toBeGreaterThanOrEqual(5);
+      expect(polls).toBeLessThanOrEqual(7);
+    });
+
+    it('a poll that takes longer than the interval is not followed by another at once', async () => {
+      const { engine } = await boot();
+      const slow: Reply = async (r) => {
+        await new Promise((resolve) => setTimeout(resolve, 1.5 * POLL_MS));
+        return accepted(r);
+      };
+      server.next(...Array.from({ length: 20 }, () => slow));
+      query(engine, 'live').subscribe(() => {});
+      await advance(10 * POLL_MS);
+      const gaps = server.requests.slice(3).map((r, i) => r.at - server.requests[i + 2].at);
+      expect(Math.min(...gaps)).toBeGreaterThan(1.5 * POLL_MS);
+    });
+
     it('after a failed request the next one asks nothing, and each is asked once the connection is back', async () => {
       const { engine } = await boot();
       query(engine, 'a').subscribe(() => {});

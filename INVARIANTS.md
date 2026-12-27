@@ -6176,7 +6176,8 @@ weaker than a test.
   (f) **Over HTTP `/sync`.** Each item of `queries` that has a `queryId` that is a string gets exactly
   one item in `queryResults`, in the order asked, with the payload a `QUERY_RESP` would carry; an item
   without one is skipped. The items are decoded one by one after the body, each in the frame a socket
-  would bring it in, so one that cannot be read gets the answer of (d) and harms no other; `snapshotOnly`
+  would bring it in, so one that cannot be read gets the answer of (d) and harms no other, unless it is nested deeper than
+  256 levels, which the decoding of the body refuses with a 400 for the whole request; `snapshotOnly`
   is taken as `true`. The queries run after the request's operations, one after the other, by (a) to (d)
   as one-shots. In the place of the connection the operation carries the sender of one answer
   (`SubscribeSlot`): the task sends its payload there, nothing is registered, and no connection or slot

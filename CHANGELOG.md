@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (breaking, server): the `queries` and `queryResults` of `POST /sync`** are the payloads of
   `QUERY_SUB` and `QUERY_RESP`: rows are `{key, value}`, at most 10,000 of them, and an error stands in the
   query's own result instead of `errors`. `filter` and `offset` are gone: use `query.where` and
-  `query.cursor`. All queries of one request have 20 seconds together.
+  `query.cursor`, which needs a `sort` and a `limit`. All queries of one request have 20 seconds together.
 - **Changed (client): any good answer clears a query's error.** Before, only one after a new subscription
   did. The same error again no longer calls `onError`, also when a query is refused again after a
   reconnect.

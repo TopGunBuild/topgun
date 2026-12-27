@@ -85,7 +85,7 @@ export class QueryManager implements IQueryManager {
   /** Live search and live hybrid search handles, restored by resubscribeAll. */
   private liveSearches: Set<LiveSearchSubscription> = new Set();
 
-  // Keyed by the handle so the chain number and the error kind live as long as
+  // Keyed by the handle so the overflow count and the error kind live as long as
   // the handle does, across unsubscribe/subscribe cycles.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query type parameter erased in the manager registry
   private errorStates: WeakMap<QueryHandle<any>, QueryErrorState> = new WeakMap();
