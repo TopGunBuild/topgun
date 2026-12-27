@@ -264,6 +264,11 @@ pub type SearchRegistry = SubscriptionRegistry<SearchSubscription>;
 // TantivyMapIndex
 // ---------------------------------------------------------------------------
 
+/// The most results one search returns; a larger `limit` counts as this one.
+/// tantivy reserves room for `limit` hits before it searches, so a client's
+/// number must not reach it as it is.
+const MAX_SEARCH_RESULTS: u32 = 10_000;
+
 /// Per-map tantivy index backed by a RAM directory.
 ///
 /// Fixed schema: `_key` (STRING | STORED, indexed but not tokenized) and
@@ -353,12 +358,17 @@ impl TantivyMapIndex {
 
     /// Executes a search query and returns scored results.
     ///
-    /// Respects `options.limit` (default 10) and `options.min_score` (default 0.0).
+    /// Respects `options.limit` (default 10, at most [`MAX_SEARCH_RESULTS`]) and
+    /// `options.min_score` (default 0.0).
     pub fn search(&self, query_str: &str, options: &SearchOptions) -> Vec<ScoredDoc> {
         use tantivy::collector::TopDocs;
         use tantivy::query::QueryParser;
 
-        let limit = options.limit.unwrap_or(10) as usize;
+        let limit = options.limit.unwrap_or(10).min(MAX_SEARCH_RESULTS) as usize;
+        if limit == 0 {
+            // Nothing is asked for, and tantivy panics on a limit of 0.
+            return Vec::new();
+        }
         let min_score = options.min_score.unwrap_or(0.0);
 
         let searcher = self.reader.searcher();
@@ -2848,5 +2858,26 @@ mod tests {
             ChangeEventType::UPDATE,
             "expected UPDATE change_type"
         );
+    }
+
+    #[test]
+    fn a_limit_of_zero_finds_nothing_and_a_large_one_is_capped() {
+        let idx = TantivyMapIndex::new();
+        let doc = make_rmpv_map(&[("text", "hello")]);
+        for i in 0..=MAX_SEARCH_RESULTS {
+            idx.index_document(&format!("k{i}"), &doc);
+        }
+        idx.commit();
+        let count = |limit| {
+            let options = SearchOptions {
+                limit: Some(limit),
+                ..SearchOptions::default()
+            };
+            idx.search("hello", &options).len()
+        };
+        assert_eq!(count(0), 0);
+        assert_eq!(count(1), 1);
+        assert_eq!(count(MAX_SEARCH_RESULTS), 10_000);
+        assert_eq!(count(MAX_SEARCH_RESULTS + 1), 10_000);
     }
 }
