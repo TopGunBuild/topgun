@@ -668,6 +668,24 @@ impl SyncService {
         let map_name = payload.payload.map_name;
         let entries = payload.payload.entries;
 
+        // Only a live query on the map has passed the read policy, and a socket
+        // is registered before it logs in, so the events must not go to every
+        // open connection. The sender holds these records already.
+        //
+        // Once for the whole push, because every search and query of the node
+        // waits for it: a query stays in the registry after its connection ends,
+        // so the set may be large and most of it closed. Nobody is missed. A
+        // query is registered by the worker that runs this push, so not before
+        // the push is done.
+        let mut subscribers = self
+            .query_registry
+            .as_ref()
+            .map(|registry| registry.get_subscribed_connection_ids(&map_name))
+            .unwrap_or_default();
+        subscribers.retain(|id| {
+            Some(*id) != ctx.connection_id && self.connection_registry.get(*id).is_some()
+        });
+
         for entry in &entries {
             // Each entry's key determines its storage partition.
             let key_partition = hash_to_partition(&entry.key);
@@ -697,17 +715,6 @@ impl SyncService {
                 .await
                 .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
 
-            // Only a live query on the map has passed the read policy, and a
-            // socket is registered before it logs in, so the events must not go
-            // to every open connection. The sender holds these records already.
-            let mut subscribers = self
-                .query_registry
-                .as_ref()
-                .map(|registry| registry.get_subscribed_connection_ids(&map_name))
-                .unwrap_or_default();
-            if let Some(sender) = ctx.connection_id {
-                subscribers.remove(&sender);
-            }
             if subscribers.is_empty() {
                 continue;
             }
@@ -831,15 +838,22 @@ impl Service<Operation> for Arc<SyncService> {
 mod tests {
     use std::sync::Arc;
 
+    use tokio::sync::mpsc;
     use topgun_core::hlc::Timestamp;
     use topgun_core::types::Value;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::network::connection::ConnectionRegistry;
+    use crate::network::config::ConnectionConfig;
+    use crate::network::connection::{
+        ConnectionId, ConnectionKind, ConnectionRegistry, OutboundMessage,
+    };
+    use crate::service::domain::query::QuerySubscription;
     use crate::service::operation::{service_names, OperationContext};
     use crate::storage::factory::RecordStoreFactory;
     use crate::storage::merkle_sync::MerkleSyncManager;
+    use crate::storage::mutation_observer::MutationObserver;
+    use crate::storage::record::Record;
     use crate::storage::{NullDataStore, StorageConfig};
 
     fn make_timestamp() -> Timestamp {
@@ -1567,28 +1581,16 @@ mod tests {
     /// follows another map, not back to the sender.
     #[tokio::test]
     async fn a_pushed_record_reaches_only_the_other_subscribers_of_its_map() {
-        use topgun_core::messages::{ORMapPushDiff, ORMapPushDiffPayload, Query};
-
-        use crate::network::config::ConnectionConfig;
-        use crate::network::connection::{ConnectionKind, OutboundMessage};
-        use crate::service::domain::query::QuerySubscription;
+        use topgun_core::messages::{ORMapPushDiff, ORMapPushDiffPayload};
 
         let connections = Arc::new(ConnectionRegistry::new());
         let queries = Arc::new(QueryRegistry::new());
         let connect = |map_name: Option<&str>| {
-            let (handle, rx) =
-                connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+            let (id, rx) = open_connection(&connections);
             if let Some(map_name) = map_name {
-                queries.register(QuerySubscription {
-                    query_id: format!("{:?}", handle.id),
-                    connection_id: handle.id,
-                    map_name: map_name.to_string(),
-                    query: Query::default(),
-                    previous_result_keys: dashmap::DashSet::new(),
-                    fields: None,
-                });
+                queries.register(query_of(id, map_name));
             }
-            (handle.id, rx)
+            (id, rx)
         };
         let (sender, mut sender_rx) = connect(Some("tags"));
         let (_, mut open_rx) = connect(None);
@@ -1648,6 +1650,148 @@ mod tests {
         ] {
             assert!(rx.try_recv().is_err(), "{who} was sent the record");
         }
+    }
+
+    /// Runs its closure when the first record is stored.
+    struct OnFirstPut<F>(std::sync::Once, F);
+
+    impl<F: Fn() + Send + Sync> MutationObserver for OnFirstPut<F> {
+        fn on_put(&self, _: &str, _: &Record, _: Option<&RecordValue>, _: bool) {
+            self.0.call_once(&self.1);
+        }
+        fn on_update(&self, _: &str, _: &Record, _: &RecordValue, _: &RecordValue, _: bool) {}
+        fn on_remove(&self, _: &str, _: &Record, _: bool) {}
+        fn on_evict(&self, _: &str, _: &Record, _: bool) {}
+        fn on_load(&self, _: &str, _: &Record, _: bool) {}
+        fn on_replication_put(&self, _: &str, _: &Record, _: bool) {}
+        fn on_clear(&self) {}
+        fn on_reset(&self) {}
+        fn on_destroy(&self, _: bool) {}
+    }
+
+    /// Pushes ten records and runs `during` once the first is stored. Gives how
+    /// many of them the connection that `during` leaves in the slot was sent.
+    ///
+    /// The count stands for work that no result shows: each time the push reads
+    /// the registry again, or looks up the connection again, it finds what
+    /// `during` changed and sends one record more.
+    async fn sent_to_a_connection_of_a_running_push(
+        connections: Arc<ConnectionRegistry>,
+        queries: Arc<QueryRegistry>,
+        during: impl Fn() -> mpsc::Receiver<OutboundMessage> + Send + Sync + 'static,
+    ) -> usize {
+        use topgun_core::messages::{ORMapPushDiff, ORMapPushDiffPayload};
+
+        // An open subscriber, so that the push has events to send at all.
+        let (_, mut subscriber_rx) = open_connection(&connections);
+        queries.register(query_of(ConnectionId(1), "tags"));
+
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let filled = Arc::clone(&slot);
+        let observer = OnFirstPut(std::sync::Once::new(), move || {
+            *filled.lock().unwrap() = Some(during());
+        });
+        let factory = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::new(NullDataStore),
+            vec![Arc::new(observer)],
+        ));
+        let svc = Arc::new(
+            SyncService::new(
+                Arc::new(MerkleSyncManager::default()),
+                factory,
+                Arc::clone(&connections),
+            )
+            .with_query_registry(queries),
+        );
+        let entries = (0..10)
+            .map(|i| ORMapEntry {
+                key: format!("key-{i}"),
+                records: vec![ORMapRecord {
+                    value: rmpv::Value::from(i),
+                    timestamp: make_timestamp(),
+                    tag: format!("tag-{i}"),
+                    ttl_ms: None,
+                }],
+                tombstones: Vec::new(),
+            })
+            .collect();
+        svc.oneshot(Operation::ORMapPushDiff {
+            ctx: make_ctx(service_names::SYNC),
+            payload: ORMapPushDiff {
+                payload: ORMapPushDiffPayload {
+                    map_name: "tags".to_string(),
+                    entries,
+                },
+            },
+        })
+        .await
+        .unwrap();
+
+        let count = |rx: &mut mpsc::Receiver<_>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        assert_eq!(count(&mut subscriber_rx), 10, "the open subscriber");
+        let mut late_rx = slot.lock().unwrap().take().expect("a record was stored");
+        count(&mut late_rx)
+    }
+
+    fn open_connection(
+        connections: &ConnectionRegistry,
+    ) -> (ConnectionId, mpsc::Receiver<OutboundMessage>) {
+        let (handle, rx) =
+            connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+        (handle.id, rx)
+    }
+
+    fn query_of(connection_id: ConnectionId, map_name: &str) -> QuerySubscription {
+        QuerySubscription {
+            query_id: format!("{connection_id:?}"),
+            connection_id,
+            map_name: map_name.to_string(),
+            query: topgun_core::messages::Query::default(),
+            previous_result_keys: dashmap::DashSet::new(),
+            fields: None,
+        }
+    }
+
+    /// The registry holds every query since the start of the node, so reading it
+    /// for each key of a push would hold up all searches and queries.
+    #[tokio::test]
+    async fn a_push_reads_the_subscriptions_of_its_map_once() {
+        let connections = Arc::new(ConnectionRegistry::new());
+        let queries = Arc::new(QueryRegistry::new());
+        let during = {
+            let (connections, queries) = (Arc::clone(&connections), Arc::clone(&queries));
+            move || {
+                let (id, rx) = open_connection(&connections);
+                queries.register(query_of(id, "tags"));
+                rx
+            }
+        };
+        let sent = sent_to_a_connection_of_a_running_push(connections, queries, during).await;
+        assert_eq!(sent, 0, "times the registry was read again");
+    }
+
+    /// Queries of closed connections stay in the registry. Their ids leave the
+    /// set once, and are not looked up again for each record. The id used here
+    /// is not open when the push begins and opens on its way, which tells a
+    /// lookup from none.
+    #[tokio::test]
+    async fn a_push_looks_up_a_connection_that_is_not_open_once() {
+        let connections = Arc::new(ConnectionRegistry::new());
+        let queries = Arc::new(QueryRegistry::new());
+        // The subscriber of the push is the first connection, this the second.
+        let not_open = ConnectionId(2);
+        queries.register(query_of(not_open, "tags"));
+        let during = {
+            let connections = Arc::clone(&connections);
+            move || {
+                let (id, rx) = open_connection(&connections);
+                assert_eq!(id, not_open);
+                rx
+            }
+        };
+        let sent = sent_to_a_connection_of_a_running_push(connections, queries, during).await;
+        assert_eq!(sent, 0, "times the connection was looked up again");
     }
 
     // -------------------------------------------------------------------------
