@@ -3587,6 +3587,14 @@ mod tests {
         assert_eq!(idx.doc_count(), 6);
         let cleared = write_to_index(Some(&idx), Some(2), &after).unwrap();
         assert_eq!(cleared.expect("another index").doc_count(), 1);
+
+        let log = ReplayLog {
+            population_id: 0,
+            start_generation: 0,
+            cleared: true,
+            ops: HashMap::new(),
+        };
+        assert_eq!(replay_onto(Some(idx), Some(log)).unwrap().doc_count(), 0);
     }
 
     #[test]
