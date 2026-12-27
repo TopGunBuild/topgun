@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -407,8 +407,13 @@ const MAX_SEARCHED_WORDS: usize = 64;
 const WRITER_BUFFER_BYTES: usize = 50_000_000;
 
 /// A write that holds the `indexes` lock merges only segments of at most this
-/// many records, because every search of the node waits for it.
+/// many records, and a population's swap adds about this many at most, because
+/// every search of the node waits for it.
 const MAX_MERGED_UNDER_LOCK: usize = 1_000;
+
+/// The segments that batches may add to an index before it is filled again.
+/// Each batch opens every segment under the `indexes` lock.
+const MAX_ADDED_SEGMENTS: usize = 100;
 
 /// The most populations that run at a time; each holds a writer's threads.
 const MAX_POPULATIONS: usize = 4;
@@ -440,6 +445,8 @@ pub struct TantivyMapIndex {
     /// began later and holds every write up to it, so phase 2 leaves out an
     /// event at or below it (`TG-LIVE-002`).
     covers: u64,
+    /// With more segments than this it is filled again (`Populations::refill`).
+    refill_above: AtomicUsize,
 }
 
 impl TantivyMapIndex {
@@ -470,6 +477,7 @@ impl TantivyMapIndex {
             key_field,
             all_text_field,
             covers: 0,
+            refill_above: AtomicUsize::new(MAX_ADDED_SEGMENTS),
         })
     }
 
@@ -653,6 +661,10 @@ impl TantivyMapIndex {
         })
     }
 
+    fn segments(&self) -> usize {
+        self.reader.searcher().segment_readers().len()
+    }
+
     /// Returns the number of documents in the index (after the last commit).
     #[must_use]
     pub fn doc_count(&self) -> u64 {
@@ -670,6 +682,8 @@ enum WriteFault {
     Merge,
     /// As `Commit`, but a panic.
     Panic,
+    /// A panic while the live searches are told of the batch.
+    Notify,
 }
 
 #[cfg(test)]
@@ -732,6 +746,9 @@ fn collect_strings(value: &rmpv::Value, out: &mut Vec<String>) {
 /// (`TG-SRCH-003`). What the others cost does not follow from the words of the
 /// text: the parser calls itself for a bracket and a `NOT`, and a distance after
 /// a phrase multiplies the work on each record.
+///
+/// `IN` is an operator too, but only before a `[`; without one the parser cannot
+/// read the text.
 ///
 /// The list is that of `tantivy-query-grammar` 0.25: a new version of `tantivy`
 /// can add an operator, so it needs a look at the grammar.
@@ -928,6 +945,15 @@ struct ReplayLog {
 }
 
 impl ReplayLog {
+    /// What was logged so far; the log goes on empty.
+    fn take(&mut self) -> Self {
+        Self {
+            cleared: std::mem::take(&mut self.cleared),
+            ops: std::mem::take(&mut self.ops),
+            ..*self
+        }
+    }
+
     /// Logs one batch of the map: its clear, by generation, then its operations.
     fn record(&mut self, clear: Option<u64>, ops: &[(u64, IndexOp)]) {
         if clear.is_some_and(|generation| generation > self.start_generation) {
@@ -1154,6 +1180,9 @@ impl SearchMutationObserver {
         }
     }
 
+    /// Makes the next search read the map from the store: the index misses a
+    /// write that no batch will bring, because it was skipped or found the queue
+    /// full.
     fn mark_needs_population(&self) {
         self.needs_population
             .entry(self.map_name.clone())
@@ -1197,6 +1226,7 @@ impl SearchMutationObserver {
                 written: Arc::new(WrittenValue::of(value)),
             },
         }) {
+            self.mark_needs_population();
             tracing::warn!(
                 map = %self.map_name,
                 key,
@@ -1222,6 +1252,7 @@ impl SearchMutationObserver {
                 key: key.to_owned(),
             },
         }) {
+            self.mark_needs_population();
             tracing::warn!(
                 map = %self.map_name,
                 key,
@@ -1283,6 +1314,7 @@ impl MutationObserver for SearchMutationObserver {
             generation,
             op: IndexOp::Clear,
         }) {
+            self.mark_needs_population();
             tracing::warn!(
                 map = %self.map_name,
                 "search index queue saturated (10k capacity); clear dropped — investigate stalled batch processor: {err}"
@@ -1725,38 +1757,50 @@ fn process_batch(
     }
 
     // --- Phase 3: Notify subscribers ---
-    for (map_name, generation) in &cleared_maps {
-        let subs = registry.get_subscriptions_for_map(map_name);
-        notify_clear_subscriptions(&subs, connection_registry, *generation);
-    }
-
+    // A cleared map is in `ops_by_map` too.
     for (map_name, ops) in &ops_by_map {
         let subs = registry.get_subscriptions_for_map(map_name);
-        if subs.is_empty() {
-            continue;
-        }
+        let notify = || {
+            #[cfg(test)]
+            assert!(WRITE_FAULT.get().0 != Some(WriteFault::Notify), "injected");
+            if let Some(generation) = cleared_maps.get(map_name) {
+                notify_clear_subscriptions(&subs, connection_registry, *generation);
+            }
+            if subs.is_empty() {
+                return;
+            }
 
-        let indexes_read = indexes.read();
-        let Some(index) = indexes_read.get(map_name) else {
-            continue;
-        };
-
-        for (generation, op) in ops {
-            let (key, written) = match op {
-                IndexOp::Index { key, written } => (key, Some(written)),
-                IndexOp::Remove { key } => (key, None),
-                IndexOp::Clear => continue,
+            let indexes_read = indexes.read();
+            let Some(index) = indexes_read.get(map_name) else {
+                return;
             };
-            // An observer is attached before its store serves a write, so only
-            // a test meets the case without a clock: nothing has expired then.
-            let now = link.get().map_or(0, |shared| shared.factory.now_ms());
-            notify_key_subscriptions(
-                index,
-                &subs,
-                connection_registry,
-                key,
-                (*generation, written),
-                now,
+
+            for (generation, op) in ops {
+                let (key, written) = match op {
+                    IndexOp::Index { key, written } => (key, Some(written)),
+                    IndexOp::Remove { key } => (key, None),
+                    IndexOp::Clear => continue,
+                };
+                // An observer is attached before its store serves a write, so only
+                // a test meets the case without a clock: nothing has expired then.
+                let now = link.get().map_or(0, |shared| shared.factory.now_ms());
+                notify_key_subscriptions(
+                    index,
+                    &subs,
+                    connection_registry,
+                    key,
+                    (*generation, written),
+                    now,
+                );
+            }
+        };
+        // A panic must not end the task that brings every later write. The batch
+        // is written, so it is not tried again.
+        if let Err(error) = caught(notify) {
+            tracing::error!(
+                map = ?map_name,
+                error,
+                "the live searches of the map were not told of all writes of a batch"
             );
         }
     }
@@ -1797,6 +1841,9 @@ const STORE_SCAN_FAILED: &str = "store scan failed";
 /// At most [`MAX_POPULATIONS`] run at a time, the others wait their turn. A map
 /// without a stored record gets no index, and a search of it leaves nothing
 /// behind: its name is the caller's choice (`TG-SRCH-003`).
+///
+/// Lock order: `indexes`, then `states`, then `shared.replay`. A thread that
+/// holds one of them takes no earlier one.
 struct Populations {
     factory: Arc<RecordStoreFactory>,
     indexes: Arc<RwLock<HashMap<String, TantivyMapIndex>>>,
@@ -1850,7 +1897,7 @@ impl Populations {
                         outcome,
                         ..
                     }) => (outcome.clone(), *start_generation >= min_generation),
-                    _ => (self.start(&mut states, map_name), true),
+                    _ => (self.start(Some(&mut states), map_name), true),
                 }
             };
             #[cfg(test)]
@@ -1869,18 +1916,42 @@ impl Populations {
         }
     }
 
+    /// Fills the index of `map_name` again, behind its searches, when batches
+    /// have added too many segments, which no batch may merge. They are counted
+    /// from the last filling: a large map has many by itself, and a filling that
+    /// failed is not started by each batch.
+    fn refill(self: &Arc<Self>, map_name: &str) {
+        let indexes = self.indexes.read();
+        let Some(index) = indexes.get(map_name) else {
+            return;
+        };
+        let segments = index.segments();
+        if segments > index.refill_above.load(Ordering::Relaxed) {
+            let above = segments + MAX_ADDED_SEGMENTS;
+            index.refill_above.store(above, Ordering::Relaxed);
+            // Every population starts under this lock and has a log while it runs.
+            let _states = self.states.lock();
+            if !self.shared.replay.lock().contains_key(map_name) {
+                self.start(None, map_name);
+            }
+        }
+    }
+
     /// Starts a population of `map_name` under the `states` lock and returns
-    /// the receiver of its outcome.
+    /// the receiver of its outcome. Without `states` it is a refill: the map
+    /// stays as populated as it is, because the old index answers until the swap
+    /// and the new one then holds the same writes, and a population that a search
+    /// needs meanwhile takes its place.
     fn start(
         self: &Arc<Self>,
-        states: &mut HashMap<String, PopState>,
+        states: Option<&mut HashMap<String, PopState>>,
         map_name: &str,
     ) -> tokio::sync::watch::Receiver<Option<bool>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Both before the resident snapshot: a write the snapshot misses bumps
         // the generation after this read (the observer runs after the engine
         // reflects the write), so this population cannot record "populated".
-        if let Some(flag) = self.needs_population.get(map_name) {
+        if let (Some(_), Some(flag)) = (&states, self.needs_population.get(map_name)) {
             flag.store(false, Ordering::Release);
         }
         // SeqCst: compared with a subscribe's `covered_since`, which is read in
@@ -1900,14 +1971,16 @@ impl Populations {
             },
         );
         let (tx, rx) = tokio::sync::watch::channel(None);
-        states.insert(
-            map_name.to_owned(),
-            PopState::InFlight {
-                id,
-                start_generation,
-                outcome: rx.clone(),
-            },
-        );
+        if let Some(states) = states {
+            states.insert(
+                map_name.to_owned(),
+                PopState::InFlight {
+                    id,
+                    start_generation,
+                    outcome: rx.clone(),
+                },
+            );
+        }
         // Spawned, not awaited in the request future: a request timeout that
         // drops the search cannot cut the population.
         tokio::spawn(Arc::clone(self).run(map_name.to_owned(), id, start_generation, tx));
@@ -1942,6 +2015,7 @@ impl Populations {
         let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<(String, RecordValue)>>(1);
         #[cfg(test)]
         let commit_panic = self.commit_panic.load(Ordering::SeqCst);
+        let (shared, name) = (Arc::clone(&self.shared), map_name.clone());
         // `None` when the scan gave no record.
         let indexer = tokio::task::spawn_blocking(move || {
             let mut docs = std::iter::from_fn(|| batch_rx.blocking_recv())
@@ -1958,7 +2032,21 @@ impl Populations {
                 None
             }));
             index.write(false, docs)?;
-            tantivy::Result::Ok(Some(index))
+            // The writes made meanwhile, as long as they are too many for the
+            // swap; each round leaves those made during it.
+            let mut index = Some(index);
+            for _ in 0..8 {
+                let log = match shared.replay.lock().get_mut(&name) {
+                    Some(log)
+                        if log.population_id == id && log.ops.len() > MAX_MERGED_UNDER_LOCK =>
+                    {
+                        log.take()
+                    }
+                    _ => break,
+                };
+                index = Some(replay_onto(index, Some(log), false)?);
+            }
+            tantivy::Result::Ok(index)
         });
 
         let scanned = {
@@ -1996,26 +2084,26 @@ impl Populations {
         self.swap_hold.pass(&map_name).await;
         let swapped = {
             let mut indexes_w = self.indexes.write();
-            // Only this population's log: after a reset a later population of
-            // the map may own the entry.
+            // Without its log it would lose writes: a later population of the map
+            // has taken its place, or a reset has.
             let log = {
                 let mut logs = self.shared.replay.lock();
                 if logs
                     .get(&map_name)
-                    .is_some_and(|log| log.population_id == id)
+                    .is_none_or(|log| log.population_id != id)
                 {
-                    logs.remove(&map_name)
-                } else {
-                    None
+                    return;
                 }
+                logs.remove(&map_name)
             };
             // SeqCst, under the lock: a write that raises the generation after
             // this read is applied after this swap, to an index its batch makes.
             if built.is_none() && generation.load(Ordering::SeqCst) == 0 {
                 Ok((indexes_w.remove(&map_name), false))
             } else {
-                replay_onto(built, log).map(|mut index| {
+                replay_onto(built, log, true).map(|mut index| {
                     index.covers = start_generation;
+                    index.refill_above = AtomicUsize::new(index.segments() + MAX_ADDED_SEGMENTS);
                     (indexes_w.insert(map_name.clone(), index), true)
                 })
             }
@@ -2056,11 +2144,12 @@ impl Populations {
 
 /// Applies a population's replay log to the index built from its scan (`None`:
 /// no record), the writes phase 2 applied to the old index while the population
-/// ran (`TG-READ-001`), and returns the index to install. Called under the
-/// `indexes` write lock, before the swap.
+/// ran (`TG-READ-001`), and returns the index to install. The last call is made
+/// under the `indexes` write lock, before the swap.
 fn replay_onto(
     built: Option<TantivyMapIndex>,
     log: Option<ReplayLog>,
+    under_lock: bool,
 ) -> tantivy::Result<TantivyMapIndex> {
     let cleared = log.as_ref().is_some_and(|log| log.cleared);
     let index = match built.filter(|_| !cleared) {
@@ -2072,7 +2161,7 @@ fn replay_onto(
         let docs = ops
             .into_iter()
             .map(|(key, op)| (key, op.map(|written| extract_all_text(&written.value))));
-        index.write(true, docs)?;
+        index.write(under_lock, docs)?;
     }
     Ok(index)
 }
@@ -2129,9 +2218,6 @@ impl Drop for PopGuard {
     fn drop(&mut self) {
         if self.finished {
             return;
-        }
-        if let Some(flag) = self.pops.needs_population.get(&self.map_name) {
-            flag.store(true, Ordering::Release);
         }
         self.settle(None);
         // Without a swap nothing consumes the log, and phase 2 would keep
@@ -2418,6 +2504,7 @@ impl SearchService {
             loop {
                 svc.shared.dirty_wake.notified().await;
                 for map_name in svc.shared.take_dirty() {
+                    svc.populations.refill(&map_name);
                     svc.notify_hybrid_subscriptions_for_map(&map_name).await;
                     #[cfg(test)]
                     svc.notifier_passes.fetch_add(1, Ordering::SeqCst);
@@ -3594,7 +3681,10 @@ mod tests {
             cleared: true,
             ops: HashMap::new(),
         };
-        assert_eq!(replay_onto(Some(idx), Some(log)).unwrap().doc_count(), 0);
+        assert_eq!(
+            replay_onto(Some(idx), Some(log), true).unwrap().doc_count(),
+            0
+        );
     }
 
     #[test]
@@ -3703,6 +3793,26 @@ mod tests {
             ("machine AND zebra", &["mz"], None),
             ("machine OR zebra", &["lz", "ml", "mz"], None),
             ("node.js", &["node"], None),
+            // The parser cannot read these, so a sign loses its meaning.
+            ("-zebra -", &["lz", "mz"], Some(&["zebra"])),
+            (
+                "machine - learning -zebra",
+                &["lz", "ml", "mz"],
+                Some(&["machine", "learning", "zebra"]),
+            ),
+            ("--zebra", &["lz", "mz"], Some(&["zebra"])),
+            ("machine AND", &["ml", "mz"], Some(&["machine", "and"])),
+            ("OR machine", &["ml", "mz"], Some(&["or", "machine"])),
+            (
+                "team IN mail -machine",
+                &["mail", "ml", "mz"],
+                Some(&["team", "in", "mail", "machine"]),
+            ),
+            (
+                "machine AND\nzebra",
+                &["lz", "ml", "mz"],
+                Some(&["machine", "and", "zebra"]),
+            ),
             // Nothing.
             ("-machine", &[], None),
             ("-e-mail", &[], None),
@@ -6266,7 +6376,7 @@ mod tests {
                 Some(WriteFault::Merge),
                 Some(WriteFault::Panic),
             ];
-            let (mut failed, mut inside, mut refused) = (0, 0, 0);
+            let (mut failed, mut inside, mut refused, mut refills) = (0, 0, 0, 0);
             for seed in 0..1_000 {
                 let mut rng = SmallRng::seed_from_u64(seed);
                 let mut h = harness();
@@ -6279,8 +6389,8 @@ mod tests {
                     Option<String>,
                     tokio::task::JoinHandle<Message>,
                 )> = None;
-                for step in 0..rng.random_range(5..30) {
-                    match rng.random_range(0..13) {
+                for step in 0..rng.random_range(5..45) {
+                    match rng.random_range(0..19) {
                         0..=4 => {
                             let key = ["s0", "s1", "a", "b"][rng.random_range(0..4)];
                             let event = if rng.random_ratio(1, 4) {
@@ -6318,9 +6428,10 @@ mod tests {
                             let mut hold = h.svc.populations.swap_hold.arm(M);
                             let svc = Arc::clone(&h.svc);
                             let task = tokio::spawn(async move { call(&svc, op).await });
-                            while !hold.is_reached() && !task.is_finished() {
-                                tokio::time::sleep(Duration::from_micros(50)).await;
-                            }
+                            eventually(&format!("a search, seed {seed}, step {step}"), || {
+                                hold.is_reached() || task.is_finished()
+                            })
+                            .await;
                             inside += u32::from(!task.is_finished());
                             running = Some((hold, sub, task));
                         }
@@ -6329,7 +6440,8 @@ mod tests {
                                 // The population may fail in its replay.
                                 fault(FAULTS[rng.random_range(0..FAULTS.len())]);
                                 hold.release();
-                                let resp = text_resp(task.await.unwrap());
+                                let what = format!("an answer, seed {seed}, step {step}");
+                                let resp = text_resp(bounded(&what, task).await.unwrap());
                                 fault(None);
                                 refused += u32::from(resp.error.is_some());
                                 live = live
@@ -6348,12 +6460,27 @@ mod tests {
                             forget_resident(&h);
                             queue.push(clear_by_hand(&observer));
                         }
+                        13.. if running.is_none() && can_refill(&h) => {
+                            // Filled again, and a search meanwhile.
+                            wear_out(&h);
+                            let mut hold = h.svc.populations.swap_hold.arm(M);
+                            h.svc.populations.refill(M);
+                            eventually(&format!("a refill, seed {seed}, step {step}"), || {
+                                hold.is_reached()
+                            })
+                            .await;
+                            refills += 1;
+                            let (svc, op) = (Arc::clone(&h.svc), make_search_op(M, TERM));
+                            let task = tokio::spawn(async move { call(&svc, op).await });
+                            running = Some((hold, None, task));
+                        }
                         _ => {}
                     }
                 }
                 if let Some((mut hold, sub, task)) = running.take() {
                     hold.release();
-                    let resp = text_resp(task.await.unwrap());
+                    let what = format!("the last answer, seed {seed}");
+                    let resp = text_resp(bounded(&what, task).await.unwrap());
                     assert!(resp.error.is_none(), "seed {seed}");
                     live = live.or(sub.map(|id| (id, resp)));
                 }
@@ -6362,7 +6489,8 @@ mod tests {
                 }
                 let mut log = Vec::new();
                 drain(&mut h, &mut log);
-                let fresh = rows(&search(&h.svc).await, &[], "");
+                let what = format!("a fresh search, seed {seed}");
+                let fresh = rows(&bounded(&what, search(&h.svc)).await, &[], "");
                 let stored: BTreeMap<_, _> = ["s0", "s1", "s2", "a", "b"]
                     .into_iter()
                     .filter_map(|key| match h.store.row(M, key)? {
@@ -6380,8 +6508,9 @@ mod tests {
             }
             // The scenes did what they are for.
             assert!(
-                failed > 300 && inside > 500 && refused > 30,
-                "{failed} failed batches, {inside} operations inside a population, {refused} refused"
+                failed > 300 && inside > 500 && refused > 30 && refills > 150,
+                "{failed} failed batches, {inside} operations inside a population, {refused} refused, \
+                 {refills} refills"
             );
         }
 
@@ -6497,6 +6626,266 @@ mod tests {
             }
         }
 
+        /// A panic while the live searches are told of a batch ends that alone:
+        /// the batch is not written again, it is logged, and the later writes
+        /// arrive.
+        #[tokio::test]
+        async fn a_panic_in_a_notification_does_not_end_the_batches_of_the_map() {
+            let mut h = harness();
+            store_rows(&h, 1);
+            let resp = text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+            let observer = attached_observer(&h, SearchConfig::default());
+            let lines = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                tracing::Level::WARN,
+            );
+            fault(Some(WriteFault::Notify));
+            queue_doc(&h, &observer, "x", Some("alpha missed"));
+            assert!(within(|| batches(&h) == 1).await, "the batch did not end");
+            fault(None);
+            let line = lines.one_line("one panic");
+            assert!(
+                line.contains("ERROR") && line.contains("map=\"m\""),
+                "{line}"
+            );
+            assert!(line.contains("injected"), "{line}");
+
+            queue_doc(&h, &observer, "y", Some("alpha later"));
+            assert!(within(|| batches(&h) == 2).await, "the task is gone");
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("s0", "stored 0"), ("y", "later")]);
+            assert_eq!(rows(&resp, &log, "t"), want, "{log:?}");
+            // Written all the same.
+            assert!(old_index_has(&h, "x"));
+        }
+
+        /// An event that finds the queue full is not lost to a later search: that
+        /// one reads the map from the store.
+        #[tokio::test]
+        async fn a_search_finds_what_a_full_queue_refused() {
+            for case in ["write", "remove", "clear"] {
+                let h = harness();
+                store_rows(&h, 1);
+                text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+                let observer = attached_observer(&h, SearchConfig::default());
+                let filler = Record {
+                    value: doc("plain"),
+                    metadata: crate::storage::record::RecordMetadata::new(1_000, 64),
+                };
+                // The observer's task does not run before this one waits.
+                while observer.event_tx.capacity() > 0 {
+                    observer.on_put("filler", &filler, None, false);
+                }
+                assert!(h
+                    .svc
+                    .needs_population
+                    .get(M)
+                    .is_none_or(|flag| !flag.load(Ordering::SeqCst)));
+                let want = match case {
+                    "write" => {
+                        h.store.put_row(M, "x", doc(TERM));
+                        let record = Record {
+                            value: doc(TERM),
+                            ..filler
+                        };
+                        observer.on_put("x", &record, None, false);
+                        vec!["s0", "x"]
+                    }
+                    "remove" => {
+                        h.store.delete_row(M, "s0");
+                        observer.on_remove_key("s0", false);
+                        vec![]
+                    }
+                    _ => {
+                        h.store.delete_row(M, "s0");
+                        observer.on_clear();
+                        vec![]
+                    }
+                };
+                forget_resident(&h);
+                eventually("the queue is empty", || {
+                    observer.event_tx.capacity() == 10_000
+                })
+                .await;
+                assert_eq!(found(&h).await, want, "{case}");
+            }
+        }
+
+        /// Awaits `part` for at most 20 seconds: a test that would hang fails.
+        async fn bounded<T>(what: &str, part: impl std::future::Future<Output = T>) -> T {
+            let done = tokio::time::timeout(Duration::from_secs(20), part).await;
+            done.unwrap_or_else(|_| panic!("timed out: {what}"))
+        }
+
+        /// The keys a search finds.
+        async fn found(h: &Harness) -> Vec<String> {
+            keys(&bounded("a search", search(&h.svc)).await)
+        }
+
+        /// Whether `refill` starts one after `wear_out`: an index over an empty
+        /// map has no segment, and a population that runs keeps it from starting.
+        fn can_refill(h: &Harness) -> bool {
+            let indexes = h.svc.indexes.read();
+            indexes.get(M).is_some_and(|index| index.segments() > 0)
+                && !h.svc.shared.replay.lock().contains_key(M)
+        }
+
+        /// Makes the next `refill` find too many segments.
+        fn wear_out(h: &Harness) {
+            let indexes = h.svc.indexes.read();
+            let index = indexes.get(M).expect("the map's index");
+            index.refill_above.store(0, Ordering::SeqCst);
+        }
+
+        fn refill_above(h: &Harness) -> usize {
+            let indexes = h.svc.indexes.read();
+            let index = indexes.get(M).expect("the map's index");
+            index.refill_above.load(Ordering::SeqCst)
+        }
+
+        /// A key that is in the index of `M` and not in its store: once it is
+        /// gone, another index is in its place.
+        fn plant(h: &Harness) {
+            let indexes = h.svc.indexes.read();
+            let index = indexes.get(M).expect("the map's index");
+            put(index, "old", &make_rmpv_map(&[("text", TERM)]));
+        }
+
+        /// An index with too many segments is filled again behind its searches:
+        /// they are answered meanwhile, get every write and never wait for it.
+        #[tokio::test]
+        async fn an_index_of_too_many_segments_is_filled_again_behind_its_searches() {
+            let mut h = harness();
+            store_rows(&h, 1);
+            let observer = observer_by_hand(&h);
+            let resp = text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+            // Its own segments do not count.
+            assert_eq!(refill_above(&h), segments(&h) + MAX_ADDED_SEGMENTS);
+            plant(&h);
+            let count = segments(&h);
+            h.svc.indexes.read()[M]
+                .refill_above
+                .store(count, Ordering::SeqCst);
+            let batch = |key: &str| {
+                let write = write_by_hand(&h, &observer, key, Some(key));
+                batch_by_hand(&h, &observer, vec![write]);
+            };
+            // `count` segments are not too many, one more is. The batch wakes
+            // the notifier, which looks.
+            h.svc.shared.mark_dirty(M);
+            assert!(within(|| passes(&h) == 1).await);
+            assert_eq!(started(&h), 1);
+            let mut hold = h.svc.populations.swap_hold.arm(M);
+            batch("a");
+            hold.wait_reached().await;
+            assert_eq!(started(&h), 2);
+            assert_eq!(refill_above(&h), segments(&h) + MAX_ADDED_SEGMENTS);
+
+            // Meanwhile: a search does not wait, a write arrives, no second one
+            // is started.
+            assert_eq!(found(&h).await, vec!["a", "s0"]);
+            batch("b");
+            assert_eq!(found(&h).await, vec!["a", "b", "s0"]);
+            assert!(old_index_has(&h, "old"), "answered by another index");
+            wear_out(&h);
+            let before = passes(&h);
+            h.svc.shared.mark_dirty(M);
+            assert!(within(|| passes(&h) > before).await);
+            assert_eq!(started(&h), 2);
+
+            hold.release();
+            assert!(within(|| !old_index_has(&h, "old")).await, "not replaced");
+            assert_eq!(refill_above(&h), segments(&h) + MAX_ADDED_SEGMENTS);
+            batch("c");
+            assert_eq!(found(&h).await, vec!["a", "b", "c", "s0"]);
+            assert_eq!(started(&h), 2, "a search populated once more");
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("s0", "stored 0"), ("a", "a"), ("b", "b"), ("c", "c")]);
+            assert_eq!(rows(&resp, &log, "t"), want, "{log:?}");
+        }
+
+        /// A filling that fails leaves the index as it was and is no error of a
+        /// search; the next batches do not start it again.
+        #[tokio::test]
+        async fn a_failed_refill_is_not_started_again_by_each_batch() {
+            let h = harness();
+            store_rows(&h, 1);
+            let observer = observer_by_hand(&h);
+            text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+            h.store.fail_scans(M, true);
+            wear_out(&h);
+            for i in 1..=3 {
+                let write = write_by_hand(&h, &observer, &format!("k{i}"), Some("x"));
+                batch_by_hand(&h, &observer, vec![write]);
+                assert!(within(|| passes(&h) == i).await);
+                assert!(within(|| h.svc.shared.replay.lock().is_empty()).await);
+            }
+            assert_eq!(started(&h), 2);
+            let resp = bounded("a search", search(&h.svc)).await;
+            assert!(resp.error.is_none(), "{resp:?}");
+            assert_eq!(keys(&resp), vec!["k1", "k2", "k3", "s0"]);
+        }
+
+        /// A search that needs a population does not wait for a filling that runs,
+        /// and that one, which is the older, no longer takes the index's place.
+        #[tokio::test]
+        async fn a_population_takes_the_place_of_a_running_refill() {
+            let h = harness();
+            store_rows(&h, 1);
+            let observer = observer_by_hand(&h);
+            text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+            wear_out(&h);
+            let mut hold = h.svc.populations.swap_hold.arm(M);
+            h.svc.populations.refill(M);
+            hold.wait_reached().await;
+            unsubscribe(&h, "t").await;
+            write_by_hand(&h, &observer, "x", Some("x"));
+            assert!(observer.skip_write());
+            assert_eq!(found(&h).await, vec!["s0", "x"]);
+            assert_eq!(started(&h), 3);
+
+            hold.release();
+            // The refill has nothing left to wait for.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(found(&h).await, vec!["s0", "x"]);
+            assert_eq!(started(&h), 3);
+        }
+
+        /// The writes made during a scan go into the new index before its swap,
+        /// which holds the lock of all searches; a clear among them counts.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn many_writes_during_a_scan_are_added_before_the_swap() {
+            for cleared in [false, true] {
+                let h = harness();
+                store_rows(&h, 1);
+                let observer = observer_by_hand(&h);
+                h.store.close_gate();
+                let mut hold = h.svc.populations.swap_hold.arm(M);
+                let svc = Arc::clone(&h.svc);
+                let task = tokio::spawn(async move { search(&svc).await });
+                eventually("the scan has its rows", || h.store.parked() == 1).await;
+                let mut batch = Vec::new();
+                if cleared {
+                    batch.push(clear_by_hand(&observer));
+                }
+                for i in 0..=MAX_MERGED_UNDER_LOCK {
+                    batch.push(write_by_hand(&h, &observer, &format!("k{i}"), Some("x")));
+                }
+                batch_by_hand(&h, &observer, batch);
+                h.store.open_gate();
+                hold.wait_reached().await;
+                let left = h.svc.shared.replay.lock().get(M).map(|log| log.ops.len());
+                assert_eq!(left, Some(0));
+                hold.release();
+                let resp = bounded("the search", task).await.unwrap();
+                assert!(resp.error.is_none());
+                let indexes = h.svc.indexes.read();
+                let all = MAX_MERGED_UNDER_LOCK + 1 + usize::from(!cleared);
+                assert_eq!(indexes[M].doc_count(), all as u64, "{cleared}");
+            }
+        }
+
         /// How long a batch holds the lock that every search of the node waits
         /// for. By hand, in release:
         /// `cargo test --release -- --ignored --nocapture a_batch_holds`.
@@ -6556,6 +6945,77 @@ mod tests {
                 if let Some(limit) = limit {
                     assert!(times[times.len() - 1] <= Duration::from_millis(limit));
                 }
+            }
+        }
+
+        /// A map that grows under an open live search is filled again before its
+        /// segments make each batch slow. By hand, in release, as the one above.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "a time, so only in a release build"]
+        async fn a_batch_stays_short_while_a_watched_map_grows() {
+            // The small batches rewrite one of its records, so a little more than
+            // what a batch still merges.
+            const SEGMENT: usize = MAX_MERGED_UNDER_LOCK + 100;
+            for (bytes, grown) in [(21, 400), (1_000, 400)] {
+                let h = harness();
+                text_resp(call(&h.svc, text_sub(&h, "t")).await);
+                let observer = observer_by_hand(&h);
+                let text = |i: usize| {
+                    let words = (0..bytes / 7).map(|j| {
+                        let word = (i + 1).wrapping_mul(2_654_435_761).wrapping_add(j * j * 31);
+                        format!("w{:05} ", word % 50_000)
+                    });
+                    words.collect::<String>()
+                };
+                let (mut most, mut times) = (0, Vec::new());
+                for segment in 0..grown {
+                    // One batch that leaves a segment no batch merges, then small ones.
+                    for size in [SEGMENT, 1, 1, 1, 1, 1] {
+                        let events = (0..size)
+                            .map(|i| {
+                                let row = doc(&text(segment * SEGMENT + i));
+                                let key = format!("k{}", segment * SEGMENT + i);
+                                let written = Arc::new(WrittenValue::of(&row));
+                                h.store.put_row(M, &key, row);
+                                MutationEvent {
+                                    map_name: M.to_string(),
+                                    generation: observer.note_write(),
+                                    op: IndexOp::Index { key, written },
+                                }
+                            })
+                            .collect();
+                        let start = std::time::Instant::now();
+                        batch_by_hand(&h, &observer, events);
+                        if size == 1 {
+                            times.push(start.elapsed());
+                        }
+                        most = most.max(segments(&h));
+                    }
+                    // Lets the notifier in, as the pause between two batches does.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                eventually("the last filling ends", || {
+                    h.svc.shared.replay.lock().is_empty()
+                })
+                .await;
+                times.sort();
+                let at = |part: usize| times[(times.len() * part / 100).min(times.len() - 1)];
+                println!(
+                    "{} records of {bytes} bytes written live: batches of 1: p50 {:?}, p95 {:?}, \
+                     p99 {:?}, longest {:?}; at most {most} segments, {} at the end, filled {} times",
+                    grown * SEGMENT,
+                    at(50),
+                    at(95),
+                    at(99),
+                    at(100),
+                    segments(&h),
+                    started(&h)
+                );
+                let indexes = h.svc.indexes.read();
+                assert_eq!(indexes[M].doc_count(), (grown * SEGMENT) as u64);
+                assert!(at(100) <= Duration::from_millis(250));
+                assert!(most < 300, "{most} segments");
+                assert!(started(&h) > 2, "never worn out");
             }
         }
 
