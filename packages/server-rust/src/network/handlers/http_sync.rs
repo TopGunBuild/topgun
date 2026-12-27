@@ -95,7 +95,7 @@ pub enum TokenPresence {
 /// - Does NOT require an `"admin"` role — any valid JWT with a `sub` claim is accepted.
 /// - Is intended for use as `Option<ClientClaims>` in the handler signature so
 ///   missing tokens return `None` rather than rejecting the request. The handler
-///   decides rejection based on `require_auth`.
+///   refuses such a request when the server has a secret or sets `require_auth`.
 ///
 /// When the `Authorization` header is present (valid or invalid), the extractor
 /// sets `TokenPresence::Present` in request extensions. When absent, it sets
@@ -772,8 +772,8 @@ async fn dispatch_queries(
 /// `HttpSyncResponse` with the server's current HLC timestamp and an ack for
 /// any submitted operations.
 ///
-/// Returns HTTP 401 with a JSON error body when authentication is required but
-/// no valid Bearer JWT is provided.
+/// Returns HTTP 401 with a JSON error body when the server has a `jwt_secret`,
+/// or sets `require_auth`, and the request carries no valid Bearer JWT.
 ///
 /// Returns HTTP 400 with a JSON error body when the request body is not valid
 /// `MsgPack` or cannot be decoded as `HttpSyncRequest`.
@@ -786,11 +786,12 @@ pub async fn http_sync_handler(
     axum::Extension(token_presence): axum::Extension<TokenPresence>,
     body: Bytes,
 ) -> impl IntoResponse {
-    // Read require_auth from server_config. Defaults to false when not configured.
-    let require_auth = state
-        .server_config
-        .as_ref()
-        .is_some_and(|sc| sc.load().security.require_auth);
+    // A server with a secret asks for a token here as its WebSocket handshake
+    // does, or this route would be the way around it. An embedder can ask for
+    // one through `require_auth` as well; the server binary never sets it.
+    let config = state.server_config.as_ref();
+    let require_auth =
+        state.jwt_secret.is_some() || config.is_some_and(|sc| sc.load().security.require_auth);
 
     // Authentication enforcement: reject unauthenticated requests when required.
     if let Some(err_response) = enforce_auth(
@@ -1199,24 +1200,142 @@ mod tests {
         );
     }
 
-    /// AC4: No Authorization header + require_auth=false → HTTP 200 (backward compatible).
+    async fn post_anonymous(
+        state: &AppState,
+        presence: TokenPresence,
+        body: Bytes,
+    ) -> axum::response::Response {
+        http_sync_handler(State(state.clone()), None, axum::Extension(presence), body)
+            .await
+            .into_response()
+    }
+
+    /// A secret alone asks for a token: `require_auth` is off, as the server
+    /// binary leaves it.
     #[tokio::test]
-    async fn auth_missing_token_allowed_when_not_required() {
+    async fn auth_missing_token_rejected_when_a_secret_is_set() {
         let state = test_state_with_auth(false);
-        let body = Bytes::from_static(b"");
-        let response = http_sync_handler(
-            State(state),
-            None,
-            axum::Extension(TokenPresence::Absent),
-            body,
+        let response = post_anonymous(&state, TokenPresence::Absent, Bytes::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Without a secret no token can be verified, so everybody is served, also
+    /// a caller that sends one.
+    #[tokio::test]
+    async fn without_a_secret_everybody_is_served() {
+        for presence in [TokenPresence::Absent, TokenPresence::Present] {
+            let response = post_anonymous(&test_state(), presence, Bytes::new()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{presence:?}");
+        }
+    }
+
+    /// An embedder may set `require_auth` and no secret: nobody can present a
+    /// token that verifies there, so nobody is served.
+    #[tokio::test]
+    async fn require_auth_without_a_secret_stays_401() {
+        let state = AppState {
+            jwt_secret: None,
+            ..test_state_with_auth(true)
+        };
+        for presence in [TokenPresence::Absent, TokenPresence::Present] {
+            let response = post_anonymous(&state, presence, Bytes::new()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presence:?}");
+        }
+    }
+
+    /// The refusal comes before the body is decoded, or the malformed one would
+    /// be answered 400.
+    #[tokio::test]
+    async fn a_secret_answers_401_before_the_decoding() {
+        let state = test_state_with_auth(false);
+        for presence in [TokenPresence::Absent, TokenPresence::Present] {
+            let malformed = Bytes::from_static(&[0xFF, 0xFF]);
+            let response = post_anonymous(&state, presence, malformed).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{presence:?}");
+        }
+    }
+
+    /// Every `Authorization` header that verifies to no principal is the same
+    /// case as none, through the router, so the extractor decides. The accepted
+    /// rows keep the refusals from passing for another reason.
+    #[tokio::test]
+    async fn a_secret_refuses_every_header_that_verifies_to_no_principal() {
+        use axum::http::{header, HeaderValue, Request};
+        use tower::ServiceExt;
+
+        let valid = make_token(Some("u1"), 3600);
+        let foreign = jsonwebtoken::encode(
+            &Header::default(),
+            &serde_json::json!({ "sub": "u1", "exp": 4_102_444_800_u64 }),
+            &EncodingKey::from_secret(b"another-secret"),
         )
-        .await
-        .into_response();
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::OK,
-            "missing token + require_auth=false must return HTTP 200"
-        );
+        .expect("test token encoding should not fail");
+        let text = |value: String| Some(HeaderValue::from_str(&value).expect("a header value"));
+        let bearer = |token: &str| text(format!("Bearer {token}"));
+
+        let refused = [
+            ("no header", None),
+            ("a scheme and nothing else", text("Bearer ".to_string())),
+            ("nonsense", bearer("not-a-token")),
+            ("another scheme", text(format!("Basic {valid}"))),
+            ("the scheme in lower case", text(format!("bearer {valid}"))),
+            (
+                "a header that is no text",
+                Some(HeaderValue::from_bytes(b"Bearer \xff").expect("opaque bytes")),
+            ),
+            ("another secret", bearer(&foreign)),
+            (
+                "expired beyond the leeway",
+                bearer(&make_token(Some("u1"), -120)),
+            ),
+            ("no subject", bearer(&make_token(None, 3600))),
+            (
+                "a token the validator refuses",
+                bearer(&make_token(Some("revoked"), 3600)),
+            ),
+        ];
+        let accepted = [
+            ("a user", bearer(&valid)),
+            (
+                "expired within the leeway",
+                bearer(&make_token(Some("u1"), -30)),
+            ),
+        ];
+
+        let app = axum::Router::new()
+            .route("/sync", axum::routing::post(http_sync_handler))
+            .with_state(AppState {
+                auth_validator: Some(Arc::new(|ctx: &AuthValidationContext| {
+                    if ctx.user_id == "revoked" {
+                        Err("revoked".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })),
+                ..test_state_with_auth(false)
+            });
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let cases = refused
+            .into_iter()
+            .map(|case| (case, StatusCode::UNAUTHORIZED))
+            .chain(accepted.into_iter().map(|case| (case, StatusCode::OK)));
+        for ((label, authorization), status) in cases {
+            let mut request = Request::post("/sync")
+                .body(axum::body::Body::empty())
+                .expect("a valid request");
+            if let Some(value) = authorization {
+                request.headers_mut().insert(header::AUTHORIZATION, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("the router is infallible");
+            answers.push((label, response.status()));
+            expected.push((label, status));
+        }
+        assert_eq!(answers, expected);
     }
 
     /// AC5: Valid Bearer JWT + require_auth=false → HTTP 200.
