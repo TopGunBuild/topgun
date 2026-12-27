@@ -370,6 +370,8 @@ function useHybridSearch(
 
 `null`, an empty text and `enabled: false` search nothing.
 
+In both hooks `loading` is `true` from the first render of a search until it is answered. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
+
 The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
 ### `useHybridSearchSubscribe<T>`
