@@ -4028,7 +4028,7 @@ weaker than a test.
   evaluator_for_factory.clone())`, the evaluator always passed as `Some`), for operations of
   origin `Client`, `HttpClient` or `Anonymous` in the enumerated families. **Excluded:** a pipeline
   built without the layer (the bench load harness and the test callers that pass `None`); trusted
-  origins; HTTP `/sync` queries.
+  origins.
 - **Definitions:** `S` as in TG-NAME-001. `N` (admissible at ingress) = members of `S` of at most
   512 bytes of UTF-8; `N ⊆ S`.
 - **Statement:** for every operation of origin `CallerOrigin::Client | HttpClient | Anonymous`
@@ -4061,12 +4061,12 @@ weaker than a test.
   `add_backup` / `remove_backup`, which are synchronous and checked by the inner store
   (`write_ops`, `check_map_name`) before anything is acknowledged, not through write-behind
   admission. The store's own check (TG-NAME-001) remains the last line for WAL recovery and
-  direct inner-store writes. (b) HTTP `/sync` **queries** do not pass through the pipeline; they read
-  resident records only and write nothing. HTTP `/sync` **operations** do pass through it, by the
-  same per-op fold as an `OpBatch`, and are covered. (c) The invariant states what the server
+  direct inner-store writes. (b) HTTP `/sync` passes through the pipeline and is covered: its
+  operations by the same per-op fold as an `OpBatch`, its queries as `QUERY_SUB`s. (c) The invariant states what the server
   does, not what the client is told: on the single-message WebSocket path a refusal produces no
   frame, except a refused `QUERY_SUB`, which is answered with one `QUERY_RESP` carrying its query
-  id and `code: QUERY_FAILED` and naming no map (`TG-LIVE-006`). (d) A pipeline built **without** the authorization layer is outside the invariant:
+  id and `code: QUERY_FAILED` and naming no map (`TG-LIVE-006`), as a refused query over HTTP `/sync`
+  is with its item. (d) A pipeline built **without** the authorization layer is outside the invariant:
   `build_operation_pipeline` installs `AuthorizationLayer` only when it is given an evaluator. The
   callers that pass `None` are the bench load harness and tests; no shipped path builds such a
   pipeline.
@@ -4602,16 +4602,16 @@ weaker than a test.
 ### TG-TEN-001: With tenancy on, a client reaches only the names its tenant owns
 
 - **Scope:** the server binary's operation pipeline (which always installs the authorization layer,
-  as in TG-AUTHZ-001), its HTTP `/sync` query path and its event journal, with tenancy on
+  as in TG-AUTHZ-001), which the operations and the queries of HTTP `/sync` pass like a WebSocket's,
+  and its event journal, with tenancy on
   (`TOPGUN_TENANT_CLAIM` set), for operations of origin `Client`, `HttpClient` or `Anonymous`.
   **Excluded:** trusted origins; a pipeline built without an evaluator (bench, an embedder's
   `NetworkModule`), which has no boundary even with `tenant_claim` set; the admin API, which is the
   cross-tenant operator plane and refuses tenant tokens.
 - **Statement:** a tenant `t` owns a name `n` when `t` is non-empty and `n` starts with the bytes of
   `t` followed by `.` and at least one more byte (byte-wise, case-sensitive). With tenancy on, an
-  operation reaches a domain service, an HTTP `/sync` query reads a store, and a journal event
-  reaches a principal only if the principal carries a tenant and every name the operation, query
-  or event carries is owned by it: every op of an `OpBatch`, the map, topic or counter name the
+  operation reaches a domain service, and a journal event reaches a principal, only if the principal
+  carries a tenant and every name the operation or event carries is owned by it: every op of an `OpBatch`, the map, topic or counter name the
   operation is authorized on, and a lock name. `SqlQuery` names no map it can be held to and is
   refused. The exemptions are exactly: `Ping`, `PartitionMapRequest`, `GarbageCollect`,
   `TopicUnsubscribe` and the `*Unsubscribe` family need no tenant; `QuerySyncInit` and
@@ -4619,17 +4619,18 @@ weaker than a test.
   name-checked — the journal then keeps every event of a map the tenant does not own, at read
   before the page limit and at live delivery, with or without a policy. Enforced before the
   policy gate: no policy, `AllowAll` gate or admin subject widens it. Tenancy off, it does not
-  exist, except that an HTTP `/sync` query on a reserved map is refused either way.
+  exist.
 - **Stated limits:** a journal read or subscription without a map withholds other tenants' events
   but not their sequence numbers, so the gaps show when and how much other tenants write. A refusal
   on a single-message WebSocket path sends no frame (as in TG-NAME-002), except a refused
   `QUERY_SUB`, answered with one `QUERY_RESP { queryId, code: QUERY_FAILED }` whose text names no
-  map and no tenant (`TG-LIVE-006`; at the wire, `tenant-delete.test.ts`), and a refused search,
+  map and no tenant (`TG-LIVE-006`, over HTTP `/sync` with the query's item; at the wire,
+  `tenant-delete.test.ts`), and a refused search,
   answered with an error the same way (`TG-SRCH-001`). A refreshed token would
   carry no tenant and be refused (token refresh is not wired in production).
 - **Maintaining code:** `service/middleware/authorization.rs` `tenant_violation` and its call in
   `call_with_principal`; `service/domain/journal.rs` `JournalStore::visible`;
-  `network/handlers/http_sync.rs` `dispatch_queries`; `service/policy/mod.rs`
+  `network/handlers/http_sync.rs` `answer_query`, which hands the principal on; `service/policy/mod.rs`
   `PolicyEvaluator::with_tenancy` / `tenancy`; `bin/topgun_server.rs` sets `with_tenancy` from
   the value `NetworkConfig.tenant_claim` is built from; `topgun_core::types::tenant_owns`.
 - **Enforcing test:** `a_tenant_reaches_only_its_own_resources_whatever_the_policy`,
@@ -4641,7 +4642,7 @@ weaker than a test.
   `a_subscription_without_a_map_is_delivered_only_the_tenants_events` (`journal.rs`);
   `http_tenant_operations_on_another_tenants_map_are_refused_per_op`,
   `http_tenant_query_on_another_tenants_map_is_refused_whatever_the_policy` and
-  `http_query_without_a_tenant_or_on_a_reserved_map_is_refused` (`http_sync.rs`); at the wire,
+  `http_query_without_a_tenant_on_a_reserved_map_or_against_a_policy_is_refused` (`http_sync.rs`); at the wire,
   `tests/integration-rust/tenants.test.ts`.
 - **Violation consequence:** a client of one tenant reads, writes or subscribes to another tenant's
   maps, topics, counters or locks, or reads their mutations through the journal.
@@ -4993,8 +4994,7 @@ weaker than a test.
     slot with no entry until the key's next write, and a tombstone the prune index does not know.
   - **State a handler changed under a lock that does not poison** before it panicked.
   - **Containment of** a panic while unwinding, a stack overflow, an allocation failure, or a panic
-    outside a worker's operation: the WebSocket read loop and HTTP `/sync` queries (TODO-1091),
-    background tasks (TODO-804).
+    outside a worker's operation: the WebSocket read loop (TODO-1091), background tasks (TODO-804).
   - **A bound on log volume** under a client that triggers a panic at will, beyond the op budget
     (`TG-RATE-002`).
   - **Panicked operations in `topgun_operations_total`**, `topgun_operation_errors_total` and
@@ -6088,7 +6088,8 @@ weaker than a test.
 ### TG-LIVE-006: A QUERY_SUB holds the global worker only for its registration, its scan is bounded by its connection's lifetime and by the node's scan permits, every QUERY_SUB that fails is answered with a frame carrying its query id, and one connection's subscribes are bounded by its own slots
 
 - **Scope:** a `QUERY_SUB` (live or one-shot) a WebSocket client sends to one node, from
-  `dispatch_one_message` through the global worker to its answer; the order in which the global
+  `dispatch_one_message` through the global worker to its answer; a query of a `POST /sync` request,
+  which `dispatch_queries` runs as a one-shot `QUERY_SUB` (f); the order in which the global
   worker receives one connection's `QUERY_SUB`s and `QUERY_UNSUB`s, and its `SEARCH_SUB`s,
   `SEARCH_UNSUB`s, `HYBRID_SEARCH_SUB`s and `HYBRID_SEARCH_UNSUB`s; and the re-snapshots of
   `TG-LIVE-004`, which share the scan permits.
@@ -6172,6 +6173,21 @@ weaker than a test.
   two subscribe slot gauges, the two node-permit waiter gauges of (b),
   `topgun_query_sub_failures_total{kind}` with every error kind and `unreadable_query` (every error
   answer sent).
+  (f) **Over HTTP `/sync`.** Each item of `queries` that has a `queryId` that is a string gets exactly
+  one item in `queryResults`, in the order asked, with the payload a `QUERY_RESP` would carry; an item
+  without one is skipped. The items are decoded one by one after the body, each in the frame a socket
+  would bring it in, so one that cannot be read gets the answer of (d) and harms no other; `snapshotOnly`
+  is taken as `true`. The queries run after the request's operations, one after the other, by (a) to (d)
+  as one-shots. In the place of the connection the operation carries the sender of one answer
+  (`SubscribeSlot`): the task sends its payload there, nothing is registered, and no connection or slot
+  is involved. The caller has left when the receiver is gone, with a dropped request or at the deadline:
+  then a task ends as at a cancelled token, its scan aborted and its permits back, and a query still in
+  the worker's inbox starts none. The handler awaits the dispatch first, whose error is the answer, and
+  only then the receiver; a sender that is gone without an answer is `QUERY_FAILED` of kind `internal`
+  at once. The queries of one request have 20 s together from where the handler began: the one that runs
+  then, and each one behind it, which is not started, gets `QUERY_FAILED` of kind `timeout`, so the
+  acknowledgement of the operations is not lost to the 30 s limit of the HTTP layer. Whoever builds a
+  failure counts it, once.
   **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
   `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
   (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
@@ -6242,10 +6258,12 @@ weaker than a test.
     cannot be encoded: no reachable input makes that encode fail, so the branch is read, not shown.
 - **Maintaining code:** `service/dispatch.rs` — `PartitionDispatcher::enqueue` (the synchronous
   `try_send` into the worker's inbox) and `EnqueuedOperation`;
+  `network/handlers/http_sync.rs` — `dispatch_queries`, `decode_query`, `answer_query`;
   `service/domain/query.rs` — `subscribe_prefix`, `spawn_subscribe_task`,
   `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
   `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
-  `query_sub_failed_frame`, `unreadable_query_frame`, `QueryService::resnapshot` (its scan permit);
+  `query_sub_failed_frame`, `unreadable_query_frame`, `Asker`, `QueryService::answer`,
+  `QueryService::resnapshot` (its scan permit);
   `acquire_subscribe_slot`, `SUBSCRIBE_SLOT_WAITERS`, `SUBSCRIBE_SLOTS_PER_CONNECTION`;
   `service/operation.rs` — `SubscribeSlot`;
   `network/handlers/websocket.rs` — `dispatch_one_message` (the `QUERY_SUB` error arms, the slot
@@ -6287,9 +6305,18 @@ weaker than a test.
   `a_live_subscribe_waits_for_a_full_outbound_queue`,
   `a_live_subscribe_waiting_for_its_queue_ends_with_its_connection`,
   `a_stalled_reader_holds_no_node_permit`,
-  `a_one_shot_answer_parked_on_a_full_queue_holds_no_node_permit` (`query.rs`);
+  `a_one_shot_answer_parked_on_a_full_queue_holds_no_node_permit`,
+  `a_one_shot_without_a_connection_is_answered_to_its_caller`,
+  `a_one_shot_ends_when_its_caller_leaves`,
+  `a_subscribe_with_nobody_to_send_to_is_an_error` (`query.rs`);
+  `a_subscribe_slot_gives_its_one_content_to_one_taker` (`operation.rs`);
+  `queries_past_the_deadline_time_out_and_the_operations_are_acknowledged`,
+  `a_dropped_request_ends_its_query`, `a_query_that_loses_its_answer_fails_at_once`,
+  `a_failed_scan_fails_only_its_own_query`, `a_query_without_a_free_task_is_overloaded`,
+  `an_unreadable_query_is_answered_alone` (`http_sync.rs`);
   `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
-  at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `search-values.test.ts` (a live
+  at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `http-queries.test.ts` (f),
+  `search-values.test.ts` (a live
   search left in the turn it was opened in), `map-name-refusal.test.ts`,
   `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
   `query-snapshot-overflow.test.ts` (liveness suite).
@@ -6852,8 +6879,8 @@ weaker than a test.
   the device, own writes, `allowLocal`) and `matches_query` and the `Filter` vertex of the server (live
   updates, first answers); a predicate alone, in `evaluatePredicate` of the TypeScript core (the
   better-auth adapter) and `evaluate_predicate` of the server (the filters of vector and hybrid search);
-  the filter over HTTP `/sync` (`evaluate_where`); and the conditions of permission policies, which the
-  server evaluates with the same leaves.
+  and the conditions of permission policies, which the server evaluates with the same leaves. A query over
+  HTTP `/sync` is evaluated as a `QUERY_SUB` (`TG-LIVE-006`).
 - **Statement:** for a record and a filter a client can send, both give the same answer, the server's:
   (a) *Paths.* A dot is always a step into a field an object holds itself. Nothing is read from an array,
   a text or a prototype, and a field whose own name holds a dot is not tried. `auth.…` is a field too.
@@ -6871,9 +6898,8 @@ weaker than a test.
   entry every record matches. If a query has `where` and a predicate, both must hold.
   (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
   record holds under that name, and `_key.x` names nothing. A first answer asks the record itself and not
-  the row that carries it, so a record that is not an object has no field `_value`. Over HTTP `/sync`, in
-  the filters of vector and hybrid search, in a policy and in a direct call without a key `_key` is a
-  field.
+  the row that carries it, so a record that is not an object has no field `_value`. In the filters of
+  vector and hybrid search, in a policy and in a direct call without a key `_key` is a field.
   (h) *Policies.* A condition answers as before (a) to (g) were stated, but that objects are compared as
   in (c), whatever the order of their names, because the store sorts them: a null element of a list
   equals a null, `auth` is the caller, every pattern is compiled, and a malformed node, and a record field
@@ -7042,8 +7068,8 @@ weaker than a test.
   (f) *Cost of a `/sync` request.* One for each operation, each query and each decoded
   `opOriginFloors` entry it carries, at least one, saturating; an entry is charged whether or
   not the request is authenticated, and an authenticated one inserts replay evidence like an op
-  (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched by the
-  handler and are not charged; a change that dispatches them must charge them.
+  (`TG-SYNC-005` (i)). A query is charged before it is decoded, so one that cannot be read costs
+  the same.
 - **Not claimed:**
   - **Per node.** In cluster mode each node keeps its own table; a principal connected to k nodes
     gets up to k budgets. Cluster-wide budgets need the control plane (TODO-850).
@@ -7078,8 +7104,7 @@ weaker than a test.
     distinct live subject), not measured: no per-connection memory baseline exists.
   - **Frames and requests that are not charged:** Phase-1 frames before authentication (bounded
     by `auth_timeout`), `DEVICE_HELLO` (handled before the charge), an undecodable frame or body,
-    `/sync` `sync_maps` and `searches` (not dispatched by the handler), cluster peer traffic
-    (`handle_socket` registers only `ConnectionKind::Client`), and server-internal dispatch with
+    cluster peer traffic (`handle_socket` registers only `ConnectionKind::Client`), and server-internal dispatch with
     no caller (the expiry sweep dispatches through the dispatcher directly).
   - **Work before a refusal.** A `/sync` request's token verification, custom validator
     included, and the decode of its body (at most 2 MiB) run before the charge can refuse it.
@@ -7156,8 +7181,8 @@ weaker than a test.
 | `an_unparsable_rightmost_entry_is_no_forwarded_address` (`network/rate_limit.rs`) | (a): behind a trusted proxy only the rightmost `X-Forwarded-For` entry is read; `1.2.3.4, unknown` and `1.2.3.4, 5.6.7.8:443` are the peer, or `X-Real-IP` when it parses. Shown red on the mutant that walks left to the first entry that parses and on the one that ignores `X-Real-IP` when the header is present but its rightmost entry does not parse | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `an_untrusted_forwarded_header_does_not_split_the_budget`, `a_trusted_forwarded_header_is_the_client_address` | **(a) at the upgrade handler**, real sockets: without a trusted proxy two connections with different `X-Forwarded-For` are the one peer; with one, a forwarded address equal to the peer's shares its budget and another forwarded address does not. Shown red on the mutant that passes no peer and on the one that always trusts the header | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `a_websocket_refusal_is_counted` | (d): one refused frame renders `topgun_op_rate_refusals_total{transport="ws"} 1`. Shown red on the mutant without the increment | CI (`cargo test`) |
-| `a_sync_request_costs_its_operations_and_queries`, `an_empty_poll_costs_one`, `a_huge_request_cost_saturates` (`network/handlers/http_sync.rs`) | (f): one per operation and per query, at least one, saturating; `sync_maps` and `searches` cost nothing. Shown red on the mutants that cost the operations only, that drop the floor, and that wrap instead of saturating, in that order | CI (`cargo test`) |
-| `a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing` (`network/handlers/http_sync.rs`) | **(d) on `/sync`**: 429, `Retry-After` of the deficit, the JSON body, no operation recorded and no store scanned, no token taken. Shown red on the mutants that charge after the operations' dispatch, after both dispatches, and that answer 200 with an in-body error | CI (`cargo test`) |
+| `a_sync_request_costs_its_operations_and_queries`, `an_empty_poll_costs_one`, `a_huge_request_cost_saturates` (`network/handlers/http_sync.rs`) | (f): one per operation and per query, at least one, saturating; a query that cannot be read costs one too. Shown red on the mutants that cost the operations only, that drop the floor, and that wrap instead of saturating, in that order | CI (`cargo test`) |
+| `a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing` (`network/handlers/http_sync.rs`) | **(d) on `/sync`**: 429, `Retry-After` of the deficit, the JSON body, no operation and no query recorded, no token taken. Shown red on the mutants that charge after the operations' dispatch, after both dispatches, and that answer 200 with an in-body error | CI (`cargo test`) |
 | `a_sync_requests_floors_entries_are_charged`, `a_sync_requests_floors_entries_drain_the_budget` (`network/handlers/http_sync.rs`) | (f) for floors: 64 entries cost 64, 2 operations + 1 query + 3 entries cost 6, an empty floors map costs 1; with paused time and a 64-token budget, a request of 64 entries is answered 200 and the next request of one operation 429, with nothing dispatched. Shown red on the tree before the floors charge (1, 3; 200) and on the mutant that leaves the floors out of `sync_cost` | CI (`cargo test`) |
 | `require_auth_answers_401_before_any_charge`, `a_secret_answers_401_before_the_decoding_and_any_charge`, `a_malformed_body_is_not_charged`, `a_router_without_connect_info_still_answers` (`network/handlers/http_sync.rs`) | (d): 401 and 400 are answered before the charge; a router served without connect info answers. Shown red on the mutants that charge before `enforce_auth` (the first two), that charge before the decode, and that make the peer address a mandatory extractor, in that order | CI (`cargo test`) |
 | `tests/rate_limit_subject_integration.rs` :: `websocket_and_sync_of_one_principal_share_one_budget`, `a_sync_flood_is_throttled` | **(b) across the transports**: `/sync` finds what the socket spent and the socket what `/sync` spent; another `sub` does not; a flood gets the burst plus the refill. Shown red on the mutant with a separate table for HTTP (the first) and on the one that answers 200 (both) | CI (`cargo test`) |
@@ -7881,9 +7906,11 @@ weaker than a test.
 
 ### TG-READ-001: A whole-map read sees every stored record, not only the resident ones
 
-- **Scope:** `RecordStoreFactory::scan_merged` / `scan_merged_batches` and their callers: the HTTP
-  `/sync` query, the full-text index population, and hybrid `exact` (request and live
-  re-evaluation).
+- **Scope:** `RecordStoreFactory::scan_merged` / `scan_merged_batches` and their callers: the
+  full-text index population, and hybrid `exact` (request and live re-evaluation). **Excluded:** the scan
+  of a query, `QUERY_SUB` and with it HTTP `/sync`: it merges stored and resident rows in
+  `dag/processors.rs`, and where the store's scan fails it answers with the resident rows alone
+  (TODO-533).
 - **Statement:** the read takes a snapshot of the resident records, then streams the data store's
   `scan_values` / `scan_values_batched` to the end. A scanned row of a resident key is skipped when
   both copies are `Lww` and the scanned timestamp is `<=` the resident one, or when either copy is
@@ -7893,7 +7920,7 @@ weaker than a test.
   into any record store or engine (no hydration, no `get`; every store's `size()` is unchanged). A
   key whose last write is a delete is not emitted: the engine remove takes it out of the resident
   set and the write-behind scan overlay emits no staged delete (`TG-WB-008`, clause 4). A scan
-  error fails the whole read (a 500 entry for the `/sync` query, an error for search and hybrid),
+  error fails the whole read (an error for search and hybrid),
   never a partial or resident-only answer. A full-text population records the map "populated"
   only after a swap whose scan no write overlapped: it clears the map's `needs_population` flag
   and reads the map's write generation before the resident snapshot, every non-backup observer
@@ -7929,7 +7956,6 @@ weaker than a test.
   `tg_read_001_population_survives_a_dropped_search`,
   `tg_read_001_a_skipped_write_during_population_blocks_populated`,
   `tg_read_001_an_enqueued_write_during_population_blocks_populated` (`search/mod.rs`, AC18); also
-  `a_failed_store_scan_fails_only_its_own_query` (`http_sync.rs`),
   `tg_read_001_exact_returns_a_stored_key_the_index_misses` (`search/hybrid.rs`) and, in
   `search/mod.rs`, `tg_read_001_notifier_scans_each_dirty_map_once_per_pass`,
   `tg_read_001_a_failed_population_answers_errors_and_registers_nothing`,
@@ -7937,14 +7963,14 @@ weaker than a test.
   `tg_read_001_an_indexer_panic_after_the_last_batch_swaps_nothing`,
   `tg_read_001_notifier_passes_run_no_population`,
   `live_search_population_during_subscribe_keeps_writes_indexed_meanwhile`.
-- **Integration tests:** `tests/integration-rust/stored-read-paths.test.ts` —
-  `AC1: /sync returns every stored record, and the filtered ones`,
+- **Integration tests:** `tests/integration-rust/stored-read-paths.test.ts`, whose `/sync` reads
+  are the query scan beside these paths —
   `AC2: SEARCH finds stored records`,
   `AC3: hybrid exact, fullText and includeValue see stored records despite the index`,
   `AC4(a): a key removed before the restart appears in no read path`,
   `AC4(b): deleting a non-resident key after the restart removes it from search and /sync`,
   `AC5: after eviction /sync, SEARCH and hybrid exact still return every record`.
-- **Violation consequence:** after a restart or eviction, `/sync`, full-text search or hybrid
+- **Violation consequence:** after a restart or eviction, full-text search or hybrid
   `exact` silently omit stored records, or a search answers from an index that a concurrent write
   left incomplete.
 - **Discovered by:** SPEC-398b2 (TODO-897); fixed by SPEC-401a.
@@ -8345,9 +8371,8 @@ weaker than a test.
      PUT is acknowledged; the server ends with B's PUT (arrival order), and at the acknowledgement B
      adopts it under the server's stamp (`TG-LWW-002`) — a stampless acknowledgement leaves the key
      unconfirmed, and the next server record of the key is adopted.
-  8. HTTP `/sync`: the Rust handler never fills `deltas` (`HttpSyncResponse` is built from
-     `Default` and only acks and query results are added, `network/handlers/http_sync.rs`), so no
-     REMOVE delta reaches a client over `/sync` from this server.
+  8. HTTP `/sync` carries no changes of maps (`HttpSyncResponse` holds acks, query answers and
+     errors, `core-rust/src/messages/http_sync.rs`), so no REMOVE delta reaches a client over it.
   9. A REMOVE dropped by slow-consumer back-pressure (`try_send_broadcast` drops on a full
      channel, `network/connection.rs`) leaves the key, as for an offline client.
   10. A pending local REMOVE whose `recordOperation` has not committed when the event is applied:
