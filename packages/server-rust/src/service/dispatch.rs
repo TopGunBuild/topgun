@@ -8,6 +8,12 @@
 //! - `partition_id = Some(id)` → `workers[id % worker_count]`
 //! - `partition_id = None`     → dedicated global worker
 
+use std::any::Any;
+use std::future::{poll_fn, Future};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::pin;
+use std::task::Poll;
+
 use tokio::sync::{mpsc, oneshot};
 use tower::Service;
 use tracing::info;
@@ -119,8 +125,9 @@ impl PartitionDispatcher {
     ///
     /// Returns `OperationError::Overloaded` immediately if the target worker's
     /// channel is full (non-blocking rejection). Returns
-    /// `OperationError::Internal` if the channel is closed (worker crashed) or
-    /// if the worker's response channel is dropped before sending a result.
+    /// `OperationError::Internal` if the operation's handler panicked, if the
+    /// channel is closed, or if the worker's response channel is dropped before
+    /// sending a result.
     pub async fn dispatch(
         &self,
         operation: Operation,
@@ -157,8 +164,51 @@ impl PartitionDispatcher {
 // Worker task
 // ---------------------------------------------------------------------------
 
+/// The message of a caught panic, for the log.
+///
+/// Cut, because it may hold a client's value. Log it `Debug`-formatted, so that
+/// a line break in it cannot forge a log line.
+pub(crate) fn panic_text(payload: Box<dyn Any + Send>) -> String {
+    let message = if let Some(message) = payload.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "<panic payload was neither &str nor String>"
+    };
+    let text = message.chars().take(256).collect();
+    // A payload's own `Drop` may panic, and so may the one that yields. Either
+    // would end the task this function keeps alive.
+    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
+    }
+    text
+}
+
+/// Awaits `work` and gives a panic in it as its message, so that the panic ends
+/// this work and not the task that goes on to serve other clients.
+///
+/// The caller answers for the state `work` shares with others: an unwind
+/// releases the guards that were held and undoes nothing.
+pub(crate) async fn catch_panic<T>(work: impl Future<Output = T>) -> Result<T, String> {
+    let mut work = pin!(work);
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            // Ready, so a future that has panicked is not polled again.
+            Err(payload) => Poll::Ready(Err(panic_text(payload))),
+        },
+    )
+    .await
+}
+
 /// Spawn a worker task that owns `pipeline` and processes `DispatchRequest`s
 /// received from `rx` until the sender side is dropped.
+///
+/// A panic in an operation's handler ends that operation and not the worker: it
+/// is logged and answered with [`OperationError::Internal`], and the worker goes
+/// on to the next request. All searches and queries of a node share one worker,
+/// so without this one request could end them for every client.
 fn spawn_worker(
     mut pipeline: OperationPipeline,
     mut rx: mpsc::Receiver<DispatchRequest>,
@@ -170,15 +220,41 @@ fn spawn_worker(
             response_tx,
         }) = rx.recv().await
         {
-            // Poll the service until it is ready, then call it.
-            // BoxService requires `&mut self`, which we hold exclusively here.
-            use std::future::poll_fn;
+            // Read before the operation moves. The operation itself is never
+            // logged, because it holds a client's data.
+            let ctx = operation.ctx();
+            let (call_id, service, partition) = (ctx.call_id, ctx.service_name, ctx.partition_id);
 
-            let poll_result = poll_fn(|cx| pipeline.poll_ready(cx)).await;
-            let result = match poll_result {
-                Ok(()) => pipeline.call(operation).await,
-                Err(e) => Err(e),
-            };
+            // `poll_ready`, the synchronous part of `call` and the future it
+            // returns are one block, because a handler may panic in any of them.
+            // BoxService requires `&mut self`, which we hold exclusively here.
+            //
+            // The pipeline can be used again after a panic: no layer keeps state
+            // of a call in itself, and the load-shed permit is released on drop.
+            // A handler that panics half way leaves what it had done, as one that
+            // returns an error half way does; its caller gets the error and may
+            // send the operation again. An index that must not be seen half
+            // written is repaired where it is written.
+            let outcome = catch_panic(async {
+                poll_fn(|cx| pipeline.poll_ready(cx)).await?;
+                pipeline.call(operation).await
+            })
+            .await;
+
+            let result = outcome.unwrap_or_else(|panic_message| {
+                tracing::error!(
+                    worker = %name,
+                    service,
+                    call_id,
+                    ?partition,
+                    ?panic_message,
+                    "an operation's handler panicked; the operation is answered with an \
+                     internal error and the worker keeps serving"
+                );
+                Err(OperationError::Internal(anyhow::anyhow!(
+                    "the operation's handler panicked"
+                )))
+            });
 
             // Ignore send errors: the caller may have timed out and dropped
             // the oneshot receiver before the worker finished.
@@ -195,12 +271,10 @@ fn spawn_worker(
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
     use std::pin::Pin;
-    use std::task::{Context, Poll};
+    use std::task::Context;
 
     use topgun_core::Timestamp;
-    use tower::Service;
 
     use super::*;
     use crate::service::middleware::pipeline::build_operation_pipeline;
@@ -356,6 +430,75 @@ mod tests {
         let op = make_op_with_partition(42, Some(0));
         let result = dispatcher.dispatch(op).await;
         assert!(matches!(result, Ok(OperationResponse::Ack { call_id: 42 })));
+    }
+
+    /// Where the stub handler panics; an operation with another `call_id` is
+    /// acknowledged.
+    const PANIC_IN_CALL: u64 = 1;
+    const PANIC_IN_FUTURE: u64 = 2;
+    const PANIC_AFTER_AN_AWAIT: u64 = 3;
+
+    struct PanickingService;
+
+    impl Service<Operation> for PanickingService {
+        type Response = OperationResponse;
+        type Error = OperationError;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<OperationResponse, OperationError>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, op: Operation) -> Self::Future {
+            let call_id = op.ctx().call_id;
+            assert!(call_id != PANIC_IN_CALL, "injected");
+            Box::pin(async move {
+                assert!(call_id != PANIC_IN_FUTURE, "injected");
+                tokio::task::yield_now().await;
+                assert!(call_id != PANIC_AFTER_AN_AWAIT, "injected");
+                Ok(OperationResponse::Ack { call_id })
+            })
+        }
+    }
+
+    /// One operation that panics gets an error, and the worker it shares with
+    /// others answers the next one.
+    #[tokio::test]
+    async fn a_panicking_handler_ends_its_operation_and_not_the_worker() {
+        let config = DispatchConfig {
+            worker_count: 1,
+            channel_buffer_size: 8,
+        };
+        // One permit, so a permit that a panic kept would refuse the next call.
+        let dispatcher = PartitionDispatcher::new(&config, || {
+            let mut router = OperationRouter::new();
+            router.register(service_names::CRDT, PanickingService);
+            let config = ServerConfig {
+                max_concurrent_operations: 1,
+                ..ServerConfig::default()
+            };
+            build_operation_pipeline(router, &config, None)
+        });
+
+        for partition_id in [None, Some(0)] {
+            for call_id in [PANIC_IN_CALL, PANIC_IN_FUTURE, PANIC_AFTER_AN_AWAIT] {
+                let answer = dispatcher
+                    .dispatch(make_op_with_partition(call_id, partition_id))
+                    .await;
+                assert_eq!(
+                    answer.expect_err("a panic is an error").to_string(),
+                    "internal error: the operation's handler panicked"
+                );
+                let next = dispatcher
+                    .dispatch(make_op_with_partition(42, partition_id))
+                    .await;
+                assert!(
+                    matches!(next, Ok(OperationResponse::Ack { call_id: 42 })),
+                    "the worker must go on after panic {call_id}, got: {next:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
