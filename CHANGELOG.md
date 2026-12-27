@@ -29,8 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   but empty, as `TOPGUN_ADMIN_PASSWORD=${TOPGUN_ADMIN_PASSWORD:-}` in a compose
   file gives. _To do:_ set a password. **If your server ran with an empty one,
   change `JWT_SECRET` as well:** an admin token from the login is valid for 24
-  hours, and the upgrade does not end it. All other tokens signed with the old
-  secret end too, so your users log in again.
+  hours, and the upgrade does not end it. If your app backend signs the tokens of
+  your users, give it the new secret at the same time, or their logins are
+  refused. All tokens signed with the old secret end, so your users log in again.
+  Where `JWT_SECRET` holds a PEM public key, there is nothing to change: such a
+  server accepts no token from the login.
 - **Records pushed by a reconnecting client go to subscribers only** — the
   OR-Map records a client pushes when it reconnects were sent to every open
   WebSocket, also to one that had not logged in and to one the policies allow no
@@ -72,18 +75,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after each restart, with the others, and before clients connect: it is checked
   when a client subscribes, and a subscription made earlier stays.
 
-- **One request can no longer stop searches and queries for everybody** — some
-  search requests ended a task that all clients of the server share, until the
-  restart. A request that fails in this way now ends alone, and the server logs
-  it at `ERROR`. _Affected:_ every server. Search requests are also held to
-  limits, which an app may notice:
+- **A search request that fails no longer ends searches and queries for
+  everybody** — some search requests ended a task that all clients of the server
+  share, until the restart. A request that fails in this way now ends alone, and
+  the server logs it at `ERROR`. A costly query can still delay the searches and
+  queries of other clients while it runs. _Affected:_ every server. Search
+  requests are also held to limits, which an app may notice:
   - A full-text search returns at most 10,000 results. A larger `limit` counts as
     10,000, and the answer does not say so. A `limit` of 0 returns no results.
   - A hybrid search whose query vector has another length than the vector index
     of the map, or holds `NaN` or infinity, is answered with an error.
   - A live hybrid search whose first search fails is answered with the error and
-    is not registered. Before, it got an empty result. _To do:_ correct the
-    request and subscribe again.
+    is not registered. Before, it got an empty result. The live search of the 2.x
+    client does not report the error and stays empty, so look for it in what the
+    server sends. _To do:_ correct the request and subscribe again.
 - **Large messages before the login are dropped** — on a server with a
   `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
   is dropped before it is decoded. Nothing changes after the login. _To do:_
