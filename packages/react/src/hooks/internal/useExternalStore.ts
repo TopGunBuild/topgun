@@ -25,8 +25,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 type Subscribe = (onStoreChange: () => void) => () => void;
 
 // React 18 exposes useSyncExternalStore as a named export; older versions do not.
-const nativeUSES = (React as { useSyncExternalStore?: <T>(s: Subscribe, g: () => T) => T })
-  .useSyncExternalStore;
+const nativeUSES = (
+  React as {
+    useSyncExternalStore?: <T>(s: Subscribe, g: () => T, getServerSnapshot: () => T) => T;
+  }
+).useSyncExternalStore;
 
 function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T): T {
   // Seed from the snapshot so the first render reflects the cached value,
@@ -67,10 +70,19 @@ function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () =
  * keyed by the store identity) and `getSnapshot` MUST return a cached value
  * that only changes identity when the store actually changes — otherwise React
  * re-subscribes / re-renders on every pass.
+ *
+ * `getServerSnapshot` is for rendering on a server, where React throws without it, and for the render
+ * that takes the page over in the browser. The two must agree, or React drops the served page. So a
+ * store that may hold data on one side only passes what it says when it is empty; the browser's data
+ * comes with the render after. The default is for a store that is new, and so empty, on both sides.
  */
-export function useExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T): T {
+export function useExternalStore<T>(
+  subscribe: Subscribe,
+  getSnapshot: () => T,
+  getServerSnapshot = getSnapshot,
+): T {
   const impl = nativeUSES ?? fallbackUseSyncExternalStore;
-  return impl(subscribe, getSnapshot);
+  return impl(subscribe, getSnapshot, getServerSnapshot);
 }
 
 /**
@@ -85,7 +97,10 @@ export function useExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T):
  * `notify` schedules a re-render after the caller mutates `ref.current`.
  * `getSnapshot` MUST return a referentially-stable value between notifies.
  */
-export function useLocalStore<T>(getSnapshot: () => T): [T, () => void] {
+export function useLocalStore<T>(
+  getSnapshot: () => T,
+  getServerSnapshot = getSnapshot,
+): [T, () => void] {
   const listenersRef = useRef(new Set<() => void>());
 
   const subscribe = useCallback<Subscribe>((onStoreChange) => {
@@ -100,7 +115,7 @@ export function useLocalStore<T>(getSnapshot: () => T): [T, () => void] {
     for (const l of listenersRef.current) l();
   }, []);
 
-  const value = useExternalStore(subscribe, getSnapshot);
+  const value = useExternalStore(subscribe, getSnapshot, getServerSnapshot);
   return [value, notify];
 }
 

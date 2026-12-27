@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
   until the connection ended.
+- **Fixed (react): the hooks render on a server again.** Since they read through `useSyncExternalStore`,
+  not released yet, `useQuery`, `useMap` and most other hooks threw `Missing getServerSnapshot` in
+  `renderToString`, and so in frameworks that render on a server.
 - **Fixed (react): `useSearch` and `useHybridSearchSubscribe`.** `loading` stayed `true` for ever after
   the text had changed, and was `false` before the first answer. An emptied field could show rows, and
   the same text typed again none. Options written in the call that hold an object, such as `boost` or

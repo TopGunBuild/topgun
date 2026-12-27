@@ -63,7 +63,12 @@ export function useLiveSearch<O>(
   );
 
   const entryRef = useRef({ search, shown: search.start });
-  const [entry, notify] = useLocalStore(useCallback(() => entryRef.current, []));
+  // The connection of the server's client is not that of the browser's.
+  const served = useMemo(() => ({ search, shown: WAITING }), [search]);
+  const [entry, notify] = useLocalStore(
+    useCallback(() => entryRef.current, []),
+    () => served,
+  );
 
   useEffect(() => {
     if (!search.query) return;

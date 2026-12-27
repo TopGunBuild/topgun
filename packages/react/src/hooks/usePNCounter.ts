@@ -90,7 +90,7 @@ export function usePNCounter(name: string): UsePNCounterResult {
     [counter],
   );
   const getSnapshot = useCallback(() => counter.get(), [counter]);
-  const value = useExternalStore(subscribe, getSnapshot);
+  const value = useExternalStore(subscribe, getSnapshot, () => 0);
 
   // `loading` is "true until the first value is observed". Track it with a tiny
   // effect that flips false once the counter notifies (mirrors the previous

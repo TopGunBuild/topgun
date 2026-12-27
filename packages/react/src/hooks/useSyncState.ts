@@ -48,5 +48,5 @@ export function useSyncState(mapName: string, key: string): RecordSyncState {
     [client, mapName, key],
   );
 
-  return useExternalStore(subscribe, getSnapshot);
+  return useExternalStore(subscribe, getSnapshot, () => 'synced');
 }
