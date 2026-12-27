@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordinary writes do, and not back to the client that pushed them. _Affected:_
   apps with OR-Maps. A client that only holds an OR-Map (`client.getORMap(name)`)
   and has no query on it gets such records when it next reconnects. _To do:_
-  subscribe to `client.query(name, {})` where they are needed at once.
+  subscribe to `client.query(name, {})` where they are needed at once. As before,
+  a connection that cannot keep up with a large push misses some of them until it
+  reconnects.
 - **Policies cover topic subscriptions, counter reads and vector searches** —
   a server with policies let every client read every topic and every counter,
   and decided a `VECTOR_SEARCH` message without looking at its map. Each is now a
