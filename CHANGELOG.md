@@ -10,28 +10,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.2.2] - Unreleased
 
+> A patch of the server, `@topgunbuild/server` 2.2.x. Upgrade every server that
+> clients you do not trust can reach. The store format is unchanged and no
+> client needs a new version. **2.2.2 does not have every security repair of
+> 3.0.0.**
+
 ### Security
 
+- **`POST /sync` needs a valid token on a server with a `JWT_SECRET`** — it
+  served requests without one, while the WebSocket of the same server refused
+  them. Such a request now gets 401 and nothing of it is applied. _Affected:_
+  every server with a `JWT_SECRET`. _To do:_ your own callers of `/sync` must
+  send `Authorization: Bearer <token>`; the HTTP mode of the client does so
+  already. A server with `TOPGUN_NO_AUTH=1` serves everybody, as before.
+- **An empty `TOPGUN_ADMIN_PASSWORD` admits nobody** — an empty value was taken
+  as the password. It now counts as not set, and the login answers 500
+  `admin password not configured`. _Affected:_ servers where the variable is set
+  but empty, as `TOPGUN_ADMIN_PASSWORD=${TOPGUN_ADMIN_PASSWORD:-}` in a compose
+  file gives. _To do:_ set a password. **If your server ran with an empty one,
+  change `JWT_SECRET` as well:** an admin token from the login is valid for 24
+  hours, and the upgrade does not end it. All other tokens signed with the old
+  secret end too, so your users log in again.
 - **Records pushed by a reconnecting client go to subscribers only** — the
   OR-Map records a client pushes when it reconnects were sent to every open
   WebSocket, also to one that had not logged in and to one the policies allow no
   read. They now go to the connections with a live query on that map, as
-  ordinary writes do, and not back to the client that pushed them. A client that
-  only holds an OR-Map (`client.getORMap(name)`) and has no query on it gets
-  such records with its next sync; subscribe to `client.query(name, {})` to get
-  them at once.
+  ordinary writes do, and not back to the client that pushed them. _Affected:_
+  apps with OR-Maps. A client that only holds an OR-Map (`client.getORMap(name)`)
+  and has no query on it gets such records when it next reconnects. _To do:_
+  subscribe to `client.query(name, {})` where they are needed at once.
 - **Policies cover topic subscriptions, counter reads and vector searches** —
   a server with policies let every client read every topic and every counter,
   and decided a `VECTOR_SEARCH` message without looking at its map. Each is now a
-  `read` of the topic, the counter or the map by its name. **On a server with
-  policies, apps that use topics, counters or vector searches need a permission
-  to read them. Without it a client is told nothing: no message of the topic
-  arrives and the counter keeps its local value.** (The packaged server does not
-  answer `VECTOR_SEARCH` at all, before and after this release; hybrid searches
-  were decided by their map already.) Servers without policies
-  and clients with the role `admin` are not affected. The permission is an
-  ordinary policy whose `mapPattern` is the name, sent with a token of the role
-  `admin`:
+  `read` of the topic, the counter or the map by its name. (The packaged server
+  does not answer `VECTOR_SEARCH` at all, before and after this release; hybrid
+  searches were decided by their map already.) _Affected:_ servers with policies;
+  without policies, and for clients with the role `admin`, nothing changes.
+  _To do:_ **on a server with policies, allow the `read` of every topic and
+  counter your app uses.** A refused client is not told: no message of the topic
+  arrives, and its request for the counter gets no answer. A client that may
+  `write` a counter also receives its value and its later changes, without a
+  `read`.
+
+  The permission is an ordinary policy whose `mapPattern` is the name, sent with
+  a token of the role `admin`. **Only for servers that already have policies:**
+  the first policy of a server denies everything it does not allow, all maps
+  included, to every client but admins.
 
   ```bash
   curl -X POST http://localhost:8080/api/admin/policies \
@@ -45,9 +69,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   need `write`, as before. Policies are kept in memory, so send this one again
   after each restart, with the others, and before clients connect: it is checked
   when a client subscribes, and a subscription made earlier stays.
+
+- **One request can no longer stop searches and queries for everybody** — some
+  search requests ended a task that all clients of the server share, until the
+  restart. A request that fails in this way now ends alone, and the server logs
+  it at `ERROR`. _Affected:_ every server. Search requests are also held to
+  limits, which an app may notice:
+  - A full-text search returns at most 10,000 results. A larger `limit` counts as
+    10,000, and the answer does not say so. A `limit` of 0 returns no results.
+  - A hybrid search whose query vector has another length than the vector index
+    of the map, or holds `NaN` or infinity, is answered with an error.
+  - A live hybrid search whose first search fails is answered with the error and
+    is not registered. Before, it got an empty result. _To do:_ correct the
+    request and subscribe again.
 - **Large messages before the login are dropped** — on a server with a
   `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
-  is dropped before it is decoded. Nothing changes after the login.
+  is dropped before it is decoded. Nothing changes after the login. _To do:_
+  nothing, unless your login message with its token is larger than that.
 
 ## [2.0.0] - 2026-05-23
 
