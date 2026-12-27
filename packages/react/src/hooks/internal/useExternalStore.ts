@@ -25,8 +25,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 type Subscribe = (onStoreChange: () => void) => () => void;
 
 // React 18 exposes useSyncExternalStore as a named export; older versions do not.
-const nativeUSES = (React as { useSyncExternalStore?: <T>(s: Subscribe, g: () => T) => T })
-  .useSyncExternalStore;
+const nativeUSES = (
+  React as {
+    useSyncExternalStore?: <T>(s: Subscribe, g: () => T, getServerSnapshot: () => T) => T;
+  }
+).useSyncExternalStore;
 
 function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T): T {
   // Seed from the snapshot so the first render reflects the cached value,
@@ -70,7 +73,9 @@ function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () =
  */
 export function useExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T): T {
   const impl = nativeUSES ?? fallbackUseSyncExternalStore;
-  return impl(subscribe, getSnapshot);
+  // The third argument is for rendering on a server, where React throws without it, and for the
+  // render that takes the page over in the browser. Both read the store like any other render.
+  return impl(subscribe, getSnapshot, getSnapshot);
 }
 
 /**
