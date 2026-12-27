@@ -87,7 +87,7 @@ describe.each([
 
     await two.calls[0].resolve(['own']);
     expect(last()).toEqual(['own', false, undefined]);
-    await one.calls[2].resolve(['later']);
+    await one.calls[2].reject(new Error('later'));
     expect(last()).toEqual(['own', false, undefined]);
   });
 
