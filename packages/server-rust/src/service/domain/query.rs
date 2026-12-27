@@ -3557,7 +3557,7 @@ impl QueryService {
             .unwrap_or(false);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         let now = self.record_store_factory.now_ms();
-        let mut kept: Vec<(String, f64, rmpv::Value)> = Vec::with_capacity(k);
+        let mut kept: Vec<(String, f64, rmpv::Value)> = Vec::with_capacity(k.min(scored.len()));
         for (key, score) in scored {
             if kept.len() == k {
                 break;
@@ -5735,6 +5735,50 @@ mod tests {
                 resp.results.iter().map(|r| r.score).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// TG-SRCH-003 (d): what a vector search allocates follows the candidates it
+    /// has, not the `k` it was sent.
+    ///
+    /// A local allocation proof, not a CI guard: CI never enables `count-alloc`,
+    /// and the counters are process-global, so it is meaningful only when run
+    /// alone and single-threaded:
+    /// `cargo test --release -p topgun-server --lib --features count-alloc -- --ignored --test-threads=1 count_alloc_`
+    #[cfg(feature = "count-alloc")]
+    #[tokio::test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    async fn count_alloc_vector_search_reserves_for_its_candidates() {
+        let (svc, index_registry) =
+            make_svc_with_vector_index("maps", "embedding", 2, DistanceMetric::Cosine);
+        let vi = index_registry.get_vector_index("embedding").unwrap();
+        for i in 1u8..=10 {
+            index_and_store(&svc, &vi, &format!("k{i}"), &[f32::from(i), 1.0]).await;
+        }
+        vi.commit_pending();
+        let mut bytes = Vec::new();
+        for k in [10, 10, u32::MAX] {
+            let op = Operation::VectorSearch {
+                ctx: make_ctx(None),
+                payload: VectorSearchPayload {
+                    id: "vs-alloc".to_string(),
+                    map_name: "maps".to_string(),
+                    index_name: Some("embedding".to_string()),
+                    query_vector: make_query_vec(&[0.9f32, 1.8f32]),
+                    k,
+                    ef_search: None,
+                    options: None,
+                },
+            };
+            let before = stats_alloc::INSTRUMENTED_SYSTEM.stats().bytes_allocated;
+            let resp = extract_vector_resp(Arc::clone(&svc).oneshot(op).await.unwrap());
+            bytes.push(stats_alloc::INSTRUMENTED_SYSTEM.stats().bytes_allocated - before);
+            assert_eq!((resp.error, resp.results.len()), (None, 10));
+        }
+        println!("count_alloc_vector_search k=10 and k=u32::MAX: {bytes:?} bytes");
+        assert!(
+            bytes[2] <= 2 * bytes[1],
+            "k sizes an allocation: {bytes:?} bytes"
+        );
     }
 
     #[tokio::test]

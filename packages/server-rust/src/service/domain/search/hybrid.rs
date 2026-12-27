@@ -75,6 +75,13 @@ pub enum HybridSearchError {
     /// result list (`TG-READ-001`).
     #[error("store scan failed: {0}")]
     Store(String),
+    /// The query vector, the caller's or the provider's, cannot be compared
+    /// with the vectors of the index (`TG-SRCH-003`).
+    #[error("the query vector does not have the length of this map's vector index")]
+    VectorLength,
+    /// With such a value every distance is meaningless (`TG-SRCH-003`).
+    #[error("the query vector holds a value that is not a finite number")]
+    VectorNotFinite,
 }
 
 /// Whether the `fullText` leg may start or join a population of the map's
@@ -357,6 +364,8 @@ impl HybridSearchEngine {
     /// Returns `HybridSearchError::NoEmbeddingProvider` when no `query_vector`
     /// is provided and no `EmbeddingProvider` is configured.
     /// Returns `HybridSearchError::Embedding` if the provider `embed()` call fails.
+    /// Returns `HybridSearchError::VectorLength` or `VectorNotFinite` when the
+    /// vector does not fit the map's vector index.
     async fn run_semantic(
         &self,
         index_registry: &IndexRegistry,
@@ -388,6 +397,16 @@ impl HybridSearchEngine {
             // Attribute discovered but index not yet built — skip gracefully.
             return Ok(Vec::new());
         };
+
+        // Checked on the handle that is searched, in every search and every
+        // notifier pass: an index can be made again with another length while a
+        // subscription lives, and a distance panics on unequal lengths.
+        if vec_slice.len() != usize::from(vector_index.dimension()) {
+            return Err(HybridSearchError::VectorLength);
+        }
+        if !vec_slice.iter().all(|value| value.is_finite()) {
+            return Err(HybridSearchError::VectorNotFinite);
+        }
 
         // ef_search = k * 2 follows the existing `handle_vector_search` convention
         // for balancing recall against search latency.
@@ -580,6 +599,49 @@ mod tests {
             .unwrap();
 
         assert!(results.is_empty());
+    }
+
+    /// TG-SRCH-003 (b): the vector of the caller or of the provider is held to
+    /// the index that is searched.
+    #[tokio::test]
+    async fn a_query_vector_that_does_not_fit_the_index_is_an_error() {
+        use topgun_core::vector::DistanceMetric;
+
+        const LENGTH: &str = "the query vector does not have the length of this map's vector index";
+        const FINITE: &str = "the query vector holds a value that is not a finite number";
+        let factory = make_empty_factory();
+        let svc = make_search_service(Arc::clone(&factory));
+        let provider = Arc::new(NoopEmbeddingProvider::new(&NoopConfig { dimension: 4 }));
+        let engine = HybridSearchEngine::new(svc, factory, Some(provider));
+        let registry = IndexRegistry::new();
+        registry.add_vector_index("v", 3, DistanceMetric::Cosine);
+
+        let cases: [(Option<&[f32]>, Option<&str>); 7] = [
+            (Some(&[1.0, 0.0, 0.0]), None),
+            (Some(&[1.0, 0.0]), Some(LENGTH)),
+            (Some(&[1.0, 0.0, 0.0, 0.0]), Some(LENGTH)),
+            (Some(&[]), Some(LENGTH)),
+            (Some(&[1.0, f32::NAN, 0.0]), Some(FINITE)),
+            (Some(&[1.0, 0.0, f32::INFINITY]), Some(FINITE)),
+            // The provider makes four values, the index has three.
+            (None, Some(LENGTH)),
+        ];
+        for (query_vector, error) in cases {
+            let answer = engine
+                .hybrid_search(HybridSearchParams {
+                    map_name: "test-map",
+                    index_registry: &registry,
+                    query_text: "hello",
+                    query_vector,
+                    predicate: None,
+                    methods: &[SearchMethod::Semantic],
+                    k: 10,
+                    include_value: false,
+                })
+                .await;
+            let text = answer.err().map(|error| error.to_string());
+            assert_eq!(text.as_deref(), error, "{query_vector:?}");
+        }
     }
 
     // -----------------------------------------------------------------------
