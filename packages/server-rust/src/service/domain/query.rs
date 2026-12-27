@@ -3505,6 +3505,10 @@ impl QueryService {
             Ok(v) => v,
             Err(e) => error_resp!(e),
         };
+        // With such a value every distance is meaningless (TG-SRCH-003).
+        if !query_f32.iter().all(|value| value.is_finite()) {
+            error_resp!(crate::service::domain::search::HybridSearchError::VectorNotFinite);
+        }
 
         // 5. Run ANN search in spawn_blocking to keep tokio worker responsive.
         let k = payload.k as usize;
@@ -5850,6 +5854,35 @@ mod tests {
             "expected error for dimension mismatch"
         );
         assert!(resp.results.is_empty());
+    }
+
+    /// TG-SRCH-003 (b): with such a value every distance is meaningless.
+    #[tokio::test]
+    async fn a_vector_search_with_a_value_that_is_not_finite_is_an_error() {
+        let (svc, index_registry) =
+            make_svc_with_vector_index("maps", "embedding", 2, DistanceMetric::Cosine);
+        let vi = index_registry.get_vector_index("embedding").unwrap();
+        vi.insert("k1", &make_vector_record("embedding", &[0.1, 0.2]));
+        vi.commit_pending();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let payload = VectorSearchPayload {
+                id: "vs-not-finite".to_string(),
+                map_name: "maps".to_string(),
+                index_name: None,
+                query_vector: make_query_vec(&[0.1, value]),
+                k: 1,
+                ef_search: None,
+                options: None,
+            };
+            let ctx = make_ctx(None);
+            let op = Operation::VectorSearch { ctx, payload };
+            let resp = extract_vector_resp(Arc::clone(&svc).oneshot(op).await.unwrap());
+            assert_eq!(
+                resp.error.as_deref(),
+                Some("the query vector holds a value that is not a finite number")
+            );
+            assert!(resp.results.is_empty());
+        }
     }
 
     #[tokio::test]
