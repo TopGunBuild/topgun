@@ -104,7 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `NOT` or with more than 16 words is searched as its words; until now that was undocumented
   syntax, or found nothing. So `machine's` and a half-typed `"machine learn` now find records. A text
   above 4,096 bytes is refused.
-- **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.**
+- **Fixed (server): the text index of a map that is not written uses no threads.** If an index cannot be
+  written for a while, live searches now get those writes later.
+- **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.** So is
+  a vector or hybrid search whose vector holds `NaN` or an infinite value.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**

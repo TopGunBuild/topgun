@@ -5539,7 +5539,7 @@ weaker than a test.
   - The registration of an update that was lost: an update lost on a full outbound queue disconnects the connection
     (`TG-LIVE-003`); the subscription ends and the client's resubscribe is a new one.
   - Index events dropped on a full index queue (the observer's `try_send` of its 10 000-event
-    channel). A dropped event also leaves the older record in the view.
+    channel), as when an index cannot be written for long (`TG-SRCH-003` (f)). A dropped event also leaves the older record in the view.
   - Clients without the pre-response hold of a resubscribe.
   - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
     opened again under its id.
@@ -6772,8 +6772,8 @@ weaker than a test.
 ### TG-SRCH-003: One search costs a bounded amount for the records it reads, and a search that fails ends its own turn only
 
 - **Scope:** the text of `SEARCH`, `SEARCH_SUB`, `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB`, the query
-  vector of the two hybrid ones, the passes of a live hybrid search, and the allocations of a
-  `VECTOR_SEARCH`, on one node.
+  vector of the two hybrid ones and of `VECTOR_SEARCH`, the passes of a live hybrid search, the
+  allocations of a `VECTOR_SEARCH`, and what the full-text indexes hold, on one node.
 - **Statement:**
   (a) **The text.** A text of more than 4,096 bytes is answered with `the search text is too long`
   and registers nothing; a hybrid search without `fullText` only embeds its text and takes any
@@ -6787,7 +6787,7 @@ weaker than a test.
   answer mean the same.
   (b) **The vector.** A query vector, the caller's or the embedding provider's, that has not the
   length of the map's vector index, or holds a value that is `NaN` or infinite, is an error of that
-  search. It is checked on the index handle that is searched, in every search and every pass,
+  search, a `VECTOR_SEARCH` too. It is checked on the index handle that is searched, in every search and every pass,
   because an index can be made again with another length while a live search runs.
   (c) **A live hybrid search that fails.** In a notifier pass the shared scan of `exact` and the
   evaluation of each subscription end on their own, also by a panic. A subscription whose part
@@ -6796,6 +6796,24 @@ weaker than a test.
   scan is found by its subscription, never by its place among those that are left.
   (d) **A client's number sizes no allocation.** A `VECTOR_SEARCH` reserves room for the candidates
   it has, whatever its `k`.
+  (e) **An index holds threads only while it is written.** A writer lives for one batch or one
+  population. It has three threads at most: one that indexes, one that merges, one that commits. It
+  ends only after the merges it has started, because a merge that is cut short is not made up for
+  and the segments would grow without end. A batch writes under the `indexes` write lock and at most
+  four populations run at a time, the others wait in the order they came, so a node has at most five
+  writers. What is written under that lock merges only segments of at most 1,000 records.
+  (f) **A batch that cannot be written is not lost.** When no writer can be made or a write to the
+  index fails, also by a panic, the batch notifies nobody, its events stay before those of the next
+  one, and that one runs a second later. A newer event of a key takes the place of the older one. So
+  a live search gets these writes later, a `LEAVE` too, and `TG-LIVE-002` holds. One line at `ERROR`
+  names the map until a batch succeeds again. With 10,000 events held the task takes no more from its
+  queue. A failed merge after the commit is only logged. A population that fails is an error for the
+  searches that wait for it.
+  (g) **A searched name leaves nothing behind.** A map whose scan gave no record, and that was not
+  written since the start, gets no index. When its population ends, its entries in the population
+  states and the write generations go. The generation goes only at 0 and when nobody else holds it: a
+  new one is then the same, while an observer would go on raising a counter that nobody reads
+  (`TG-LIVE-002`).
 - **Stated limits:**
   - the cost grows with the records, their length and the words of the text, as in every full-text
     search, and nothing ends a search that is computing. Measured on 200,021 records, 21 of them of
@@ -6805,20 +6823,50 @@ weaker than a test.
   - a phrase and `-word` lose their meaning in a text that is searched as its words, without a sign
     to the caller;
   - a subscriber is not told that its live search fails; only the log says so;
+  - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
+    that was made stays until the restart;
+  - a map that was written since the start keeps an empty index when it has no record, and each name
+    that ever had a live search keeps one entry in the registry's `subscriptions` and `coverage`. None
+    holds a thread;
+  - while four large maps are read into their indexes, the first search of another map waits and can
+    end with the 5 s of its operation. The population goes on, and a later search finds the index;
+  - a batch holds the lock every search of the node waits for, so a merge makes them wait. Measured on a Mac
+    (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 127 ms for
+    batches of 1 or 100 records. The policy counts records and not bytes: with records of 100 KB it
+    was at most 0.3 s, with records of 1 MB 0.9 s;
+  - segments of more than 1,000 records stay as they are until the next population of the map, so an
+    index that is only written live grows by about one segment for each 1,000 new records;
+  - while an index cannot be written, a one-shot search of a watched map does not find the writes that
+    wait. A write that would fail for ever holds up the live searches of its map and partition; none
+    is known;
   - the list of signs is that of `tantivy-query-grammar` 0.25. A new version of `tantivy` needs a
     look at its grammar.
 - **Maintaining code:** `service/domain/search/mod.rs` — `TantivyMapIndex::text_query`,
-  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`;
+  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`,
+  `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `Populations::run`,
+  `PopGuard::settle`;
   `search/hybrid.rs` — `run_semantic`; `service/domain/query.rs` — `handle_vector_search`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
   `a_panic_ends_the_turn_of_one_live_hybrid_search`,
-  `a_panic_in_the_shared_scan_ends_the_turn_of_the_exact_searches` (`search/mod.rs`);
+  `a_panic_in_the_shared_scan_ends_the_turn_of_the_exact_searches`,
+  `a_thousand_batches_leave_few_segments_and_every_record`,
+  `a_batch_that_fails_is_tried_again_and_loses_nothing`,
+  `a_merge_that_fails_leaves_the_batch_written`,
+  `a_failing_batch_takes_no_more_than_its_bound_from_the_queue`,
+  `a_failed_batch_is_tried_once_more_at_a_shutdown`,
+  `a_live_search_converges_whatever_fails_between`, `at_most_four_populations_run_at_a_time`,
+  `a_search_of_a_name_without_a_record_leaves_nothing`,
+  `a_search_of_an_empty_map_keeps_the_counter_its_writes_raise`,
+  `a_write_during_the_population_of_an_empty_map_is_found` (`search/mod.rs`);
+  `a_vector_search_with_a_value_that_is_not_finite_is_an_error` (`query.rs`);
   `a_query_vector_that_does_not_fit_the_index_is_an_error` (`search/hybrid.rs`); by hand, because
-  they need a release build, `every_search_text_takes_less_than_a_second` (`search/mod.rs`) and
+  they need a release build, `every_search_text_takes_less_than_a_second` and
+  `a_batch_holds_the_lock_for_a_short_time` (`search/mod.rs`) and
   `count_alloc_vector_search_reserves_for_its_candidates` (`query.rs`); at the wire,
   `tests/integration-rust/search-limits.test.ts`.
 - **Violation consequence:** one search stops the node, or holds up every other client's searches;
-  live hybrid searches stand still until a restart.
+  live hybrid searches stand still until a restart; the names that are searched use up the threads
+  of the node.
 - **Discovered by:** TODO-1218, TODO-1230.
 - **Status:** decided, **enforced**.
 
