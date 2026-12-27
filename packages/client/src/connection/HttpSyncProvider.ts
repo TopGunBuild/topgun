@@ -366,7 +366,9 @@ export class HttpSyncProvider implements IConnectionProvider {
    */
   private request(session: Session, follows = false): Promise<void> {
     if (this.session !== session) return Promise.reject(new Error('HttpSyncProvider closed'));
-    return (session.inFlight ??= this.doSyncRequest(session, follows));
+    // Where requests follow one another without a gap, one of them is the poll that was
+    // due: a poll alone asks the live queries again.
+    return (session.inFlight ??= this.doSyncRequest(session, follows && !session.due));
   }
 
   /**
@@ -458,9 +460,7 @@ export class HttpSyncProvider implements IConnectionProvider {
       if (recovered) this.emit(session, 'reconnected', 'http');
     }
     goesOn ||= this.unasked.size > 0;
-    // Where requests follow one another without a gap, one of them is the poll that was
-    // due: a poll alone asks the live queries again.
-    if (goesOn && this.session === session && !session.inFlight) this.poll(session, !session.due);
+    if (goesOn && this.session === session && !session.inFlight) this.poll(session, true);
   }
 
   /** Makes a request that nobody waits for. */
@@ -705,7 +705,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     // clears it (stopPolling), and then nothing of this provider is left.
     this.pollTimer = setInterval(() => {
       if (!session.inFlight) this.poll(session);
-      // A slow poll is not made up for, or polls would follow one another without a pause.
+      // A slow poll is not made up for: it asks the live queries itself.
       else if (session.follows) session.due = true;
     }, this.pollIntervalMs);
   }

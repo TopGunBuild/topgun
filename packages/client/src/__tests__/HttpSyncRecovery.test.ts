@@ -1262,17 +1262,42 @@ describe('recovery of the HTTP transport', () => {
       expect(polls).toBeLessThanOrEqual(7);
     });
 
-    it('a poll that takes longer than the interval is not followed by another at once', async () => {
+    it('and also where each request is made only once the one before is over', async () => {
       const { engine } = await boot();
       const slow: Reply = async (r) => {
-        await new Promise((resolve) => setTimeout(resolve, 1.5 * POLL_MS));
+        await new Promise((resolve) => setTimeout(resolve, 0.17 * POLL_MS));
         return accepted(r);
       };
-      server.next(...Array.from({ length: 20 }, () => slow));
+      server.next(...Array.from({ length: 100 }, () => slow));
       query(engine, 'live').subscribe(() => {});
-      await advance(10 * POLL_MS);
-      const gaps = server.requests.slice(3).map((r, i) => r.at - server.requests[i + 2].at);
-      expect(Math.min(...gaps)).toBeGreaterThan(1.5 * POLL_MS);
+      let isOpen = true;
+      const loop = (async () => {
+        while (isOpen) {
+          const once = query(engine, 'once', { snapshotOnly: true });
+          once.subscribe(() => {});
+          await once.whenSettled();
+        }
+      })();
+      await advance(5 * POLL_MS);
+      isOpen = false;
+      await advance(POLL_MS);
+      await loop;
+      const polls = server.requests.filter((r) => askedOf(r).includes('live')).length;
+      expect(polls).toBeGreaterThanOrEqual(5);
+      expect(polls).toBeLessThanOrEqual(8);
+    });
+
+    it('a poll that takes longer than the interval is not made up for by the request after it', async () => {
+      const { engine } = await boot();
+      query(engine, 'live').subscribe(() => {});
+      await advance(0);
+      const answer = deferred<Response>();
+      server.next(() => answer.promise);
+      await advance(2.5 * POLL_MS);
+      query(engine, 'new').subscribe(() => {});
+      answer.resolve(accepted(server.requests[1]));
+      await advance(0);
+      expect(askedMaps()).toEqual([['live'], ['live'], ['new']]);
     });
 
     it('after a failed request the next one asks nothing, and each is asked once the connection is back', async () => {
