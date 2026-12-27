@@ -11,7 +11,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { pack, unpack } from 'msgpackr';
-import { OpAckMessageSchema, QueryRespMessageSchema } from '../schemas';
+import {
+  HttpSyncRequestSchema,
+  HttpSyncResponseSchema,
+  OpAckMessageSchema,
+  QueryRespMessageSchema,
+} from '../schemas';
 import { serialize } from '../serializer';
 
 // Fixture output directory (relative to repo root)
@@ -856,8 +861,11 @@ describe('Cross-language fixture generation', () => {
           record: { value: 'Alice', timestamp },
         },
       ],
-      syncMaps: [{ mapName: 'users', lastSyncTimestamp: timestamp }],
+      queries: [
+        { queryId: 'q-1', mapName: 'users', query: { where: { active: true }, limit: 10 } },
+      ],
     };
+    expect(HttpSyncRequestSchema.safeParse(data).success).toBe(true);
     const packed = pack(data);
     fs.writeFileSync(path.join(FIXTURES_DIR, 'HTTP_SYNC_REQUEST.msgpack'), packed);
     fs.writeFileSync(
@@ -870,20 +878,22 @@ describe('Cross-language fixture generation', () => {
     const data = {
       serverHlc: timestamp,
       ack: { lastId: 'op-1' },
-      deltas: [
+      queryResults: [
         {
-          mapName: 'users',
-          records: [
-            {
-              key: 'user-1',
-              record: { value: 'Alice', timestamp },
-              eventType: 'PUT',
-            },
-          ],
-          serverSyncTimestamp: timestamp,
+          queryId: 'q-1',
+          results: [{ key: 'user-1', value: { name: 'Alice' } }],
+          hasMore: true,
+          cursorStatus: 'none',
+        },
+        {
+          queryId: 'q-2',
+          results: [],
+          error: 'the query could not be served: forbidden',
+          code: 'QUERY_FAILED',
         },
       ],
     };
+    expect(HttpSyncResponseSchema.safeParse(data).success).toBe(true);
     const packed = pack(data);
     fs.writeFileSync(path.join(FIXTURES_DIR, 'HTTP_SYNC_RESPONSE.msgpack'), packed);
     fs.writeFileSync(

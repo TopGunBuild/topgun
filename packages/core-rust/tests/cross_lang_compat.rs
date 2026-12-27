@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use topgun_core::hlc::{ClockSource, ORMapRecord, Timestamp, HLC};
 use topgun_core::messages::http_sync::{HttpSyncRequest, HttpSyncResponse};
 use topgun_core::messages::Message;
+use topgun_core::messages::QuerySubPayload;
 use topgun_core::or_map::ORMap;
 use topgun_core::Value;
 
@@ -474,6 +475,13 @@ fn http_sync_request_decodes_from_ts_fixture() {
 
     assert_eq!(req.client_id, "client-1");
     assert!(!req.client_id.is_empty());
+    let queries = req.queries.as_ref().expect("queries");
+    let query: QuerySubPayload =
+        rmpv::ext::from_value(queries[0].clone()).expect("a QUERY_SUB payload");
+    assert_eq!(
+        (query.query_id.as_str(), query.query.limit),
+        ("q-1", Some(10))
+    );
 
     // Verify round-trip
     let re_encoded = rmp_serde::to_vec_named(&req).expect("re-encode");
@@ -489,7 +497,10 @@ fn http_sync_response_decodes_from_ts_fixture() {
 
     assert_eq!(resp.server_hlc.millis, 1_700_000_000_000);
     assert!(resp.ack.is_some());
-    assert!(resp.deltas.is_some());
+    let answers = resp.query_results.as_ref().expect("query results");
+    assert_eq!(answers[0].results[0].key, "user-1");
+    assert_eq!(answers[0].has_more, Some(true));
+    assert_eq!(answers[1].code.as_deref(), Some("QUERY_FAILED"));
 
     // Verify round-trip
     let re_encoded = rmp_serde::to_vec_named(&resp).expect("re-encode");

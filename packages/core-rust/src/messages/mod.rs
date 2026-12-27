@@ -83,11 +83,7 @@ pub use messaging::{
     UnregisterResolverData, UnregisterResolverResponseData,
 };
 
-pub use http_sync::{
-    DeltaRecord, DeltaRecordEventType, HttpQueryRequest, HttpQueryResult, HttpSearchRequest,
-    HttpSearchResult, HttpSyncAck, HttpSyncError, HttpSyncRequest, HttpSyncResponse, MapDelta,
-    SyncMapEntry,
-};
+pub use http_sync::{HttpSyncAck, HttpSyncError, HttpSyncRequest, HttpSyncResponse};
 
 // ---------------------------------------------------------------------------
 // Message union

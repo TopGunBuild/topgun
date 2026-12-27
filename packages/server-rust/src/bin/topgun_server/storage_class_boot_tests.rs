@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use clap::Parser as _;
 use parking_lot::Mutex;
 use topgun_core::hlc::Timestamp;
-use topgun_core::messages::{ClientOp, HttpQueryRequest, HttpSyncRequest, HttpSyncResponse};
+use topgun_core::messages::{ClientOp, HttpSyncRequest, HttpSyncResponse};
 use topgun_core::types::Value;
 use topgun_core::vector::DistanceMetric;
 use topgun_core::LWWRecord;
@@ -435,13 +435,12 @@ impl Node {
         let port = child.listening();
         let queries = rows
             .iter()
-            .map(|(map, _)| HttpQueryRequest {
-                query_id: (*map).to_string(),
-                map_name: (*map).to_string(),
-                filter: rmpv::Value::Nil,
-                limit: None,
-                offset: None,
-                cursor: None,
+            .map(|(map, _)| {
+                rmpv::Value::Map(vec![
+                    ("queryId".into(), (*map).into()),
+                    ("mapName".into(), (*map).into()),
+                    ("query".into(), rmpv::Value::Map(Vec::new())),
+                ])
             })
             .collect();
         let answer = self.sync(
@@ -456,7 +455,12 @@ impl Node {
             .query_results
             .unwrap_or_default()
             .into_iter()
-            .map(|result| (result.query_id, result.results))
+            .map(|mut result| {
+                assert_eq!(result.error, None, "{}", child.output());
+                result.results.sort_by(|a, b| a.key.cmp(&b.key));
+                let values = result.results.into_iter().map(|row| row.value);
+                (result.query_id, values.collect())
+            })
             .collect();
         let expected: Vec<(String, Vec<rmpv::Value>)> = rows
             .iter()

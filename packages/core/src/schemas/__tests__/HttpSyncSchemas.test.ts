@@ -15,9 +15,18 @@ describe('HttpSyncSchemas', () => {
             record: { value: { name: 'Alice' }, timestamp: validTimestamp },
           },
         ],
-        syncMaps: [{ mapName: 'users', lastSyncTimestamp: validTimestamp }],
-        queries: [{ queryId: 'q1', mapName: 'users', filter: { name: 'Alice' }, limit: 10 }],
-        searches: [{ searchId: 's1', mapName: 'users', query: 'alice', options: { limit: 5 } }],
+        queries: [
+          {
+            queryId: 'q1',
+            mapName: 'users',
+            query: {
+              where: { name: 'Alice' },
+              sort: { name: 'asc' },
+              limit: 10,
+            },
+            fields: ['name'],
+          },
+        ],
       };
 
       const result = HttpSyncRequestSchema.safeParse(input);
@@ -41,18 +50,15 @@ describe('HttpSyncSchemas', () => {
       expect(result.success).toBe(true);
     });
 
-    it('validates a request with only syncMaps', () => {
-      const input = {
-        clientId: 'client-1',
-        clientHlc: validTimestamp,
-        syncMaps: [
-          { mapName: 'users', lastSyncTimestamp: validTimestamp },
-          { mapName: 'posts', lastSyncTimestamp: { millis: 0, counter: 0, nodeId: '' } },
-        ],
-      };
-
-      const result = HttpSyncRequestSchema.safeParse(input);
-      expect(result.success).toBe(true);
+    it('takes a query as the payload of a QUERY_SUB and not in the shape of 2.x', () => {
+      const withItem = (item: object) =>
+        HttpSyncRequestSchema.safeParse({
+          clientId: 'client-1',
+          clientHlc: validTimestamp,
+          queries: [item],
+        }).success;
+      expect(withItem({ queryId: 'q1', mapName: 'users', query: {} })).toBe(true);
+      expect(withItem({ queryId: 'q1', mapName: 'users', filter: null })).toBe(false);
     });
 
     it('validates an empty request (heartbeat/probe)', () => {
@@ -82,65 +88,9 @@ describe('HttpSyncSchemas', () => {
       const result = HttpSyncRequestSchema.safeParse(input);
       expect(result.success).toBe(false);
     });
-
-    it('validates lastSyncTimestamp as TimestampSchema (object with millis, counter, nodeId)', () => {
-      const input = {
-        clientId: 'client-1',
-        clientHlc: validTimestamp,
-        syncMaps: [
-          {
-            mapName: 'users',
-            lastSyncTimestamp: { millis: 1700000000000, counter: 42, nodeId: 'node-abc' },
-          },
-        ],
-      };
-
-      const result = HttpSyncRequestSchema.safeParse(input);
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.syncMaps![0].lastSyncTimestamp).toEqual({
-          millis: 1700000000000,
-          counter: 42,
-          nodeId: 'node-abc',
-        });
-      }
-    });
-
-    it('rejects lastSyncTimestamp as plain number', () => {
-      const input = {
-        clientId: 'client-1',
-        clientHlc: validTimestamp,
-        syncMaps: [{ mapName: 'users', lastSyncTimestamp: 1700000000000 }],
-      };
-
-      const result = HttpSyncRequestSchema.safeParse(input);
-      expect(result.success).toBe(false);
-    });
   });
 
   describe('HttpSyncResponseSchema', () => {
-    it('validates a response with deltas', () => {
-      const input = {
-        serverHlc: validTimestamp,
-        deltas: [
-          {
-            mapName: 'users',
-            records: [
-              {
-                key: 'user-1',
-                record: { value: { name: 'Alice' }, timestamp: validTimestamp },
-                eventType: 'PUT',
-              },
-            ],
-            serverSyncTimestamp: validTimestamp,
-          },
-        ],
-      };
-
-      const result = HttpSyncResponseSchema.safeParse(input);
-      expect(result.success).toBe(true);
-    });
-
     it('validates a response with errors', () => {
       const input = {
         serverHlc: validTimestamp,
@@ -164,14 +114,24 @@ describe('HttpSyncSchemas', () => {
         queryResults: [
           {
             queryId: 'q1',
-            results: [{ id: 'user-1', name: 'Alice' }],
+            results: [{ key: 'user-1', value: { name: 'Alice' } }],
             hasMore: false,
+            cursorStatus: 'none',
           },
+          { queryId: 'q2', results: [], error: 'refused', code: 'QUERY_FAILED' },
         ],
       };
 
       const result = HttpSyncResponseSchema.safeParse(input);
       expect(result.success).toBe(true);
+    });
+
+    it('rejects rows without their keys', () => {
+      const result = HttpSyncResponseSchema.safeParse({
+        serverHlc: validTimestamp,
+        queryResults: [{ queryId: 'q1', results: [{ name: 'Alice' }] }],
+      });
+      expect(result.success).toBe(false);
     });
 
     it('validates a minimal response with only serverHlc', () => {
