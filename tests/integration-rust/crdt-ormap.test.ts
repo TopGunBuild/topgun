@@ -2,6 +2,7 @@ import {
   createRustTestClient,
   spawnRustServer,
   createORRecord,
+  createTestToken,
   waitForSync,
   waitUntil,
   TestClient,
@@ -95,6 +96,65 @@ describe('Integration: ORMap CRDT (Rust Server)', () => {
 
       writer.close();
       observer.close();
+    });
+  });
+
+  // ========================================
+  // ORMAP_PUSH_DIFF Tests
+  // ========================================
+  describe('ORMAP_PUSH_DIFF', () => {
+    test('a pushed record reaches the subscribers of its map and no other socket', async () => {
+      const mapName = 'pushed-items';
+      const open = (userId: string, autoAuth = true) =>
+        createRustTestClient(port, { userId, roles: ['ADMIN'], autoAuth });
+      const stranger = await open('push-stranger', false);
+      const bystander = await open('push-bystander');
+      const subscriber = await open('push-subscriber');
+      const sender = await open('push-sender');
+      try {
+        await stranger.waitForMessage('AUTH_REQUIRED');
+        for (const client of [bystander, subscriber, sender]) {
+          await client.waitForMessage('AUTH_ACK');
+        }
+        for (const client of [subscriber, sender]) {
+          subscribeToMap(client, mapName, `q-${client.nodeId}`);
+          await client.waitForMessage('QUERY_RESP');
+        }
+
+        const record = createORRecord('Pushed value', 'push-sender');
+        sender.send({
+          type: 'ORMAP_PUSH_DIFF',
+          payload: { mapName, entries: [{ key: 'pushed', records: [record], tombstones: [] }] },
+        });
+
+        // The events of a push are queued before it is acknowledged, and a
+        // connection gets its frames in order, so each of these answers comes
+        // after the event its connection was sent, if it was sent one.
+        await sender.waitForMessage('OP_ACK');
+        bystander.send({ type: 'PING', timestamp: Date.now() });
+        await bystander.waitForMessage('PONG');
+        stranger.send({ type: 'AUTH', token: createTestToken('push-stranger') });
+        await stranger.waitForMessage('AUTH_ACK');
+        await subscriber.waitForMessage('SERVER_EVENT');
+
+        const events = (client: TestClient) =>
+          client.messages
+            .filter((m) => m.type === 'SERVER_EVENT')
+            .map(({ payload: p }) => [p.eventType, p.mapName, p.key, p.orTag, p.orRecord.value]);
+        expect({
+          stranger: events(stranger),
+          bystander: events(bystander),
+          sender: events(sender),
+          subscriber: events(subscriber),
+        }).toEqual({
+          stranger: [],
+          bystander: [],
+          sender: [],
+          subscriber: [['OR_ADD', mapName, 'pushed', record.tag, 'Pushed value']],
+        });
+      } finally {
+        for (const client of [stranger, bystander, subscriber, sender]) client.close();
+      }
     });
   });
 

@@ -59,7 +59,8 @@ fn parse_partition_prefix(path: &str) -> Option<(u32, String)> {
 
 use tracing::Instrument;
 
-use crate::network::connection::{ConnectionKind, ConnectionRegistry};
+use crate::network::connection::ConnectionRegistry;
+use crate::service::domain::query::QueryRegistry;
 use crate::service::operation::{service_names, Operation, OperationError, OperationResponse};
 use crate::service::registry::{ManagedService, ServiceContext};
 use crate::storage::merkle_sync::MerkleSyncManager;
@@ -110,6 +111,9 @@ pub struct SyncService {
     merkle_manager: Arc<MerkleSyncManager>,
     record_store_factory: Arc<RecordStoreFactory>,
     connection_registry: Arc<ConnectionRegistry>,
+    /// The live queries, which say who follows a map. Without them a pushed
+    /// record is stored and nobody is told.
+    query_registry: Option<Arc<QueryRegistry>>,
 }
 
 impl SyncService {
@@ -124,7 +128,16 @@ impl SyncService {
             merkle_manager,
             record_store_factory,
             connection_registry,
+            query_registry: None,
         }
+    }
+
+    /// Sends the events of pushed records to the connections subscribed in
+    /// `query_registry`, which must be the one the query service registers in.
+    #[must_use]
+    pub fn with_query_registry(mut self, query_registry: Arc<QueryRegistry>) -> Self {
+        self.query_registry = Some(query_registry);
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -640,7 +653,8 @@ impl SyncService {
         )))
     }
 
-    /// Handles `ORMapPushDiff` — merges incoming OR-Map entries and broadcasts changes.
+    /// Handles `ORMapPushDiff` — merges incoming OR-Map entries and sends the
+    /// changes to the map's subscribers.
     ///
     /// `ORMapPushDiff` is a WRAPPED message: `map_name` and `entries` live in a
     /// nested `.payload` field.
@@ -683,7 +697,22 @@ impl SyncService {
                 .await
                 .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e}")))?;
 
-            // Broadcast OR_ADD event for each entry.
+            // Only a live query on the map has passed the read policy, and a
+            // socket is registered before it logs in, so the events must not go
+            // to every open connection. The sender holds these records already.
+            let mut subscribers = self
+                .query_registry
+                .as_ref()
+                .map(|registry| registry.get_subscribed_connection_ids(&map_name))
+                .unwrap_or_default();
+            if let Some(sender) = ctx.connection_id {
+                subscribers.remove(&sender);
+            }
+            if subscribers.is_empty() {
+                continue;
+            }
+
+            // One OR_ADD event for each record.
             for record in &entry.records {
                 let event_payload = ServerEventPayload {
                     map_name: map_name.clone(),
@@ -699,7 +728,7 @@ impl SyncService {
                 let bytes = rmp_serde::to_vec_named(&msg)
                     .map_err(|e| OperationError::Internal(anyhow::anyhow!("serialize: {e}")))?;
                 self.connection_registry
-                    .broadcast(&bytes, ConnectionKind::Client);
+                    .send_to_connections(&subscribers, &bytes);
             }
         }
 
@@ -1531,6 +1560,94 @@ mod tests {
             matches!(resp, OperationResponse::Ack { .. }),
             "empty push diff should still return Ack, got {resp:?}"
         );
+    }
+
+    /// A pushed record goes to the connections with a live query on its map and
+    /// to nobody else: not to an open connection without one, not to one that
+    /// follows another map, not back to the sender.
+    #[tokio::test]
+    async fn a_pushed_record_reaches_only_the_other_subscribers_of_its_map() {
+        use topgun_core::messages::{ORMapPushDiff, ORMapPushDiffPayload, Query};
+
+        use crate::network::config::ConnectionConfig;
+        use crate::network::connection::{ConnectionKind, OutboundMessage};
+        use crate::service::domain::query::QuerySubscription;
+
+        let connections = Arc::new(ConnectionRegistry::new());
+        let queries = Arc::new(QueryRegistry::new());
+        let connect = |map_name: Option<&str>| {
+            let (handle, rx) =
+                connections.register(ConnectionKind::Client, &ConnectionConfig::default());
+            if let Some(map_name) = map_name {
+                queries.register(QuerySubscription {
+                    query_id: format!("{:?}", handle.id),
+                    connection_id: handle.id,
+                    map_name: map_name.to_string(),
+                    query: Query::default(),
+                    previous_result_keys: dashmap::DashSet::new(),
+                    fields: None,
+                });
+            }
+            (handle.id, rx)
+        };
+        let (sender, mut sender_rx) = connect(Some("tags"));
+        let (_, mut open_rx) = connect(None);
+        let (_, mut other_map_rx) = connect(Some("other"));
+        let (_, mut subscriber_rx) = connect(Some("tags"));
+
+        let svc = Arc::new(
+            SyncService::new(
+                Arc::new(MerkleSyncManager::default()),
+                make_factory(),
+                Arc::clone(&connections),
+            )
+            .with_query_registry(Arc::clone(&queries)),
+        );
+        let entry = |key: &str| ORMapEntry {
+            key: key.to_string(),
+            records: vec![ORMapRecord {
+                value: rmpv::Value::String(key.into()),
+                timestamp: make_timestamp(),
+                tag: format!("tag-of-{key}"),
+                ttl_ms: None,
+            }],
+            tombstones: Vec::new(),
+        };
+        let mut ctx = make_ctx(service_names::SYNC);
+        ctx.connection_id = Some(sender);
+        let payload = ORMapPushDiff {
+            payload: ORMapPushDiffPayload {
+                map_name: "tags".to_string(),
+                entries: vec![entry("first"), entry("second")],
+            },
+        };
+        let resp = svc
+            .oneshot(Operation::ORMapPushDiff { ctx, payload })
+            .await
+            .unwrap();
+        assert!(matches!(resp, OperationResponse::Ack { .. }), "{resp:?}");
+
+        let mut received = Vec::new();
+        while let Ok(OutboundMessage::Binary(bytes)) = subscriber_rx.try_recv() {
+            let Ok(Message::ServerEvent { payload }) = rmp_serde::from_slice(&bytes) else {
+                panic!("the subscriber was sent something else than an event");
+            };
+            received.push((payload.map_name, payload.key, payload.or_tag));
+        }
+        assert_eq!(
+            received,
+            ["first", "second"].map(|key| {
+                let tag = format!("tag-of-{key}");
+                ("tags".to_string(), key.to_string(), Some(tag))
+            })
+        );
+        for (who, rx) in [
+            ("a connection without a query", &mut open_rx),
+            ("a subscriber of another map", &mut other_map_rx),
+            ("the sender", &mut sender_rx),
+        ] {
+            assert!(rx.try_recv().is_err(), "{who} was sent the record");
+        }
     }
 
     // -------------------------------------------------------------------------

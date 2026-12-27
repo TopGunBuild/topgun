@@ -942,11 +942,14 @@ fn build_services(
         Arc::clone(&query_registry),
         Arc::new(SchemaService::new()),
     ));
-    let sync_svc = Arc::new(SyncService::new(
-        merkle_manager,
-        Arc::clone(&record_store_factory),
-        Arc::clone(&connection_registry),
-    ));
+    let sync_svc = Arc::new(
+        SyncService::new(
+            merkle_manager,
+            Arc::clone(&record_store_factory),
+            Arc::clone(&connection_registry),
+        )
+        .with_query_registry(Arc::clone(&query_registry)),
+    );
     let query_merkle_manager =
         Arc::new(topgun_server::storage::query_merkle::QueryMerkleSyncManager::new());
     let query_svc = Arc::new(QueryService::new(
