@@ -164,7 +164,7 @@ async function orAdd(
 let readerSeq = 0;
 const reader = (): string => `ttl-reader-${readerSeq++}`;
 
-/** The values a one-shot HTTP `/sync` query returns for an LWW map (rows carry no key). */
+/** The values a one-shot HTTP `/sync` query returns for an LWW map. */
 async function httpValues(port: number, mapName: string): Promise<unknown[]> {
   const resp = await fetch(`http://127.0.0.1:${port}/sync`, {
     method: 'POST',
@@ -176,14 +176,17 @@ async function httpValues(port: number, mapName: string): Promise<unknown[]> {
       serialize({
         clientId: reader(),
         clientHlc: stamp('ttl-http'),
-        queries: [{ queryId: 'q', mapName, filter: null }],
+        queries: [{ queryId: 'q', mapName, query: {} }],
       }),
     ),
   });
   if (resp.status !== 200) throw new Error(`HTTP /sync answered ${resp.status}`);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the response is untyped msgpack
   const body = deserialize<any>(new Uint8Array(await resp.arrayBuffer()));
-  return body.queryResults?.[0]?.results ?? [];
+  const answer = body.queryResults?.[0];
+  // A failed query must not read as an expired record.
+  if (!answer || answer.error) throw new Error(`HTTP query answered ${JSON.stringify(answer)}`);
+  return answer.results.map((row: { value: unknown }) => row.value);
 }
 
 /** The keys a full-text search over an LWW map finds. */

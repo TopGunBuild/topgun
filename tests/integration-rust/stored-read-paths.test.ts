@@ -128,39 +128,29 @@ async function remove(client: TestClient, key: string): Promise<void> {
   expect(reply.type).toBe('OP_ACK');
 }
 
-/**
- * Every value `/sync` returns for `MAP` with `filter`, following `nextCursor`.
- * `/sync` returns values without their keys, so each written value carries its
- * key as `id`.
- */
-async function syncRows(port: number, filter: unknown = null): Promise<any[]> {
-  const rows: any[] = [];
-  let cursor: string | undefined;
-  for (let page = 0; page < 100; page++) {
-    const resp = await fetch(`http://127.0.0.1:${port}/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/msgpack', Authorization: `Bearer ${READER_TOKEN}` },
-      body: Buffer.from(
-        serialize({
-          clientId: 'stored-read-paths-http',
-          clientHlc: { millis: Date.now(), counter: 0, nodeId: 'stored-read-paths-http' },
-          queries: [{ queryId: 'q', mapName: MAP, filter, ...(cursor ? { cursor } : {}) }],
-        }),
-      ),
-    });
-    expect(resp.status).toBe(200);
-    const body: any = deserialize(new Uint8Array(await resp.arrayBuffer()));
-    expect(body.errors ?? []).toEqual([]);
-    const result = (body.queryResults ?? []).find((r: any) => r.queryId === 'q');
-    rows.push(...(result?.results ?? []));
-    cursor = result?.nextCursor;
-    if (!result?.hasMore || !cursor) break;
-  }
-  return rows;
+/** Every row, `{key, value}`, a `/sync` query of `MAP` with `where` returns. */
+async function syncRows(port: number, where?: Record<string, unknown>): Promise<any[]> {
+  const resp = await fetch(`http://127.0.0.1:${port}/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/msgpack', Authorization: `Bearer ${READER_TOKEN}` },
+    body: Buffer.from(
+      serialize({
+        clientId: 'stored-read-paths-http',
+        clientHlc: { millis: Date.now(), counter: 0, nodeId: 'stored-read-paths-http' },
+        queries: [{ queryId: 'q', mapName: MAP, query: where ? { where } : {} }],
+      }),
+    ),
+  });
+  expect(resp.status).toBe(200);
+  const body: any = deserialize(new Uint8Array(await resp.arrayBuffer()));
+  expect(body.queryResults).toHaveLength(1);
+  const [{ queryId, error, hasMore, results }] = body.queryResults;
+  expect({ queryId, error, hasMore }).toEqual({ queryId: 'q' });
+  return results;
 }
 
-async function syncKeys(port: number, filter: unknown = null): Promise<string[]> {
-  return (await syncRows(port, filter)).map((r: any) => r.id).sort();
+async function syncKeys(port: number, where?: Record<string, unknown>): Promise<string[]> {
+  return (await syncRows(port, where)).map((r: any) => r.key).sort();
 }
 
 async function search(client: TestClient, query: string, limit = 100): Promise<string[]> {
@@ -310,8 +300,8 @@ describe('Integration: whole-map reads see stored records after a restart (TG-RE
   test('AC1: /sync returns every stored record, and the filtered ones', async () => {
     const port = await s.restart();
     const rows = await syncRows(port);
-    expect(rows.map((r: any) => r.id).sort()).toEqual(['a', 'b', 'c', 'd']);
-    for (const row of rows) expect(row).toEqual(WRITTEN[row.id]);
+    expect(rows.map((r: any) => r.key).sort()).toEqual(['a', 'b', 'c', 'd']);
+    for (const row of rows) expect(row.value).toEqual(WRITTEN[row.key]);
     expect(await syncKeys(port, { status: 'open' })).toEqual(['a', 'b']);
   });
 

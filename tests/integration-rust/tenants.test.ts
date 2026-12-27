@@ -156,18 +156,26 @@ describe('Integration: tenant boundary (TOPGUN_TENANT_CLAIM)', () => {
     expect(refused.map((e: any) => e.context)).toEqual(['h1']);
 
     const reads = await postSync(server.port, token, {
-      queries: [{ queryId: 'qb', mapName: 'b.orders', filter: null }],
+      queries: [{ queryId: 'qb', mapName: 'b.orders', query: {} }],
     });
     expect(reads.status).toBe(200);
-    expect((reads.body.errors ?? []).map((e: any) => [e.code, e.context])).toEqual([[403, 'qb']]);
-    expect((reads.body.queryResults ?? []).filter((r: any) => r.queryId === 'qb')).toEqual([]);
+    expect(reads.body.errors ?? []).toEqual([]);
+    expect(reads.body.queryResults).toEqual([
+      {
+        queryId: 'qb',
+        results: [],
+        error: 'the query could not be served: forbidden',
+        code: 'QUERY_FAILED',
+      },
+    ]);
 
     // The rows exist: their tenant reads them.
     const own = await postSync(server.port, tenantToken('user-b', 'b'), {
-      queries: [{ queryId: 'qb', mapName: 'b.orders', filter: null }],
+      queries: [{ queryId: 'qb', mapName: 'b.orders', query: {} }],
     });
-    expect(own.body.errors ?? []).toEqual([]);
-    expect(own.body.queryResults.find((r: any) => r.queryId === 'qb').results).toHaveLength(1);
+    expect(own.body.queryResults.map((r: any) => r.results.map((row: any) => row.key))).toEqual([
+      ['o1'],
+    ]);
   });
 
   test("a subscription to another tenant map and B's OR push-diff reach none of A's frames", async () => {
