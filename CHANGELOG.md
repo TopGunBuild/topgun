@@ -16,9 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TG-AUTH-003`).** Before, a request without a valid token was served as an anonymous caller and could
   read and write every map that no policy closed to it. This holds for every 2.x server: until you
   upgrade, block `/sync` at your proxy if you do not use it. A client with a missing or expired token
-  now gets 401, also one whose `Authorization` scheme is not written `Bearer`; the reason is in the
-  server's log at `DEBUG`. For visitors without an account, mint guest tokens. `TOPGUN_NO_AUTH` servers
-  are unchanged.
+  now gets 401, also one whose `Authorization` scheme is not written `Bearer`. At `DEBUG`
+  the server's log shows each 401, and the reason when a token was read and refused. For visitors
+  without an account, mint guest tokens. `TOPGUN_NO_AUTH` servers are unchanged.
 - **Changed (breaking, core and client): a filter means the same offline and on the server
   (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
   unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished
@@ -915,7 +915,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TG-LIVE-003`).
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
-  authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address,
+  authenticated principal (tenant, `sub`, kind) or, on a `TOPGUN_NO_AUTH` server, per client address,
   shared by all of its WebSocket connections and HTTP `/sync` requests on a node; guests of one
   tenant from one address also share a second budget. A client that relied on several connections
   for more throughput is now held to one budget. `/sync` answers 429 with `Retry-After` when the

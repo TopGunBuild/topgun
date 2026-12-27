@@ -4583,8 +4583,8 @@ weaker than a test.
   whose token was refused.
 - **Stated limits:** the body, at most 2 MiB, is received before the answer; a larger one is
   answered 413 with or without a token. The token's verification, custom validator included, is work
-  before the refusal and is not charged. The reason of a refusal is in the server's log at `DEBUG`
-  only. A request is checked once: one admitted just before its token expires is served to its end.
+  before the refusal and is not charged. At `DEBUG` the server's log shows each 401, and the
+  reason only when a token was read and refused. A request is checked once: one admitted just before its token expires is served to its end.
 - **Maintaining code:** `network/handlers/http_sync.rs` `http_sync_handler`, `enforce_auth`,
   `ClientClaims`; `network/handlers/auth.rs` `AuthHandler::verify_token`.
 - **Enforcing test:** `auth_missing_token_rejected_when_a_secret_is_set`,

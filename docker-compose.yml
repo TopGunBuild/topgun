@@ -71,8 +71,8 @@ services:
     environment:
       TOPGUN_HOST: server
       TOPGUN_PORT: "8080"
-    # JWT_SECRET is intentionally omitted — the default server config uses
-    # require_auth: false, so the seed script skips authentication.
+    # JWT_SECRET is intentionally omitted — the seed script then skips
+    # authentication, which a server started with TOPGUN_NO_AUTH does not ask for.
     profiles: ["getting-started"]
     restart: "no"
     depends_on:
