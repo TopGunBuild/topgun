@@ -19,6 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now gets 401, also one whose `Authorization` scheme is not written `Bearer`. At `DEBUG`
   the server's log shows each 401, and the reason when a token was read and refused. For visitors
   without an account, mint guest tokens. `TOPGUN_NO_AUTH` servers are unchanged.
+- **Fixed (client and server): queries work over HTTP (`TG-LIVE-006`).** With `HttpSyncProvider` no
+  result ever reached its handle, and a query without `where` kept the client disconnecting. A live query
+  is now asked again with every poll, with every option it has over a WebSocket, and a refusal reaches
+  `onError`. Every poll sends the whole result, so keep such queries few and small. Both sides need 3.0;
+  with a 2.x server a query ends in an error that says so. The client also says once, in a warning, when
+  something needs a WebSocket, such as a topic or a search.
+- **Changed (breaking, server): the `queries` and `queryResults` of `POST /sync`** are the payloads of
+  `QUERY_SUB` and `QUERY_RESP`: rows are `{key, value}`, at most 10,000 of them, and an error stands in the
+  query's own result instead of `errors`. `filter` and `offset` are gone: use `query.where` and
+  `query.cursor`. All queries of one request have 20 seconds together.
+- **Changed (client): any good answer clears a query's error.** Before, only one after a new subscription
+  did. The same error again no longer calls `onError`, also when a query is refused again after a
+  reconnect.
+- **Changed (breaking, core, types): `sort` in `QuerySchema` is a list of `{ field, direction }`,** as it
+  goes over the wire. It was a record, so `QuerySchema`, `QuerySubMessageSchema` and
+  `HttpSyncRequestSchema` refused what the client sends. The `sort` of `client.query` is unchanged.
+- **Removed (breaking, client): the option `syncMaps`** of `HttpSyncProvider` and
+  `AutoConnectionProvider`. It never had an effect: no Rust server sends the changes of maps over HTTP, as
+  the pages said. Delete it, and read with a query.
+- **Removed (breaking, core): the parts of the `/sync` schemas that no server filled or read:**
+  `SyncMapEntry`, `MapDelta`, `DeltaRecord`, `HttpSearchRequest` and `HttpSearchResult`, and, replaced by the
+  payloads above, `HttpQueryRequest` and `HttpQueryResult`, each with its schema (`SyncMapEntrySchema` and
+  so on). `HttpSyncRequest` has no `syncMaps` and `searches` any more, `HttpSyncResponse` no `deltas` and
+  `searchResults`.
 - **Changed (breaking, core and client): a filter means the same offline and on the server
   (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
   unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished
@@ -620,8 +644,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update; OR-Map entries, which are no query rows. After several quick writes of one key the
   query may end on an earlier one of them, if that is the one the server applied last. Against a server
   that does not confirm writes (every published 2.x) and in cluster mode the own value stays after the
-  acknowledgement until the key's next change or the next snapshot; over HTTP `/sync`, where no
-  server row reaches a live query yet, it stays for the session.
+  acknowledgement until the key's next change or the next snapshot; over HTTP `/sync` that is the next
+  poll.
 
 - **Fixed (client): a device whose clock is ahead of or behind the server no longer keeps a losing
   write as synced (`TG-LWW-002`).** The server keeps the last LWW write of a key to reach it, but a

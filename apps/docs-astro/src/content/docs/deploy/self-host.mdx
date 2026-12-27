@@ -163,25 +163,6 @@ stringData:
   admin-username: "admin"
   admin-password: "your-admin-password"`;
 
-export const serverlessClientHttpCode = `import { HttpSyncProvider, SyncEngine } from '@topgunbuild/client';
-import { HLC } from '@topgunbuild/core';
-import { IDBAdapter } from '@topgunbuild/adapters';
-
-const hlc = new HLC('client-1');
-const provider = new HttpSyncProvider({
-  url: 'https://your-topgun-server.example.com',
-  clientId: 'client-1',
-  hlc,
-  authToken: 'your-jwt-token',
-  syncMaps: ['todos'],
-});
-
-const engine = new SyncEngine({
-  nodeId: 'client-1',
-  connectionProvider: provider,
-  storageAdapter: new IDBAdapter(),
-});`;
-
 <div className="flex items-center gap-2 text-sm text-neutral-500 mb-8 overflow-hidden whitespace-nowrap">
   <span className="text-foreground font-medium">Docs</span>
   <ChevronRight className="w-4 h-4" />
@@ -278,13 +259,66 @@ WebSocket connections (`ws://`) are proxied as-is; the proxy upgrades `wss://` e
 
 The Rust server is a long-running process that maintains in-memory CRDT state, WebSocket connections, and cluster membership. It does not support Vercel Edge Functions, AWS Lambda, or Cloudflare Workers.
 
-Deploy TopGun as a persistent service (Docker, Kubernetes, or any platform supporting long-running processes) and connect from your edge functions using the TopGun client SDK:
+Deploy TopGun as a persistent service (Docker, Kubernetes, or any platform supporting long-running processes). An edge function talks to it with one `fetch` of `POST /sync`: no client, no storage, no polling. This one stores an order and reads the latest open ones:
 
-<div className="not-prose">
-  <CodeBlock title="Edge function connecting to TopGun server" language="typescript" code={serverlessClientHttpCode} />
-</div>
+{/* doctest run reason="the edge function runs against the live server, and fails without the order it wrote" */}
+```typescript
+import { deserialize, serialize } from '@topgunbuild/core';
+import type { HttpSyncResponse } from '@topgunbuild/core';
 
-`HttpSyncProvider` identifies itself to the client as an HTTP transport, so there is no setting to add for it; see [custom connection providers](/docs/reference/client#advanced-http-sync-and-auto-connection-providers) in the client reference if you write a provider of your own.
+const now = Date.now();
+const id = crypto.randomUUID();
+const timestamp = { millis: now, counter: 0, nodeId: 'edge' };
+
+const response = await fetch('http://localhost:8080/sync', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/x-msgpack',
+    Authorization: `Bearer ${process.env.TOPGUN_TOKEN}`,
+  },
+  body: new Uint8Array(
+    serialize({
+      clientId: 'edge',
+      clientHlc: timestamp,
+      operations: [
+        {
+          id: '1',
+          mapName: 'orders',
+          opType: 'PUT',
+          key: id,
+          record: { value: { item: 'Coffee', open: true, createdAt: now }, timestamp },
+        },
+      ],
+      queries: [
+        {
+          queryId: 'open-orders',
+          mapName: 'orders',
+          query: {
+            where: { open: true },
+            sort: [{ field: 'createdAt', direction: 'desc' }],
+            limit: 20,
+          },
+        },
+      ],
+    }),
+  ),
+});
+if (!response.ok) throw new Error(`TopGun answered ${response.status}`);
+
+const { errors, queryResults = [] } = deserialize<HttpSyncResponse>(
+  new Uint8Array(await response.arrayBuffer()),
+);
+// A refused write is in `errors`; a refused query has the error in its own result.
+if (errors) throw new Error(errors[0].message);
+const [orders] = queryResults;
+if (orders.error) throw new Error(orders.error);
+
+// Queries run after the operations of their request, so the new order is in the answer.
+if (!orders.results.some(({ key }) => key === id)) throw new Error('the order is missing');
+for (const { key, value } of orders.results) console.log(key, value.item);
+```
+
+The [wire format](/docs/reference/server#post-sync-wire-format) lists every field. If the answer is lost, you cannot know whether the write was stored: send it again with the same key. For a browser that cannot open a WebSocket there is [`HttpSyncProvider`](/docs/reference/client#advanced-http-sync-and-auto-connection-providers).
 
 <div className="flex justify-between pt-10 mt-10 border-t border-card-border not-prose">
   <a href="/docs/deploy" className="group flex flex-col gap-1 px-6 py-4 rounded-lg border border-card-border hover:border-neutral-400 dark:hover:border-neutral-700 transition-colors">

@@ -3583,8 +3583,8 @@ weaker than a test.
   effects of a permanent refusal of code 413 (clauses (d) and (e) hold for it), once the frames of the
   flush are sent. `ORMAP_PUSH_DIFF` goes in parts of at most 128 KiB without the records above that
   size and those whose op the client would refuse, and no message above 2 MiB is handed to a
-  connection. Over HTTP a 413 is a verdict on an op only when it was the whole request: with sync maps,
-  floors or queries beside it, it is sent once more without them. `IDBAdapter` for itself answers a
+  connection. Over HTTP a 413 is a verdict on an op only when it was the whole request: with floors or
+  queries beside it, it is sent once more without them. `IDBAdapter` for itself answers a
   read of the stored ops made before `initialize()` once the database is open, and rejects it when
   the open failed or the adapter was closed. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
@@ -6187,7 +6187,9 @@ weaker than a test.
   at once. The queries of one request have 20 s together from where the handler began: the one that runs
   then, and each one behind it, which is not started, gets `QUERY_FAILED` of kind `timeout`, so the
   acknowledgement of the operations is not lost to the 30 s limit of the HTTP layer. Whoever builds a
-  failure counts it, once.
+  failure counts it, once. The TypeScript client (`HttpSyncProvider`) asks a live query again with every
+  poll, until it is left or the connection is lost: an error keeps the rows, the same one again is not
+  reported, and the next good answer clears it.
   **Why a `Forbidden` answer adds no oracle:** `Forbidden` on a `QUERY_SUB` comes from
   `tenant_violation` (decided on the name's prefix) or from a policy evaluated with no record
   (`TG-AUTHZ-001` Stated limits), so it is independent of whether the map exists; the `error` text
@@ -6258,7 +6260,8 @@ weaker than a test.
     cannot be encoded: no reachable input makes that encode fail, so the branch is read, not shown.
 - **Maintaining code:** `service/dispatch.rs` — `PartitionDispatcher::enqueue` (the synchronous
   `try_send` into the worker's inbox) and `EnqueuedOperation`;
-  `network/handlers/http_sync.rs` — `dispatch_queries`, `decode_query`, `answer_query`;
+  `network/handlers/http_sync.rs` — `dispatch_queries`, `decode_query`, `answer_query`; its client side
+  `packages/client/src/connection/HttpSyncProvider.ts`;
   `service/domain/query.rs` — `subscribe_prefix`, `spawn_subscribe_task`,
   `subscribe_tail`, `acquire_scan_permit`, `QueryRegistry::reserve` / `register_reserved` /
   `unregister` / `unregister_by_connection`, the reservation and subscribe guards,
@@ -6316,6 +6319,7 @@ weaker than a test.
   `an_unreadable_query_is_answered_alone` (`http_sync.rs`);
   `the_global_worker_answers_after_a_panicking_subscribe` (`tests/handler_panic_integration.rs`);
   at the wire, `tests/integration-rust/query-sub-answers.test.ts`, `http-queries.test.ts` (f),
+  the client's part of (f) also in `packages/client/src/__tests__/HttpSyncRecovery.test.ts` ("queries"),
   `search-values.test.ts` (a live
   search left in the turn it was opened in), `map-name-refusal.test.ts`,
   `tenant-delete.test.ts`, `policy-templating.test.ts` (default run) and cases D and E of
@@ -6524,8 +6528,8 @@ weaker than a test.
     `OP_ACK.stamps`, in cluster mode: another client's change applied after the
     write but delivered before its ack, or a snapshot scanned before the write, is not corrected until
     the key's next change or the next snapshot; the same for a query the server does not serve, beside
-    its error. Over HTTP `/sync` neither reaches a live query today (TODO-986), so there the own value
-    stays for the session.
+    its error. Over HTTP `/sync`, whose acks carry no stamp, the next snapshot is the next answered
+    poll (`TG-LIVE-006` (f)).
   - (d), that the last of several own writes of one key is the row the query ends on where the server
     applies an earlier one after it: a second copy it does not recognise, a cluster, or another tab
     (`TG-SYNC-004` (f), Not claimed). The query ends on what the server applied last.

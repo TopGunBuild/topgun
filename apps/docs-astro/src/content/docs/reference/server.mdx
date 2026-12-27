@@ -185,7 +185,7 @@ At startup the server emits a single `tracing::info!` line containing the effect
 | Endpoint | Method | Description |
 |---|---|---|
 | `/ws` | GET (Upgrade) | WebSocket upgrade. Primary real-time channel for CRDT sync, queries, and pub/sub. Sends `AUTH_REQUIRED` on connect when auth is enabled. |
-| `/sync` | POST | Stateless HTTP sync endpoint. Accepts MsgPack-encoded batched operations and returns deltas. |
+| `/sync` | POST | Stateless HTTP sync endpoint. Takes operations and queries as MsgPack, and returns acknowledgments and rows. |
 
 ### Admin API
 
@@ -252,7 +252,7 @@ module.serve(shutdown_signal()).await?;
 
 ## POST /sync wire format
 
-The `/sync` endpoint is the stateless HTTP fallback for environments without WebSocket support (Cloudflare Workers, restrictive proxies, serverless). It accepts a batch of operations and returns deltas in a single request/response cycle.
+The `/sync` endpoint is the stateless HTTP fallback for environments without WebSocket support (Cloudflare Workers, restrictive proxies, serverless). It takes a batch of operations and queries, and answers both in one response.
 
 - **URL:** `POST /sync`
 - **Content-Type:** `application/x-msgpack` (binary MsgPack)
@@ -267,9 +267,8 @@ interface HttpSyncRequest {
   clientId: string;
   clientHlc: Timestamp;                   // { millis, counter, nodeId }
   operations?: ClientOp[];                // mapName, key, record { value, timestamp }
-  syncMaps?: SyncMapEntry[];              // { mapName, lastSyncTimestamp }
-  queries?: HttpQueryRequest[];           // { queryId, mapName, filter, limit?, offset? }
-  searches?: HttpSearchRequest[];
+  queries?: QuerySubPayload[];            // { queryId, mapName, query, fields? }
+  opOriginFloors?: Record<string, number>; // only for clients that send opOrigin
 }
 ```
 
@@ -279,12 +278,15 @@ interface HttpSyncRequest {
 interface HttpSyncResponse {
   serverHlc: Timestamp;
   ack?: { lastId: string; results?: AckResult[] };
-  deltas?: MapDelta[];                    // { mapName, records: DeltaRecord[], serverSyncTimestamp }
-  queryResults?: HttpQueryResult[];
-  searchResults?: HttpSearchResult[];
+  queryResults?: QueryRespPayload[];      // { queryId, results: { key, value }[], … }
   errors?: HttpSyncError[];               // { code, message, context? }
 }
 ```
+
+- **`queries`** are the payloads of [`QUERY_SUB`](/docs/reference/protocol) messages, with every option a query has: `where`, `predicate`, `sort`, `limit`, `cursor`, `groupBy`, `aggregations`, and `fields` beside `query`. Each is answered once, so `groupBy` and `aggregations` are served whatever `snapshotOnly` says. To follow a query, ask again.
+- **`queryResults`** are the payloads of `QUERY_RESP` messages: one for each query that has a `queryId`, in the order asked. It holds at most 10,000 rows, with `hasMore` and `nextCursor` when there are more. A query that was refused, failed or could not be read has `error` and `code: "QUERY_FAILED"` in its own result and harms no other.
+- Queries run after the operations of their request, one after the other, and **have 20 seconds together**. One that is not done by then gets an error; the operations are acknowledged all the same.
+- **`errors`** is about operations only.
 
 ### Example request (shown as JSON for readability)
 
@@ -294,18 +296,20 @@ interface HttpSyncResponse {
   "clientHlc": { "millis": 1706000000000, "counter": 0, "nodeId": "client-1" },
   "operations": [
     {
+      "id": "1",
       "mapName": "todos",
       "key": "t1",
       "record": {
-        "value": { "text": "Buy milk" },
+        "value": { "text": "Buy milk", "done": false },
         "timestamp": { "millis": 1706000000000, "counter": 1, "nodeId": "client-1" }
       }
     }
   ],
-  "syncMaps": [
+  "queries": [
     {
+      "queryId": "q1",
       "mapName": "todos",
-      "lastSyncTimestamp": { "millis": 1705999000000, "counter": 0, "nodeId": "" }
+      "query": { "where": { "done": false }, "limit": 100 }
     }
   ]
 }
@@ -317,28 +321,18 @@ interface HttpSyncResponse {
 {
   "serverHlc": { "millis": 1706000001000, "counter": 1, "nodeId": "server-1" },
   "ack": {
-    "lastId": "http-op-0",
-    "results": [{ "opId": "http-op-0", "success": true, "achievedLevel": "MEMORY" }]
+    "lastId": "1"
   },
-  "deltas": [
+  "queryResults": [
     {
-      "mapName": "todos",
-      "records": [
-        {
-          "key": "t2",
-          "record": {
-            "value": { "text": "Walk the dog" },
-            "timestamp": { "millis": 1706000000500, "counter": 0, "nodeId": "client-2" }
-          },
-          "eventType": "PUT"
-        }
+      "queryId": "q1",
+      "results": [
+        { "key": "t1", "value": { "text": "Buy milk", "done": false } },
+        { "key": "t2", "value": { "text": "Walk the dog", "done": false } }
       ],
-      "serverSyncTimestamp": { "millis": 1706000001000, "counter": 2, "nodeId": "server-1" }
+      "cursorStatus": "none"
     }
-  ],
-  "queryResults": [],
-  "searchResults": [],
-  "errors": []
+  ]
 }
 ```
 
