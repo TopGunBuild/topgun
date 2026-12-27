@@ -6831,7 +6831,7 @@ weaker than a test.
   - while four large maps are read into their indexes, the first search of another map waits and can
     end with the 5 s of its operation. The population goes on, and a later search finds the index;
   - a batch holds the lock every search of the node waits for, so a merge makes them wait. Measured on a Mac
-    (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 127 ms for
+    (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 0.17 s for
     batches of 1 or 100 records. The policy counts records and not bytes: with records of 100 KB it
     was at most 0.3 s, with records of 1 MB 0.9 s;
   - segments of more than 1,000 records stay as they are until the next population of the map, so an
