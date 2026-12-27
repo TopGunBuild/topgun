@@ -6,18 +6,23 @@ import { useVectorSearch } from '../useVectorSearch';
 
 type Shown = { results: { key: string }[]; loading: boolean; error: Error | null };
 /** `text` stands for the text or the vector; '' for the one that asks for nothing. */
-type Props = { map: string; text: string; enabled?: boolean };
+type Props = { map: string; text: string; enabled?: boolean; k?: number };
 
-const useHybrid = ({ map, text, enabled }: Props): Shown => useHybridSearch(map, text, { enabled });
-const useVector = ({ map, text, enabled }: Props): Shown =>
-  useVectorSearch(map, text ? [text.length] : null, { enabled });
+const useHybrid = ({ map, text, ...options }: Props): Shown => useHybridSearch(map, text, options);
+const useVector = ({ map, text, ...options }: Props): Shown =>
+  useVectorSearch(map, text ? [text.length] : null, options);
 
 /** A client that answers when the test says so. */
 function fakeClient() {
-  const calls: { resolve(keys: string[]): Promise<void>; reject(e: Error): Promise<void> }[] = [];
-  const search = () =>
+  const calls: {
+    args: unknown[];
+    resolve(keys: string[]): Promise<void>;
+    reject(e: Error): Promise<void>;
+  }[] = [];
+  const search = (...args: unknown[]) =>
     new Promise((resolve, reject) => {
       calls.push({
+        args,
         resolve: (keys) => act(async () => resolve(keys.map((key) => ({ key, score: 1 })))),
         reject: (error) => act(async () => reject(error)),
       });
@@ -93,6 +98,8 @@ describe.each([
     show(client, { map: 'n', text: 'a' });
     expect(renders.length).toBeGreaterThan(0);
     for (const seen of renders) expect(seen).toEqual(waiting);
+    await calls[1].resolve(['y']);
+    expect(last()).toEqual(['y', false, undefined]);
   });
 
   it('never shows the error of the client before', async () => {
@@ -101,6 +108,8 @@ describe.each([
     await one.calls[0].reject(new Error('refused'));
     show(two.client, { map: 'm', text: 'a' });
     for (const seen of renders) expect(seen).toEqual(waiting);
+    await two.calls[0].resolve(['own']);
+    expect(last()).toEqual(['own', false, undefined]);
   });
 
   it('keeps the rows while another search of the same map is loading', async () => {
@@ -124,6 +133,30 @@ describe.each([
     for (const seen of renders) expect(seen).toEqual(nothing);
     show(client, { map: 'm', text: 'aa' });
     for (const seen of renders) expect(seen).toEqual(waiting);
+  });
+
+  it('searches again with other options, and does not send `enabled`', async () => {
+    const { client, calls } = fakeClient();
+    show(client, { map: 'm', text: 'a', enabled: true, k: 1 });
+    await calls[0].resolve(['x']);
+    show(client, { map: 'm', text: 'a', enabled: true, k: 1 });
+    show(client, { map: 'm', text: 'a', enabled: true, k: 2 });
+    expect(calls.map(({ args }) => args[2])).toEqual([{ k: 1 }, { k: 2 }]);
+  });
+
+  it('gives each caller an empty list of its own', () => {
+    const lists: unknown[] = [];
+    const Probe = ({ map }: { map: string }) => {
+      lists.push(useHook({ map, text: '' }).results);
+      return null;
+    };
+    render(
+      <TopGunProvider client={fakeClient().client}>
+        <Probe map="m" />
+        <Probe map="n" />
+      </TopGunProvider>,
+    );
+    expect(lists[0]).not.toBe(lists[1]);
   });
 
   it('shows no rows with an error, and no error while the next search is loading', async () => {

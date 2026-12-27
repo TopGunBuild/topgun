@@ -11,8 +11,6 @@ interface Answer<R> {
   error: Error | null;
 }
 
-const NO_ROWS: never[] = [];
-
 /**
  * One search for each (client, map, `requestKey`), sent in an effect.
  *
@@ -29,8 +27,9 @@ export function useOneShotSearch<R>(
   send: (client: TopGunClient) => Promise<R[]>,
 ): { results: R[]; loading: boolean; error: Error | null } {
   const client = useClient();
-  // Its identity stands for the search.
-  const request = useMemo(() => ({}), [client, mapName, requestKey, skip]);
+  // Its identity stands for the search. It has an empty list of its own: the caller may change
+  // the list it gets, and a shared one would show that to others.
+  const request = useMemo(() => ({ noRows: [] as R[] }), [client, mapName, requestKey, skip]);
   const [answer, setAnswer] = useState<Answer<R> | null>(null);
 
   useEffect(() => {
@@ -40,12 +39,16 @@ export function useOneShotSearch<R>(
       return;
     }
     let cancelled = false;
-    const show = (results: R[], error: Error | null) => {
-      if (!cancelled) setAnswer({ client, mapName, request, results, error });
-    };
+    const show = (results: R[], error: Error | null) =>
+      setAnswer({ client, mapName, request, results, error });
     send(client).then(
-      (results) => show(results, null),
-      (err: unknown) => show(NO_ROWS, err instanceof Error ? err : new Error(String(err))),
+      (results) => {
+        if (!cancelled) show(results, null);
+      },
+      (err: unknown) => {
+        if (cancelled) return;
+        show(request.noRows, err instanceof Error ? err : new Error(String(err)));
+      },
     );
     return () => {
       cancelled = true;
@@ -54,7 +57,7 @@ export function useOneShotSearch<R>(
   }, [request]);
 
   const own = !skip && answer?.client === client && answer.mapName === mapName ? answer : null;
-  const results = own?.results ?? NO_ROWS;
+  const results = own?.results ?? request.noRows;
   const loading = !skip && own?.request !== request;
   const error = loading ? null : (own?.error ?? null);
   return useMemo(() => ({ results, loading, error }), [results, loading, error]);
