@@ -248,10 +248,13 @@ fn classify_operation(op: &Operation) -> (Option<PermissionAction>, String) {
             Some(PermissionAction::Read),
             payload.payload.map_name.clone(),
         ),
-        // QuerySyncInit resumes by query_id; SqlQuery and VectorSearch may span multiple maps.
-        Operation::QuerySyncInit { .. }
-        | Operation::SqlQuery { .. }
-        | Operation::VectorSearch { .. } => (Some(PermissionAction::Read), String::new()),
+        // QuerySyncInit resumes by query_id; SqlQuery may span multiple maps.
+        Operation::QuerySyncInit { .. } | Operation::SqlQuery { .. } => {
+            (Some(PermissionAction::Read), String::new())
+        }
+        Operation::VectorSearch { payload, .. } => {
+            (Some(PermissionAction::Read), payload.map_name.clone())
+        }
         Operation::Search { payload, .. } => {
             (Some(PermissionAction::Read), payload.map_name.clone())
         }
@@ -285,6 +288,13 @@ fn classify_operation(op: &Operation) -> (Option<PermissionAction>, String) {
         Operation::HybridSearchSubscribe { payload, .. } => {
             (Some(PermissionAction::Read), payload.map_name.clone())
         }
+        // Both subscribe the caller to everything that follows under the name.
+        Operation::TopicSubscribe { payload, .. } => {
+            (Some(PermissionAction::Read), payload.topic.clone())
+        }
+        Operation::CounterRequest { payload, .. } => {
+            (Some(PermissionAction::Read), payload.name.clone())
+        }
 
         // --- Bypass group (no policy check) ---
         Operation::Ping { .. }
@@ -292,7 +302,6 @@ fn classify_operation(op: &Operation) -> (Option<PermissionAction>, String) {
         | Operation::GarbageCollect { .. }
         | Operation::LockRequest { .. }
         | Operation::LockRelease { .. }
-        | Operation::TopicSubscribe { .. }
         | Operation::TopicUnsubscribe { .. }
         | Operation::QueryUnsubscribe { .. }
         | Operation::SearchUnsubscribe { .. }
@@ -302,8 +311,7 @@ fn classify_operation(op: &Operation) -> (Option<PermissionAction>, String) {
         | Operation::JournalRead { .. }
         | Operation::RegisterResolver { .. }
         | Operation::UnregisterResolver { .. }
-        | Operation::ListResolvers { .. }
-        | Operation::CounterRequest { .. } => (None, String::new()),
+        | Operation::ListResolvers { .. } => (None, String::new()),
     }
 }
 
@@ -863,6 +871,90 @@ mod tests {
             matches!(result, Err(OperationError::Forbidden { .. })),
             "anonymous write should be denied when no Allow-Write policy matches, got {result:?}"
         );
+    }
+
+    /// A topic subscription, a counter read and a vector search are reads of the
+    /// name they carry.
+    #[tokio::test]
+    async fn topic_counter_and_vector_reads_are_decided_by_their_name() {
+        use topgun_core::messages::{CounterRequestPayload, TopicSubPayload, VectorSearchPayload};
+
+        type Build = fn(OperationContext, String) -> Operation;
+        let reads: [(&str, Build); 3] = [
+            ("topic", |ctx, topic| Operation::TopicSubscribe {
+                ctx,
+                payload: TopicSubPayload { topic },
+            }),
+            ("counter", |ctx, name| Operation::CounterRequest {
+                ctx,
+                payload: CounterRequestPayload { name },
+            }),
+            ("vector search", |ctx, map_name| Operation::VectorSearch {
+                ctx,
+                payload: VectorSearchPayload {
+                    id: "v".to_string(),
+                    map_name,
+                    index_name: None,
+                    query_vector: Vec::new(),
+                    k: 1,
+                    ef_search: None,
+                    options: None,
+                },
+            }),
+        ];
+        let (allow, deny) = (PolicyEffect::Allow, PolicyEffect::Deny);
+        let (read, write) = (PermissionAction::Read, PermissionAction::Write);
+        // The policies of a server, and whether each of the reads passes there.
+        let cases = [
+            ("no policy", vec![], true),
+            ("its name", vec![("shop.stock", read, allow)], true),
+            ("its pattern", vec![("shop.*", read, allow)], true),
+            ("another name", vec![("shop.news", read, allow)], false),
+            ("a write only", vec![("shop.stock", write, allow)], false),
+            (
+                "everything but its name",
+                vec![("*", read, allow), ("shop.stock", read, deny)],
+                false,
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (policies, rules, passes) in cases {
+            let store = Arc::new(InMemoryPolicyStore::new());
+            for (i, (pattern, action, effect)) in rules.into_iter().enumerate() {
+                store
+                    .upsert_policy(PermissionPolicy {
+                        id: i.to_string(),
+                        map_pattern: pattern.to_string(),
+                        action,
+                        effect,
+                        condition: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let layer = AuthorizationLayer::new(Arc::new(PolicyEvaluator::new(store)));
+            for (what, build) in reads {
+                let mut ctx = OperationContext::new(30, "any", make_timestamp(), 5000);
+                ctx.caller_origin = CallerOrigin::Client;
+                ctx.principal = Some(Principal {
+                    id: "user1".to_string(),
+                    roles: vec!["user".to_string()],
+                });
+                let op = build(ctx, "shop.stock".to_string());
+                let as_expected = match layer.layer(AlwaysOkService).oneshot(op).await {
+                    Ok(_) => passes,
+                    Err(OperationError::Forbidden { map_name }) => {
+                        !passes && map_name == "shop.stock"
+                    }
+                    Err(_) => false,
+                };
+                if !as_expected {
+                    wrong.push((what, policies));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "decided wrongly: {wrong:?}");
     }
 
     /// Tombstone writes (record value None) are denied by owner-condition policies

@@ -22,6 +22,7 @@ import {
   createTestToken,
   createLWWRecord,
   waitForSync,
+  waitUntil,
   SpawnedServer,
   TestClient,
 } from './helpers';
@@ -418,5 +419,78 @@ describe('Integration: RBAC Policy Enforcement (Rust Server)', () => {
     } finally {
       adminClient.close();
     }
+  });
+});
+
+describe('Integration: policies on topics and counters (Rust Server)', () => {
+  let server: SpawnedServer;
+  let admin: TestClient;
+
+  beforeAll(async () => {
+    server = await spawnRustServer();
+    admin = await createRustTestClient(server.port, { userId: 'names-admin', roles: ['admin'] });
+    await admin.waitForMessage('AUTH_ACK', 8000);
+    for (const name of ['open.counter', 'private.counter']) {
+      admin.send({ type: 'COUNTER_SYNC', payload: { name, state: { p: { n1: 1 }, n: {} } } });
+    }
+  });
+
+  afterAll(async () => {
+    admin?.close();
+    await server?.cleanup();
+  });
+
+  /** What a new client without the admin role is served, of an open and a private name each. */
+  async function served(): Promise<string[]> {
+    const client = await createRustTestClient(server.port, { userId: 'reader', roles: ['USER'] });
+    try {
+      await client.waitForMessage('AUTH_ACK', 8000);
+      const names = () =>
+        client.messages.flatMap(({ type, payload }) =>
+          type === 'TOPIC_MESSAGE'
+            ? [payload.topic]
+            : type === 'COUNTER_RESPONSE'
+              ? [payload.name]
+              : [],
+        );
+      for (const scope of ['private', 'open']) {
+        client.send({ type: 'TOPIC_SUB', payload: { topic: `${scope}.topic` } });
+        client.send({ type: 'COUNTER_REQUEST', payload: { name: `${scope}.counter` } });
+      }
+      await waitForSync(200);
+      for (const scope of ['private', 'open']) {
+        admin.send({ type: 'TOPIC_PUB', payload: { topic: `${scope}.topic`, data: 'news' } });
+        await waitForSync(50);
+      }
+      // The open names are asked for last, so an answer for a private one is here by then.
+      await waitUntil(() => names().filter((n) => n.startsWith('open.')).length === 2).catch(
+        () => {},
+      );
+      return names().sort();
+    } finally {
+      client.close();
+    }
+  }
+
+  const open = ['open.counter', 'open.topic'];
+
+  test('they need a read permission on their name once there is a policy', async () => {
+    const all = [...open, 'private.counter', 'private.topic'];
+    expect(await served()).toEqual(all);
+
+    const policy = { mapPattern: 'open.*', action: 'read', effect: 'allow' };
+    await createPolicy(server.port, { id: 'open', ...policy });
+    expect(await served()).toEqual(open);
+
+    await createPolicy(server.port, { id: 'all', ...policy, mapPattern: '*' });
+    expect(await served()).toEqual(all);
+
+    await createPolicy(server.port, {
+      id: 'private',
+      mapPattern: 'private.*',
+      action: 'read',
+      effect: 'deny',
+    });
+    expect(await served()).toEqual(open);
   });
 });
