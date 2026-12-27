@@ -3,6 +3,9 @@ import type { RecordSyncState } from '@topgunbuild/client';
 import { useClient } from '../useClient';
 import { useExternalStore } from './useExternalStore';
 
+const NO_STATES: ReadonlyMap<string, RecordSyncState> = new Map();
+const getServerSnapshot = () => NO_STATES;
+
 /**
  * Read the per-map `RecordSyncState` snapshot from the client's
  * `RecordSyncStateTracker` as a React 18 external store.
@@ -28,5 +31,5 @@ export function useTrackerMapSnapshot(mapName: string): ReadonlyMap<string, Reco
     [client, mapName],
   );
 
-  return useExternalStore(subscribe, getSnapshot);
+  return useExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
