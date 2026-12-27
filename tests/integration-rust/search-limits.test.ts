@@ -6,11 +6,13 @@
  * syntax keeps its meaning, any other text is searched as its words, and a
  * text that is too long is refused. A query vector that does not fit the
  * index is answered with an error, once and live, and a live search that can
- * no longer be evaluated does not end those of other clients. Raw frames where
+ * no longer be evaluated does not end those of other clients. The names that
+ * are searched and the maps that are watched cost no threads. Raw frames where
  * the client would not send the text. A server that a case could stop is that
  * case's own.
  */
 
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -117,6 +119,19 @@ const update = (client: TestClient, id: string, key: string) =>
     (m) =>
       m.type.endsWith('SEARCH_UPDATE') && m.payload.subscriptionId === id && m.payload.key === key,
   );
+
+/** The threads and the resident MB of a process. */
+function usage(pid: number): { threads: number; mb: number } {
+  if (process.platform === 'linux') {
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const field = (name: string) =>
+      Number(new RegExp(`^${name}:\\s+(\\d+)`, 'm').exec(status)?.[1]);
+    return { threads: field('Threads'), mb: field('VmRSS') / 1024 };
+  }
+  const ps = (...args: string[]) => execFileSync('ps', [...args, '-p', String(pid)]).toString();
+  // `-M` gives a header and a line for each thread.
+  return { threads: ps('-M').trim().split('\n').length - 1, mb: Number(ps('-o', 'rss=')) / 1024 };
+}
 
 const f32 = (...values: number[]) => new Uint8Array(new Float32Array(values).buffer);
 
@@ -259,6 +274,75 @@ describe('Integration: every search text gets an answer (Rust Server)', () => {
   });
 });
 
+describe('Integration: an index holds threads only while it is written (Rust Server)', () => {
+  test('searched names and watched maps cost no threads', async () => {
+    const server = await startServer();
+    const pid = server.process.pid!;
+    const [a, b] = [await connect(server.port), await connect(server.port)];
+    let most = { threads: 0, mb: 0 };
+    const measure = () => {
+      const now = usage(pid);
+      most = { threads: Math.max(most.threads, now.threads), mb: Math.max(most.mb, now.mb) };
+    };
+    const count = (type: string) => a.messages.filter((m) => m.type === type).length;
+    /** Sends `n` frames, a hundred at a time, and waits for `n` more of `type`. */
+    const sendAll = async (n: number, make: (i: number) => object, type: string) => {
+      for (let sent = 0, had = count(type); sent < n; measure()) {
+        for (const end = Math.min(n, sent + 100); sent < end; sent++) a.send(make(sent));
+        await waitUntil(() => count(type) >= had + sent, 10_000, 5);
+      }
+    };
+    const query = 'machine';
+    const search = (i: number) => ({
+      type: 'SEARCH',
+      payload: { requestId: `once-${i}`, mapName: `once-${i}`, query },
+    });
+    const subscribe = (prefix: string) => (i: number) => ({
+      type: 'SEARCH_SUB',
+      payload: { subscriptionId: `${prefix}-${i}`, mapName: `${prefix}-${i}`, query },
+    });
+    const write = (key: string) => (i: number) => ({
+      type: 'OP_BATCH',
+      payload: {
+        ops: [
+          {
+            id: `${key}-${i}`,
+            mapName: `map-${i}`,
+            opType: 'PUT',
+            key,
+            record: createLWWRecord({ title: 'machine room' }),
+          },
+        ],
+      },
+    });
+    await sendAll(2_000, search, 'SEARCH_RESP');
+    await sendAll(2_000, subscribe('live'), 'SEARCH_RESP');
+    await sendAll(300, write('first'), 'OP_ACK');
+    await sendAll(300, subscribe('map'), 'SEARCH_RESP');
+    await sendAll(300, write('second'), 'SEARCH_UPDATE');
+    await sendAll(300, write('third'), 'SEARCH_UPDATE');
+
+    const answers = a.messages.filter((m) => m.type === 'SEARCH_RESP').map((m) => m.payload);
+    expect(answers.filter((answer) => answer.error)).toEqual([]);
+    expect(answers.filter((answer) => answer.results.length === 1)).toHaveLength(300);
+    const updates = a.messages
+      .filter((m) => m.type === 'SEARCH_UPDATE')
+      .map(({ payload }) => `${payload.subscriptionId} ${payload.changeType} ${payload.key}`);
+    const wanted = Array.from({ length: 300 }, (_, i) => [
+      `map-${i} ENTER second`,
+      `map-${i} ENTER third`,
+    ]);
+    expect(updates.sort()).toEqual(wanted.flat().sort());
+
+    await put(b, 'own', 'first', { title: 'machine learning' });
+    const { answer } = await ask(b, 'SEARCH', { mapName: 'own', query });
+    expect(answer?.results).toHaveLength(1);
+    measure();
+    expect(most.threads).toBeLessThan(200);
+    expect(most.mb).toBeLessThan(200);
+  }, 120_000);
+});
+
 describe('Integration: a query vector fits its index or is refused (Rust Server)', () => {
   const semantic = (mapName: string, queryVector: Uint8Array) => ({
     mapName,
@@ -294,6 +378,10 @@ describe('Integration: a query vector fits its index or is refused (Rust Server)
         expect(answer).toMatchObject({ error, results: [] });
       }
     }
+    const ann = { mapName: 'docs', queryVector: vector, k: 5 };
+    const { answer: alone } = await ask(a, 'VECTOR_SEARCH', ann);
+    expect(alone?.results).toEqual([]);
+    expect(alone.error).toEqual(error === NOT_FINITE ? NOT_FINITE : expect.any(String));
     // Both maps are evaluated again, and the other client's live search goes on.
     await put(a, 'docs', 'second', { title: 'machine learning' });
     await put(a, 'empty', 'second', { title: 'machine learning' });
