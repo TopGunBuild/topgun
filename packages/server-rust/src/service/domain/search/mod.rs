@@ -383,6 +383,20 @@ pub type SearchRegistry = SubscriptionRegistry<SearchSubscription>;
 /// query stops at (`ServerConfig::max_query_records`).
 const MAX_SEARCH_RESULTS: u32 = 10_000;
 
+/// The longest text of a full-text search, in bytes.
+const MAX_SEARCH_TEXT_BYTES: usize = 4_096;
+
+/// The answer to a longer one.
+const SEARCH_TEXT_TOO_LONG: &str = "the search text is too long";
+
+/// The most words, as the index counts them, of a text that goes to the query
+/// parser. A search costs its words times the records, and a phrase its words
+/// times the length of a record, and neither gives way.
+const MAX_PARSED_WORDS: usize = 16;
+
+/// The most different words of any other text that are searched.
+const MAX_SEARCHED_WORDS: usize = 64;
+
 /// Per-map tantivy index backed by a RAM directory.
 ///
 /// Fixed schema: `_key` (STRING | STORED, indexed but not tokenized) and
@@ -481,7 +495,6 @@ impl TantivyMapIndex {
     /// `options.min_score` (default 0.0).
     pub fn search(&self, query_str: &str, options: &SearchOptions) -> Vec<ScoredDoc> {
         use tantivy::collector::TopDocs;
-        use tantivy::query::QueryParser;
 
         let limit = options.limit.unwrap_or(10).min(MAX_SEARCH_RESULTS) as usize;
         if limit == 0 {
@@ -491,9 +504,7 @@ impl TantivyMapIndex {
         let min_score = options.min_score.unwrap_or(0.0);
 
         let searcher = self.reader.searcher();
-        let query_parser = QueryParser::for_index(&self.index, vec![self.all_text_field]);
-
-        let Ok(query) = query_parser.parse_query(query_str) else {
+        let Some((query, terms)) = self.text_query(query_str) else {
             return Vec::new();
         };
 
@@ -501,7 +512,6 @@ impl TantivyMapIndex {
             return Vec::new();
         };
 
-        let terms = extract_query_terms(query_str);
         top_docs
             .into_iter()
             .filter(|(score, _)| (f64::from(*score)) >= min_score)
@@ -517,6 +527,58 @@ impl TantivyMapIndex {
             .collect()
     }
 
+    /// The query a search text stands for and its `matched_terms`; `None` when
+    /// it can find nothing. Ranking and scoring one document both go through
+    /// here, so a live search and its first answer read a text alike
+    /// (`TG-SRCH-003`).
+    ///
+    /// The query parser gets a text only when that is cheap. Any other text, and
+    /// one the parser cannot read, is searched as its words. Those come from the
+    /// tokenizer of the index and are asked as terms, because a text built from
+    /// them would be split and lowered a second time, and differently.
+    fn text_query(&self, text: &str) -> Option<(Box<dyn tantivy::query::Query>, Vec<String>)> {
+        use tantivy::query::{BooleanQuery, Occur, QueryParser, QueryParserError, TermQuery};
+        use tantivy::schema::{IndexRecordOption, Term};
+        use tantivy::tokenizer::TokenStream;
+
+        let mut words: Vec<String> = Vec::new();
+        let mut count = 0;
+        let mut tokenizer = self.index.tokenizer_for_field(self.all_text_field).ok()?;
+        let mut tokens = tokenizer.token_stream(text);
+        while let Some(token) = tokens.next() {
+            count += 1;
+            if words.len() < MAX_SEARCHED_WORDS && !words.contains(&token.text) {
+                words.push(token.text.clone());
+            }
+        }
+
+        if count <= MAX_PARSED_WORDS && !holds_operator(text) {
+            let parser = QueryParser::for_index(&self.index, vec![self.all_text_field]);
+            match parser.parse_query(text) {
+                Ok(query) => return Some((query, extract_query_terms(text))),
+                // A text that only leaves out. Its words would find what it
+                // leaves out.
+                Err(QueryParserError::AllButQueryForbidden) => return None,
+                Err(_) => {}
+            }
+        }
+        if words.is_empty() {
+            return None;
+        }
+        let any = words
+            .iter()
+            .map(|word| {
+                let term = Term::from_field_text(self.all_text_field, word);
+                let query = TermQuery::new(term, IndexRecordOption::WithFreqs);
+                (
+                    Occur::Should,
+                    Box::new(query) as Box<dyn tantivy::query::Query>,
+                )
+            })
+            .collect();
+        Some((Box::new(BooleanQuery::new(any)), words))
+    }
+
     /// Re-scores a single document against a query.
     ///
     /// Uses a `BooleanQuery` combining a `_key` term filter with the user query,
@@ -524,14 +586,12 @@ impl TantivyMapIndex {
     /// document does not match.
     pub fn score_single_document(&self, key: &str, query_str: &str) -> Option<ScoredDoc> {
         use tantivy::collector::TopDocs;
-        use tantivy::query::{BooleanQuery, Occur, QueryParser, TermQuery};
+        use tantivy::query::{BooleanQuery, Occur, TermQuery};
         use tantivy::schema::IndexRecordOption;
         use tantivy::schema::Term;
 
         let searcher = self.reader.searcher();
-        let query_parser = QueryParser::for_index(&self.index, vec![self.all_text_field]);
-
-        let user_query = query_parser.parse_query(query_str).ok()?;
+        let (user_query, terms) = self.text_query(query_str)?;
 
         let key_term = Term::from_field_text(self.key_field, key);
         let key_query = Box::new(TermQuery::new(key_term, IndexRecordOption::Basic));
@@ -546,7 +606,6 @@ impl TantivyMapIndex {
         let doc: tantivy::TantivyDocument = searcher.doc(doc_addr).ok()?;
         let found_key = doc.get_first(self.key_field)?.as_str()?.to_owned();
 
-        let terms = extract_query_terms(query_str);
         Some(ScoredDoc {
             key: found_key,
             score: f64::from(score),
@@ -633,6 +692,22 @@ fn collect_strings(value: &rmpv::Value, out: &mut Vec<String>) {
         }
         _ => {} // skip numeric, bool, nil, binary
     }
+}
+
+/// Whether `text` holds a sign or a word that the query parser takes for an
+/// operator, other than the documented `"`, `-`, `AND` and `OR`
+/// (`TG-SRCH-003`). What the others cost does not follow from the words of the
+/// text: the parser calls itself for a bracket and a `NOT`, and a distance after
+/// a phrase multiplies the work on each record.
+///
+/// The list is that of `tantivy-query-grammar` 0.25: a new version of `tantivy`
+/// can add an operator, so it needs a look at the grammar.
+fn holds_operator(text: &str) -> bool {
+    const SIGNS: &str = "()[]{}<>:^~*+\\'’`";
+    text.contains(|c| SIGNS.contains(c))
+        || text
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == "NOT")
 }
 
 /// Extracts individual tokens from the query string for `matched_terms`.
@@ -2034,13 +2109,13 @@ pub struct SearchService {
     subscribe_hold: crate::service::domain::query::DrainHold,
 }
 
-/// The answer to a `SEARCH` / `SEARCH_SUB` whose population failed.
-fn search_failed(request_id: String) -> SearchRespPayload {
+/// The answer to a `SEARCH` / `SEARCH_SUB` that failed or is refused.
+fn search_failed(request_id: String, error: &str) -> SearchRespPayload {
     SearchRespPayload {
         request_id,
         results: Vec::new(),
         total_count: 0,
-        error: Some(STORE_SCAN_FAILED.to_string()),
+        error: Some(error.to_string()),
     }
 }
 
@@ -2065,6 +2140,12 @@ pub(crate) async fn read_visible(
             None
         }
     }
+}
+
+/// Whether a hybrid search is refused for its text. A text that is only
+/// embedded may have any length.
+fn hybrid_text_too_long(methods: &[WireSearchMethod], text: &str) -> bool {
+    methods.contains(&WireSearchMethod::FullText) && text.len() > MAX_SEARCH_TEXT_BYTES
 }
 
 /// Convert an `Instant` elapsed duration to milliseconds, saturating at `u64::MAX`.
@@ -2314,6 +2395,11 @@ impl SearchService {
     async fn handle(&self, op: Operation) -> Result<OperationResponse, OperationError> {
         match op {
             Operation::Search { ctx: _, payload } => {
+                if payload.query.len() > MAX_SEARCH_TEXT_BYTES {
+                    return Ok(OperationResponse::Message(Box::new(Message::SearchResp {
+                        payload: search_failed(payload.request_id, SEARCH_TEXT_TOO_LONG),
+                    })));
+                }
                 let options = payload.options.unwrap_or_default();
                 let resp_payload = match self
                     .execute_search(&payload.map_name, &payload.query, &options)
@@ -2325,7 +2411,7 @@ impl SearchService {
                         results,
                         error: None,
                     },
-                    Err(_) => search_failed(payload.request_id),
+                    Err(_) => search_failed(payload.request_id, STORE_SCAN_FAILED),
                 };
                 Ok(OperationResponse::Message(Box::new(Message::SearchResp {
                     payload: resp_payload,
@@ -2338,6 +2424,11 @@ impl SearchService {
                         "SearchSubscribe requires connection_id in OperationContext"
                     ))
                 })?;
+                if payload.query.len() > MAX_SEARCH_TEXT_BYTES {
+                    return Ok(OperationResponse::Message(Box::new(Message::SearchResp {
+                        payload: search_failed(payload.subscription_id, SEARCH_TEXT_TOO_LONG),
+                    })));
+                }
                 let options = payload.options.unwrap_or_default();
                 // Registered before the snapshot, capturing: until the close
                 // below, phase 3 records each write it processes for this
@@ -2369,7 +2460,7 @@ impl SearchService {
                     .is_err()
                 {
                     return Ok(OperationResponse::Message(Box::new(Message::SearchResp {
-                        payload: search_failed(payload.subscription_id),
+                        payload: search_failed(payload.subscription_id, STORE_SCAN_FAILED),
                     })));
                 }
                 #[cfg(test)]
@@ -2431,6 +2522,10 @@ impl SearchService {
                     },
                 )));
             }};
+        }
+
+        if hybrid_text_too_long(&payload.methods, &payload.query_text) {
+            error_resp!(SEARCH_TEXT_TOO_LONG);
         }
 
         // 1. Resolve IndexRegistry for the target map.
@@ -2599,6 +2694,10 @@ impl SearchService {
                     },
                 )));
             }};
+        }
+
+        if hybrid_text_too_long(&payload.methods, &payload.query_text) {
+            error_resp!(SEARCH_TEXT_TOO_LONG);
         }
 
         // Registered before the snapshot and unseeded: notifier passes skip it
@@ -3330,6 +3429,213 @@ mod tests {
         let scored = result.unwrap();
         assert_eq!(scored.key, "key-1");
         assert!(scored.score > 0.0);
+    }
+
+    /// TG-SRCH-003 (a): what a text finds, by ranking and by scoring each
+    /// document alone, and the terms it reports.
+    #[test]
+    fn a_search_text_is_read_as_documented_or_as_its_words() {
+        // A text, the keys it finds, its words when it is searched as words.
+        type Case<'a> = (String, &'a [&'a str], Option<&'a [&'a str]>);
+        const DOCS: [(&str, &str); 9] = [
+            ("ml", "machine learning"),
+            ("mz", "machine zebra"),
+            ("lz", "learning zebra"),
+            ("node", "a node.js server"),
+            ("js", "js node"),
+            ("greek", "ΟΔΟΣ ΑΘΗΝΑ"),
+            ("turkish", "İSTANBUL Belediyesi"),
+            ("chinese", "机器学习 入门"),
+            ("mail", "mail the team an e"),
+        ];
+        let idx = TantivyMapIndex::new();
+        for (key, text) in DOCS {
+            idx.index_document(key, &make_rmpv_map(&[("text", text)]));
+        }
+        idx.commit();
+        let numbered: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
+        let cases: Vec<Case> = [
+            // As its words.
+            ("machine's", &["ml", "mz"][..], Some(&["machine", "s"][..])),
+            ("machine’s", &["ml", "mz"], Some(&["machine", "s"])),
+            (
+                "machine \"learn",
+                &["ml", "mz"],
+                Some(&["machine", "learn"]),
+            ),
+            ("machine (", &["ml", "mz"], Some(&["machine"])),
+            ("title:machine", &["ml", "mz"], Some(&["title", "machine"])),
+            ("http://machine", &["ml", "mz"], Some(&["http", "machine"])),
+            (
+                "machine NOT learning",
+                &["lz", "ml", "mz"],
+                Some(&["machine", "not", "learning"]),
+            ),
+            // A phrase with a distance would find `ml` alone.
+            (
+                "\"learning machine\"~9",
+                &["lz", "ml", "mz"],
+                Some(&["learning", "machine", "9"]),
+            ),
+            ("(machine) Machine", &["ml", "mz"], Some(&["machine"])),
+            ("ΟΔΟΣ (", &["greek"], Some(&["οδοσ"])),
+            ("İSTANBUL (", &["turkish"], Some(&["i̇stanbul"])),
+            ("机器学习 (", &["chinese"], Some(&["机器学习"])),
+            // As documented.
+            ("machine learning", &["lz", "ml", "mz"], None),
+            ("\"machine learning\"", &["ml"], None),
+            ("machine -learning", &["mz"], None),
+            ("machine AND zebra", &["mz"], None),
+            ("machine OR zebra", &["lz", "ml", "mz"], None),
+            ("node.js", &["node"], None),
+            // Nothing.
+            ("-machine", &[], None),
+            ("-e-mail", &[], None),
+            ("-machine -learning", &[], None),
+            ("\"", &[], None),
+            ("()", &[], None),
+            ("", &[], None),
+        ]
+        .into_iter()
+        .map(|(text, keys, words)| (text.to_owned(), keys, words))
+        .chain([
+            // 16 words keep the meaning of a sign, 17 lose it; a word that is
+            // repeated is searched once; 64 different ones are searched.
+            (
+                format!("{}-learning", "machine ".repeat(15)),
+                &["mz"][..],
+                None,
+            ),
+            (
+                format!("{}-learning", "machine ".repeat(16)),
+                &["lz", "ml", "mz"],
+                Some(&["machine", "learning"][..]),
+            ),
+            (
+                format!("{}zebra", "machine ".repeat(64)),
+                &["lz", "ml", "mz"],
+                Some(&["machine", "zebra"]),
+            ),
+            (
+                format!("{} zebra", numbered[1..].join(" ")),
+                &["lz", "mz"],
+                None,
+            ),
+            (format!("{} zebra", numbered.join(" ")), &[], None),
+        ])
+        .collect();
+        for (text, keys, words) in cases {
+            let mut found = idx.search(&text, &SearchOptions::default());
+            found.sort_by(|a, b| a.key.cmp(&b.key));
+            let found_keys: Vec<&str> = found.iter().map(|doc| doc.key.as_str()).collect();
+            assert_eq!(found_keys, keys, "{text:?}");
+            for (key, _) in DOCS {
+                let scored = idx.score_single_document(key, &text);
+                assert_eq!(scored.is_some(), keys.contains(&key), "{key} for {text:?}");
+                found.extend(scored);
+            }
+            if let Some(words) = words {
+                for doc in found {
+                    assert_eq!(doc.matched_terms, words, "{text:?}");
+                }
+            }
+        }
+    }
+
+    /// TG-SRCH-003 (a): the longest any text of 4,096 bytes takes, by ranking
+    /// and by scoring one long document, on 200,021 records. For a release build:
+    /// `cargo test --release -p topgun-server --lib -- --ignored every_search_text_takes`
+    #[test]
+    #[ignore = "a time limit of a release build"]
+    fn every_search_text_takes_less_than_a_second() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        const MAX_TEXT: usize = 4_096;
+        #[rustfmt::skip]
+        const PARTS: [&str; 40] = [
+            "a", "a ", "b ", "w1 ", "c1 ", "c2", "\"", "'", "(", ")", "[", "]", "{", "}", ":", "*",
+            "^", "~", "\\", "+", "-", " ", " AND ", " OR ", "NOT ", " TO ", "IN [", "_key:",
+            "_all_text:", "<", ">=", "1", ".", "/", "a.a ", "\"a a\" ", "\t", "é", "!", "`",
+        ];
+        let idx = TantivyMapIndex::new();
+        let common: Vec<String> = (0..64).map(|i| format!("c{i}")).collect();
+        let index = |key: String, text: &str| {
+            idx.index_document(&key, &make_rmpv_map(&[("text", text)]));
+        };
+        for i in 0..100_000 {
+            index(format!("s{i}"), &format!("a b w{}", i % 1_000));
+            index(format!("c{i}"), &common.join(" "));
+        }
+        for i in 0..20 {
+            index(format!("big{i}"), &"a ".repeat(500_000));
+        }
+        idx.index_document("ab", &make_rmpv_map(&[("text", &"a b ".repeat(250_000))]));
+        idx.commit();
+
+        let phrase = |words: usize| format!("\"{}\" ", "a ".repeat(words).trim_end());
+        let fill = |part: &str| part.repeat(MAX_TEXT / part.len());
+        let pairs: Vec<String> = common[..9]
+            .windows(2)
+            .map(|pair| format!("\"{} {}\"", pair[0], pair[1]))
+            .collect();
+        let mut texts = vec![
+            ("a, 2,048 times", fill("a ")),
+            ("a.a, 1,024 times", fill("a.a ")),
+            ("a.a, 8 times", "a.a ".repeat(8)),
+            ("phrases of 32 words", fill(&phrase(32))),
+            ("phrases of 16 words", fill(&phrase(16))),
+            ("a phrase of 32 words", phrase(32)),
+            ("a phrase of 16 words", phrase(16)),
+            ("two phrases of 8 words", phrase(8).repeat(2)),
+            ("four phrases of four words", phrase(4).repeat(4)),
+            (
+                "a phrase of 16 different words",
+                format!("\"{}\"", common[..16].join(" ")),
+            ),
+            ("8 phrases of two words", pairs.join(" ")),
+            ("64 different words", common.join(" ")),
+            ("16 words by AND", common[..16].join(" AND ")),
+            ("a phrase with a distance", "\"a a a\"~9".to_owned()),
+            (
+                "a phrase of 16 words with a distance",
+                format!("\"{}\"~4294967295", "a b ".repeat(8).trim_end()),
+            ),
+        ];
+        let mut seed = 7_u64;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        for i in 0..2_000 {
+            let parts = 1 + random(if i % 10 == 0 { 2_000 } else { 40 });
+            let mut text = String::new();
+            for _ in 0..parts {
+                let part = PARTS[random(PARTS.len())];
+                if text.len() + part.len() <= MAX_TEXT {
+                    text.push_str(part);
+                }
+            }
+            texts.push(("generated", text));
+        }
+        let mut longest = (Duration::ZERO, String::new());
+        for (name, text) in texts {
+            let start = std::time::Instant::now();
+            idx.search(&text, &SearchOptions::default());
+            let ranked = start.elapsed();
+            let start = std::time::Instant::now();
+            idx.score_single_document("big3", &text);
+            let scored = start.elapsed();
+            let head: String = text.chars().take(60).collect();
+            if name == "generated" {
+                longest = longest.max((ranked.max(scored), head.clone()));
+            } else {
+                println!("{name}: ranked in {ranked:?}, one document scored in {scored:?}");
+            }
+            assert!(ranked < LIMIT, "{name}: ranked in {ranked:?}: {head:?}");
+            assert!(scored < LIMIT, "{name}: scored in {scored:?}: {head:?}");
+        }
+        println!("the longest of the generated texts: {longest:?}");
     }
 
     // --- SearchRegistry tests ---
