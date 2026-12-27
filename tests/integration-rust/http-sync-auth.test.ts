@@ -1,5 +1,5 @@
 /**
- * Who is served on `POST /sync`, against the real server
+ * Who is served on `POST /sync` and at the admin login, against the real server
  * binary.
  *
  * On a server with a `JWT_SECRET` a request without a token that verifies is
@@ -130,5 +130,25 @@ describe('Integration: who the HTTP routes serve', () => {
       const asked = await post(port, header, query('open'));
       expect([asked.status, asked.body.queryResults[0].results]).toEqual([200, [{ key: 'k' }]]);
     }
+  });
+
+  test('an empty admin password admits nobody, a configured one its owner', async () => {
+    const login = async (port: number, password: string) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password }),
+      });
+      const body = (await response.json()) as { token?: string; message?: string };
+      return [response.status, body.message ?? typeof body.token];
+    };
+
+    server = await spawnRustServer({ env: { TOPGUN_ADMIN_PASSWORD: '' } });
+    expect(await login(server.port, '')).toEqual([500, 'admin password not configured']);
+    await server.cleanup();
+
+    server = await spawnRustServer({ env: { TOPGUN_ADMIN_PASSWORD: 's3cret' } });
+    expect(await login(server.port, '')).toEqual([401, 'invalid credentials']);
+    expect(await login(server.port, 's3cret')).toEqual([200, 'string']);
   });
 });

@@ -124,7 +124,8 @@ pub async fn auth_status(State(state): State<AppState>) -> impl IntoResponse {
 ///
 /// # Errors
 ///
-/// Returns 401 on invalid credentials, 500 if admin password or JWT secret is not configured.
+/// Returns 401 on invalid credentials, 500 if the admin password (an empty one counts as none)
+/// or the JWT secret is not configured.
 #[utoipa::path(
     post,
     path = "/api/auth/login",
@@ -140,9 +141,26 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let expected_username =
-        std::env::var("TOPGUN_ADMIN_USERNAME").unwrap_or_else(|_| "admin".to_string());
-    let expected_password = std::env::var("TOPGUN_ADMIN_PASSWORD").ok().ok_or_else(|| {
+    login_as(
+        &state,
+        &req,
+        std::env::var("TOPGUN_ADMIN_USERNAME").unwrap_or_else(|_| "admin".to_string()),
+        std::env::var("TOPGUN_ADMIN_PASSWORD").ok(),
+    )
+}
+
+/// [`login`] against the given credentials, so that tests need not change the
+/// process environment.
+fn login_as(
+    state: &AppState,
+    req: &LoginRequest,
+    expected_username: String,
+    configured_password: Option<String>,
+) -> Result<Json<LoginResponse>, (StatusCode, Json<ErrorResponse>)> {
+    // An empty password is what `VAR=${VAR:-}` in a compose file gives when nobody
+    // set one; accepting it would let anyone in with an empty password.
+    let configured_password = configured_password.filter(|password| !password.is_empty());
+    let expected_password = configured_password.ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -1728,6 +1746,62 @@ pub async fn cancel_vector_index_optimize_handler(
 }
 
 // ── ISO-8601 timestamp helper ─────────────────────────────────────────────────
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    fn login_with(
+        configured: Option<&str>,
+        username: &str,
+        sent: &str,
+    ) -> Result<String, (StatusCode, String)> {
+        let state = AppState {
+            jwt_secret: Some("login-test-secret".to_string()),
+            ..AppState::for_test()
+        };
+        let req = LoginRequest {
+            username: username.to_string(),
+            password: sent.to_string(),
+        };
+        login_as(
+            &state,
+            &req,
+            "admin".to_string(),
+            configured.map(str::to_string),
+        )
+        .map(|Json(response)| response.token)
+        .map_err(|(status, Json(error))| (status, error.message))
+    }
+
+    #[test]
+    fn an_empty_admin_password_counts_as_not_configured() {
+        for configured in [Some(""), None] {
+            for sent in ["", "guess"] {
+                assert_eq!(
+                    login_with(configured, "admin", sent),
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "admin password not configured".to_string()
+                    )),
+                    "{configured:?} {sent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_configured_name_and_password_are_admitted() {
+        assert!(login_with(Some("s3cret"), "admin", "s3cret").is_ok());
+        for (username, sent) in [("admin", ""), ("admin", "s3creT"), ("nimda", "s3cret")] {
+            assert_eq!(
+                login_with(Some("s3cret"), username, sent).map_err(|(status, _)| status),
+                Err(StatusCode::UNAUTHORIZED),
+                "{username} {sent:?}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod vector_admin_tests {
