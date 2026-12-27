@@ -403,16 +403,36 @@ const MAX_PARSED_WORDS: usize = 16;
 /// The most different words of any other text that are searched.
 const MAX_SEARCHED_WORDS: usize = 64;
 
+/// What a writer buffers before it starts another segment, in bytes.
+const WRITER_BUFFER_BYTES: usize = 50_000_000;
+
+/// A write that holds the `indexes` lock merges only segments of at most this
+/// many records, because every search of the node waits for it.
+const MAX_MERGED_UNDER_LOCK: usize = 1_000;
+
+/// The most populations that run at a time; each holds a writer's threads.
+const MAX_POPULATIONS: usize = 4;
+
+/// The most events a batch holds, those of a failed one included.
+const MAX_BATCH_EVENTS: usize = 10_000;
+
+/// How long after a failed batch its events are tried again.
+const BATCH_RETRY: Duration = Duration::from_secs(1);
+
 /// Per-map tantivy index backed by a RAM directory.
 ///
 /// Fixed schema: `_key` (STRING | STORED, indexed but not tokenized) and
 /// `_all_text` (TEXT, indexed with tokenization). All string values from a
 /// record's `MsgPack` map are concatenated into `_all_text`. Per-field indexing
 /// is deferred to a future spec.
+///
+/// It holds no thread: a writer, which has three, lives for one [`write`]
+/// (`TG-SRCH-003`).
+///
+/// [`write`]: TantivyMapIndex::write
 pub struct TantivyMapIndex {
     index: tantivy::Index,
     reader: tantivy::IndexReader,
-    writer: Mutex<tantivy::IndexWriter>,
     /// Cached schema fields to avoid repeated schema lookups.
     key_field: tantivy::schema::Field,
     all_text_field: tantivy::schema::Field,
@@ -425,12 +445,10 @@ pub struct TantivyMapIndex {
 impl TantivyMapIndex {
     /// Creates a new RAM-backed tantivy index with the fixed schema.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if tantivy fails to create the index (out-of-memory or internal
-    /// tantivy error). Treated as unrecoverable at startup.
-    #[must_use]
-    pub fn new() -> Self {
+    /// Tantivy could not create the reader.
+    pub fn new() -> tantivy::Result<Self> {
         use tantivy::schema::{SchemaBuilder, STORED, STRING, TEXT};
 
         let mut schema_builder = SchemaBuilder::new();
@@ -444,61 +462,76 @@ impl TantivyMapIndex {
         let reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)
-            .try_into()
-            .expect("tantivy index reader creation failed");
-        let writer = index
-            .writer(50_000_000) // 50 MB heap budget
-            .expect("tantivy index writer creation failed");
+            .try_into()?;
 
-        Self {
+        Ok(Self {
             index,
             reader,
-            writer: Mutex::new(writer),
             key_field,
             all_text_field,
             covers: 0,
-        }
+        })
     }
 
-    /// Indexes a document from a `rmpv::Value::Map`, extracting all string values
-    /// and concatenating them into the `_all_text` field.
+    /// Writes `docs` in one commit, visible to every later search: the text of
+    /// each key in place of the one it had, `None` removes the key. With
+    /// `under_lock` the caller holds the `indexes` lock and large segments are
+    /// left unmerged.
     ///
-    /// Uses a delete-then-add pattern to handle updates correctly.
-    /// Non-string values are skipped; per-field TEXT indexing is deferred.
+    /// # Errors
     ///
-    /// # Panics
-    ///
-    /// Panics if tantivy fails to add the document (internal tantivy error).
-    pub fn index_document(&self, key: &str, value: &rmpv::Value) {
+    /// No writer could be made, or a write or the commit failed. The index is
+    /// then as before, or holds all of `docs`; writing them again is right in
+    /// both cases.
+    pub fn write<K: AsRef<str>>(
+        &self,
+        under_lock: bool,
+        docs: impl IntoIterator<Item = (K, Option<String>)>,
+    ) -> tantivy::Result<()> {
         use tantivy::doc;
+        use tantivy::indexer::{IndexWriterOptions, LogMergePolicy};
         use tantivy::schema::Term;
 
-        let all_text = extract_all_text(value);
-
-        let key_term = Term::from_field_text(self.key_field, key);
-        let writer = self.writer.lock();
-        writer.delete_term(key_term);
-        writer
-            .add_document(doc!(
-                self.key_field => key,
-                self.all_text_field => all_text,
-            ))
-            .expect("tantivy add_document failed");
-    }
-
-    /// Removes a document by its `_key` field.
-    pub fn remove_document(&self, key: &str) {
-        use tantivy::schema::Term;
-
-        let key_term = Term::from_field_text(self.key_field, key);
-        let writer = self.writer.lock();
-        writer.delete_term(key_term);
+        #[cfg(test)]
+        injected(WriteFault::Make)?;
+        let mut writer: tantivy::IndexWriter = self.index.writer_with_options(
+            IndexWriterOptions::builder()
+                .num_worker_threads(1)
+                .num_merge_threads(1)
+                .memory_budget_per_thread(WRITER_BUFFER_BYTES)
+                .build(),
+        )?;
+        if under_lock {
+            let mut policy = LogMergePolicy::default();
+            policy.set_max_docs_before_merge(MAX_MERGED_UNDER_LOCK);
+            writer.set_merge_policy(Box::new(policy));
+        }
+        for (key, text) in docs {
+            let key = key.as_ref();
+            writer.delete_term(Term::from_field_text(self.key_field, key));
+            if let Some(text) = text {
+                writer.add_document(doc!(self.key_field => key, self.all_text_field => text))?;
+            }
+        }
+        #[cfg(test)]
+        injected(WriteFault::Commit)?;
+        writer.commit()?;
+        // Not by a drop: it would end the merge the commit has just started,
+        // which nothing makes up for, and the segments would grow without end.
+        let merged = writer.wait_merging_threads();
+        #[cfg(test)]
+        let merged = merged.and_then(|()| injected(WriteFault::Merge));
+        if let Err(error) = merged {
+            tracing::warn!(%error, "a full-text index was written, but its segments were not merged");
+        }
+        self.reader.reload()
     }
 
     /// Executes a search query and returns scored results.
     ///
     /// Respects `options.limit` (default 10, at most [`MAX_SEARCH_RESULTS`]) and
     /// `options.min_score` (default 0.0).
+    #[must_use]
     pub fn search(&self, query_str: &str, options: &SearchOptions) -> Vec<ScoredDoc> {
         use tantivy::collector::TopDocs;
 
@@ -590,6 +623,7 @@ impl TantivyMapIndex {
     /// Uses a `BooleanQuery` combining a `_key` term filter with the user query,
     /// ensuring only the specific document is matched. Returns `None` if the
     /// document does not match.
+    #[must_use]
     pub fn score_single_document(&self, key: &str, query_str: &str) -> Option<ScoredDoc> {
         use tantivy::collector::TopDocs;
         use tantivy::query::{BooleanQuery, Occur, TermQuery};
@@ -619,49 +653,42 @@ impl TantivyMapIndex {
         })
     }
 
-    /// Commits pending index writes, making them visible to subsequent searches.
-    ///
-    /// Uses `ReloadPolicy::Manual` — explicitly reloads the reader after commit
-    /// so that searches see the latest data immediately.
-    ///
-    /// # Panics
-    ///
-    /// Panics if tantivy fails to commit or reload the reader.
-    pub fn commit(&self) {
-        let mut writer = self.writer.lock();
-        writer.commit().expect("tantivy commit failed");
-        drop(writer); // release lock before reloading reader
-        self.reader.reload().expect("tantivy reader reload failed");
-    }
-
-    /// Deletes all documents from the index and commits.
-    ///
-    /// # Panics
-    ///
-    /// Panics if tantivy fails to delete all documents, commit, or reload.
-    pub fn clear(&self) {
-        {
-            let mut writer = self.writer.lock();
-            writer
-                .delete_all_documents()
-                .expect("tantivy delete_all_documents failed");
-            writer.commit().expect("tantivy commit after clear failed");
-        } // drop writer lock before reloading reader
-        self.reader
-            .reload()
-            .expect("tantivy reader reload after clear failed");
-    }
-
     /// Returns the number of documents in the index (after the last commit).
+    #[must_use]
     pub fn doc_count(&self) -> u64 {
         self.reader.searcher().num_docs()
     }
 }
 
-impl Default for TantivyMapIndex {
-    fn default() -> Self {
-        Self::new()
+/// Where a test makes `TantivyMapIndex::write` fail.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteFault {
+    Make,
+    Commit,
+    /// After the commit: the write stands.
+    Merge,
+    /// As `Commit`, but a panic.
+    Panic,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fault of every write on this thread, and the writes it has hit.
+    static WRITE_FAULT: std::cell::Cell<(Option<WriteFault>, u64)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+#[cfg(test)]
+fn injected(at: WriteFault) -> tantivy::Result<()> {
+    let (fault, hits) = WRITE_FAULT.get();
+    let panics = fault == Some(WriteFault::Panic) && at == WriteFault::Commit;
+    if fault != Some(at) && !panics {
+        return Ok(());
     }
+    WRITE_FAULT.set((fault, hits + 1));
+    assert!(!panics, "injected");
+    Err(tantivy::TantivyError::InternalError("injected".to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1333,11 @@ fn record_to_rmpv(record_value: &RecordValue) -> rmpv::Value {
 /// Flushes when either `batch_interval` elapses or `batch_flush_threshold` events
 /// have been accumulated, whichever comes first. On shutdown signal, drains
 /// remaining events before exiting.
+///
+/// The events of a batch that failed stay at the front of the next one, which
+/// runs [`BATCH_RETRY`] later, so a live search gets them late and loses none
+/// (`TG-LIVE-002`). With [`MAX_BATCH_EVENTS`] held the task takes no more from
+/// the queue, whose bound is then the one that counts.
 #[allow(clippy::too_many_arguments)]
 async fn run_batch_processor(
     mut event_rx: mpsc::Receiver<MutationEvent>,
@@ -1318,81 +1350,69 @@ async fn run_batch_processor(
     link: Arc<OnceLock<Arc<SearchShared>>>,
 ) {
     let mut batch: Vec<MutationEvent> = Vec::new();
+    // The last batch failed: `batch` starts with its events.
+    let mut failing = false;
+    let mut stopping = false;
 
-    loop {
+    while !stopping {
         // Phase 1: Accumulate events (up to batch_interval or BATCH_FLUSH_THRESHOLD)
         if batch.is_empty() {
             // Nothing pending — wait for first event or shutdown.
             tokio::select! {
-                Some(evt) = event_rx.recv() => {
-                    batch.push(evt);
-                }
-                result = shutdown_rx.changed() => {
-                    if result.is_ok() && *shutdown_rx.borrow() {
-                        while let Ok(evt) = event_rx.try_recv() {
-                            batch.push(evt);
-                        }
-                        if !batch.is_empty() {
-                            process_batch(batch, &registry, &indexes, &connection_registry, &link);
-                        }
-                        return;
-                    }
-                }
+                Some(evt) = event_rx.recv() => batch.push(evt),
+                // An error: the observer is gone and sends nothing more.
+                _ = shutdown_rx.wait_for(|stop| *stop) => stopping = true,
             }
         }
 
         // Accumulate more events until timer or threshold.
-        if !batch.is_empty() && batch.len() < batch_flush_threshold {
-            let sleep = tokio::time::sleep(batch_interval);
-            tokio::pin!(sleep);
+        let (pause, enough) = if failing {
+            (BATCH_RETRY, usize::MAX)
+        } else {
+            (batch_interval, batch_flush_threshold)
+        };
+        let sleep = tokio::time::sleep(pause);
+        tokio::pin!(sleep);
+        while !stopping && batch.len() < enough {
+            tokio::select! {
+                biased;
 
-            loop {
-                tokio::select! {
-                    biased;
-
-                    result = event_rx.recv() => {
-                        match result {
-                            Some(evt) => {
-                                batch.push(evt);
-                                if batch.len() >= batch_flush_threshold {
-                                    break;
-                                }
-                            }
-                            None => break, // channel closed
-                        }
-                    }
-                    () = &mut sleep => {
-                        break;
-                    }
-                    result = shutdown_rx.changed() => {
-                        if result.is_ok() && *shutdown_rx.borrow() {
-                            while let Ok(evt) = event_rx.try_recv() {
-                                batch.push(evt);
-                            }
-                            if !batch.is_empty() {
-                                process_batch(batch, &registry, &indexes, &connection_registry, &link);
-                            }
-                            return;
-                        }
-                    }
-                }
+                Some(evt) = event_rx.recv(), if batch.len() < MAX_BATCH_EVENTS => batch.push(evt),
+                () = &mut sleep => break,
+                _ = shutdown_rx.wait_for(|stop| *stop) => stopping = true,
             }
         }
 
         // Drain any remaining buffered events without blocking.
-        while let Ok(evt) = event_rx.try_recv() {
+        while stopping || batch.len() < MAX_BATCH_EVENTS {
+            let Ok(evt) = event_rx.try_recv() else { break };
             batch.push(evt);
         }
 
-        if !batch.is_empty() {
-            let current_batch = std::mem::take(&mut batch);
-            process_batch(
-                current_batch,
-                &registry,
-                &indexes,
-                &connection_registry,
-                &link,
-            );
+        if batch.is_empty() {
+            continue;
+        }
+        let map_name = batch[0].map_name.clone();
+        match process_batch(
+            std::mem::take(&mut batch),
+            &registry,
+            &indexes,
+            &connection_registry,
+            &link,
+        ) {
+            Ok(()) => failing = false,
+            Err(FailedBatch { events, error }) => {
+                if !failing {
+                    tracing::error!(
+                        map = ?map_name,
+                        error,
+                        "the full-text index could not be written; its live searches get these \
+                         writes later, and this is not logged again until it can"
+                    );
+                }
+                failing = true;
+                batch = events;
+            }
         }
     }
 }
@@ -1591,6 +1611,48 @@ fn last_op_per_key(batch: Vec<MutationEvent>) -> (HashMap<String, u64>, OpsByMap
     (cleared_maps, ops_by_map)
 }
 
+/// What a batch could not write to its index: the last event of each key, after
+/// the clear if there was one. Nobody was notified of them.
+struct FailedBatch {
+    events: Vec<MutationEvent>,
+    error: String,
+}
+
+/// Phase 2 of `process_batch` for one map: writes its clear and its operations
+/// that `index` does not hold already. Returns the index to put in the place of
+/// `index` when there was none or it was cleared; an error leaves `index` as it
+/// was, or with all of the operations.
+fn write_to_index(
+    index: Option<&TantivyMapIndex>,
+    clear: Option<u64>,
+    ops: &[(u64, IndexOp)],
+) -> tantivy::Result<Option<TantivyMapIndex>> {
+    let covers = index.map_or(0, |index| index.covers);
+    let kept = index.filter(|_| clear.is_none_or(|generation| generation <= covers));
+    let fresh = match kept {
+        Some(_) => None,
+        None => Some(TantivyMapIndex {
+            covers,
+            ..TantivyMapIndex::new()?
+        }),
+    };
+    let mut docs = ops
+        .iter()
+        .filter(|(generation, _)| *generation > covers)
+        .filter_map(|(_, op)| match op {
+            IndexOp::Index { key, written } => Some((key, Some(extract_all_text(&written.value)))),
+            IndexOp::Remove { key } => Some((key, None)),
+            IndexOp::Clear => None,
+        })
+        .peekable();
+    if let Some(target) = kept.or(fresh.as_ref()) {
+        if docs.peek().is_some() {
+            target.write(true, docs)?;
+        }
+    }
+    Ok(fresh)
+}
+
 /// Processes a batch of mutation events: indexes documents, then notifies subscribers.
 ///
 /// Three phases:
@@ -1604,51 +1666,63 @@ fn last_op_per_key(batch: Vec<MutationEvent>) -> (HashMap<String, u64>, OpsByMap
 /// Each receiver of an event leaves out one it already holds, by its write
 /// generation (`TG-LIVE-002`, see `MutationEvent::generation`): the index and
 /// the replay log in phase 2, each subscription in phase 3 or at its close.
+///
+/// # Errors
+///
+/// The index of a map could not be written, also by a panic. Its events come
+/// back; processing them again does no harm.
 fn process_batch(
     batch: Vec<MutationEvent>,
     registry: &Arc<SearchRegistry>,
     indexes: &Arc<RwLock<HashMap<String, TantivyMapIndex>>>,
     connection_registry: &Arc<ConnectionRegistry>,
     link: &OnceLock<Arc<SearchShared>>,
-) {
-    let (cleared_maps, ops_by_map) = last_op_per_key(batch);
+) -> Result<(), FailedBatch> {
+    let (mut cleared_maps, mut ops_by_map) = last_op_per_key(batch);
 
     // --- Phase 2: Index documents (WRITE lock, one commit per map) ---
+    let mut failed: Vec<(String, String)> = Vec::new();
+    // Dropped after the lock is released: freeing a large index takes time.
+    let mut replaced = Vec::new();
     {
         let mut indexes_w = indexes.write();
         // A population swaps in an index built from its scan; what is applied
         // here meanwhile is logged and replayed onto it (`TG-READ-001`).
         let mut replay = link.get().map(|shared| shared.replay.lock());
         for (map_name, ops) in &ops_by_map {
-            let index = indexes_w.entry(map_name.clone()).or_default();
             let clear = cleared_maps.get(map_name).copied();
+            // Logged also when the write below fails: a replay of what is
+            // tried again later changes nothing.
             if let Some(log) = replay.as_mut().and_then(|logs| logs.get_mut(map_name)) {
                 log.record(clear, ops);
             }
-
-            if clear.is_some_and(|generation| generation > index.covers) {
-                // Commits internally.
-                index.clear();
-            }
-            let mut did_mutate = false;
-            for (generation, op) in ops {
-                if *generation <= index.covers {
-                    continue;
-                }
-                match op {
-                    IndexOp::Index { key, written } => {
-                        index.index_document(key, &written.value);
-                    }
-                    IndexOp::Remove { key } => index.remove_document(key),
-                    IndexOp::Clear => continue,
-                }
-                did_mutate = true;
-            }
-            if did_mutate {
-                index.commit();
+            let index = indexes_w.get(map_name);
+            match caught(|| write_to_index(index, clear, ops)) {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(index))) => replaced.push(indexes_w.insert(map_name.clone(), index)),
+                Ok(Err(error)) => failed.push((map_name.clone(), error.to_string())),
+                Err(panic) => failed.push((map_name.clone(), panic)),
             }
         }
     } // WRITE lock dropped
+    drop(replaced);
+
+    let mut events = Vec::new();
+    for (map_name, _) in &failed {
+        let clear = cleared_maps.remove(map_name);
+        let ops = ops_by_map.remove(map_name).unwrap_or_default();
+        events.extend(
+            clear
+                .map(|generation| (generation, IndexOp::Clear))
+                .into_iter()
+                .chain(ops)
+                .map(|(generation, op)| MutationEvent {
+                    map_name: map_name.clone(),
+                    generation,
+                    op,
+                }),
+        );
+    }
 
     // --- Phase 3: Notify subscribers ---
     for (map_name, generation) in &cleared_maps {
@@ -1697,6 +1771,10 @@ fn process_batch(
         #[cfg(test)]
         shared.batches.fetch_add(1, Ordering::SeqCst);
     }
+    match failed.pop() {
+        Some((_, error)) => Err(FailedBatch { events, error }),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1715,6 +1793,10 @@ const STORE_SCAN_FAILED: &str = "store scan failed";
 /// thread, and takes the indexes' write lock only to swap it in. It records
 /// the map as populated only when the map's write generation did not move
 /// between the read before its resident snapshot and the swap.
+///
+/// At most [`MAX_POPULATIONS`] run at a time, the others wait their turn. A map
+/// without a stored record gets no index, and a search of it leaves nothing
+/// behind: its name is the caller's choice (`TG-SRCH-003`).
 struct Populations {
     factory: Arc<RecordStoreFactory>,
     indexes: Arc<RwLock<HashMap<String, TantivyMapIndex>>>,
@@ -1722,6 +1804,7 @@ struct Populations {
     shared: Arc<SearchShared>,
     states: Mutex<HashMap<String, PopState>>,
     next_id: AtomicU64,
+    permits: tokio::sync::Semaphore,
     /// Populations started so far.
     #[cfg(test)]
     started: AtomicU64,
@@ -1849,6 +1932,9 @@ impl Populations {
         };
         #[cfg(test)]
         self.started.fetch_add(1, Ordering::SeqCst);
+        // After the guard, so that every way out frees those who wait. Never
+        // closed; it is given in the order it was asked for.
+        let _permit = self.permits.acquire().await;
         let generation = self.shared.generation(&map_name);
 
         // Capacity 1: back-pressure from the indexer to the scan, at most one
@@ -1856,17 +1942,23 @@ impl Populations {
         let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<(String, RecordValue)>>(1);
         #[cfg(test)]
         let commit_panic = self.commit_panic.load(Ordering::SeqCst);
+        // `None` when the scan gave no record.
         let indexer = tokio::task::spawn_blocking(move || {
-            let index = TantivyMapIndex::new();
-            while let Some(batch) = batch_rx.blocking_recv() {
-                for (key, value) in &batch {
-                    index.index_document(key, &record_to_rmpv(value));
-                }
+            let mut docs = std::iter::from_fn(|| batch_rx.blocking_recv())
+                .flatten()
+                .map(|(key, value)| (key, Some(extract_all_text(&record_to_rmpv(&value)))))
+                .peekable();
+            if docs.peek().is_none() {
+                return Ok(None);
             }
+            let index = TantivyMapIndex::new()?;
             #[cfg(test)]
-            assert!(!commit_panic, "injected indexer commit panic");
-            index.commit();
-            index
+            let docs = docs.chain(std::iter::from_fn(|| {
+                assert!(!commit_panic, "injected indexer commit panic");
+                None
+            }));
+            index.write(false, docs)?;
+            tantivy::Result::Ok(Some(index))
         });
 
         let scanned = {
@@ -1883,25 +1975,26 @@ impl Populations {
         // The indexer cannot tell a finished scan from a failed one by the
         // channel closing, so it only builds; the swap is decided here.
         drop(batch_tx);
-        let built = indexer.await;
-        let index = match (scanned, built) {
-            (Ok(()), Ok(mut index)) => {
-                index.covers = start_generation;
-                index
+        let built = match indexer.await {
+            Ok(built) => built.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        let built = match (scanned, built) {
+            (Ok(()), Ok(built)) => built,
+            // First: an indexer that ended is also what fails the scan.
+            (_, Err(error)) => {
+                tracing::warn!(map = %map_name, error, "full-text index population failed: the indexer did not finish");
+                return;
             }
             (Err(error), _) => {
                 tracing::warn!(map = %map_name, error = %error, "full-text index population failed: store scan failed");
-                return;
-            }
-            (Ok(()), Err(error)) => {
-                tracing::warn!(map = %map_name, error = %error, "full-text index population failed: the indexer did not finish");
                 return;
             }
         };
 
         #[cfg(test)]
         self.swap_hold.pass(&map_name).await;
-        let replaced = {
+        let swapped = {
             let mut indexes_w = self.indexes.write();
             // Only this population's log: after a reset a later population of
             // the map may own the entry.
@@ -1916,16 +2009,30 @@ impl Populations {
                     None
                 }
             };
-            if let Some(log) = log {
-                replay_onto(&index, log);
+            // SeqCst, under the lock: a write that raises the generation after
+            // this read is applied after this swap, to an index its batch makes.
+            if built.is_none() && generation.load(Ordering::SeqCst) == 0 {
+                Ok((indexes_w.remove(&map_name), false))
+            } else {
+                replay_onto(built, log).map(|mut index| {
+                    index.covers = start_generation;
+                    (indexes_w.insert(map_name.clone(), index), true)
+                })
             }
-            indexes_w.insert(map_name, index)
         };
-        // Dropped after the write lock is released: dropping an index writer
-        // joins its threads.
+        // Dropped after the write lock is released: freeing a large index
+        // takes time.
+        let (replaced, has_index) = match swapped {
+            Ok(swapped) => swapped,
+            Err(error) => {
+                tracing::warn!(map = %map_name, error = %error, "full-text index population failed: the writes made meanwhile could not be added");
+                return;
+            }
+        };
         drop(replaced);
         let overlapped = generation.load(Ordering::SeqCst) != start_generation;
-        guard.finish((!overlapped).then_some(PopState::Populated {
+        drop(generation);
+        guard.finish((has_index && !overlapped).then_some(PopState::Populated {
             generation: start_generation,
         }));
     }
@@ -1947,24 +2054,27 @@ impl Populations {
     }
 }
 
-/// Applies a population's replay log to the index built from its scan: the
-/// writes phase 2 applied to the old index while the population ran
-/// (`TG-READ-001`). Called under the `indexes` write lock, before the swap.
-fn replay_onto(index: &TantivyMapIndex, log: ReplayLog) {
-    if log.cleared {
-        // Commits internally.
-        index.clear();
+/// Applies a population's replay log to the index built from its scan (`None`:
+/// no record), the writes phase 2 applied to the old index while the population
+/// ran (`TG-READ-001`), and returns the index to install. Called under the
+/// `indexes` write lock, before the swap.
+fn replay_onto(
+    built: Option<TantivyMapIndex>,
+    log: Option<ReplayLog>,
+) -> tantivy::Result<TantivyMapIndex> {
+    let cleared = log.as_ref().is_some_and(|log| log.cleared);
+    let index = match built.filter(|_| !cleared) {
+        Some(index) => index,
+        None => TantivyMapIndex::new()?,
+    };
+    let ops = log.map(|log| log.ops).unwrap_or_default();
+    if !ops.is_empty() {
+        let docs = ops
+            .into_iter()
+            .map(|(key, op)| (key, op.map(|written| extract_all_text(&written.value))));
+        index.write(true, docs)?;
     }
-    let applied = !log.ops.is_empty();
-    for (key, op) in log.ops {
-        match op {
-            Some(written) => index.index_document(&key, &written.value),
-            None => index.remove_document(&key),
-        }
-    }
-    if applied {
-        index.commit();
-    }
+    Ok(index)
 }
 
 /// Ends one population: publishes its outcome and replaces its in-flight
@@ -1991,11 +2101,23 @@ impl PopGuard {
                 }
             }
         }
+        drop(states);
+        // A counter still at 0 that nobody else holds is what the next use
+        // would make, so a search need not leave one for each name it was asked
+        // for. One that an observer holds stays: a write would raise a counter
+        // that nobody reads, and an old index would pass for complete.
+        self.pops
+            .shared
+            .generations
+            .remove_if(&self.map_name, |_, counter| {
+                Arc::strong_count(counter) == 1 && counter.load(Ordering::SeqCst) == 0
+            });
     }
 
     /// The swap happened. `next` is `Populated` when no write overlapped the
     /// scan; otherwise `None`, and the map stays "needs population" and the
-    /// swapped-in index serves only the searches that waited.
+    /// swapped-in index serves only the searches that waited. `None` too for a
+    /// map without a record, which has no index.
     fn finish(mut self, next: Option<PopState>) {
         self.settle(next);
         self.finished = true;
@@ -2165,25 +2287,32 @@ fn hybrid_text_too_long(methods: &[WireSearchMethod], text: &str) -> bool {
 async fn attempt<T>(part: impl Future<Output = Result<T, HybridSearchError>>) -> Result<T, String> {
     let mut part = pin!(part);
     std::future::poll_fn(|cx| {
-        // Unwind-safe: every guard the part holds is released by the unwind, it
-        // is not polled again, and a row is sent before it is noted.
-        match catch_unwind(AssertUnwindSafe(|| part.as_mut().poll(cx))) {
+        // It is not polled again after a panic, and a row is sent before it is
+        // noted.
+        match caught(|| part.as_mut().poll(cx)) {
             Ok(poll) => poll.map_err(|error| error.to_string()),
-            Err(payload) => {
-                // Cut: it may hold a client's value.
-                let message: String = panic_payload_message(payload.as_ref())
-                    .chars()
-                    .take(256)
-                    .collect();
-                // A payload's own `Drop` may panic, and so may the one that yields.
-                if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                    std::mem::forget(second);
-                }
-                Poll::Ready(Err(format!("panicked: {message}")))
-            }
+            Err(panic) => Poll::Ready(Err(panic)),
         }
     })
     .await
+}
+
+/// Runs `part` and gives a panic in it as an error text. Unwind-safe for its
+/// callers: every guard `part` holds is released by the unwind, and none goes on
+/// with what it left half done.
+fn caught<T>(part: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(part)).map_err(|payload| {
+        // Cut: it may hold a client's value.
+        let message: String = panic_payload_message(payload.as_ref())
+            .chars()
+            .take(256)
+            .collect();
+        // A payload's own `Drop` may panic, and so may the one that yields.
+        if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(second);
+        }
+        format!("panicked: {message}")
+    })
 }
 
 /// Convert an `Instant` elapsed duration to milliseconds, saturating at `u64::MAX`.
@@ -2214,6 +2343,7 @@ impl SearchService {
             shared: Arc::clone(&shared),
             states: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            permits: tokio::sync::Semaphore::new(MAX_POPULATIONS),
             #[cfg(test)]
             started: AtomicU64::new(0),
             #[cfg(test)]
@@ -2491,8 +2621,10 @@ impl SearchService {
                 // registration. A failed population is answered as an error
                 // and leaves no registration: a subscription seeded from an
                 // incomplete index would look complete to the client.
-                let generation = self.shared.generation(&payload.map_name);
-                let covered_since = self.registry.covered_since(&payload.map_name, &generation);
+                let covered_since = self.registry.covered_since(
+                    &payload.map_name,
+                    &self.shared.generation(&payload.map_name),
+                );
                 if self
                     .populations
                     .ensure(&payload.map_name, covered_since)
@@ -2762,10 +2894,10 @@ impl SearchService {
         // The fullText leg reads an index that holds every write skipped
         // before the registration. An empty query reads no index.
         if sub.methods.contains(&SearchMethod::FullText) && !sub.query_text.is_empty() {
-            let generation = self.shared.generation(&payload.map_name);
-            let covered_since = self
-                .hybrid_registry
-                .covered_since(&payload.map_name, &generation);
+            let covered_since = self.hybrid_registry.covered_since(
+                &payload.map_name,
+                &self.shared.generation(&payload.map_name),
+            );
             if let Err(error) = self
                 .populations
                 .ensure(&payload.map_name, covered_since)
@@ -3156,11 +3288,7 @@ impl ManagedService for SearchService {
 
     async fn reset(&self) -> anyhow::Result<()> {
         // Clear all indexes, subscriptions, and population flags.
-        let mut indexes = self.indexes.write();
-        for index in indexes.values_mut() {
-            index.clear();
-        }
-        indexes.clear();
+        self.indexes.write().clear();
         self.registry.clear();
         self.hybrid_registry.clear();
         self.needs_population.clear();
@@ -3267,6 +3395,12 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// Writes one record's text to `idx`, as a batch does.
+    fn put(idx: &TantivyMapIndex, key: &str, value: &rmpv::Value) {
+        idx.write(true, [(key, Some(extract_all_text(value)))])
+            .unwrap();
     }
 
     fn make_op_gc(service_name: &'static str) -> Operation {
@@ -3380,16 +3514,15 @@ mod tests {
 
     #[test]
     fn tantivy_index_new_creates_empty_index() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         assert_eq!(idx.doc_count(), 0);
     }
 
     #[test]
     fn tantivy_index_document_adds_and_makes_searchable() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let doc = make_rmpv_map(&[("title", "hello world"), ("body", "foo bar")]);
-        idx.index_document("key-1", &doc);
-        idx.commit();
+        put(&idx, "key-1", &doc);
 
         let opts = SearchOptions::default();
         let results = idx.search("hello", &opts);
@@ -3399,13 +3532,11 @@ mod tests {
 
     #[test]
     fn tantivy_index_update_replaces_document() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let doc1 = make_rmpv_map(&[("text", "alpha beta")]);
         let doc2 = make_rmpv_map(&[("text", "gamma delta")]);
-        idx.index_document("key-1", &doc1);
-        idx.commit();
-        idx.index_document("key-1", &doc2);
-        idx.commit();
+        put(&idx, "key-1", &doc1);
+        put(&idx, "key-1", &doc2);
 
         // Should not find original content.
         let opts = SearchOptions::default();
@@ -3420,14 +3551,12 @@ mod tests {
 
     #[test]
     fn tantivy_index_remove_document() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let doc = make_rmpv_map(&[("text", "remove me")]);
-        idx.index_document("key-1", &doc);
-        idx.commit();
+        put(&idx, "key-1", &doc);
         assert_eq!(idx.doc_count(), 1);
 
-        idx.remove_document("key-1");
-        idx.commit();
+        idx.write::<&str>(true, [("key-1", None)]).unwrap();
         assert_eq!(idx.doc_count(), 0);
 
         let opts = SearchOptions::default();
@@ -3437,26 +3566,36 @@ mod tests {
 
     #[test]
     fn tantivy_index_clear() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         for i in 0..5 {
             let doc = make_rmpv_map(&[("text", &format!("document {i}"))]);
-            idx.index_document(&format!("key-{i}"), &doc);
+            put(&idx, &format!("key-{i}"), &doc);
         }
-        idx.commit();
         assert_eq!(idx.doc_count(), 5);
 
-        idx.clear();
-        assert_eq!(idx.doc_count(), 0);
+        let written = Arc::new(WrittenValue::of(&RecordValue::OrTombstones {
+            tags: Vec::new(),
+        }));
+        let after = [(
+            3,
+            IndexOp::Index {
+                key: "after".to_string(),
+                written,
+            },
+        )];
+        assert!(write_to_index(Some(&idx), None, &after).unwrap().is_none());
+        assert_eq!(idx.doc_count(), 6);
+        let cleared = write_to_index(Some(&idx), Some(2), &after).unwrap();
+        assert_eq!(cleared.expect("another index").doc_count(), 1);
     }
 
     #[test]
     fn tantivy_index_search_respects_limit() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         for i in 0..10 {
             let doc = make_rmpv_map(&[("text", "common word here")]);
-            idx.index_document(&format!("key-{i}"), &doc);
+            put(&idx, &format!("key-{i}"), &doc);
         }
-        idx.commit();
 
         let opts = SearchOptions {
             limit: Some(3),
@@ -3468,9 +3607,8 @@ mod tests {
 
     #[test]
     fn tantivy_index_search_with_limit_zero_is_empty() {
-        let idx = TantivyMapIndex::new();
-        idx.index_document("k", &make_rmpv_map(&[("text", "needle")]));
-        idx.commit();
+        let idx = TantivyMapIndex::new().unwrap();
+        put(&idx, "k", &make_rmpv_map(&[("text", "needle")]));
         let limit = |limit| SearchOptions {
             limit: Some(limit),
             ..SearchOptions::default()
@@ -3481,10 +3619,9 @@ mod tests {
 
     #[test]
     fn tantivy_index_score_single_document_returns_none_for_no_match() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let doc = make_rmpv_map(&[("text", "something unrelated")]);
-        idx.index_document("key-1", &doc);
-        idx.commit();
+        put(&idx, "key-1", &doc);
 
         let result = idx.score_single_document("key-1", "totally different query zzz");
         assert!(result.is_none());
@@ -3492,10 +3629,9 @@ mod tests {
 
     #[test]
     fn tantivy_index_score_single_document_finds_match() {
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let doc = make_rmpv_map(&[("text", "tantivy search engine")]);
-        idx.index_document("key-1", &doc);
-        idx.commit();
+        put(&idx, "key-1", &doc);
 
         let result = idx.score_single_document("key-1", "tantivy");
         assert!(result.is_some());
@@ -3521,11 +3657,9 @@ mod tests {
             ("chinese", "机器学习 入门"),
             ("mail", "mail the team an e"),
         ];
-        let idx = TantivyMapIndex::new();
-        for (key, text) in DOCS {
-            idx.index_document(key, &make_rmpv_map(&[("text", text)]));
-        }
-        idx.commit();
+        let idx = TantivyMapIndex::new().unwrap();
+        idx.write(true, DOCS.map(|(key, text)| (key, Some(text.to_string()))))
+            .unwrap();
         let numbered: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
         let cases: Vec<Case> = [
             // As its words.
@@ -3629,20 +3763,15 @@ mod tests {
             "^", "~", "\\", "+", "-", " ", " AND ", " OR ", "NOT ", " TO ", "IN [", "_key:",
             "_all_text:", "<", ">=", "1", ".", "/", "a.a ", "\"a a\" ", "\t", "é", "!", "`",
         ];
-        let idx = TantivyMapIndex::new();
+        let idx = TantivyMapIndex::new().unwrap();
         let common: Vec<String> = (0..64).map(|i| format!("c{i}")).collect();
-        let index = |key: String, text: &str| {
-            idx.index_document(&key, &make_rmpv_map(&[("text", text)]));
-        };
-        for i in 0..100_000 {
-            index(format!("s{i}"), &format!("a b w{}", i % 1_000));
-            index(format!("c{i}"), &common.join(" "));
-        }
-        for i in 0..20 {
-            index(format!("big{i}"), &"a ".repeat(500_000));
-        }
-        idx.index_document("ab", &make_rmpv_map(&[("text", &"a b ".repeat(250_000))]));
-        idx.commit();
+        let short = (0..100_000).map(|i| (format!("s{i}"), format!("a b w{}", i % 1_000)));
+        let of_common = (0..100_000).map(|i| (format!("c{i}"), common.join(" ")));
+        let big = (0..20).map(|i| (format!("big{i}"), "a ".repeat(500_000)));
+        let ab = [("ab".to_string(), "a b ".repeat(250_000))];
+        let docs = short.chain(of_common).chain(big).chain(ab);
+        idx.write(false, docs.map(|(key, text)| (key, Some(text))))
+            .unwrap();
 
         let phrase = |words: usize| format!("\"{}\" ", "a ".repeat(words).trim_end());
         let fill = |part: &str| part.repeat(MAX_TEXT / part.len());
@@ -3694,10 +3823,10 @@ mod tests {
         let mut longest = (Duration::ZERO, String::new());
         for (name, text) in texts {
             let start = std::time::Instant::now();
-            idx.search(&text, &SearchOptions::default());
+            let _ = idx.search(&text, &SearchOptions::default());
             let ranked = start.elapsed();
             let start = std::time::Instant::now();
-            idx.score_single_document("big3", &text);
+            let _ = idx.score_single_document("big3", &text);
             let scored = start.elapsed();
             let head: String = text.chars().take(60).collect();
             if name == "generated" {
@@ -3911,6 +4040,24 @@ mod tests {
         let hybrid_reg = Arc::new(HybridSearchRegistry::new());
         let conn_reg = Arc::new(ConnectionRegistry::new());
         let store_factory = make_factory();
+        store_factory
+            .get_or_create("lazy-map", topgun_core::hash_to_partition("k"))
+            .put(
+                &crate::storage::key_writer::KeyWriteToken::for_test("lazy-map", "k"),
+                "k",
+                RecordValue::Lww {
+                    value: topgun_core::types::Value::String("hello".to_string()),
+                    timestamp: Timestamp {
+                        millis: 1_000,
+                        counter: 0,
+                        node_id: "test".to_string(),
+                    },
+                    ttl_ms: None,
+                },
+                crate::storage::record_store::CallerProvenance::Client,
+            )
+            .await
+            .unwrap();
         let needs_population = Arc::new(DashMap::new());
         let index_factory = Arc::new(crate::service::domain::index::IndexObserverFactory::new());
         let svc = Arc::new(SearchService::new(
@@ -4344,13 +4491,12 @@ mod tests {
         svc.set_hybrid_engine(Arc::new(engine));
 
         // Populate the tantivy index directly.
-        let mut indexes = svc.indexes.write();
-        let index = indexes.entry(map_name.to_owned()).or_default();
-        for (key, text) in docs {
-            let val = make_rmpv_map(&[("text", text)]);
-            index.index_document(key, &val);
-        }
-        index.commit();
+        let index = TantivyMapIndex::new().unwrap();
+        let docs = docs
+            .iter()
+            .map(|(key, text)| (key, Some((*text).to_string())));
+        index.write(true, docs).unwrap();
+        svc.indexes.write().insert(map_name.to_owned(), index);
     }
 
     /// Decodes a `HybridSearchUpdate` payload from a received `OutboundMessage`.
@@ -5068,9 +5214,8 @@ mod tests {
             let h = harness();
             store_rows(&h, 2);
             {
-                let old = TantivyMapIndex::new();
-                old.index_document("sentinel", &make_rmpv_map(&[("text", TERM)]));
-                old.commit();
+                let old = TantivyMapIndex::new().unwrap();
+                put(&old, "sentinel", &make_rmpv_map(&[("text", TERM)]));
                 h.svc.indexes.write().insert(M.to_string(), old);
             }
             h.svc.populations.commit_panic.store(true, Ordering::SeqCst);
@@ -5452,8 +5597,7 @@ mod tests {
         fn index_only(h: &Harness, key: &str, text: &str) {
             let indexes = h.svc.indexes.read();
             let index = indexes.get(M).expect("the map's index");
-            index.index_document(key, &make_rmpv_map(&[("text", text)]));
-            index.commit();
+            put(index, key, &make_rmpv_map(&[("text", text)]));
         }
 
         fn set<const N: usize>(keys: [&str; N]) -> BTreeSet<String> {
@@ -5815,20 +5959,33 @@ mod tests {
         /// that a test runs them itself, between two statements of a writer,
         /// a subscribe or a population.
         fn observer_by_hand(h: &Harness) -> SearchMutationObserver {
+            let config = SearchConfig {
+                batch_interval_ms: 1_000_000,
+                batch_flush_threshold: 100,
+            };
+            attached_observer(h, config)
+        }
+
+        fn attached_observer(h: &Harness, config: SearchConfig) -> SearchMutationObserver {
             let (observer, link) = SearchMutationObserver::new(
                 M.to_string(),
                 Arc::clone(&h.svc.registry),
                 Arc::clone(&h.svc.hybrid_registry),
                 Arc::clone(&h.svc.indexes),
                 Arc::clone(&h.svc.connection_registry),
-                SearchConfig {
-                    batch_interval_ms: 1_000_000,
-                    batch_flush_threshold: 100,
-                },
+                config,
                 Arc::clone(&h.svc.needs_population),
             );
             h.svc.spawn_hybrid_notifier(link);
             observer
+        }
+
+        /// Drops the copies that searches have read into memory: a row written
+        /// past the record store would stand behind them.
+        fn forget_resident(h: &Harness) {
+            for store in h.factory.get_all_for_map(M) {
+                store.evict_all(false);
+            }
         }
 
         /// A write (`None`: a remove) up to the raise of the generation, as a
@@ -5853,6 +6010,7 @@ mod tests {
                     key: key.to_string(),
                 }
             };
+            forget_resident(h);
             MutationEvent {
                 map_name: M.to_string(),
                 generation: observer.note_write(),
@@ -5873,13 +6031,524 @@ mod tests {
             observer: &SearchMutationObserver,
             batch: Vec<MutationEvent>,
         ) {
+            assert!(try_batch(h, observer, batch).is_ok(), "the batch failed");
+        }
+
+        fn try_batch(
+            h: &Harness,
+            observer: &SearchMutationObserver,
+            batch: Vec<MutationEvent>,
+        ) -> Result<(), FailedBatch> {
             process_batch(
                 batch,
                 &h.svc.registry,
                 &h.svc.indexes,
                 &h.svc.connection_registry,
                 &observer.link,
+            )
+        }
+
+        // --- TG-SRCH-003 (e): what an index holds, and a batch that fails ---
+
+        /// Sets the fault of every index write on this thread and returns how
+        /// many writes the last one has hit. The batches of a
+        /// `current_thread` test run on the test's thread.
+        fn fault(next: Option<WriteFault>) -> u64 {
+            WRITE_FAULT.replace((next, 0)).1
+        }
+
+        fn segments(h: &Harness) -> usize {
+            let indexes = h.svc.indexes.read();
+            let index = &indexes.get(M).expect("the map's index").index;
+            index.searchable_segments().unwrap().len()
+        }
+
+        /// A batch ends its writer only after the merge it has started, so many
+        /// small ones leave few segments, and it loses no record.
+        #[tokio::test]
+        async fn a_thousand_batches_leave_few_segments_and_every_record() {
+            let h = harness();
+            let observer = observer_by_hand(&h);
+            // Populated, so that the search below reads what the batches wrote.
+            text_resp(call(&h.svc, text_sub(&h, "s")).await);
+            for i in 0..1_000 {
+                let write = write_by_hand(&h, &observer, &format!("k{i}"), Some("once"));
+                batch_by_hand(&h, &observer, vec![write]);
+            }
+            let again = write_by_hand(&h, &observer, "k0", Some("twice"));
+            batch_by_hand(&h, &observer, vec![again]);
+            let gone = write_by_hand(&h, &observer, "k1", None);
+            batch_by_hand(&h, &observer, vec![gone]);
+
+            assert!(segments(&h) < 30, "{} segments", segments(&h));
+            let options = SearchOptions {
+                limit: Some(2_000),
+                ..SearchOptions::default()
+            };
+            let found = |text: &str| -> BTreeSet<String> {
+                h.svc
+                    .search_current_index(M, text, &options)
+                    .into_iter()
+                    .map(|doc| doc.key)
+                    .collect()
+            };
+            assert_eq!(found("twice"), set(["k0"]));
+            let once: BTreeSet<_> = (2..1_000).map(|i| format!("k{i}")).collect();
+            assert_eq!(found("once"), once);
+        }
+
+        /// Queues a write of `text` (`None`: a remove) as the store's observer
+        /// does; the observer's own task runs the batch.
+        fn queue_doc(
+            h: &Harness,
+            observer: &SearchMutationObserver,
+            key: &str,
+            text: Option<&str>,
+        ) {
+            let mut event = write_by_hand(h, observer, key, text);
+            if let (Some(text), IndexOp::Index { written, .. }) = (text, &mut event.op) {
+                let row = doc(text);
+                *written = Arc::new(WrittenValue::of(&row));
+                h.store.put_row(M, key, row);
+            }
+            assert!(!observer.skip_write());
+            observer.event_tx.try_send(event).unwrap();
+        }
+
+        /// While no index can be written its live searches get nothing. Once it
+        /// can they get every write, a LEAVE too, without another write, and the
+        /// log has one line for each time it stopped.
+        #[tokio::test]
+        async fn a_batch_that_fails_is_tried_again_and_loses_nothing() {
+            for kind in [WriteFault::Make, WriteFault::Commit, WriteFault::Panic] {
+                let mut h = harness();
+                store_rows(&h, 2);
+                h.index_factory.register_map(M);
+                let resp = text_resp(call(&h.svc, text_sub(&h, "t")).await);
+                let hybrid = hybrid_resp(call(&h.svc, hybrid_sub(&h, "h")).await);
+                let observer = attached_observer(&h, SearchConfig::default());
+                let mut log = Vec::new();
+
+                let lines = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                    tracing::Level::WARN,
+                );
+                fault(Some(kind));
+                queue_doc(&h, &observer, "x", Some("alpha new"));
+                queue_doc(&h, &observer, "y", Some("alpha old"));
+                queue_doc(&h, &observer, "s0", Some("nothing"));
+                queue_doc(&h, &observer, "s1", None);
+                queue_doc(&h, &observer, "gone", Some("alpha gone"));
+                assert!(within(|| WRITE_FAULT.get().1 >= 1).await, "{kind:?}");
+                // A later write of a key takes the place of the one that failed.
+                queue_doc(&h, &observer, "y", Some("alpha newest"));
+                queue_doc(&h, &observer, "gone", None);
+                assert!(within(|| WRITE_FAULT.get().1 >= 2).await, "{kind:?}");
+                drain(&mut h, &mut log);
+                assert_eq!(log.len(), 0, "{kind:?}: {log:?}");
+                let line = lines.one_line("two failed batches");
+                assert!(
+                    line.contains("ERROR") && line.contains("map=\"m\""),
+                    "{line}"
+                );
+                assert!(line.contains("injected"), "{line}");
+
+                fault(None);
+                let want = row_set([("x", "new"), ("y", "newest")]);
+                let healed = std::time::Instant::now();
+                loop {
+                    drain(&mut h, &mut log);
+                    let keys = view(&hybrid_keys(&hybrid), &log, "h");
+                    if rows(&resp, &log, "t") == want && keys == set(["x", "y"]) {
+                        break;
+                    }
+                    assert!(
+                        healed.elapsed() < Duration::from_secs(2),
+                        "{kind:?}: {log:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(rows(&search(&h.svc).await, &[], ""), want, "{kind:?}");
+
+                fault(Some(kind));
+                queue_doc(&h, &observer, "x", Some("nothing"));
+                assert!(within(|| WRITE_FAULT.get().1 >= 1).await, "{kind:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                lines.one_line("a batch that fails after one that did not");
+                fault(None);
+            }
+        }
+
+        /// Segments that were not merged are no reason to write again.
+        #[tokio::test]
+        async fn a_merge_that_fails_leaves_the_batch_written() {
+            let mut h = harness();
+            store_rows(&h, 1);
+            let resp = text_resp(call(&h.svc, text_sub(&h, "t")).await);
+            fault(Some(WriteFault::Merge));
+            write_batch(&h, "x", doc(&format!("{TERM} new"))).await;
+            let mut log = Vec::new();
+            drain(&mut h, &mut log);
+            let want = row_set([("s0", "stored 0"), ("x", "new")]);
+            assert_eq!(rows(&resp, &log, "t"), want, "{log:?}");
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert_eq!(fault(None), 1, "the batch was written again");
+        }
+
+        /// What a failing batch keeps has a bound, and then that of the queue
+        /// counts: later events are refused there, none is lost that was taken.
+        #[tokio::test(start_paused = true)]
+        async fn a_failing_batch_takes_no_more_than_its_bound_from_the_queue() {
+            let h = harness();
+            text_resp(call(&h.svc, text_sub(&h, "t")).await);
+            let observer = Arc::new(attached_observer(&h, SearchConfig::default()));
+            let record = Record {
+                value: doc("plain"),
+                metadata: crate::storage::record::RecordMetadata::new(1_000, 64),
+            };
+            fault(Some(WriteFault::Make));
+            for i in 0..25_000 {
+                observer.on_put(&format!("k{i}"), &record, None, false);
+                if i % 5_000 == 4_999 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+            assert_eq!(observer.event_tx.capacity(), 0, "the queue is full");
+            fault(None);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let indexes = h.svc.indexes.read();
+            assert_eq!(indexes.get(M).expect("an index").doc_count(), 20_000);
+        }
+
+        /// A batch that failed is tried once more at a shutdown, at once.
+        #[tokio::test]
+        async fn a_failed_batch_is_tried_once_more_at_a_shutdown() {
+            let h = harness();
+            text_resp(call(&h.svc, text_sub(&h, "t")).await);
+            let observer = attached_observer(&h, SearchConfig::default());
+            let record = Record {
+                value: doc(TERM),
+                metadata: crate::storage::record::RecordMetadata::new(1_000, 64),
+            };
+            fault(Some(WriteFault::Make));
+            observer.on_put("x", &record, None, false);
+            assert!(within(|| WRITE_FAULT.get().1 == 1).await);
+            fault(None);
+            assert!(!old_index_has(&h, "x"));
+            let healed = std::time::Instant::now();
+            observer.shutdown().await;
+            assert!(old_index_has(&h, "x"));
+            assert!(healed.elapsed() < Duration::from_millis(500), "it waited");
+        }
+
+        /// `TG-LIVE-002` with failing batches: random writes, removes, clears,
+        /// batches (each may fail in each way), searches, subscribes and
+        /// unsubscribes, some of them inside a population. Once the batches
+        /// succeed, the live search shows what a fresh one finds.
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)]
+        async fn a_live_search_converges_whatever_fails_between() {
+            use rand::rngs::SmallRng;
+            use rand::{Rng, SeedableRng};
+
+            const FAULTS: [Option<WriteFault>; 6] = [
+                None,
+                None,
+                Some(WriteFault::Make),
+                Some(WriteFault::Commit),
+                Some(WriteFault::Merge),
+                Some(WriteFault::Panic),
+            ];
+            let (mut failed, mut inside, mut refused) = (0, 0, 0);
+            for seed in 0..1_000 {
+                let mut rng = SmallRng::seed_from_u64(seed);
+                let mut h = harness();
+                store_rows(&h, rng.random_range(0..3));
+                let observer = observer_by_hand(&h);
+                let mut queue: Vec<MutationEvent> = Vec::new();
+                let mut live: Option<(String, SearchRespPayload)> = None;
+                let mut running: Option<(
+                    crate::service::domain::query::DrainHoldHandle,
+                    Option<String>,
+                    tokio::task::JoinHandle<Message>,
+                )> = None;
+                for step in 0..rng.random_range(5..30) {
+                    match rng.random_range(0..13) {
+                        0..=4 => {
+                            let key = ["s0", "s1", "a", "b"][rng.random_range(0..4)];
+                            let event = if rng.random_ratio(1, 4) {
+                                write_by_hand(&h, &observer, key, None)
+                            } else {
+                                write_by_hand(&h, &observer, key, Some(&format!("at {step}")))
+                            };
+                            if !observer.skip_write() {
+                                queue.push(event);
+                            }
+                        }
+                        5..=8 => {
+                            // A part of what is queued, as a batch finds it.
+                            let rest = queue.split_off(rng.random_range(0..=queue.len()));
+                            if !queue.is_empty() {
+                                fault(FAULTS[rng.random_range(0..FAULTS.len())]);
+                                if let Err(kept) = try_batch(&h, &observer, queue) {
+                                    failed += 1;
+                                    queue = kept.events;
+                                } else {
+                                    queue = Vec::new();
+                                }
+                                fault(None);
+                            }
+                            queue.extend(rest);
+                        }
+                        9 if running.is_none() => {
+                            // A one-shot search or a subscribe, held in the
+                            // population it starts, if it starts one.
+                            let sub = (live.is_none()).then(|| format!("sub{step}"));
+                            let op = match &sub {
+                                Some(id) => text_sub(&h, id),
+                                None => make_search_op(M, TERM),
+                            };
+                            let mut hold = h.svc.populations.swap_hold.arm(M);
+                            let svc = Arc::clone(&h.svc);
+                            let task = tokio::spawn(async move { call(&svc, op).await });
+                            while !hold.is_reached() && !task.is_finished() {
+                                tokio::time::sleep(Duration::from_micros(50)).await;
+                            }
+                            inside += u32::from(!task.is_finished());
+                            running = Some((hold, sub, task));
+                        }
+                        10 => {
+                            if let Some((mut hold, sub, task)) = running.take() {
+                                // The population may fail in its replay.
+                                fault(FAULTS[rng.random_range(0..FAULTS.len())]);
+                                hold.release();
+                                let resp = text_resp(task.await.unwrap());
+                                fault(None);
+                                refused += u32::from(resp.error.is_some());
+                                live = live
+                                    .or(sub.filter(|_| resp.error.is_none()).map(|id| (id, resp)));
+                            }
+                        }
+                        11 => {
+                            if let Some((id, _)) = live.take() {
+                                unsubscribe(&h, &id).await;
+                            }
+                        }
+                        12 => {
+                            for key in ["s0", "s1", "a", "b"] {
+                                h.store.delete_row(M, key);
+                            }
+                            forget_resident(&h);
+                            queue.push(clear_by_hand(&observer));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((mut hold, sub, task)) = running.take() {
+                    hold.release();
+                    let resp = text_resp(task.await.unwrap());
+                    assert!(resp.error.is_none(), "seed {seed}");
+                    live = live.or(sub.map(|id| (id, resp)));
+                }
+                if !queue.is_empty() {
+                    batch_by_hand(&h, &observer, queue);
+                }
+                let mut log = Vec::new();
+                drain(&mut h, &mut log);
+                let fresh = rows(&search(&h.svc).await, &[], "");
+                let stored: BTreeMap<_, _> = ["s0", "s1", "s2", "a", "b"]
+                    .into_iter()
+                    .filter_map(|key| match h.store.row(M, key)? {
+                        RecordValue::Lww { value, .. } => Some((
+                            key.to_string(),
+                            value_to_rmpv(&value)["text"].as_str()?.to_string(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(fresh, stored, "seed {seed}: a fresh search");
+                if let Some((id, resp)) = live {
+                    assert_eq!(rows(&resp, &log, &id), stored, "seed {seed}: {log:?}");
+                }
+            }
+            // The scenes did what they are for.
+            assert!(
+                failed > 300 && inside > 500 && refused > 30,
+                "{failed} failed batches, {inside} operations inside a population, {refused} refused"
             );
+        }
+
+        /// At most four maps are read into an index at a time, and the searches
+        /// of the others get their answer after them.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn at_most_four_populations_run_at_a_time() {
+            let h = harness();
+            let maps: Vec<String> = (0..6).map(|i| format!("map{i}")).collect();
+            for map in &maps {
+                h.store.put_row(map, "k", doc(TERM));
+            }
+            h.store.close_gate();
+            let searches: Vec<_> = maps
+                .iter()
+                .map(|map| {
+                    let (svc, op) = (Arc::clone(&h.svc), make_search_op(map, TERM));
+                    tokio::spawn(async move { text_resp(call(&svc, op).await) })
+                })
+                .collect();
+            eventually("six populations are asked for", || started(&h) == 6).await;
+            eventually("four of them scan", || h.store.parked() == 4).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(h.store.parked(), 4, "the others wait");
+            h.store.open_gate();
+            for search in searches {
+                assert_eq!(keys(&search.await.unwrap()), vec!["k"]);
+            }
+        }
+
+        /// The entries by name of a map that searches leave behind.
+        fn left_behind(h: &Harness) -> [usize; 5] {
+            [
+                h.svc.populations.states.lock().len(),
+                h.svc.shared.generations.len(),
+                h.svc.needs_population.len(),
+                h.svc.shared.replay.lock().len(),
+                h.svc.indexes.read().len(),
+            ]
+        }
+
+        /// A caller chooses the name it searches, so a name without a record
+        /// leaves no index and no entry, also when its population fails.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_search_of_a_name_without_a_record_leaves_nothing() {
+            let h = harness();
+            for i in 0..100_000 {
+                let resp = call(&h.svc, make_search_op(&format!("none{i}"), TERM)).await;
+                assert!(text_resp(resp).error.is_none());
+            }
+            assert_eq!(left_behind(&h), [0; 5]);
+            h.store.fail_scans("broken", true);
+            let resp = call(&h.svc, make_search_op("broken", TERM)).await;
+            assert!(text_resp(resp).error.is_some());
+            assert_eq!(left_behind(&h), [0; 5]);
+        }
+
+        /// The counter of writes stays while an observer holds it, whatever it
+        /// says. With another one in its place the write below would count for
+        /// nothing, and an index without it would pass for complete.
+        #[tokio::test]
+        async fn a_search_of_an_empty_map_keeps_the_counter_its_writes_raise() {
+            for from_zero in [true, false] {
+                let h = harness();
+                let observer = observer_by_hand(&h);
+                write_by_hand(&h, &observer, "x", None);
+                if from_zero {
+                    let counter = observer.generation.get().expect("raised above");
+                    counter.store(0, Ordering::SeqCst);
+                }
+                assert!(keys(&search(&h.svc).await).is_empty());
+
+                store_rows(&h, 1);
+                force_population(&h);
+                let mut hold = h.svc.populations.swap_hold.arm(M);
+                let svc = Arc::clone(&h.svc);
+                let overlapped = tokio::spawn(async move { search(&svc).await });
+                hold.wait_reached().await;
+                // Before the writer sets the flag: the counter alone says it.
+                write_by_hand(&h, &observer, "x", Some("x"));
+                hold.release();
+                assert_eq!(keys(&overlapped.await.unwrap()), vec!["s0"]);
+                assert_eq!(keys(&search(&h.svc).await), vec!["s0", "x"], "{from_zero}");
+            }
+        }
+
+        /// A write made while the population of an empty map runs is found, once
+        /// and live, whether its batch runs before the swap or after it.
+        #[tokio::test]
+        async fn a_write_during_the_population_of_an_empty_map_is_found() {
+            for batch_first in [true, false] {
+                let mut h = harness();
+                let observer = observer_by_hand(&h);
+                let mut hold = h.svc.populations.swap_hold.arm(M);
+                let (svc, op) = (Arc::clone(&h.svc), text_sub(&h, "e"));
+                let task = tokio::spawn(async move { call(&svc, op).await });
+                hold.wait_reached().await;
+                let mut write = Some(write_by_hand(&h, &observer, "x", Some("x")));
+                if batch_first {
+                    batch_by_hand(&h, &observer, write.take().into_iter().collect());
+                }
+                hold.release();
+                let resp = text_resp(task.await.unwrap());
+                if let Some(write) = write {
+                    batch_by_hand(&h, &observer, vec![write]);
+                }
+                let mut log = Vec::new();
+                drain(&mut h, &mut log);
+                let want = row_set([("x", "x")]);
+                assert_eq!(rows(&resp, &log, "e"), want, "{batch_first}: {log:?}");
+                assert!(old_index_has(&h, "x"));
+                assert_eq!(rows(&search(&h.svc).await, &[], ""), want);
+            }
+        }
+
+        /// How long a batch holds the lock that every search of the node waits
+        /// for. By hand, in release:
+        /// `cargo test --release -- --ignored --nocapture a_batch_holds`.
+        #[tokio::test]
+        #[ignore = "a time, so only in a release build, and it takes minutes"]
+        async fn a_batch_holds_the_lock_for_a_short_time() {
+            // (records in the index, bytes of a record, batches, records of a batch, limit)
+            const SCENES: [(usize, usize, usize, usize, Option<u64>); 4] = [
+                (1_000_000, 1_000, 1_000, 1, Some(250)),
+                (1_000_000, 1_000, 1_000, 100, Some(250)),
+                (0, 100_000, 1_000, 1, None),
+                (0, 1_000_000, 1_000, 1, None),
+            ];
+            let text = |seed: usize, bytes: usize| {
+                let words = (0..bytes / 7).map(|i| {
+                    let word = (seed + 1)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(i * i * 31);
+                    format!("w{:05} ", word % 50_000)
+                });
+                words.collect::<String>()
+            };
+            for (records, bytes, batches, size, limit) in SCENES {
+                let h = harness();
+                let observer = observer_by_hand(&h);
+                let index = TantivyMapIndex::new().unwrap();
+                let docs = (0..records).map(|i| (format!("k{i}"), Some(text(i, bytes))));
+                let filling = std::time::Instant::now();
+                index.write(false, docs).unwrap();
+                let filled = filling.elapsed();
+                h.svc.indexes.write().insert(M.to_string(), index);
+                let mut times = Vec::new();
+                for batch in 0..batches {
+                    // Every second record replaces one that is there.
+                    let events = (0..size)
+                        .map(|i| {
+                            let at = batch * size + i;
+                            let key = if at % 2 == 0 { at } else { records + at };
+                            write_by_hand(&h, &observer, &format!("k{key}"), Some(&text(at, bytes)))
+                        })
+                        .collect();
+                    let start = std::time::Instant::now();
+                    batch_by_hand(&h, &observer, events);
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                let at = |part: usize| times[times.len() * part / 100];
+                println!(
+                    "{records} records of {bytes} bytes (filled in {filled:?}), {batches} batches \
+                     of {size}: p50 {:?}, p95 {:?}, p99 {:?}, longest {:?}; {} segments",
+                    at(50),
+                    at(95),
+                    at(99),
+                    times[times.len() - 1],
+                    segments(&h)
+                );
+                if let Some(limit) = limit {
+                    assert!(times[times.len() - 1] <= Duration::from_millis(limit));
+                }
+            }
         }
 
         /// `TG-LIVE-002`: two writes of `x` are still queued and nobody

@@ -529,22 +529,19 @@ async fn run_hybrid_mode(config: &VectorSearchConfig, ctx: &HarnessContext) -> S
 
     // --- Setup: build Tantivy index for the bench map ---
     let bench_map_name = "bench_map";
-    let tantivy_idx = TantivyMapIndex::new();
+    let tantivy_idx = TantivyMapIndex::new().expect("a full-text index");
 
     let mut rng = SmallRng::seed_from_u64(VEC_SEED);
-    for i in 0..count {
+    let docs = (0..count).map(|i| {
         let word = CORPUS[rng.random_range(0..CORPUS.len())];
-        let doc_text = format!("doc {i} about topic {word}");
-        // Build rmpv record with a single "_all_text"-equivalent field.
-        let record = rmpv::Value::Map(vec![(
-            rmpv::Value::String(rmpv::Utf8String::from("text")),
-            rmpv::Value::String(rmpv::Utf8String::from(doc_text.clone())),
-        )]);
-        tantivy_idx.index_document(&format!("doc-{i}"), &record);
-    }
-    // commit() is CPU-bound but brief for 10K docs; call synchronously in setup
+        (
+            format!("doc-{i}"),
+            Some(format!("doc {i} about topic {word}")),
+        )
+    });
+    // CPU-bound but brief for 10K docs; call synchronously in setup
     // (not inside the timed measurement window) to avoid the unsafe-block constraint.
-    tantivy_idx.commit();
+    tantivy_idx.write(false, docs).expect("a written index");
 
     // Wrap in the Arc<RwLock<HashMap>> that SearchService holds.
     let indexes: Arc<RwLock<HashMap<String, TantivyMapIndex>>> = Arc::new(RwLock::new({
