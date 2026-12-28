@@ -995,7 +995,7 @@ impl LivePatterns {
 
     /// What all caches may take before they are dropped. A thread that is matching
     /// meanwhile can add its own.
-    const MAX_CACHES: usize = 64 * 1024 * 1024;
+    const MAX_CACHES: usize = 48 * 1024 * 1024;
 
     /// Compiles outside the lock, so two threads may compile one pattern at the
     /// same moment.
@@ -4511,8 +4511,9 @@ mod tests {
     }
 
     /// The costliest patterns for the memory of matching, `n` of them, and a text.
+    /// After its first 620 bytes a cache is small enough to be kept, after all of it not.
     fn hoarders(n: usize) -> (Vec<String>, String) {
-        let patterns = (0..n).map(|n| format!("[01]*1[01]{{51}}[a-f]{n}"));
+        let patterns = (0..n).map(|n| format!("[01]*1[01]{{40}}[a-f]{n}"));
         let mut state = 1_u32;
         let bits = std::iter::repeat_with(|| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -4545,23 +4546,28 @@ mod tests {
         let leaves = patterns.iter().map(|pattern| regex(pattern)).collect();
         let predicate = combinator(PredicateOp::Or, leaves);
         let patterns = QueryPatterns::compile_now(&predicate).expect("accepted");
-        let data = make_map(vec![("t", s(&text))]);
-        for _ in 0..12 {
-            std::thread::scope(|scope| {
-                scope.spawn(|| assert!(!patterns.matches(&predicate, None, &data)));
-            });
+        for len in [620, 20_000] {
+            let data = make_map(vec![("t", s(&text[..len]))]);
+            for _ in 0..12 {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| assert!(!patterns.matches(&predicate, None, &data)));
+                });
+            }
+            let held: Vec<_> = patterns.compiled[0].values().collect();
+            let most = held.iter().map(|held| held.spare.lock().len()).max();
+            let kept = held.iter().map(|held| counted(held)).sum::<usize>();
+            assert_eq!(patterns.kept(), kept);
+            if len == 620 {
+                assert_eq!(most, Some(1), "one for each");
+            }
+            let all = patterns.bytes() + kept;
+            assert!(all < 32 * 1024 * 1024, "{all}");
+            if len == 620 {
+                patterns.drop_caches();
+                assert_eq!(patterns.kept(), 0);
+                assert!(kept > 2 * 1024 * 1024, "{kept}: they keep little");
+            }
         }
-        let held: Vec<_> = patterns.compiled[0].values().collect();
-        assert!(
-            held.iter().all(|held| held.spare.lock().len() <= 1),
-            "one for each"
-        );
-        let kept = held.iter().map(|held| counted(held)).sum::<usize>();
-        assert_eq!(patterns.kept(), kept);
-        let all = patterns.bytes() + kept;
-        assert!(all < 32 * 1024 * 1024, "{all}");
-        patterns.drop_caches();
-        assert_eq!(patterns.kept(), 0);
     }
 
     /// Two matches never share a cache, and one that has grown too large or whose
@@ -4603,16 +4609,13 @@ mod tests {
         assert_eq!(kept.load(Ordering::Relaxed), 0);
     }
 
-    /// The compiled patterns of the live queries take 32 MiB, their caches 64 and what
+    /// The compiled patterns of the live queries take 32 MiB, their caches 48 and what
     /// the threads that match add meanwhile.
     #[test]
     fn the_live_queries_and_their_caches_stay_below_128_mebibytes() {
         let store = LivePatterns::default();
-        // Each keeps some 230 KiB: just below the largest that is kept.
-        let patterns: Vec<String> = (0..1_500)
-            .map(|n| format!("[01]*1[01]{{40}}[a-f]{n}"))
-            .collect();
-        let text = &hoarders(0).1[..620];
+        let (patterns, text) = hoarders(1_500);
+        let text = &text[..620];
         let most = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
         together(|| {
@@ -4638,7 +4641,7 @@ mod tests {
         });
         let most = most.into_inner();
         assert!(
-            most > 64 * 1024 * 1024,
+            most > 48 * 1024 * 1024,
             "the caches never filled up: {most}"
         );
         assert!(most < 128 * 1024 * 1024, "{most}");

@@ -712,9 +712,11 @@ mod tests {
             ..PredicateNode::default()
         };
         let (slow, slower, quick) = (named("slow"), named("slower"), named("quick"));
+        let slowest = named("slowest");
         *engine.slowed.lock() = HashMap::from([
             ("slow".to_string(), Duration::from_millis(400)),
             ("slower".to_string(), Duration::from_millis(600)),
+            ("slowest".to_string(), Duration::from_secs(1)),
         ]);
         let scan = async |predicates: &[&PredicateNode]| {
             let before = store.calls();
@@ -731,7 +733,8 @@ mod tests {
         assert_eq!(lists.unwrap(), [None, None]);
         assert!(all >= 10 && some <= 4, "{all} reads, then {some}");
         store.fail_resumed_scans("m");
-        assert!(scan(&[&slow, &quick]).await.0.is_err());
+        // It fails after the first record, when one of the two is out already.
+        assert!(scan(&[&slowest, &quick]).await.0.is_err());
     }
 
     /// TG-SRCH-003 (b): the vector of the caller or of the provider is held to
