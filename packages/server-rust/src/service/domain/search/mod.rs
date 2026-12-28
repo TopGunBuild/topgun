@@ -7539,7 +7539,8 @@ mod tests {
                 let at = |part: usize| times[times.len() * part / 100];
                 println!(
                     "{records} records of {bytes} bytes (filled in {filled:?}), {batches} batches \
-                     of {size}: p50 {:?}, p95 {:?}, p99 {:?}, longest {:?}; {} segments",
+                     of {size}: mean {:?}, p50 {:?}, p95 {:?}, p99 {:?}, longest {:?}; {} segments",
+                    times.iter().sum::<Duration>() / u32::try_from(batches).unwrap(),
                     at(50),
                     at(95),
                     at(99),
@@ -7550,6 +7551,102 @@ mod tests {
                     assert!(times[times.len() - 1] <= Duration::from_millis(limit));
                 }
             }
+        }
+
+        /// How long a batch holds that lock on a map that grows, on one whose records
+        /// are rewritten at random, and with a batch for each write, and what the
+        /// segments it leaves cost a search. Records of 1 KB; no refill runs here. By
+        /// hand, in release, as the one above.
+        #[test]
+        #[ignore = "a time, so only in a release build, and it takes minutes"]
+        fn a_batch_is_short_on_a_map_that_grows_or_is_rewritten() {
+            fn text(record: usize) -> String {
+                let words = (0..143).map(|i| {
+                    let word = (record + 1)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(i * i * 31);
+                    format!("w{:05} ", word % 50_000)
+                });
+                words.collect()
+            }
+            /// Prints the times and returns the longest.
+            fn report(name: &str, mut times: Vec<Duration>, index: &TantivyMapIndex) -> Duration {
+                times.sort();
+                let count = times.len();
+                println!(
+                    "{name}: mean {:?}, p50 {:?}, p99 {:?}, longest {:?} (n {count}); {} records, \
+                     {} segments",
+                    times.iter().sum::<Duration>() / u32::try_from(count).unwrap(),
+                    times[count / 2],
+                    times[count * 99 / 100],
+                    times[count - 1],
+                    index.doc_count(),
+                    index.segments()
+                );
+                times[count - 1]
+            }
+            fn batches(
+                name: &str,
+                index: &TantivyMapIndex,
+                (count, size): (usize, usize),
+                next: &mut dyn FnMut() -> usize,
+            ) -> Duration {
+                let mut times = Vec::new();
+                for _ in 0..count {
+                    let docs: Vec<_> = std::iter::repeat_with(&mut *next)
+                        .take(size)
+                        .map(|record| (format!("k{record}"), Some(text(record))))
+                        .collect();
+                    let start = std::time::Instant::now();
+                    index.write(true, docs).unwrap();
+                    times.push(start.elapsed());
+                }
+                report(&format!("{name}, batches of {size}"), times, index)
+            }
+            let searches = |index: &TantivyMapIndex| {
+                let words = "w00001 w00002 w00003 w00004 w00005 w00006 w00007 w00008";
+                let options = SearchOptions::default();
+                let times = (0..300).map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(index.search(words, &options));
+                    start.elapsed()
+                });
+                report("searches of 8 words", times.collect(), index);
+            };
+            let filled = |records: usize| {
+                let index = TantivyMapIndex::new().unwrap();
+                let docs = (0..records).map(|i| (format!("k{i}"), Some(text(i))));
+                index.write(false, docs).unwrap();
+                index
+            };
+            let mut seed = 7_u64;
+            let mut random = |below: usize| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                usize::try_from(seed >> 33).unwrap() % below
+            };
+
+            let mut longest = Duration::ZERO;
+            let index = TantivyMapIndex::new().unwrap();
+            let mut new = 0..;
+            for _ in 0..4 {
+                for shape in [(1_000, 100), (500, 1)] {
+                    let took = batches("grows", &index, shape, &mut || new.next().unwrap());
+                    longest = longest.max(took);
+                }
+            }
+            searches(&index);
+            let index = filled(100_000);
+            for shape in [(1_500, 100), (500, 1)] {
+                let took = batches("rewritten", &index, shape, &mut || random(100_000));
+                longest = longest.max(took);
+            }
+            searches(&index);
+            let index = filled(10_000);
+            let took = batches("rewritten", &index, (5_000, 1), &mut || random(10_000));
+            longest = longest.max(took);
+            assert!(longest <= Duration::from_millis(250), "{longest:?}");
         }
 
         /// A map that grows under an open live search is filled again before its
