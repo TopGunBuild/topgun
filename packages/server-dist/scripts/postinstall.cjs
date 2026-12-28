@@ -30,7 +30,7 @@ try {
   // or when the registry copy is not yet available.
   process.stdout.write(
     `  @topgunbuild/server: optional package "${pkgName}" was not installed (platform "${key}").\n` +
-    `  If you need the prebuilt binary, ensure your registry has "${pkgName}@2.0.0".\n`
+    `  If you need the prebuilt binary, ensure your registry has "${pkgName}@2.2.2".\n`
   );
   process.exit(0);
 }
