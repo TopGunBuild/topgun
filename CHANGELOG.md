@@ -89,6 +89,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     is not registered. Before, it got an empty result. The live search of the 2.x
     client does not report the error and stays empty, so look for it in what the
     server sends. _To do:_ correct the request and subscribe again.
+- **A search text cannot stop the server, and searched maps no longer use up
+  its threads** — some search texts ended the server process or held up the
+  searches and queries of all clients, and each map that was searched or had a
+  live search kept threads until the restart, also one without a record. A text
+  is now held to limits, and only an index that is being written uses threads.
+  _Affected:_ every server. What an app may notice, in `search`,
+  `searchSubscribe` and the `fullText` part of a hybrid search:
+  - Words, `"a phrase"`, `-word`, `AND` and `OR` (in capitals) mean what they
+    did. A text with any other operator sign (brackets, `:`, `*`, `~`, `^`, `+`,
+    an apostrophe and the like), with `NOT`, with more than 16 words, or that
+    cannot be read otherwise is now searched as its words, the first 64
+    different ones, and phrases and `-word` lose their meaning in it. So
+    `machine's` and a half-typed `"machine learn` now find records, where they
+    found none, and `title:machine` finds records with either word. This syntax
+    was never documented. _To do:_ nothing for texts that users type; if your app
+    builds texts with such signs, send plain words.
+  - A text above 4,096 bytes is answered with the error
+    `the search text is too long`, and a live search with it is not registered.
+    The one-shot searches of the 2.x client reject; its live searches do not
+    report the error and stay empty. _To do:_ cut long texts before the search.
+  - When the index of a map cannot be written, for example because the system
+    gives the server no more threads, live searches of the map get their updates
+    later instead of losing them, and a search that needs a new index is answered
+    with an error.
 - **Large messages before the login are dropped** — on a server with a
   `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
   is dropped before it is decoded. Nothing changes after the login. _To do:_
