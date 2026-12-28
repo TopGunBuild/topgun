@@ -100,9 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     did. A text with any other operator sign (brackets, `:`, `*`, `~`, `^`, `+`,
     an apostrophe and the like), with `NOT`, with more than 16 words, or that
     cannot be read otherwise is now searched as its words, the first 64
-    different ones, and phrases and `-word` lose their meaning in it. So
-    `machine's` and a half-typed `"machine learn` now find records, where they
-    found none, and `title:machine` finds records with either word. This syntax
+    different ones, and phrases and `-word` lose their meaning in it. So a word
+    with an apostrophe is searched as its parts: `machine's` finds every record
+    with `machine` or `s`, where it found only records with `machine's`. A
+    half-typed `"machine learn` now finds records, where it found none, and
+    `title:machine` finds records with either word. The syntax of these signs
     was never documented. _To do:_ nothing for texts that users type; if your app
     builds texts with such signs, send plain words.
   - A text above 4,096 bytes is answered with the error

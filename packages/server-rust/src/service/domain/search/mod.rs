@@ -293,13 +293,16 @@ const MAX_SEARCHED_WORDS: usize = 64;
 const WRITER_BUFFER_BYTES: usize = 50_000_000;
 
 /// A batch merges only segments of at most this many records, because every
-/// search of the node waits while it does: with records of 1 KB and batches of up
-/// to 100 of them, up to 0.23 s.
-///
-/// The larger segments stay as they are, and each batch opens every one of them.
-/// On a map that is watched while it grows there is one more for about every
-/// 10,000 new or rewritten records, until the index is built anew.
-const MAX_MERGED_IN_A_BATCH: usize = 10_000;
+/// search of the node waits while it does.
+const MAX_MERGED_IN_A_BATCH: usize = 800;
+
+/// Segments of up to this many records are merged as if they were of one size.
+/// Larger ones are merged with those of their own size only, so a segment that
+/// has grown is not written again with every few small ones.
+const SMALL_SEGMENT: u32 = 50;
+
+/// How many segments of one size a batch merges into one, at the least.
+const MERGED_TOGETHER: usize = 5;
 
 /// The most events a batch holds, those of a failed one included.
 const MAX_BATCH_EVENTS: usize = 10_000;
@@ -311,6 +314,10 @@ const BATCH_RETRY: Duration = Duration::from_secs(1);
 /// them. An event takes its number when its change is in the record store, and a
 /// filling takes one before it reads the store, so an index already holds the
 /// change of every event with a lower number, or a later one.
+///
+/// Not of a record that was evicted from memory before the filling read it: a
+/// filling reads the records in memory only. Such a record is not found until it
+/// is written again.
 static CLOCK: AtomicU64 = AtomicU64::new(1);
 
 fn tick() -> u64 {
@@ -371,8 +378,9 @@ impl TantivyMapIndex {
     }
 
     /// Writes `docs` in one commit, visible to every later search: the text of
-    /// each key in place of the one it had, `None` removes the key. `merge_up_to`
-    /// leaves segments with more records than that unmerged.
+    /// each key in place of the one it had, `None` removes the key. A `filling`
+    /// merges nothing, a batch only small segments: the caller holds the lock that
+    /// every search of the node waits for.
     ///
     /// # Errors
     ///
@@ -381,20 +389,24 @@ impl TantivyMapIndex {
     /// both cases.
     pub fn write<K: AsRef<str>>(
         &self,
-        merge_up_to: Option<usize>,
+        filling: bool,
         docs: impl IntoIterator<Item = (K, Option<String>)>,
     ) -> tantivy::Result<()> {
         use tantivy::doc;
-        use tantivy::indexer::LogMergePolicy;
+        use tantivy::indexer::{LogMergePolicy, NoMergePolicy};
         use tantivy::schema::Term;
 
         #[cfg(test)]
         injected(WriteFault::Make)?;
         let mut writer: tantivy::IndexWriter =
             self.index.writer_with_num_threads(1, WRITER_BUFFER_BYTES)?;
-        if let Some(records) = merge_up_to {
+        if filling {
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+        } else {
             let mut policy = LogMergePolicy::default();
-            policy.set_max_docs_before_merge(records);
+            policy.set_min_num_segments(MERGED_TOGETHER);
+            policy.set_max_docs_before_merge(MAX_MERGED_IN_A_BATCH);
+            policy.set_min_layer_size(SMALL_SEGMENT);
             writer.set_merge_policy(Box::new(policy));
         }
         for (key, text) in docs {
@@ -930,6 +942,9 @@ impl MutationObserver for SearchMutationObserver {
     }
 
     fn on_clear(&self) {
+        // The store calls this before it is emptied, so a filling with a higher
+        // number may still have read the old records. The batch therefore applies
+        // a clear whatever its number is.
         if let Err(err) = self.event_tx.try_send(MutationEvent {
             map_name: self.map_name.clone(),
             at: tick(),
@@ -954,7 +969,9 @@ impl MutationObserver for SearchMutationObserver {
     fn on_destroy(&self, _is_shutdown: bool) {}
 }
 
-/// The next search of `map_name` builds its index anew from the records.
+/// The next search of `map_name` builds its index anew from the records in
+/// memory. Those that were evicted are not found any more, also when the index
+/// that is replaced held them.
 fn mark_needs_population(needs_population: &DashMap<String, AtomicBool>, map_name: &str) {
     needs_population
         .entry(map_name.to_owned())
@@ -1219,7 +1236,7 @@ fn write_to_index(
             })
             .peekable();
         if docs.peek().is_some() {
-            target.write(Some(MAX_MERGED_IN_A_BATCH), docs)?;
+            target.write(false, docs)?;
         }
     }
     Ok(fresh)
@@ -1327,11 +1344,16 @@ fn process_batch(
                 return;
             };
 
-            for (_, op) in ops {
+            for (at, op) in ops {
                 let (key, change_type) = match op {
                     IndexOp::Index {
                         key, change_type, ..
                     } => (key.as_str(), change_type),
+                    // Older than the index: the key may have been written since, and
+                    // no event may be left that says so.
+                    IndexOp::Remove { key } if *at <= index.covers => {
+                        (key.as_str(), &ChangeEventType::UPDATE)
+                    }
                     IndexOp::Remove { key } => (key.as_str(), &ChangeEventType::LEAVE),
                     IndexOp::Clear => continue,
                 };
@@ -1505,9 +1527,14 @@ impl SearchService {
     fn populate_index_from_store(&self, map_name: &str) -> Result<(), &'static str> {
         let mut indexes = self.indexes.write();
         // Cleared before the records are read: a write that is skipped or dropped
-        // from here on marks the map again.
-        if let Some(flag) = self.needs_population.get(map_name) {
-            flag.swap(false, Ordering::AcqRel);
+        // from here on marks the map again. No mark: another search has built the
+        // index while this one waited for the lock.
+        let marked = self
+            .needs_population
+            .get(map_name)
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if !marked {
+            return Ok(());
         }
         let covers = tick();
         // It may hold records that were deleted while nobody watched the map.
@@ -1529,7 +1556,7 @@ impl SearchService {
                 );
                 docs
             });
-            index.write(None, docs)?;
+            index.write(true, docs)?;
             Ok(index)
         });
         let error = match filled {
@@ -2246,7 +2273,7 @@ mod tests {
 
     fn put(index: &TantivyMapIndex, key: &str, value: &rmpv::Value) {
         index
-            .write(None, [(key, Some(extract_all_text(value)))])
+            .write(true, [(key, Some(extract_all_text(value)))])
             .unwrap();
     }
 
@@ -2402,7 +2429,7 @@ mod tests {
         put(&idx, "key-1", &doc);
         assert_eq!(idx.doc_count(), 1);
 
-        idx.write::<&str>(None, [("key-1", None)]).unwrap();
+        idx.write::<&str>(false, [("key-1", None)]).unwrap();
         assert_eq!(idx.doc_count(), 0);
 
         let opts = SearchOptions::default();
@@ -2490,7 +2517,7 @@ mod tests {
             ("mail", "mail the team an e"),
         ];
         let idx = TantivyMapIndex::new().unwrap();
-        idx.write(None, DOCS.map(|(key, text)| (key, Some(text.to_string()))))
+        idx.write(true, DOCS.map(|(key, text)| (key, Some(text.to_string()))))
             .unwrap();
         let numbered: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
         let cases: Vec<Case> = [
@@ -2622,7 +2649,7 @@ mod tests {
         let big = (0..20).map(|i| (format!("big{i}"), "a ".repeat(500_000)));
         let ab = [("ab".to_string(), "a b ".repeat(250_000))];
         let docs = short.chain(of_common).chain(big).chain(ab);
-        idx.write(None, docs.map(|(key, text)| (key, Some(text))))
+        idx.write(true, docs.map(|(key, text)| (key, Some(text))))
             .unwrap();
 
         let phrase = |words: usize| format!("\"{}\" ", "a ".repeat(words).trim_end());
@@ -3475,7 +3502,7 @@ mod tests {
     fn a_limit_of_zero_finds_nothing_and_a_large_one_is_capped() {
         let idx = TantivyMapIndex::new().unwrap();
         let docs = (0..=MAX_SEARCH_RESULTS).map(|i| (format!("k{i}"), Some("hello".to_string())));
-        idx.write(None, docs).unwrap();
+        idx.write(true, docs).unwrap();
         let count = |limit| {
             let options = SearchOptions {
                 limit: Some(limit),
@@ -3653,7 +3680,6 @@ mod tests {
     }
 
     /// What a failing batch keeps has a bound, and then that of the queue counts.
-    /// What is refused there is found by the next search all the same.
     #[tokio::test(start_paused = true)]
     async fn a_failing_batch_takes_no_more_than_its_bound_from_the_queue() {
         let (svc, _rx, conn_id) = make_service_with_connection();
@@ -3706,11 +3732,17 @@ mod tests {
             change(&svc, &observer, "k", Some("hello")).await;
             // Tried again while the map is watched.
             eventually("the batch fails twice", || WRITE_FAULT.get().1 == 2).await;
+            // A search takes the mark of the failure away before another write
+            // joins the events that are kept.
+            fault(None);
+            assert_eq!(found(&svc, "m"), ["k"]);
+            fault(Some(WriteFault::Make));
+            change(&svc, &observer, "later", Some("hello")).await;
             svc.registry.subscriptions.clear();
             svc.hybrid_registry.subscriptions.clear();
             tokio::time::sleep(BATCH_RETRY + Duration::from_millis(200)).await;
-            assert_eq!(fault(None), 2, "the batch was tried again");
-            assert_eq!(found(&svc, "m"), ["k"]);
+            assert_eq!(fault(None), 0, "the batch was tried again");
+            assert_eq!(found(&svc, "m"), ["k", "later"]);
         }
     }
 
@@ -3782,6 +3814,49 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(found(&svc, "m"), ["k", "new"]);
+    }
+
+    /// A removal that is older than a filling does not take a key from a live
+    /// search that the key was written again for.
+    #[tokio::test]
+    async fn a_removal_from_before_a_filling_takes_no_row_away() {
+        let (svc, mut rx, conn_id) = make_service_with_connection();
+        let (observer, _hybrid_rx) = observe(&svc, "m");
+        store_record(&svc, "m", "k").await;
+        store_record(&svc, "m", "gone").await;
+        subscribe_text(&svc, "m", conn_id);
+        fault(Some(WriteFault::Make));
+        change(&svc, &observer, "k", None).await;
+        change(&svc, &observer, "gone", None).await;
+        eventually("the batch fails", || WRITE_FAULT.get().1 == 1).await;
+        fault(None);
+        svc.registry.subscriptions.clear();
+        change(&svc, &observer, "k", Some("hello")).await;
+
+        let mut op = make_subscribe_op("m", "hello");
+        if let Operation::SearchSubscribe { ctx, .. } = &mut op {
+            ctx.connection_id = Some(conn_id);
+        }
+        let answer = search_answer(Arc::clone(&svc).oneshot(op).await);
+        assert_eq!(answer.results.len(), 1);
+        assert_eq!(next_update(&mut rx).await, "k");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(updates(&mut rx), []);
+        let subs = svc.registry.get_subscriptions_for_map("m");
+        assert!(subs[0].current_results.contains_key("k"));
+    }
+
+    /// Searches that waited for the same filling do not fill once more each.
+    #[tokio::test]
+    async fn searches_that_wait_for_a_filling_share_it() {
+        let svc = make_service();
+        write(&svc, "m", "k", "hello").await;
+        // Both have seen the mark and wait for the lock.
+        svc.populate_index_from_store("m").unwrap();
+        let first = svc.indexes.read()["m"].covers;
+        svc.populate_index_from_store("m").unwrap();
+        assert_eq!(svc.indexes.read()["m"].covers, first);
+        assert_eq!(found(&svc, "m"), ["k"]);
     }
 
     /// An event that finds the queue full is not lost to a later search.
@@ -3918,10 +3993,7 @@ mod tests {
         let index = TantivyMapIndex::new().unwrap();
         let batch = |key: &str, text: Option<&str>| {
             index
-                .write(
-                    Some(MAX_MERGED_IN_A_BATCH),
-                    [(key, text.map(str::to_owned))],
-                )
+                .write(false, [(key, text.map(str::to_owned))])
                 .unwrap();
         };
         for i in 0..1_000 {
@@ -3943,6 +4015,35 @@ mod tests {
             .map(|doc| doc.key)
             .collect();
         assert_eq!(once, (2..1_000).map(|i| format!("k{i}")).collect());
+    }
+
+    /// A batch does not write a grown segment again with every few small ones, and
+    /// leaves the large ones alone.
+    #[test]
+    fn a_batch_merges_only_small_segments() {
+        let docs = |from: usize, records: usize| {
+            (from..from + records).map(|i| (format!("k{i}"), Some("word".to_string())))
+        };
+        let of = |index: &TantivyMapIndex, records: u32| -> Vec<_> {
+            let metas = index.index.searchable_segment_metas().unwrap();
+            let large = metas.iter().filter(|meta| meta.max_doc() >= records);
+            large.map(|meta| meta.id()).collect()
+        };
+        let index = TantivyMapIndex::new().unwrap();
+        index.write(false, docs(0, 1_000)).unwrap();
+        let grown = of(&index, 1_000);
+        assert_eq!(grown.len(), 1);
+        for i in 0..40 {
+            index.write(false, docs(1_000 + i, 1)).unwrap();
+        }
+        assert_eq!(of(&index, 1_000), grown);
+        assert!(of(&index, 1).len() < 10);
+
+        let index = TantivyMapIndex::new().unwrap();
+        for i in 0..10 {
+            index.write(false, docs(i * 1_300, 1_300)).unwrap();
+        }
+        assert_eq!(of(&index, 1_300).len(), 10);
     }
 
     /// The name of a searched map is the caller's choice, so one without a record
@@ -4083,62 +4184,136 @@ mod tests {
         }
     }
 
-    /// How long a batch holds the lock that every search of the node waits for,
-    /// on a watched map that grows. By hand, in release:
+    /// A record of 1 KB.
+    fn text_of(record: usize) -> String {
+        let word = |i: usize| (record + 1).wrapping_mul(2_654_435_761) + i * i * 31;
+        (0..142)
+            .map(|i| format!("w{:05} ", word(i) % 50_000))
+            .collect()
+    }
+
+    /// How long a batch holds the lock that every search of the node waits for:
+    /// on a watched map that grows, on one whose records are rewritten, and with
+    /// a batch for each write. By hand, in release:
     /// `cargo test --release -p topgun-server --lib -- --ignored --nocapture a_batch_holds`
     #[test]
     #[ignore = "a time of a release build, and it takes minutes"]
     fn a_batch_holds_the_lock_for_a_short_time() {
-        const RECORDS: usize = 400_000;
         const LIMIT: Duration = Duration::from_millis(250);
-        let text = |record: usize| {
-            let words = (0..1_000 / 7).map(|i| {
-                let word = (record + 1)
-                    .wrapping_mul(2_654_435_761)
-                    .wrapping_add(i * i * 31);
-                format!("w{:05} ", word % 50_000)
-            });
-            words.collect::<String>()
-        };
-        let index = TantivyMapIndex::new().unwrap();
-        let run = |from: usize, batches: usize, size: usize| {
+        let mut longest = Duration::ZERO;
+        let mut run = |name: &str,
+                       index: &TantivyMapIndex,
+                       batches: usize,
+                       size: usize,
+                       next: &mut dyn FnMut() -> usize| {
             let mut times = Vec::new();
-            for batch in 0..batches {
+            for _ in 0..batches {
                 let ops: Vec<_> = (0..size)
-                    .map(|i| {
-                        let record = from + batch * size + i;
+                    .map(|_| {
+                        let record = next();
                         let op = IndexOp::Index {
                             key: format!("k{record}"),
-                            value: make_rmpv_map(&[("text", &text(record))]),
+                            value: make_rmpv_map(&[("text", &text_of(record))]),
                             change_type: ChangeEventType::ENTER,
                         };
                         (1, op)
                     })
                     .collect();
                 let start = std::time::Instant::now();
-                write_to_index(Some(&index), false, &ops).unwrap();
+                write_to_index(Some(index), false, &ops).unwrap();
                 times.push(start.elapsed());
             }
-            times.sort();
-            println!(
-                "{batches} batches of {size}: p50 {:?}, p99 {:?}, longest {:?}; {} records, {} \
-                 segments",
-                times[batches / 2],
-                times[batches * 99 / 100],
-                times[batches - 1],
-                index.doc_count(),
-                index.index.searchable_segments().unwrap().len()
-            );
-            times[batches - 1]
+            longest = longest.max(report(name, size, times, index));
         };
-        let mut longest = Duration::ZERO;
-        for part in 0..4 {
-            let records = RECORDS / 4;
-            longest = longest.max(run(part * records, records / 100, 100));
-            // The records of the last batches again.
-            longest = longest.max(run(part * records, 500, 1));
+        let mut seed = 7_u64;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        let filled = |records: usize| {
+            let index = TantivyMapIndex::new().unwrap();
+            let docs = (0..records).map(|i| (format!("k{i}"), Some(text_of(i))));
+            index.write(true, docs).unwrap();
+            index
+        };
+
+        let index = TantivyMapIndex::new().unwrap();
+        let mut records = 0..;
+        for _ in 0..4 {
+            run("grows", &index, 1_000, 100, &mut || records.next().unwrap());
+            run("grown", &index, 500, 1, &mut || records.next().unwrap());
         }
+        let index = filled(100_000);
+        run("rewrites", &index, 1_500, 100, &mut || random(100_000));
+        run("rewritten", &index, 500, 1, &mut || random(100_000));
+        let index = filled(10_000);
+        run("10,000 records", &index, 5_000, 1, &mut || random(10_000));
         assert!(longest <= LIMIT, "{longest:?}");
+    }
+
+    /// Prints the times of batches of `size` and returns the longest.
+    fn report(
+        name: &str,
+        size: usize,
+        mut times: Vec<Duration>,
+        index: &TantivyMapIndex,
+    ) -> Duration {
+        times.sort();
+        let batches = times.len();
+        println!(
+            "{name}: {batches} batches of {size}: mean {:?}, p50 {:?}, p99 {:?}, longest {:?}; {} \
+             records, {} segments",
+            times.iter().sum::<Duration>() / u32::try_from(batches).unwrap(),
+            times[batches / 2],
+            times[batches * 99 / 100],
+            times[batches - 1],
+            index.doc_count(),
+            index.index.searchable_segments().unwrap().len()
+        );
+        times[batches - 1]
+    }
+
+    /// How long a filling holds that lock, and the batches after it. By hand, in
+    /// release, as the one above.
+    #[tokio::test]
+    #[ignore = "a time of a release build, and it takes minutes"]
+    async fn a_filling_holds_the_lock_as_long_as_its_records_take() {
+        for records in [100_000, 1_000_000] {
+            let svc = make_service();
+            for i in 0..records {
+                let partition = u32::try_from(i % 271).unwrap();
+                let store = svc.record_store_factory.get_or_create("m", partition);
+                let (key, value) = (format!("k{i}"), lww(&text_of(i)));
+                let provenance = CallerProvenance::Client;
+                store
+                    .put(&key, value, ExpiryPolicy::NONE, provenance)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                mark_needs_population(&svc.needs_population, "m");
+                let start = std::time::Instant::now();
+                found(&svc, "m");
+                println!("{records} records filled in {:?}", start.elapsed());
+            }
+            let indexes = svc.indexes.read();
+            for size in [1, 100] {
+                let mut times = Vec::new();
+                for batch in 0..200 {
+                    let docs = (0..size).map(|i| {
+                        let record = (batch * size + i) * 7_919 % records;
+                        (format!("k{record}"), Some(text_of(record)))
+                    });
+                    let docs: Vec<_> = docs.collect();
+                    let start = std::time::Instant::now();
+                    indexes["m"].write(false, docs).unwrap();
+                    times.push(start.elapsed());
+                }
+                report("after a filling", size, times, &indexes["m"]);
+            }
+        }
     }
 
     struct PanickingProvider;

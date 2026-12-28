@@ -541,7 +541,7 @@ async fn run_hybrid_mode(config: &VectorSearchConfig, ctx: &HarnessContext) -> S
     });
     // CPU-bound but brief for 10K docs; called synchronously in setup (not inside
     // the timed measurement window) to avoid the unsafe-block constraint.
-    tantivy_idx.write(None, docs).expect("the index is written");
+    tantivy_idx.write(true, docs).expect("the index is written");
 
     // Wrap in the Arc<RwLock<HashMap>> that SearchService holds.
     let indexes: Arc<RwLock<HashMap<String, TantivyMapIndex>>> = Arc::new(RwLock::new({
