@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
-## [2.2.2] - Unreleased
+## [2.2.2] - 2026-12-28
 
 > A patch of the server, `@topgunbuild/server` 2.2.x. Upgrade every server that
 > clients you do not trust can reach. The store format is unchanged and no
@@ -119,6 +119,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
   is dropped before it is decoded. Nothing changes after the login. _To do:_
   nothing, unless your login message with its token is larger than that.
+
+### Known, not repaired in 2.2.x
+
+- **Removing one entry of an OR-Map key removes its other entries on the
+  server** — the server replaces everything it holds under that key by the mark
+  of the removed entry. This is so in 2.0.0 to 2.2.2 and is repaired in 3.0.0,
+  which is not released yet. _What helps:_ keep one entry per key, or an LWW-Map
+  with a key for each entry, where entries are removed one by one.
 
 ## [2.0.0] - 2026-05-23
 
