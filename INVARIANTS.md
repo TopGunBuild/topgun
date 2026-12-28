@@ -6807,7 +6807,8 @@ weaker than a test.
   writers. What is written under that lock merges only segments of at most 1,000 records. When batches
   have added more than 100 segments to an index since it was last filled, the map is read into a new
   one behind its searches. This **refill** is a population that no search waits for: the old index
-  answers until the swap, the map stays as populated as it is, and the refill counts among the four.
+  answers until the swap, and the map stays as populated as it is. The refill counts among the four, and
+  there is one at a time on the node, so searches keep three places.
   There is one population of a map at a time, but one that a search needs takes the place of a running
   refill, which then swaps nothing. A refill that fails is tried again only after 100 more segments.
   The writes made during any population go into the new index before the lock is taken while there are
@@ -6849,16 +6850,18 @@ weaker than a test.
     was at most 0.3 s, with records of 1 MB 0.9 s;
   - each batch opens every segment of the index under the lock. Measured on a busy Mac (load 9 to 14),
     the median batch of one record took 3 to 6 ms with 100 segments, 6 to 12 ms with 300 and 18 to
-    41 ms with 1,000. Segments of more than 1,000 records are not merged by batches, so new records add
-    about one for each 1,000, and the refill bounds their number at about 100 more than a filling
+    41 ms with 1,000. Segments of more than 1,000 records are not merged by batches, so new
+    records add about one for each 1,000, rewrites of records of a large map too, and the refill bounds their number at about 100 more than a filling
     leaves (`a_batch_stays_short_while_a_watched_map_grows`: 440,000 records written live, batches of one
-    record at 2.2 to 2.7 ms in the median and 56 ms at most, never more than 157 segments);
-  - a refill reads the whole map, so a map that grows by 100,000 records under an open live search is
-    read once more. It starts in the task that serves the live hybrid searches, so a long pass there
+    record at 2.2 to 4.4 ms in the median and 60 ms at most, never more than 157 segments);
+  - a refill reads the whole map, so a map that grows by 100,000 records under an open live search, or
+    has as many of its records rewritten, is read once more. One whose place a population has taken
+    reads on to the end of its scan and holds its place that long. A refill starts in the task that serves the live hybrid searches, so a long pass there
     delays it. While it runs, both indexes are in memory;
   - a panic while the live searches of a map are told of a batch is caught and logged at `ERROR`. The
-    batch is written and not told again, so a live search may then miss some of its changes, until the
-    keys are written again. No such panic is known;
+    batch is written and not told again, so all live searches of the map, of every client, may miss its
+    changes from there on, a `LEAVE` or a clear too: a row then stays in the view until its key is
+    written again or the search is opened again. No such panic is known;
   - the server sets no panic hook, so Rust prints every caught panic to stderr too, each time and at
     its full length, beside the one line in the log;
   - while an index is filled, up to 10,000 texts may wait in memory for the one thread that indexes,
@@ -6889,6 +6892,8 @@ weaker than a test.
   `an_index_of_too_many_segments_is_filled_again_behind_its_searches`,
   `a_failed_refill_is_not_started_again_by_each_batch`,
   `a_population_takes_the_place_of_a_running_refill`,
+  `a_displaced_refill_takes_no_writes_from_the_population`,
+  `refills_leave_three_places_to_searches`,
   `many_writes_during_a_scan_are_added_before_the_swap`,
   `a_search_finds_what_a_full_queue_refused`,
   `a_panic_in_a_notification_does_not_end_the_batches_of_the_map` (`search/mod.rs`);
@@ -8067,9 +8072,11 @@ weaker than a test.
   and reads the map's write generation before the resident snapshot, every non-backup observer
   callback bumps that generation, and an unchanged generation after the swap is the condition.
   While a population runs, the batch processor logs what it applies to the old index (the last
-  operation per key, and a clear), and the swap applies that population's log to the new index
-  before installing it, so a write indexed during the population is in the new index; a population
-  that ends without a swap leaves no log (`TG-LIVE-002`).
+  operation per key, and a clear), and that population applies its log to the new index, a long one
+  in part before the swap and the rest at it, before installing it, so a write indexed during the
+  population is in the new index; a population that ends without a swap leaves no log
+  (`TG-LIVE-002`). A refill (`TG-SRCH-003` (e)) is a population that leaves the record "populated" and
+  the `needs_population` flag as they are.
   The read emits live rows only: after the merge decision, a row whose TTL has run out at the
   read's `now` (`factory.now_ms()`, read once per scan) is dropped, so an expired resident still
   shadows an older stored row and neither is emitted (TG-TTL-001).

@@ -977,6 +977,16 @@ impl ReplayLog {
     }
 }
 
+/// The log of population `id`; `None` once a later population of the map, or a
+/// reset, has taken its place.
+fn own_log<'a>(
+    logs: &'a mut HashMap<String, ReplayLog>,
+    map_name: &str,
+    id: u64,
+) -> Option<&'a mut ReplayLog> {
+    logs.get_mut(map_name).filter(|log| log.population_id == id)
+}
+
 impl SearchShared {
     fn new(factory: Arc<RecordStoreFactory>) -> Self {
         Self {
@@ -1852,6 +1862,8 @@ struct Populations {
     states: Mutex<HashMap<String, PopState>>,
     next_id: AtomicU64,
     permits: tokio::sync::Semaphore,
+    /// One, for refills: searches keep the other places of `permits`.
+    refill_permit: tokio::sync::Semaphore,
     /// Populations started so far.
     #[cfg(test)]
     started: AtomicU64,
@@ -1971,6 +1983,7 @@ impl Populations {
             },
         );
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let refill = states.is_none();
         if let Some(states) = states {
             states.insert(
                 map_name.to_owned(),
@@ -1983,7 +1996,7 @@ impl Populations {
         }
         // Spawned, not awaited in the request future: a request timeout that
         // drops the search cannot cut the population.
-        tokio::spawn(Arc::clone(self).run(map_name.to_owned(), id, start_generation, tx));
+        tokio::spawn(Arc::clone(self).run(map_name.to_owned(), id, start_generation, tx, refill));
         rx
     }
 
@@ -1993,6 +2006,7 @@ impl Populations {
         id: u64,
         start_generation: u64,
         outcome: tokio::sync::watch::Sender<Option<bool>>,
+        refill: bool,
     ) {
         // Publishes "failed" and releases the in-flight marker on every exit
         // that does not finish, a panic included.
@@ -2006,8 +2020,13 @@ impl Populations {
         #[cfg(test)]
         self.started.fetch_add(1, Ordering::SeqCst);
         // After the guard, so that every way out frees those who wait. Never
-        // closed; it is given in the order it was asked for.
+        // closed; they are given in the order they were asked for. A refill first
+        // takes the one of the refills; asking for none does not wait.
+        let _one = self.refill_permit.acquire_many(u32::from(refill)).await;
         let _permit = self.permits.acquire().await;
+        if own_log(&mut self.shared.replay.lock(), &map_name, id).is_none() {
+            return;
+        }
         let generation = self.shared.generation(&map_name);
 
         // Capacity 1: back-pressure from the indexer to the scan, at most one
@@ -2032,21 +2051,7 @@ impl Populations {
                 None
             }));
             index.write(false, docs)?;
-            // The writes made meanwhile, as long as they are too many for the
-            // swap; each round leaves those made during it.
-            let mut index = Some(index);
-            for _ in 0..8 {
-                let log = match shared.replay.lock().get_mut(&name) {
-                    Some(log)
-                        if log.population_id == id && log.ops.len() > MAX_MERGED_UNDER_LOCK =>
-                    {
-                        log.take()
-                    }
-                    _ => break,
-                };
-                index = Some(replay_onto(index, Some(log), false)?);
-            }
-            tantivy::Result::Ok(index)
+            replay_most(&shared, &name, id, index).map(Some)
         });
 
         let scanned = {
@@ -2088,10 +2093,7 @@ impl Populations {
             // has taken its place, or a reset has.
             let log = {
                 let mut logs = self.shared.replay.lock();
-                if logs
-                    .get(&map_name)
-                    .is_none_or(|log| log.population_id != id)
-                {
+                if own_log(&mut logs, &map_name, id).is_none() {
                     return;
                 }
                 logs.remove(&map_name)
@@ -2166,6 +2168,25 @@ fn replay_onto(
     Ok(index)
 }
 
+/// Adds the writes made since population `id` began to the index built from its
+/// scan, as long as they are too many for the swap. Each round leaves those made
+/// during it.
+fn replay_most(
+    shared: &SearchShared,
+    map_name: &str,
+    id: u64,
+    mut index: TantivyMapIndex,
+) -> tantivy::Result<TantivyMapIndex> {
+    for _ in 0..8 {
+        let log = match own_log(&mut shared.replay.lock(), map_name, id) {
+            Some(log) if log.ops.len() > MAX_MERGED_UNDER_LOCK => log.take(),
+            _ => break,
+        };
+        index = replay_onto(Some(index), Some(log), false)?;
+    }
+    Ok(index)
+}
+
 /// Ends one population: publishes its outcome and replaces its in-flight
 /// marker, unless a later population or a reset already replaced it.
 struct PopGuard {
@@ -2225,10 +2246,7 @@ impl Drop for PopGuard {
         // of the map may own the entry.
         {
             let mut logs = self.pops.shared.replay.lock();
-            if logs
-                .get(&self.map_name)
-                .is_some_and(|log| log.population_id == self.id)
-            {
+            if own_log(&mut logs, &self.map_name, self.id).is_some() {
                 logs.remove(&self.map_name);
             }
         }
@@ -2430,6 +2448,7 @@ impl SearchService {
             states: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             permits: tokio::sync::Semaphore::new(MAX_POPULATIONS),
+            refill_permit: tokio::sync::Semaphore::new(1),
             #[cfg(test)]
             started: AtomicU64::new(0),
             #[cfg(test)]
@@ -3741,6 +3760,7 @@ mod tests {
     /// TG-SRCH-003 (a): what a text finds, by ranking and by scoring each
     /// document alone, and the terms it reports.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_search_text_is_read_as_documented_or_as_its_words() {
         // A text, the keys it finds, its words when it is searched as words.
         type Case<'a> = (String, &'a [&'a str], Option<&'a [&'a str]>);
@@ -6864,6 +6884,91 @@ mod tests {
                 assert_eq!(found(&h).await, vec!["s0", "x"], "{skipped_first}");
                 assert_eq!(started(&h), 3);
             }
+        }
+
+        /// Refills take one place at a time, so searches keep three, and one that
+        /// lost its map to a population while it waited reads nothing.
+        #[tokio::test]
+        async fn refills_leave_three_places_to_searches() {
+            let h = harness();
+            for i in 0..6 {
+                h.store.put_row(&format!("map{i}"), "k", doc(TERM));
+            }
+            let ask = |i: usize| {
+                let (svc, op) = (Arc::clone(&h.svc), make_search_op(&format!("map{i}"), TERM));
+                tokio::spawn(async move { keys(&text_resp(call(&svc, op).await)) })
+            };
+            for i in 0..3 {
+                bounded("a search", ask(i)).await.unwrap();
+            }
+            h.store.close_gate();
+            for i in 0..3 {
+                let map = format!("map{i}");
+                h.svc.indexes.read()[&map]
+                    .refill_above
+                    .store(0, Ordering::SeqCst);
+                h.svc.populations.refill(&map);
+            }
+            eventually("a refill scans", || h.store.parked() == 1).await;
+            // The map of the last refill, which still waits, needs a population.
+            h.svc
+                .needs_population
+                .entry("map2".to_string())
+                .or_insert_with(|| AtomicBool::new(false))
+                .store(true, Ordering::SeqCst);
+            let searches = [ask(2), ask(3), ask(4), ask(5)];
+            eventually("three searches scan", || h.store.parked() == 4).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(h.store.parked(), 4, "the others wait");
+            h.store.open_gate();
+            for search in searches {
+                assert_eq!(bounded("a search", search).await.unwrap(), vec!["k"]);
+            }
+            eventually("the refills end", || {
+                h.svc.populations.refill_permit.available_permits() == 1
+                    && h.svc.populations.permits.available_permits() == MAX_POPULATIONS
+                    && h.svc.shared.replay.lock().is_empty()
+            })
+            .await;
+            let scans = [0, 1, 2].map(|i| h.store.scans(&format!("map{i}")));
+            assert_eq!(scans, [2, 2, 2], "a refill without its map read it");
+        }
+
+        /// A refill whose place a population has taken leaves the log to that one,
+        /// however many writes it holds: they would be missing from its index.
+        #[tokio::test]
+        async fn a_displaced_refill_takes_no_writes_from_the_population() {
+            let h = harness();
+            store_rows(&h, 1);
+            let observer = observer_by_hand(&h);
+            text_resp(bounded("a subscribe", call(&h.svc, text_sub(&h, "t"))).await);
+            wear_out(&h);
+            h.store.close_gate();
+            h.svc.populations.refill(M);
+            eventually("the refill scans", || h.store.parked() == 1).await;
+            // The population waits behind all places and then behind this test,
+            // so its log is still whole when the refill has ended.
+            let taken = h.svc.populations.permits.try_acquire_many(3).unwrap();
+            let pops = Arc::clone(&h.svc.populations);
+            let ended = tokio::spawn(async move { pops.permits.acquire().await.unwrap().forget() });
+            tokio::task::yield_now().await;
+            force_population(&h);
+            let svc = Arc::clone(&h.svc);
+            let task = tokio::spawn(async move { search(&svc).await });
+            eventually("a population starts", || h.svc.populations.in_flight(M)).await;
+            let writes = (0..=MAX_MERGED_UNDER_LOCK)
+                .map(|i| write_by_hand(&h, &observer, &format!("k{i}"), Some("x")))
+                .collect();
+            batch_by_hand(&h, &observer, writes);
+            h.store.open_gate();
+            bounded("the refill ends", ended).await.unwrap();
+            let left = h.svc.shared.replay.lock().get(M).map(|log| log.ops.len());
+            assert_eq!(left, Some(MAX_MERGED_UNDER_LOCK + 1));
+            h.svc.populations.permits.add_permits(1);
+            drop(taken);
+            assert!(bounded("the search", task).await.unwrap().error.is_none());
+            let indexes = h.svc.indexes.read();
+            assert_eq!(indexes[M].doc_count(), MAX_MERGED_UNDER_LOCK as u64 + 2);
         }
 
         /// The writes made during a scan go into the new index before its swap,
