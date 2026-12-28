@@ -113,6 +113,9 @@ beforeEach(async () => {
       TOPGUN_INDEX_PATH: path.join(dir, 'scalar_indexes.json'),
     },
   });
+  // The server logs a line for each operation. A pipe that nobody reads fills after
+  // some 300 of them, and the server then waits for it and answers nobody.
+  server.process.stdout?.resume();
   [a, b] = [await connect(), await connect()];
   const created = await fetch(`http://127.0.0.1:${server.port}/api/admin/indexes/vector`, {
     method: 'POST',
