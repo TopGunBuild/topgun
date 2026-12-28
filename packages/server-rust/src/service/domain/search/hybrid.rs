@@ -77,6 +77,9 @@ pub enum HybridSearchError {
     /// With such a value every distance is meaningless.
     #[error("the query vector holds a value that is not a finite number")]
     VectorNotFinite,
+    /// The text part could not be searched; the message is for the client.
+    #[error("{0}")]
+    FullText(&'static str),
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +167,7 @@ impl HybridSearchEngine {
 
         // --- Full-text BM25 (synchronous) ---
         if params.methods.contains(&SearchMethod::FullText) {
-            let ft_list = self.run_fulltext(params.map_name, params.query_text);
+            let ft_list = self.run_fulltext(params.map_name, params.query_text)?;
             if !ft_list.is_empty() {
                 ranked_lists.push(ft_list);
                 method_order.push(SearchMethod::FullText);
@@ -283,19 +286,24 @@ impl HybridSearchEngine {
     }
 
     /// Run BM25 full-text search via tantivy `SearchService` accessor.
-    fn run_fulltext(&self, map_name: &str, query_text: &str) -> Vec<RankedEntry> {
+    fn run_fulltext(
+        &self,
+        map_name: &str,
+        query_text: &str,
+    ) -> Result<Vec<RankedEntry>, HybridSearchError> {
         if query_text.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let options = SearchOptions::default();
         let scored_docs = self
             .search_service
-            .search_map(map_name, query_text, &options);
+            .search_map(map_name, query_text, &options)
+            .map_err(HybridSearchError::FullText)?;
 
         // Convert score-ordered `ScoredDoc` list to 1-based `RankedEntry` list.
         // Result counts from tantivy are always far below u32::MAX in practice.
-        scored_docs
+        Ok(scored_docs
             .into_iter()
             .enumerate()
             .map(|(i, doc)| RankedEntry {
@@ -303,7 +311,7 @@ impl HybridSearchEngine {
                 rank: u32::try_from(i + 1).unwrap_or(u32::MAX),
                 original_score: doc.score,
             })
-            .collect()
+            .collect())
     }
 
     /// Run ANN semantic search via `VectorIndex` (async due to optional embedding).
