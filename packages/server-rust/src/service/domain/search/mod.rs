@@ -299,7 +299,16 @@ const WRITER_BUFFER_BYTES: usize = 50_000_000;
 const FILLING_THREADS: usize = 3;
 
 /// A batch merges only segments of at most this many records, because every
-/// search of the node waits while it does.
+/// search of the node waits while it does. With records of 1 KB, batches of up to
+/// 100 took at most 0.14 s on a Mac, new and rewritten records alike. A batch
+/// that drains a full queue holds up to 10,000 events, and takes longer.
+///
+/// The segments that are left grow with the map while it is watched: one for
+/// about every 1,600 new records in batches of 100, 256 for 400,000. Each batch
+/// and each search opens all of them. Rewriting 100,000 records leaves about 75
+/// and no more, because a segment merges again once enough of it was rewritten.
+/// The index is built anew, with few segments, by the first search after a write
+/// that nobody watched, that the queue refused or that could not be indexed.
 const MAX_MERGED_IN_A_BATCH: usize = 600;
 
 /// Segments of up to this many records are merged as if they were of one size.
