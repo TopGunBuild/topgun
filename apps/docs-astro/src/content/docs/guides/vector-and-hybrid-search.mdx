@@ -160,9 +160,9 @@ const similar = await client.vectorSearch('products', queryEmbedding, { k: 10 })
 | `includeValue` | `boolean` | `false` | Include record value in results |
 | `minScore` | `number` | — | Discard results below this RRF score |
 
-The limits of [`regex` and `like` in a query](/docs/guides/search-and-live-queries) hold in the filter of a vector or hybrid search too: a pattern that does not compile or is too large is answered with an error, and a record whose text is too long for the pattern is left out, also inside `not`.
+The limits of [`regex` and `like` in a query](/docs/guides/search-and-live-queries) hold in the filter of a vector or hybrid search too: patterns that do not compile, are too many or too large are answered with an error, and a record whose text is too long for the pattern is left out, also inside `not`.
 
-A live hybrid search (`client.hybridSearchSubscribe`, `useHybridSearchSubscribe`) that the server cannot bring up to date, because its filter takes too long on a large map for example, keeps its rows and has an `error` until it is up to date again.
+A live hybrid search (`client.hybridSearchSubscribe`, `useHybridSearchSubscribe`) that the server cannot bring up to date, because its filter takes too long on a large map for example, keeps its rows and has an `error` until it is up to date again. The server tries again at the next write to the map, not before, so on a map that nobody writes the error stays: subscribe again to ask once more.
 
 For the full client API see the [Client reference](/docs/reference/client).
 

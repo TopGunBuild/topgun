@@ -4282,7 +4282,8 @@ weaker than a test.
   `children`; a `not` with other than one child. A `value` beside a `valueRef` is not judged. What a
   `valueRef` names keeps its answer whatever its kind, except that for `regex` and `like` a text that
   does not compile, is longer than 64 KiB or needs more than 2 MiB compiled, makes the leaf unknown, also before the attribute
-  is read, and so does a text of the record for which compiled size times length is above 4 GiB. A well-formed
+  is read, and so does a text of the record for which compiled size times length is above 4 GiB, judged for each leaf
+  and not for the condition. A well-formed
   comparison that nothing meets (`in []`, a range upside down) is false. The kinds of the caller and
   the resource are known, and a comparison with a kind they never have is malformed as well.
   *`auth.roles`, a list of texts:* on the left it takes with `eq` and `neq` a literal list of texts,
@@ -6172,8 +6173,8 @@ weaker than a test.
   `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
   message. A `QUERY_SUB` this server cannot read is answered once with `QUERY_FAILED` as well, live or
   one-shot, top-level or inside a `BATCH`: one that does not decode (`TopGunMessage`) but whose type and
-  query id do, and one with a `regex` or `like` pattern that is refused: it does not compile, is larger
-  than its share or comes from a `valueRef` (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
+  query id do, and one whose `regex` or `like` patterns are refused: one does not compile, is larger
+  than its share or comes from a `valueRef`, or they are too many (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
   registered — for the second a live subscribe's reservation is removed first, and if that was no longer
   its own (a `QUERY_UNSUB`, a newer subscribe of the id) nothing is sent — and it costs one operation (`TG-RATE-001`). A frame refused for its depth or as
   malformed, one before authentication and one of another type get no frame. A panic in the task is
@@ -6811,8 +6812,9 @@ weaker than a test.
   always, each `LEAVE` included, and then a `HYBRID_SEARCH_RESP` with all rows, also when none changed:
   the handle of 3.0 takes it as a new answer, which ends the error, and that of 2.2, which removes no row
   for an answer, has the `LEAVE`s before it. Both frames are owed (`TG-LIVE-003`): where the queue is full the
-  connection ends. The searches of a map share one scan while their patterns take less than 32 MiB
-  compiled; beyond that the others wait for the next one. A list of the shared
+  connection ends. The searches of a map share one scan while their patterns
+  take less than 6 MiB compiled; beyond that the others wait for the next one (`TG-PRED-001` (e)). A scan ends
+  early once every predicate in it is out of time. A list of the shared
   scan is found by its subscription, never by its place among those that are left.
   (d) **A client's number sizes no allocation.** A `VECTOR_SEARCH` reserves room for the candidates
   it has, whatever its `k`.
@@ -6860,6 +6862,13 @@ weaker than a test.
     node one after the other: a map with many costly ones holds up those of the other maps for a second
     each;
   - the 5 s of an evaluation do not end its `fullText` part, which does not give way; (a) bounds it;
+  - a live hybrid search that could not be brought up to date is tried again at the next write to its map and
+    not before, so on a map that is not written it stays behind, with its error;
+  - a pass that runs between the first evaluation of a live hybrid search and its answer can overtake the
+    answer. If it fails at once, the handle gets the error, then the older answer, which ends the error, and
+    is not told again; if a second one succeeds in that time, the older answer replaces its rows. The next
+    write to the map that is evaluated corrects the rows. The window is the time an answer takes to the
+    queue of its connection;
   - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
     that was made stays until the restart;
   - a map that was written since the start keeps an empty index when it has no record, and each name
@@ -6907,6 +6916,7 @@ weaker than a test.
   `dag/processors.rs` — `FilterProcessor`; `TURN` in `service/domain/predicate.rs`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
   `a_live_search_out_of_time_is_told_once_and_then_gets_all_rows`,
+  `a_scan_ends_when_every_predicate_is_out_of_time` (`search/hybrid.rs`),
   `an_evaluation_that_takes_too_long_ends_its_own_turn`,
   `live_searches_with_large_patterns_share_several_scans`,
   `a_live_search_whose_queue_is_full_is_not_left_untold`, `a_costly_exact_search_gives_way`,
@@ -7074,17 +7084,28 @@ weaker than a test.
   `startsWith`, `endsWith` and what `Predicates.contains` builds are literal and case-sensitive; the last
   is `or(containsAll [value], regex escaped-text)`, of operators every 2.x server knows. A `regex` that is
   exactly the escaped form of a text is searched as that text, whatever its length, not compiled.
-  *What a pattern may cost on the server* (`regex` and `like`, in queries, live queries, vector and hybrid
-  searches). The distinct patterns of one predicate may need 2 MiB compiled, in equal shares, and one that
-  does not compile, needs more, is longer than 64 KiB as a regular expression or is named by a `valueRef` refuses the query or search before anything is
-  read: a query as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate does not
-  compile on this server`. Each is compiled at most three times for a query and once for a vector search, a
-  hybrid search or a pass of a live one, whatever the number of records. Live queries share a store of
-  32 MiB, in which a pattern counts with its compiled size and its text, at least 16 KiB, and the one used
-  longest ago goes first; the store of the policies holds none of them. For one record, compiled size times
-  length of the text, summed over the leaves that are matched, is at most 4 GiB, a text that is searched
-  counted as 16 bytes compiled. A leaf that would pass that is not matched and is unknown: the record is
-  left out, also under `not`, unless the rest of the predicate decides.
+  *What patterns may cost on the server* (`regex` and `like`, in queries, live queries, vector and hybrid
+  searches). A predicate may hold 32 different patterns that need compiling. Together they may need 2 MiB
+  compiled, in equal shares. A predicate with more, or with one that does not compile, is longer than
+  64 KiB as a regular expression or is named by a `valueRef`, is refused before anything is read: a query
+  as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate is invalid, or its patterns
+  are too many or too large`. Each is compiled at most twice for a one-shot query and once for a vector
+  search, a hybrid search or a pass of a live one, whatever the number of records.
+  *Live queries* share a store of 32 MiB, in which a pattern counts with what it takes on the heap and its
+  text, at least 16 KiB; the one used longest ago goes first. So each is compiled at most three times for a
+  live query, whatever the number of writes, for as long as the patterns in use on the node fit into the
+  store: 2,048 small ones, some 14 of the largest. The widest predicate alone always fits. Beyond that the
+  patterns that were dropped are compiled again at the next write that needs them, those of other live
+  queries too. The store of the policies holds none of them.
+  *Time.* For one record, compiled size times length of the text, summed over the leaves that are matched, is
+  at most 4 GiB, a text that is searched counted as 16 bytes compiled and no pattern as less than 1 KiB. A
+  leaf that would pass that is not matched and is unknown: the record is left out, also under `not`, unless
+  the rest of the predicate decides.
+  *Memory of matching.* A match works in a cache that no other match uses at the same time. It is kept for
+  the next one if it is at most 256 KiB, and counted. One scan holds one cache for each pattern and stays
+  below 32 MiB with its compiled patterns, also a scan that several live hybrid searches share: it takes no
+  further search once its patterns pass 6 MiB, and drops its caches above 12. The live queries drop all
+  theirs above 64 MiB and stay below 128 MiB with their compiled patterns.
   (f) *`where`.* Each entry is an `eq` of its name and value, paths included, and all must hold; with no
   entry every record matches. If a query has `where` and a predicate, both must hold.
   (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
@@ -7105,11 +7126,13 @@ weaker than a test.
     A pattern with `\p` or `\P` that the client's engine cannot read, such as `\p{Cyrillic}`, `\pL` or
     one with a `]` that closes nothing, throws there instead of being read without `\p`: the query then
     has no first list from the device and does not show its own writes before the server confirms them.
-  - the two limits of (e): a pattern refused by the server has a first list from the device, and a record
-    whose text is too long for its pattern may be in that list until the server answers. The compiled size
-    is measured in steps of a quarter, at least 1 KiB, so `\w+` works up to about 75 KB and `\w{40}` up to
-    about 2 KB. Two writes at once may each compile a live query's pattern, and more than 32 MiB of patterns
-    in use are compiled again.
+  - the limits of (e): a pattern refused by the server has a first list from the device, and a record whose
+    text is too long for its pattern may be in that list until the server answers. `\w+` works up to about
+    180 KB, `\w{40}` up to about 5 KB, `like '%machine learning%'` up to about 1.7 MB. Two writes at once may
+    each compile a live query's pattern.
+  - the memory of several scans together: 16 may run on a node, each with up to 32 MiB, all of one client
+    if it asks so (TODO-1114). What an allocator keeps of memory that was given back is not
+    counted.
   - what many costly queries take together. Each holds a scan permit (`TG-LIVE-006`) until its 30 s are over,
     and the queries of other clients wait for one: with 32 of the costliest pattern over 2,000 texts of
     16 KiB from four connections, another client's query took 85 s, while its writes took 0.07 s and
@@ -7126,7 +7149,7 @@ weaker than a test.
   `Predicates.contains`), `packages/core/src/deepEqual.ts` (`sameContent`),
   `packages/client/src/QueryHandle.ts` (`matchesFilter`); `service/domain/predicate.rs`
   (`evaluate_scoped`, `matches_query`, `record_field`, `query_equal`, `literal_text`, `evaluate_pattern`,
-  `patterns_of`, `QueryPatterns`, `LivePatterns`),
+  `patterns_of`, `ClientPattern`, `QueryPatterns`, `LivePatterns`),
   `dag/converter.rs` (`filter_predicate`), `dag/processors.rs` (`FilterProcessor`).
 - **Enforcing test:** the vectors `packages/core-rust/tests/fixtures/predicate_vectors.json`, read by
   `the_vectors_hold` (`service/domain/predicate/agreement_tests.rs`),
@@ -7143,6 +7166,10 @@ weaker than a test.
   `a_text_too_long_for_its_pattern_leaves_the_record_out`,
   `the_leaves_of_a_predicate_share_the_limit_of_a_record`,
   `the_store_of_the_live_queries_is_bounded_by_size`,
+  `the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes`,
+  `the_live_queries_and_their_caches_stay_below_128_mebibytes`,
+  `a_cache_is_used_by_one_match_and_dropped_when_large_or_broken`,
+  `a_client_pattern_means_what_it_means_to_regex` (`agreement_tests.rs`),
   `the_store_of_the_policies_holds_no_pattern_of_a_client`,
   `the_costliest_patterns_take_less_than_a_second_for_a_record` (`predicate.rs`, the last in a release build,
   by name), `a_query_compiles_its_patterns_a_fixed_number_of_times`,
