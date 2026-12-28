@@ -616,7 +616,7 @@ impl Processor for FilterProcessor {
     ) -> Result<bool> {
         // The subscribe refuses such a query before it scans.
         let patterns = (self.patterns.as_ref())
-            .context("a regular expression of the query does not compile on this server")?;
+            .context("a regular expression of the query is invalid, or its patterns are too many or too large")?;
         // Poll items one at a time up to BATCH_SIZE to avoid consuming items
         // beyond the batch limit (drain() would remove ALL items permanently).
         // One record can take long, and the executor lets other tasks run only

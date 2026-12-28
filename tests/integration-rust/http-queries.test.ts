@@ -262,7 +262,7 @@ describe('Integration: queries over POST /sync are answered as a QUERY_SUB is', 
       [{ mapName: 'other.people', query }, refused],
       [
         { mapName: 'acme.people', query: pattern },
-        'a regular expression of the query does not compile on this server',
+        'a regular expression of the query is invalid, or its patterns are too many or too large',
       ],
       [
         { mapName: 'acme.people', query: { cursor: 'not-a-cursor' } },

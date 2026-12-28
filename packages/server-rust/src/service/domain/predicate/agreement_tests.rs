@@ -10,8 +10,8 @@ use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
     compile_pattern, evaluate_leaf, evaluate_policy_condition_on, evaluate_predicate,
-    evaluate_where, execute_query, malformed, matches_query, EvalContext, PolicyScope,
-    QueryPatterns, QueryScope,
+    evaluate_where, execute_query, like_source, malformed, matches_query, ClientPattern,
+    EvalContext, PolicyScope, QueryPatterns, QueryScope, MAX_PATTERN_BYTES,
 };
 use crate::dag::converter::QueryToDagConverter;
 use crate::dag::coordinator::make_supplier_from_descriptor;
@@ -1245,6 +1245,138 @@ fn an_escaped_sign_is_the_sign_itself() {
             "no range or set operation: {sign}"
         );
     }
+}
+
+/// TG-PRED-001: the matcher of client patterns, whose caches are held here, takes and
+/// refuses the same patterns as `regex::Regex` and gives the same answers, on every
+/// pattern and text of the vectors and on ordinary ones.
+#[test]
+fn a_client_pattern_means_what_it_means_to_regex() {
+    fn collect(value: &V, texts: &mut Vec<String>) {
+        match value {
+            V::String(text) => texts.extend(text.as_str().map(str::to_string)),
+            V::Array(items) => items.iter().for_each(|item| collect(item, texts)),
+            V::Map(fields) => fields.iter().for_each(|(_, value)| collect(value, texts)),
+            _ => {}
+        }
+    }
+    let mut sources: Vec<String> = [
+        "",
+        "^$",
+        "x1.*",
+        "[0-9]+",
+        r"^.*@gmail\.com$",
+        "^[A-Z]{2}-[0-9]{4}$",
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        r"\d{4}-\d{2}-\d{2}",
+        r"\w+",
+        r"\w+@\w+\.\w+",
+        r"\bdog\b",
+        "^(draft|review|done)$",
+        r"\p{L}+ \p{L}+$",
+        "(?i)(alpha|beta|größe)",
+        r"\w+\s+\w+\s+\w+ zz",
+        "(?i)KIEL",
+        "(?i)strasse|ß",
+        "a|ab",
+        "a*?$",
+        "(?-u:a)",
+        r"(?-u:\xFF)",
+        r"(?-u)\w",
+        r"\W",
+        ".",
+        "(?s).",
+        r"^\s*$",
+        r"[^a]",
+        r"\P{Greek}",
+        "k",
+        "(",
+        "a(?=b)",
+        r"\pX",
+        "[z-a]",
+        "a{1000}{1000}",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let mut texts: Vec<String> = [
+        "",
+        " ",
+        "a",
+        "ab",
+        "é",
+        "ß",
+        "K",
+        "Größe",
+        "GRÖSSE",
+        "κόσμε",
+        "٣",
+        "日本 語",
+        "x\ny",
+        "\r\n",
+        "\u{2028}",
+        "x12",
+        "draft",
+        "hot dog stand",
+        "ann@example.org",
+        "AB-1234",
+        "2026-12-28",
+        "one two three zz",
+        "\0",
+        "🦊",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let Vectors { cases, differences } = vectors();
+    for vector in cases.iter().chain(&differences) {
+        collect(&vector.record(), &mut texts);
+        let Some(query) = vector.query() else {
+            continue;
+        };
+        let mut nodes: Vec<PredicateNode> = query.predicate.into_iter().collect();
+        while let Some(node) = nodes.pop() {
+            if let Some(text) = node.value.as_ref().and_then(V::as_str) {
+                match node.op {
+                    PredicateOp::Regex => sources.push(text.to_string()),
+                    PredicateOp::Like => sources.push(like_source(text)),
+                    _ => {}
+                }
+            }
+            nodes.extend(node.children.into_iter().flatten());
+        }
+    }
+    assert!(
+        sources.len() > 60 && texts.len() > 100,
+        "the vectors are read"
+    );
+    texts.truncate(2_000);
+    let (mut taken, mut found) = (0, 0);
+    for source in &sources {
+        for limit in [MAX_PATTERN_BYTES, 60_000] {
+            let ours = ClientPattern::compile(source, limit, &Arc::default());
+            let theirs = regex::RegexBuilder::new(source)
+                .size_limit(limit)
+                .build()
+                .ok();
+            assert_eq!(
+                ours.is_some(),
+                theirs.is_some(),
+                "{source:?} within {limit}"
+            );
+            let (Some(ours), Some(theirs)) = (ours, theirs) else {
+                continue;
+            };
+            taken += 1;
+            for text in &texts {
+                let expected = theirs.is_match(text);
+                assert_eq!(ours.is_match(text), expected, "{source:?} on {text:?}");
+                found += usize::from(expected);
+            }
+        }
+    }
+    assert!(
+        taken > 60 && found > 500,
+        "{taken} patterns, {found} matches"
+    );
 }
 
 /// TG-PRED-001: what `contains` sends for a long text, and what comes near it.

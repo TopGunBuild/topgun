@@ -84,14 +84,18 @@ pub enum HybridSearchError {
     /// With such a value every distance is meaningless (`TG-SRCH-003`).
     #[error("the query vector holds a value that is not a finite number")]
     VectorNotFinite,
-    /// A `regex` or `like` pattern of the predicate does not compile, is too large,
-    /// or is to be read from the record (`TG-PRED-001`).
-    #[error("a regular expression of the predicate does not compile on this server")]
+    /// A `regex` or `like` pattern of the predicate does not compile or is to be read
+    /// from the record, or its patterns are too many or too large (`TG-PRED-001`).
+    #[error("a regular expression of the predicate is invalid, or its patterns are too many or too large")]
     Pattern,
     /// A live search took longer than a notifier pass gives it (`TG-SRCH-003`).
     #[error("it took too long")]
     TooSlow,
 }
+
+/// What matching may keep in a scan that several predicates share, before it is
+/// dropped. One predicate can add 8 MiB meanwhile.
+const MAX_SCAN_CACHES: usize = 12 * 1024 * 1024;
 
 /// Whether the `fullText` leg may start or join a population of the map's
 /// full-text index.
@@ -315,7 +319,8 @@ impl HybridSearchEngine {
     /// misses a key cannot drop a match.
     ///
     /// The scan lets other tasks run every [`TURN`]. A predicate that has used
-    /// `limit` of it is left out of the rest and has no list.
+    /// `limit` of it is left out of the rest and has no list; without any left the
+    /// scan ends.
     ///
     /// # Errors
     ///
@@ -331,7 +336,8 @@ impl HybridSearchEngine {
         let lists = Mutex::new(vec![Some(Vec::new()); predicates.len()]);
         let used = Mutex::new(vec![Duration::ZERO; predicates.len()]);
         let turn = Mutex::new(Instant::now());
-        self.record_store_factory
+        let scanned = self
+            .record_store_factory
             .scan_merged_batches(map_name, |batch| {
                 let (lists, used, turn) = (&lists, &used, &turn);
                 async move {
@@ -341,6 +347,11 @@ impl HybridSearchEngine {
                         };
                         let row = value_to_rmpv(value);
                         for (at, (predicate, patterns)) in predicates.iter().enumerate() {
+                            if patterns.kept() > MAX_SCAN_CACHES {
+                                for (_, patterns) in predicates {
+                                    patterns.drop_caches();
+                                }
+                            }
                             if let Some(list) = &mut lists.lock()[at] {
                                 let started = Instant::now();
                                 if patterns.matches(predicate, None, &row) {
@@ -353,7 +364,11 @@ impl HybridSearchEngine {
                                 used.lock()[at] += self.slowed_by(predicate);
                             }
                             if used.lock()[at] >= limit {
-                                lists.lock()[at] = None;
+                                let mut lists = lists.lock();
+                                lists[at] = None;
+                                // Ends the scan: nobody waits for the rest of it.
+                                let left = lists.iter().any(Option::is_some);
+                                anyhow::ensure!(left, "every predicate is out of time");
                             }
                             if turn.lock().elapsed() >= TURN {
                                 tokio::task::yield_now().await;
@@ -364,11 +379,15 @@ impl HybridSearchEngine {
                     Ok(())
                 }
             })
-            .await
-            .map_err(|error| HybridSearchError::Store(error.to_string()))?;
+            .await;
+        let mut lists = lists.into_inner();
+        if let Err(error) = scanned {
+            if lists.iter().any(Option::is_some) {
+                return Err(HybridSearchError::Store(error.to_string()));
+            }
+        }
         // Every match ranks equally; a stable order makes the `k` cut-off of the
         // fusion deterministic.
-        let mut lists = lists.into_inner();
         for list in lists.iter_mut().flatten() {
             list.sort_unstable();
         }
@@ -662,6 +681,57 @@ mod tests {
             .unwrap();
 
         assert!(results.is_empty());
+    }
+
+    /// TG-SRCH-003 (c): the scan goes on for as long as a predicate has time left, and
+    /// ends once none has. Another failure of it stays one.
+    #[tokio::test]
+    async fn a_scan_ends_when_every_predicate_is_out_of_time() {
+        use crate::storage::factory::test_store::TestStore;
+        use crate::storage::factory::ttl_fixture::ts;
+        use topgun_core::types::Value;
+
+        let store = Arc::new(TestStore::new(1));
+        for n in 0..10 {
+            let row = RecordValue::Lww {
+                value: Value::String("x".to_string()),
+                timestamp: ts(1_000),
+                ttl_ms: None,
+            };
+            store.put_row("m", &format!("k{n}"), row);
+        }
+        let factory = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::clone(&store) as _,
+            Vec::new(),
+        ));
+        let engine =
+            HybridSearchEngine::new(make_search_service(Arc::clone(&factory)), factory, None);
+        let named = |name: &str| PredicateNode {
+            value: Some(name.into()),
+            ..PredicateNode::default()
+        };
+        let (slow, slower, quick) = (named("slow"), named("slower"), named("quick"));
+        *engine.slowed.lock() = HashMap::from([
+            ("slow".to_string(), Duration::from_millis(400)),
+            ("slower".to_string(), Duration::from_millis(600)),
+        ]);
+        let scan = async |predicates: &[&PredicateNode]| {
+            let before = store.calls();
+            let predicates: Vec<_> = (predicates.iter())
+                .map(|predicate| (*predicate, QueryPatterns::default()))
+                .collect();
+            let limit = Duration::from_secs(1);
+            let lists = engine.exact_matches("m", &predicates, limit).await;
+            (lists, store.calls() - before)
+        };
+        let (lists, all) = scan(&[&slow, &quick]).await;
+        assert_eq!(lists.unwrap(), [None, Some(Vec::new())]);
+        let (lists, some) = scan(&[&slow, &slower]).await;
+        assert_eq!(lists.unwrap(), [None, None]);
+        assert!(all >= 10 && some <= 4, "{all} reads, then {some}");
+        store.fail_resumed_scans("m");
+        assert!(scan(&[&slow, &quick]).await.0.is_err());
     }
 
     /// TG-SRCH-003 (b): the vector of the caller or of the provider is held to

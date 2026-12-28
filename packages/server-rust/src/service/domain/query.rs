@@ -215,8 +215,8 @@ fn query_resp(payload: QueryRespPayload) -> Message {
 pub(crate) enum UnreadableQuery {
     /// It does not decode, such as one with an operator the server does not know.
     Frame,
-    /// A `regex` or `like` pattern in it does not compile, is too large, or is to
-    /// be read from the record.
+    /// A `regex` or `like` pattern in it does not compile or is to be read from the
+    /// record, or its patterns are too many or too large.
     Pattern,
 }
 
@@ -233,7 +233,7 @@ pub(crate) fn unreadable_query(query_id: &str, why: UnreadableQuery) -> QueryRes
     let error = match why {
         UnreadableQuery::Frame => "the query could not be read by this server",
         UnreadableQuery::Pattern => {
-            "a regular expression of the query does not compile on this server"
+            "a regular expression of the query is invalid, or its patterns are too many or too large"
         }
     };
     query_failed(query_id, error.to_string())
@@ -2607,7 +2607,7 @@ impl QueryService {
                 return false;
             };
             for pattern in patterns {
-                if pattern.compile(share).is_none() {
+                if pattern.compile(share, &Arc::default()).is_none() {
                     return false;
                 }
                 #[cfg(test)]
@@ -6462,7 +6462,7 @@ mod tests {
                 let resp = search(filter).await;
                 assert_eq!(
                     resp.error.as_deref(),
-                    Some("a regular expression of the predicate does not compile on this server")
+                    Some("a regular expression of the predicate is invalid, or its patterns are too many or too large")
                 );
                 assert!(resp.results.is_empty());
             }
@@ -12345,6 +12345,20 @@ mod tests {
             let (rows, _) = snapshot_first(query_frames(&mut fx.s_rx, &id));
             assert_eq!(rows.into_keys().collect::<Vec<_>>(), [format!("k{n}")]);
         }
+        // One with as many patterns as a predicate may have: a store that is too small
+        // for them drops each before it is asked for again.
+        let widest = |n: usize| format!("^widest {n} of them$");
+        let leaves = (0..32).map(|n| on_t(PredicateOp::Regex, &widest(n)));
+        let query = filtered_by(PredicateNode {
+            op: PredicateOp::Or,
+            children: Some(leaves.collect()),
+            ..PredicateNode::default()
+        });
+        let end = fx.svc.test_tail_end(fx.s, "widest");
+        fx.prefix(fx.subscribe_from(fx.s, "widest", LIVE_MAP, query))
+            .await
+            .expect("admitted");
+        end.ended().await;
         for write in 0..100 {
             fx.client(
                 fx.w,
@@ -12353,7 +12367,7 @@ mod tests {
             .await;
         }
         for n in 0..QUERIES {
-            for text in [pattern(n), format!("%counted like {n}%")] {
+            for text in [pattern(n), format!("%counted like {n}%"), widest(n % 32)] {
                 let count = compilations(&text);
                 assert!((1..=3).contains(&count), "{text}: {count} compilations");
             }
@@ -12408,7 +12422,7 @@ mod tests {
                         assert_eq!(
                             resp.payload.error.as_deref(),
                             Some(
-                                "a regular expression of the query does not compile on this server"
+                                "a regular expression of the query is invalid, or its patterns are too many or too large"
                             )
                         );
                         assert!(registered.is_none(), "{id}");

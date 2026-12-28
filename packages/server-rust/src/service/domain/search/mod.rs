@@ -2362,10 +2362,11 @@ pub struct SearchService {
 /// notifier pass: one task serves every live hybrid search of the node.
 const MAX_SCAN_TIME: Duration = Duration::from_secs(1);
 
-/// What the compiled patterns of a shared scan may take. The live searches of a map
-/// that need more are served by several scans, because a client may hold any number
-/// of them.
-const MAX_SCAN_PATTERN_BYTES: usize = 32 * 1024 * 1024;
+/// What the compiled patterns of a shared scan may take before it is given no more
+/// predicates. The live searches of a map that need more are served by several scans,
+/// because a client may hold any number of them. With one predicate more and with what
+/// matching keeps, a scan stays below 32 MiB.
+const MAX_SCAN_PATTERN_BYTES: usize = 6 * 1024 * 1024;
 
 /// How long the evaluation of one live hybrid search may take in a pass, as long as
 /// a search that is asked once. Its `fullText` part does not give way, but the
@@ -3261,8 +3262,9 @@ impl SearchService {
         let mut exact_lists: Vec<Option<Result<Vec<String>, String>>> = vec![None; subs.len()];
         loop {
             let (mut scanned, mut predicates, mut bytes) = (Vec::new(), Vec::new(), 0);
+            let kept = Arc::default();
             for (at, predicate) in exact_subs.by_ref() {
-                let Some(patterns) = QueryPatterns::compile(predicate).await else {
+                let Some(patterns) = QueryPatterns::compile_with(predicate, &kept).await else {
                     exact_lists[at] = Some(Err(HybridSearchError::Pattern.to_string()));
                     continue;
                 };
@@ -5698,8 +5700,8 @@ mod tests {
                         assert_eq!(
                             answer.error.as_deref(),
                             Some(
-                                "a regular expression of the predicate does not compile on \
-                                 this server"
+                                "a regular expression of the predicate is invalid, or its patterns \
+                                 are too many or too large"
                             ),
                             "{live:?} {predicate:?}"
                         );
@@ -5920,12 +5922,13 @@ mod tests {
         }
 
         /// TG-SRCH-003 (c): the patterns of the live searches of a map are compiled for
-        /// one scan at a time, 32 MiB of them, so their number does not fill the memory.
+        /// one scan at a time, some 6 MiB of them, so their number does not fill the
+        /// memory.
         #[tokio::test]
         async fn live_searches_with_large_patterns_share_several_scans() {
             let mut h = harness();
             h.index_factory.register_map(M);
-            let names: Vec<_> = (0..20).map(|n| format!("name{n:02}")).collect();
+            let names: Vec<_> = (0..5).map(|n| format!("name{n:02}")).collect();
             for name in &names {
                 let pattern = format!("^{name}$|\\w{{39}}");
                 let sub = HybridSearchSubscription::new(
@@ -5944,7 +5947,11 @@ mod tests {
                 h.store.put_row(M, name, doc(name));
             }
             pass(&h).await;
-            assert_eq!(h.store.scans(M), 2, "17 patterns of 2 MiB, then the others");
+            assert_eq!(
+                h.store.scans(M),
+                2,
+                "three patterns of 2 MiB, then the others"
+            );
             for sub in h.svc.hybrid_registry.get_subscriptions_for_map(M) {
                 let rows: Vec<_> = sub
                     .current_results
@@ -5954,6 +5961,46 @@ mod tests {
                 assert_eq!(rows, std::slice::from_ref(&sub.subscription_id));
             }
             assert!(h.rx.try_recv().is_ok());
+        }
+
+        /// TG-PRED-001 (e): the caches of a shared scan are dropped before they and the
+        /// patterns take 32 MiB.
+        #[tokio::test]
+        async fn the_scan_of_many_live_searches_stays_below_32_mebibytes() {
+            let h = harness();
+            h.index_factory.register_map(M);
+            let mut state = 1_u32;
+            let bits = std::iter::repeat_with(|| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                char::from(b'0' + u8::from(state >> 31 == 1))
+            });
+            h.store
+                .put_row(M, "k", doc(&bits.take(620).collect::<String>()));
+            let kept = Arc::default();
+            let of_one = |n: usize| {
+                let leaves = (0..32).map(|i| {
+                    let pattern = format!("[01]*1[01]{{40}}[a-f]{}", n * 32 + i);
+                    on_text(PredicateOp::Regex, &pattern)
+                });
+                PredicateNode {
+                    op: PredicateOp::Or,
+                    children: Some(leaves.collect()),
+                    ..PredicateNode::default()
+                }
+            };
+            let nodes: Vec<_> = (0..8).map(of_one).collect();
+            let mut predicates = Vec::new();
+            for node in &nodes {
+                let patterns = QueryPatterns::compile_with(node, &kept).await.unwrap();
+                predicates.push((node, patterns));
+            }
+            let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
+            let scan = engine.exact_matches(M, &predicates, Duration::MAX);
+            assert_eq!(scan.await.unwrap(), vec![Some(Vec::new()); 8]);
+            // Above 12 MiB they are dropped; one predicate can add 8.
+            let kept = kept.load(Ordering::Relaxed);
+            assert!(kept > 1024 * 1024, "{kept}: they keep little");
+            assert!(kept <= 20 * 1024 * 1024, "{kept}");
         }
 
         /// An embedding that takes a minute for one text.
