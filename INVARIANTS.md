@@ -7105,7 +7105,8 @@ weaker than a test.
   the next one if it is at most 256 KiB, and counted. One scan holds one cache for each pattern and stays
   below 32 MiB with its compiled patterns, also a scan that several live hybrid searches share: it takes no
   further search once its patterns pass 6 MiB, and drops its caches above 12. The live queries drop all
-  theirs above 64 MiB and stay below 128 MiB with their compiled patterns.
+  theirs above 48 MiB and stay below 128 MiB with their compiled patterns. What their store holds, caches
+  included, stays when the clients have left, until other patterns take its place or the node restarts.
   (f) *`where`.* Each entry is an `eq` of its name and value, paths included, and all must hold; with no
   entry every record matches. If a query has `where` and a predicate, both must hold.
   (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
