@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use topgun_core::hlc::Timestamp;
@@ -23,7 +24,7 @@ use topgun_core::messages::base::{AggFunc, Aggregation, PredicateNode, SortDirec
 use crate::dag::types::{Inbox, Outbox, Processor, ProcessorContext, ProcessorSupplier};
 use crate::query::full_scan_pager::FullScanPager;
 use crate::query::sort_key::SortKey;
-use crate::service::domain::predicate::QueryPatterns;
+use crate::service::domain::predicate::{QueryPatterns, TURN};
 use crate::storage::expiry::lww_is_live;
 use crate::storage::factory::RecordStoreFactory;
 use crate::storage::record::RecordValue;
@@ -618,11 +619,17 @@ impl Processor for FilterProcessor {
             .context("a regular expression of the query does not compile on this server")?;
         // Poll items one at a time up to BATCH_SIZE to avoid consuming items
         // beyond the batch limit (drain() would remove ALL items permanently).
+        // One record can take long, and the executor lets other tasks run only
+        // between two calls, so the turn also ends by the clock.
+        let started = Instant::now();
         for _ in 0..BATCH_SIZE {
             let Some(item) = inbox.poll() else { break };
             let (key, record) = dag_row(&item);
             if patterns.matches(&self.predicate, Some(key), record) {
                 outbox.offer(0, item);
+            }
+            if started.elapsed() >= TURN {
+                break;
             }
         }
         Ok(false) // filter never completes on its own; executor marks done when upstream completes
@@ -1574,6 +1581,24 @@ mod tests {
 
         let drained: Vec<_> = outbox.drain_bucket(0).collect();
         assert_eq!(drained.len(), 2, "only 2 active items should pass");
+    }
+
+    /// TG-PRED-001: the executor lets other tasks run between two calls, so one call
+    /// ends once it has worked for its turn.
+    #[test]
+    fn a_costly_filter_ends_its_turn_after_a_record() {
+        let (predicate, text) = crate::service::domain::predicate::costly_match();
+        let mut proc = FilterProcessor::new(predicate);
+        let mut inbox = VecDequeInbox::new(16);
+        for _ in 0..3 {
+            inbox.push(make_map_item(&[("t", text.as_str().into())]));
+        }
+        let mut outbox = VecDequeOutbox::new(1, 16);
+        for left in [2, 1, 0] {
+            assert!(!proc.process(0, &mut inbox, &mut outbox).unwrap());
+            assert_eq!(inbox.len(), left, "records after this turn");
+        }
+        assert_eq!(outbox.drain_bucket(0).count(), 3);
     }
 
     // --- ProjectProcessor ---

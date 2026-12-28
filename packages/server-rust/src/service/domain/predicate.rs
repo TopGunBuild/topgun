@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -633,6 +634,10 @@ fn literal_text(pattern: &str) -> Option<String> {
     Some(text)
 }
 
+/// How long a scan works before it lets other tasks run (`TG-SRCH-003`): it ends
+/// its turn at the next record.
+pub(crate) const TURN: Duration = Duration::from_millis(10);
+
 /// What the patterns of one predicate of a client may need compiled, in equal
 /// shares.
 const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
@@ -790,6 +795,12 @@ impl QueryPatterns {
         let compiled = Arc::new(pattern.compile(share)?);
         self.0[usize::from(pattern.like)].insert(pattern.text.to_string(), compiled);
         Some(())
+    }
+
+    /// What they take compiled.
+    pub(crate) fn bytes(&self) -> usize {
+        let held = self.0.iter().flat_map(HashMap::values);
+        held.map(|pattern| pattern.size).sum()
     }
 
     fn get(&self, pattern: Pattern) -> Option<Arc<ClientPattern>> {
@@ -1503,6 +1514,47 @@ thread_local! {
 /// run side by side, so each counts patterns of its own.
 #[cfg(test)]
 pub(crate) static CLIENT_COMPILATIONS: LazyLock<DashMap<String, u64>> = LazyLock::new(DashMap::new);
+
+/// A predicate on `t` and a text it matches, which takes longer than [`TURN`].
+#[cfg(test)]
+pub(crate) fn costly_match() -> (PredicateNode, String) {
+    let costly = PredicateNode {
+        op: PredicateOp::Regex,
+        attribute: Some("t".to_string()),
+        value: Some("[01]*1[01]{400}x".into()),
+        ..PredicateNode::default()
+    };
+    // Not found, so that `not` of it shows the record.
+    let not = PredicateNode {
+        op: PredicateOp::Not,
+        children: Some(vec![costly]),
+        ..PredicateNode::default()
+    };
+    let mut state = 1_u32;
+    let text = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        char::from(b'0' + u8::from(state >> 31 == 1))
+    });
+    (not, text.take(16 * 1024).collect())
+}
+
+/// How often another task of the thread runs while `work` does.
+#[cfg(test)]
+pub(crate) async fn turns_of_others<T>(work: impl std::future::Future<Output = T>) -> (T, usize) {
+    let mut turns = 0;
+    let others = async {
+        loop {
+            turns += 1;
+            tokio::task::yield_now().await;
+        }
+    };
+    let done = tokio::select! {
+        biased;
+        done = work => done,
+        () = others => unreachable!(),
+    };
+    (done, turns)
+}
 
 #[cfg(test)]
 pub(crate) mod agreement_tests;
@@ -4412,7 +4464,7 @@ mod tests {
     #[test]
     #[ignore = "a release build, by name"]
     fn the_costliest_patterns_take_less_than_a_second_for_a_record() {
-        // Bits that repeat late, so that the states of the matcher do not repeat.
+        // Random bits, so that the states of the matcher do not repeat.
         let mut state = 1_u32;
         let bits: String = (0..2_000_000)
             .map(|_| {

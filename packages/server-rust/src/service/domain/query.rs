@@ -63,7 +63,7 @@ use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
     execute_query as predicate_execute_query, matches_query, patterns_of, value_to_rmpv,
-    QueryPatterns,
+    QueryPatterns, TURN,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -3577,9 +3577,15 @@ impl QueryService {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         let now = self.record_store_factory.now_ms();
         let mut kept: Vec<(String, f64, rmpv::Value)> = Vec::with_capacity(k.min(scored.len()));
+        let mut turn = std::time::Instant::now();
         for (key, score) in scored {
             if kept.len() == k {
                 break;
+            }
+            // Else the limit of the operation could not end the walk.
+            if turn.elapsed() >= TURN {
+                tokio::task::yield_now().await;
+                turn = std::time::Instant::now();
             }
             let Some(RecordValue::Lww { value, .. }) =
                 crate::service::domain::search::read_visible(
@@ -6463,6 +6469,36 @@ mod tests {
         }
         assert_eq!(store.calls(), reads, "nothing was read");
         assert_eq!(search(referring(PredicateOp::Eq)).await.results.len(), 50);
+    }
+
+    /// TG-SRCH-003: the walk over the candidates of a vector search ends its turn after
+    /// a costly one, so the time limit of the operation can end it.
+    #[tokio::test]
+    async fn a_costly_filter_of_a_vector_search_gives_way() {
+        use crate::storage::factory::test_store::TestStore;
+        let (filter, text) = crate::service::domain::predicate::costly_match();
+        let store = Arc::new(TestStore::new(100));
+        let (svc, vi) = svc_over_test_store(Arc::clone(&store), None);
+        for n in 0..40 {
+            let key = format!("k{n}");
+            let extra = vec![("t", Value::String(text.clone()))];
+            let row = stored_row(&key, &[1.0, 0.0], extra, 1_000, None);
+            store.put_row("maps", &key, row);
+            vi.insert(&key, &make_vector_record("embedding", &[1.0, 0.0]));
+        }
+        let search = async |filter, limit| {
+            let options = topgun_core::messages::vector::VectorSearchOptions {
+                filter,
+                ..Default::default()
+            };
+            let search = vector_search(&svc, &[1.0, 0.0], 40, Some(options));
+            tokio::time::timeout(limit, search).await
+        };
+        let all = search(None, Duration::from_secs(20)).await;
+        assert_eq!(all.expect("it is quick").results.len(), 40);
+        // The 40 candidates take at least 0.4 s.
+        let cut = search(Some(filter), Duration::from_millis(200)).await;
+        assert!(cut.is_err(), "the limit did not end the walk");
     }
 
     /// The `filter` is evaluated on the value read for a non-resident

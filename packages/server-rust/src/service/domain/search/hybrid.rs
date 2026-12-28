@@ -7,14 +7,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use topgun_core::messages::base::PredicateNode;
 use topgun_core::messages::search::SearchOptions;
 
 use crate::service::domain::embedding::{EmbeddingError, EmbeddingProvider};
 
 use crate::service::domain::index::registry::IndexRegistry;
-use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns};
+use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns, TURN};
 use crate::service::domain::search::rrf::{self, FusedEntry, RankedEntry};
 use crate::service::domain::search::{read_visible, SearchService};
 use crate::storage::record::RecordValue;
@@ -86,6 +88,9 @@ pub enum HybridSearchError {
     /// or is to be read from the record (`TG-PRED-001`).
     #[error("a regular expression of the predicate does not compile on this server")]
     Pattern,
+    /// A live search took longer than a notifier pass gives it (`TG-SRCH-003`).
+    #[error("it took too long")]
+    TooSlow,
 }
 
 /// Whether the `fullText` leg may start or join a population of the map's
@@ -134,6 +139,10 @@ pub struct HybridSearchEngine {
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     /// RRF smoothing constant k (default 60 per the standard RRF paper).
     rrf_k: u32,
+    /// What evaluating a predicate on this text for one record counts as in a pass,
+    /// beside the time it takes.
+    #[cfg(test)]
+    pub(crate) slowed: Mutex<HashMap<String, Duration>>,
 }
 
 impl HybridSearchEngine {
@@ -148,6 +157,8 @@ impl HybridSearchEngine {
             record_store_factory,
             embedding_provider,
             rrf_k: 60,
+            #[cfg(test)]
+            slowed: Mutex::default(),
         }
     }
 
@@ -207,9 +218,10 @@ impl HybridSearchEngine {
                     let patterns = QueryPatterns::compile(predicate)
                         .await
                         .ok_or(HybridSearchError::Pattern)?;
-                    self.exact_matches(params.map_name, &[(predicate, patterns)])
+                    self.exact_matches(params.map_name, &[(predicate, patterns)], Duration::MAX)
                         .await?
                         .pop()
+                        .flatten()
                         .unwrap_or_default()
                 }
                 (None, None) => Vec::new(),
@@ -302,6 +314,9 @@ impl HybridSearchEngine {
     /// map (`TG-READ-001`). No scalar index is consulted, so an index that
     /// misses a key cannot drop a match.
     ///
+    /// The scan lets other tasks run every [`TURN`]. A predicate that has used
+    /// `limit` of it is left out of the rest and has no list.
+    ///
     /// # Errors
     ///
     /// `HybridSearchError::Store` when the scan fails; never a partial list.
@@ -309,27 +324,65 @@ impl HybridSearchEngine {
         &self,
         map_name: &str,
         predicates: &[(&PredicateNode, QueryPatterns)],
-    ) -> Result<Vec<Vec<String>>, HybridSearchError> {
-        let mut lists: Vec<Vec<String>> = vec![Vec::new(); predicates.len()];
+        limit: Duration,
+    ) -> Result<Vec<Option<Vec<String>>>, HybridSearchError> {
+        // Behind locks only because a batch is judged in a future of its own; none is
+        // held across an await.
+        let lists = Mutex::new(vec![Some(Vec::new()); predicates.len()]);
+        let used = Mutex::new(vec![Duration::ZERO; predicates.len()]);
+        let turn = Mutex::new(Instant::now());
         self.record_store_factory
-            .scan_merged(map_name, &mut |key, value| {
-                if let RecordValue::Lww { value, .. } = value {
-                    let row = value_to_rmpv(value);
-                    for (list, (predicate, patterns)) in lists.iter_mut().zip(predicates) {
-                        if patterns.matches(predicate, None, &row) {
-                            list.push(key.to_string());
+            .scan_merged_batches(map_name, |batch| {
+                let (lists, used, turn) = (&lists, &used, &turn);
+                async move {
+                    for (key, value) in batch {
+                        let RecordValue::Lww { value, .. } = &value else {
+                            continue;
+                        };
+                        let row = value_to_rmpv(value);
+                        for (at, (predicate, patterns)) in predicates.iter().enumerate() {
+                            if let Some(list) = &mut lists.lock()[at] {
+                                let started = Instant::now();
+                                if patterns.matches(predicate, None, &row) {
+                                    list.push(key.clone());
+                                }
+                                used.lock()[at] += started.elapsed();
+                            }
+                            #[cfg(test)]
+                            {
+                                used.lock()[at] += self.slowed_by(predicate);
+                            }
+                            if used.lock()[at] >= limit {
+                                lists.lock()[at] = None;
+                            }
+                            if turn.lock().elapsed() >= TURN {
+                                tokio::task::yield_now().await;
+                                *turn.lock() = Instant::now();
+                            }
                         }
                     }
+                    Ok(())
                 }
             })
             .await
             .map_err(|error| HybridSearchError::Store(error.to_string()))?;
         // Every match ranks equally; a stable order makes the `k` cut-off of the
         // fusion deterministic.
-        for list in &mut lists {
+        let mut lists = lists.into_inner();
+        for list in lists.iter_mut().flatten() {
             list.sort_unstable();
         }
         Ok(lists)
+    }
+
+    #[cfg(test)]
+    fn slowed_by(&self, predicate: &PredicateNode) -> Duration {
+        let value = predicate.value.as_ref().and_then(rmpv::Value::as_str);
+        let slowed = self.slowed.lock();
+        value
+            .and_then(|value| slowed.get(value))
+            .copied()
+            .unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
