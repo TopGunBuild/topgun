@@ -4058,13 +4058,13 @@ mod tests {
             large.map(tantivy::SegmentMeta::id).collect()
         };
         let index = TantivyMapIndex::new().unwrap();
-        index.write(false, docs(0, 1_000)).unwrap();
-        let grown = of(&index, 1_000);
+        index.write(false, docs(0, 500)).unwrap();
+        let grown = of(&index, 500);
         assert_eq!(grown.len(), 1);
         for i in 0..40 {
-            index.write(false, docs(1_000 + i, 1)).unwrap();
+            index.write(false, docs(500 + i, 1)).unwrap();
         }
-        assert_eq!(of(&index, 1_000), grown);
+        assert_eq!(of(&index, 500), grown);
         assert!(of(&index, 1).len() < 10);
 
         let index = TantivyMapIndex::new().unwrap();
@@ -4112,6 +4112,9 @@ mod tests {
         for kind in [WriteFault::Panic, WriteFault::Make] {
             let svc = make_service();
             write(&svc, "m", "first", "hello").await;
+            // An index that misses later writes is not kept either.
+            assert_eq!(found(&svc, "m"), ["first"]);
+            write(&svc, "m", "second", "hello").await;
             fault(Some(kind));
             for op in [
                 make_search_op("m", "hello"),
@@ -4123,7 +4126,7 @@ mod tests {
             assert_eq!(fault(None), 2);
             assert!(!svc.registry.has_any_subscriptions());
             assert!(svc.indexes.read().is_empty());
-            assert_eq!(found(&svc, "m"), ["first"]);
+            assert_eq!(found(&svc, "m"), ["first", "second"]);
         }
     }
 
