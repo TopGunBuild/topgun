@@ -4281,7 +4281,8 @@ weaker than a test.
   comparison or a null check with no attribute or an empty one; an `and` or `or` without
   `children`; a `not` with other than one child. A `value` beside a `valueRef` is not judged. What a
   `valueRef` names keeps its answer whatever its kind, except that for `regex` and `like` a text that
-  does not compile makes the leaf unknown, also before the attribute is read. A well-formed
+  does not compile, is longer than 64 KiB or needs more than 2 MiB compiled, makes the leaf unknown, also before the attribute
+  is read, and so does a text of the record for which compiled size times length is above 4 GiB. A well-formed
   comparison that nothing meets (`in []`, a range upside down) is false. The kinds of the caller and
   the resource are known, and a comparison with a kind they never have is malformed as well.
   *`auth.roles`, a list of texts:* on the left it takes with `eq` and `neq` a literal list of texts,
@@ -4344,7 +4345,9 @@ weaker than a test.
   principal without a tenant. A record field named
   `resource` cannot be referenced from a `conditionExpr`. A pattern that a `valueRef` takes from a
   record or from `resource.key` is a client's: it is compiled at each evaluation, which can cost
-  tens of milliseconds, and nothing is logged for one that does not compile. The kind of a record
+  tens of milliseconds, and nothing is logged for one that does not compile. A pattern written in the
+  policy itself may need 10 MiB and has no limit of compiled size times length of the text: what it costs
+  at each write is the administrator's to choose. The kind of a record
   field is not known at upsert and its author chooses it: `!(auth.id == data.blocked)` holds where
   `blocked` is a number. An order that an earlier version stored with `auth.…` written on the left of
   `data.…` keeps its reversed meaning and is not found. A stored condition is not measured: one nested
@@ -6169,8 +6172,8 @@ weaker than a test.
   `the query could not be served: {kind}`, `kind` the error kind; it never holds the error's
   message. A `QUERY_SUB` this server cannot read is answered once with `QUERY_FAILED` as well, live or
   one-shot, top-level or inside a `BATCH`: one that does not decode (`TopGunMessage`) but whose type and
-  query id do, and one with a regular expression that does not compile and is not a literal
-  (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
+  query id do, and one with a `regex` or `like` pattern that is refused: it does not compile, is larger
+  than its share or comes from a `valueRef` (`TG-PRED-001`). The text is one of two fixed ones, which say which of the two it is; nothing is
   registered — for the second a live subscribe's reservation is removed first, and if that was no longer
   its own (a `QUERY_UNSUB`, a newer subscribe of the id) nothing is sent — and it costs one operation (`TG-RATE-001`). A frame refused for its depth or as
   malformed, one before authentication and one of another type get no frame. A panic in the task is
@@ -6781,7 +6784,7 @@ weaker than a test.
 ### TG-SRCH-003: One search costs a bounded amount for the records it reads, and a search that fails ends its own turn only
 
 - **Scope:** the text of `SEARCH`, `SEARCH_SUB`, `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB`, the query
-  vector of the two hybrid ones and of `VECTOR_SEARCH`, the passes of a live hybrid search, the
+  vector of the two hybrid ones and of `VECTOR_SEARCH`, the time of a scan, the passes of a live hybrid search, the
   allocations of a `VECTOR_SEARCH`, and what the full-text indexes hold, on one node.
 - **Statement:**
   (a) **The text.** A text of more than 4,096 bytes is answered with `the search text is too long`
@@ -6799,9 +6802,17 @@ weaker than a test.
   search, a `VECTOR_SEARCH` too. It is checked on the index handle that is searched, in every search and every pass,
   because an index can be made again with another length while a live search runs.
   (c) **A live hybrid search that fails.** In a notifier pass the shared scan of `exact` and the
-  evaluation of each subscription end on their own, also by a panic. A subscription whose part
-  failed gets nothing in that pass and keeps its rows, the others and the other maps are served,
-  and one line at `ERROR` names the map until the subscription succeeds again. A list of the shared
+  evaluation of each subscription end on their own, also by a panic. A predicate that has used 1 s of
+  the shared scan is left out of the rest of it, and an evaluation that takes more than 5 s ends. A
+  subscription whose part failed or took too long gets no change in that pass and keeps its rows, the
+  others and the other maps are served, and one line at `ERROR` names the map until the subscription
+  succeeds again. Its client is told once, by a `HYBRID_SEARCH_RESP` with its id and the error `the live
+  search could not be brought up to date`. The first evaluation that succeeds again sends its changes as
+  always, each `LEAVE` included, and then a `HYBRID_SEARCH_RESP` with all rows, also when none changed:
+  the handle of 3.0 takes it as a new answer, which ends the error, and that of 2.2, which removes no row
+  for an answer, has the `LEAVE`s before it. Both frames are owed (`TG-LIVE-003`): where the queue is full the
+  connection ends. The searches of a map share one scan while their patterns take less than 32 MiB
+  compiled; beyond that the others wait for the next one. A list of the shared
   scan is found by its subscription, never by its place among those that are left.
   (d) **A client's number sizes no allocation.** A `VECTOR_SEARCH` reserves room for the candidates
   it has, whatever its `k`.
@@ -6842,7 +6853,11 @@ weaker than a test.
     it; the number of live searches of one connection is not limited (TODO-1114);
   - a phrase and `-word` lose their meaning in a text that is searched as its words, without a sign
     to the caller. So `-zebra -`, which the parser cannot read, finds the records with `zebra`;
-  - a subscriber is not told that its live search fails; only the log says so;
+  - a scan gives way between two records, so one record can still hold its thread for as long as
+    `TG-PRED-001` lets it cost, about 0.3 s for each predicate, and a pass serves the live searches of a
+    node one after the other: a map with many costly ones holds up those of the other maps for a second
+    each;
+  - the 5 s of an evaluation do not end its `fullText` part, which does not give way; (a) bounds it;
   - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
     that was made stays until the restart;
   - a map that was written since the start keeps an empty index when it has no record, and each name
@@ -6878,12 +6893,19 @@ weaker than a test.
   - the list of signs is that of `tantivy-query-grammar` 0.25. A new version of `tantivy` needs a
     look at its grammar.
 - **Maintaining code:** `service/domain/search/mod.rs` — `TantivyMapIndex::text_query`,
-  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`,
+  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`, `exact_lists`, `send_answer`,
   `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `process_batch`,
   `SearchMutationObserver::mark_needs_population`, `Populations::refill` / `start` / `run`,
   `PopGuard::settle`;
-  `search/hybrid.rs` — `run_semantic`; `service/domain/query.rs` — `handle_vector_search`.
+  `search/hybrid.rs` — `run_semantic`, `exact_matches`; `service/domain/query.rs` — `handle_vector_search`;
+  `dag/processors.rs` — `FilterProcessor`; `TURN` in `service/domain/predicate.rs`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
+  `a_live_search_out_of_time_is_told_once_and_then_gets_all_rows`,
+  `an_evaluation_that_takes_too_long_ends_its_own_turn`,
+  `live_searches_with_large_patterns_share_several_scans`,
+  `a_live_search_whose_queue_is_full_is_not_left_untold`, `a_costly_exact_search_gives_way`,
+  `a_costly_filter_of_a_vector_search_gives_way` (`query.rs`),
+  `a_costly_filter_ends_its_turn_after_a_record` (`dag/processors.rs`),
   `a_panic_ends_the_turn_of_one_live_hybrid_search`,
   `a_panic_in_the_shared_scan_ends_the_turn_of_the_exact_searches`,
   `a_thousand_batches_leave_few_segments_and_every_record`,
@@ -7046,6 +7068,17 @@ weaker than a test.
   `startsWith`, `endsWith` and what `Predicates.contains` builds are literal and case-sensitive; the last
   is `or(containsAll [value], regex escaped-text)`, of operators every 2.x server knows. A `regex` that is
   exactly the escaped form of a text is searched as that text, whatever its length, not compiled.
+  *What a pattern may cost on the server* (`regex` and `like`, in queries, live queries, vector and hybrid
+  searches). The distinct patterns of one predicate may need 2 MiB compiled, in equal shares, and one that
+  does not compile, needs more, is longer than 64 KiB as a regular expression or is named by a `valueRef` refuses the query or search before anything is
+  read: a query as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate does not
+  compile on this server`. Each is compiled at most three times for a query and once for a vector search, a
+  hybrid search or a pass of a live one, whatever the number of records. Live queries share a store of
+  32 MiB, in which a pattern counts with its compiled size and its text, at least 16 KiB, and the one used
+  longest ago goes first; the store of the policies holds none of them. For one record, compiled size times
+  length of the text, summed over the leaves that are matched, is at most 4 GiB, a text that is searched
+  counted as 16 bytes compiled. A leaf that would pass that is not matched and is unknown: the record is
+  left out, also under `not`, unless the rest of the predicate decides.
   (f) *`where`.* Each entry is an `eq` of its name and value, paths included, and all must hold; with no
   entry every record matches. If a query has `where` and a predicate, both must hold.
   (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
@@ -7066,7 +7099,18 @@ weaker than a test.
     A pattern with `\p` or `\P` that the client's engine cannot read, such as `\p{Cyrillic}`, `\pL` or
     one with a `]` that closes nothing, throws there instead of being read without `\p`: the query then
     has no first list from the device and does not show its own writes before the server confirms them.
-  - `valueRef`, which the client ignores and offers nowhere, and for whose `data._key` the first answer
+  - the two limits of (e): a pattern refused by the server has a first list from the device, and a record
+    whose text is too long for its pattern may be in that list until the server answers. The compiled size
+    is measured in steps of a quarter, at least 1 KiB, so `\w+` works up to about 75 KB and `\w{40}` up to
+    about 2 KB. Two writes at once may each compile a live query's pattern, and more than 32 MiB of patterns
+    in use are compiled again.
+  - what many costly queries take together. Each holds a scan permit (`TG-LIVE-006`) until its 30 s are over,
+    and the queries of other clients wait for one: with 32 of the costliest pattern over 2,000 texts of
+    16 KiB from four connections, another client's query took 85 s, while its writes took 0.07 s and
+    `/health/ready` at most 0.08 s (a Mac with 10 cores). The number for each connection is not limited
+    (TODO-1114).
+  - `valueRef`, which the client ignores and offers nowhere, which the server refuses for `regex` and `like`
+    in a query or search, and for whose `data._key` the first answer
     and the live updates of one query may differ; a field set to `undefined` inside an object
     given as a value, and `undefined` inside a list given to `equal` or `notEqual`, which the server
     receives as null; a lone surrogate; the indexed maps and scalar indexes, which nothing in production
@@ -7075,7 +7119,8 @@ weaker than a test.
 - **Maintaining code:** `packages/core/src/predicate.ts` (`evaluatePredicate`, `matchesPattern`,
   `Predicates.contains`), `packages/core/src/deepEqual.ts` (`sameContent`),
   `packages/client/src/QueryHandle.ts` (`matchesFilter`); `service/domain/predicate.rs`
-  (`evaluate_scoped`, `matches_query`, `record_field`, `query_equal`, `literal_text`),
+  (`evaluate_scoped`, `matches_query`, `record_field`, `query_equal`, `literal_text`, `evaluate_pattern`,
+  `patterns_of`, `QueryPatterns`, `LivePatterns`),
   `dag/converter.rs` (`filter_predicate`), `dag/processors.rs` (`FilterProcessor`).
 - **Enforcing test:** the vectors `packages/core-rust/tests/fixtures/predicate_vectors.json`, read by
   `the_vectors_hold` (`service/domain/predicate/agreement_tests.rs`),
@@ -7086,7 +7131,19 @@ weaker than a test.
   `_key` `without_a_key_the_name_is_a_field`; for (c) and (e) at length
   `equal_objects_of_many_names_are_compared_without_a_nested_search` and
   `a_long_literal_pattern_is_searched_as_text`, and for the escapes the client rewrites
-  `an_escaped_sign_is_the_sign_itself`; for (h) `policy_conditions_keep_their_answers`
+  `an_escaped_sign_is_the_sign_itself`; for the cost of patterns
+  `a_predicate_has_two_mebibytes_for_its_patterns_in_equal_shares`,
+  `a_pattern_named_by_a_reference_is_refused_in_a_query`, `a_pattern_has_one_size_whatever_its_limit`,
+  `a_text_too_long_for_its_pattern_leaves_the_record_out`,
+  `the_leaves_of_a_predicate_share_the_limit_of_a_record`,
+  `the_store_of_the_live_queries_is_bounded_by_size`,
+  `the_store_of_the_policies_holds_no_pattern_of_a_client`,
+  `the_costliest_patterns_take_less_than_a_second_for_a_record` (`predicate.rs`, the last in a release build,
+  by name), `a_query_compiles_its_patterns_a_fixed_number_of_times`,
+  `a_query_with_a_refused_pattern_is_answered_with_an_error`,
+  `a_vector_search_compiles_the_patterns_of_its_filter_once` (`query.rs`),
+  `an_exact_search_compiles_its_patterns_once_for_each_scan`,
+  `a_hybrid_search_with_a_refused_pattern_is_an_error` (`search/mod.rs`); for (h) `policy_conditions_keep_their_answers`
   (`agreement_tests.rs`).
 - **Violation consequence:** rows shown from the device vanish or appear when the server answers; a
   filter that matches too much shows, and through the better-auth adapter deletes, rows nobody named; a
@@ -8059,10 +8116,10 @@ weaker than a test.
 ### TG-READ-001: A whole-map read sees every stored record, not only the resident ones
 
 - **Scope:** `RecordStoreFactory::scan_merged` / `scan_merged_batches` and their callers: the
-  full-text index population, and hybrid `exact` (request and live re-evaluation). **Excluded:** the scan
-  of a query, `QUERY_SUB` and with it HTTP `/sync`: it merges stored and resident rows in
-  `dag/processors.rs`, and where the store's scan fails it answers with the resident rows alone
-  (TODO-533).
+  full-text index population, and hybrid `exact` (request and live re-evaluation). The scan of a query,
+  `QUERY_SUB` and with it HTTP `/sync`, merges stored and resident rows by the same rule in
+  `dag/processors.rs` (`ScanProcessor`); it does not look at OR slots, and of the statement the merge of
+  LWW rows, the live rows and the failed scan hold for it.
 - **Statement:** the read takes a snapshot of the resident records, then streams the data store's
   `scan_values` / `scan_values_batched` to the end. A scanned row of a resident key is skipped when
   both copies are `Lww` and the scanned timestamp is `<=` the resident one, or when either copy is
@@ -8072,8 +8129,8 @@ weaker than a test.
   into any record store or engine (no hydration, no `get`; every store's `size()` is unchanged). A
   key whose last write is a delete is not emitted: the engine remove takes it out of the resident
   set and the write-behind scan overlay emits no staged delete (`TG-WB-008`, clause 4). A scan
-  error fails the whole read (an error for search and hybrid),
-  never a partial or resident-only answer. A full-text population records the map "populated"
+  error fails the whole read (an error for search and hybrid, `QUERY_FAILED` for a query, one-shot
+  and live), never a partial or resident-only answer. A full-text population records the map "populated"
   only after a swap whose scan no write overlapped: it clears the map's `needs_population` flag
   and reads the map's write generation before the resident snapshot, every non-backup observer
   callback bumps that generation, and an unchanged generation after the swap is the condition.
@@ -8097,7 +8154,7 @@ weaker than a test.
   acknowledged before it; that population then does not record "populated". `Clear` / `reset`
   issued before a population reads its generation are not covered (no production caller).
 - **Maintaining code:** `storage/factory.rs` — `scan_merged`, `scan_merged_batches`;
-  `storage/datastores/write_behind.rs` — the scan overlay; `service/domain/search/mod.rs` —
+  `storage/datastores/write_behind.rs` — the scan overlay; `dag/processors.rs` — `ScanProcessor`; `service/domain/search/mod.rs` —
   `SearchShared`, `PopState`, the population task and the observer's generation bump.
 - **Enforcing test:** `scan_merged_a_newer_resident_lww_value_wins`, `scan_merged_a_strictly_newer_stored_row_wins`,
   `scan_merged_equal_timestamps_keep_the_resident_copy`, `scan_merged_emits_resident_only_and_stored_only_keys_once`,
@@ -8106,6 +8163,7 @@ weaker than a test.
   `scan_merged_a_resident_or_slot_wins_over_the_stored_one`, `scan_merged_hides_expired_non_resident`,
   `scan_merged_expired_resident_still_shadows_stored`,
   `scan_merged_expired_tombstone_does_not_resurrect_stored` (`storage/factory.rs`, AC8);
+  `a_query_over_a_store_that_cannot_be_scanned_is_an_error` (`service/domain/query.rs`);
   `tg_eph_001_merged_scan_emits_residents_only` (`storage/factory.rs`);
   `tg_read_001_population_survives_a_dropped_search`,
   `tg_read_001_a_skipped_write_during_population_blocks_populated`,

@@ -110,6 +110,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full is found by the next search.
 - **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.** So is
   a vector or hybrid search whose vector holds `NaN` or an infinite value.
+- **Changed (server): regular expressions in predicates (`TG-PRED-001`).** The patterns of a predicate
+  may need 2 MiB compiled, `like` included; more is refused, in vector and hybrid searches too. A large
+  one does not match a very long text: `\w+` up to about 75 KB. Queries with `regex` or `like` are much
+  faster. A `regex` or `like` with a `valueRef`, which no client API makes, is refused in a query and a
+  search.
+- **Changed (server): a policy condition whose `regex` or `like` takes its pattern from a record or a key
+  (`valueRef`) can be unknown where it was matched before:** when the pattern needs more than 2 MiB
+  compiled, or is large and the text long. An `allow` then does not apply, a `deny` does
+  (`TG-AUTHZ-003`). Patterns written in the policy are unchanged.
+- **Changed (server): a live hybrid search that cannot be brought up to date says so** in `error`, until
+  it can.
+- **Fixed (server): a query whose store cannot be read is answered with `QUERY_FAILED`
+  (`TG-READ-001`).** Before, it got only the records in memory, without an error.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
