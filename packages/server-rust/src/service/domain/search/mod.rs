@@ -289,12 +289,18 @@ const MAX_PARSED_WORDS: usize = 16;
 /// The most different words of any other text that are searched.
 const MAX_SEARCHED_WORDS: usize = 64;
 
-/// What a writer buffers before it starts another segment, in bytes.
+/// What an indexing thread of a writer buffers before it starts another segment,
+/// in bytes.
 const WRITER_BUFFER_BYTES: usize = 50_000_000;
+
+/// The indexing threads of a filling; a batch has one. A filling holds the lock
+/// that every search of the node waits for, as a batch does, but for all records
+/// of a map.
+const FILLING_THREADS: usize = 3;
 
 /// A batch merges only segments of at most this many records, because every
 /// search of the node waits while it does.
-const MAX_MERGED_IN_A_BATCH: usize = 800;
+const MAX_MERGED_IN_A_BATCH: usize = 600;
 
 /// Segments of up to this many records are merged as if they were of one size.
 /// Larger ones are merged with those of their own size only, so a segment that
@@ -302,7 +308,7 @@ const MAX_MERGED_IN_A_BATCH: usize = 800;
 const SMALL_SEGMENT: u32 = 50;
 
 /// How many segments of one size a batch merges into one, at the least.
-const MERGED_TOGETHER: usize = 5;
+const MERGED_TOGETHER: usize = 4;
 
 /// The most events a batch holds, those of a failed one included.
 const MAX_BATCH_EVENTS: usize = 10_000;
@@ -331,7 +337,7 @@ fn tick() -> u64 {
 /// record's `MsgPack` map are concatenated into `_all_text`. Per-field indexing
 /// is deferred to a future spec.
 ///
-/// It holds no thread: a writer, which has six, lives for one [`write`].
+/// It holds no thread: a writer, which has up to eight, lives for one [`write`].
 ///
 /// [`write`]: TantivyMapIndex::write
 pub struct TantivyMapIndex {
@@ -398,8 +404,10 @@ impl TantivyMapIndex {
 
         #[cfg(test)]
         injected(WriteFault::Make)?;
-        let mut writer: tantivy::IndexWriter =
-            self.index.writer_with_num_threads(1, WRITER_BUFFER_BYTES)?;
+        let threads = if filling { FILLING_THREADS } else { 1 };
+        let mut writer: tantivy::IndexWriter = self
+            .index
+            .writer_with_num_threads(threads, threads * WRITER_BUFFER_BYTES)?;
         if filling {
             writer.set_merge_policy(Box::new(NoMergePolicy));
         } else {
