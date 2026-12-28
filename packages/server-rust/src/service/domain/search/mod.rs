@@ -295,7 +295,7 @@ const WRITER_BUFFER_BYTES: usize = 50_000_000;
 
 /// The indexing threads of a filling; a batch has one. A filling holds the lock
 /// that every search of the node waits for, as a batch does, but for all records
-/// of a map.
+/// of a map. The three buffer up to 150 MB, and up to 10,000 records wait for them.
 const FILLING_THREADS: usize = 3;
 
 /// A batch merges only segments of at most this many records, because every
@@ -305,8 +305,9 @@ const FILLING_THREADS: usize = 3;
 ///
 /// The segments that are left grow with the map while it is watched: one for
 /// about every 1,600 new records in batches of 100, 256 for 400,000. Each batch
-/// and each search opens all of them. Rewriting 100,000 records leaves about 75
-/// and no more, because a segment merges again once enough of it was rewritten.
+/// and each search opens all of them. Rewriting leaves a number that levels off,
+/// because a segment merges again once enough of it was rewritten, and that grows
+/// with the map: about 75 after 150,000 rewrites of 100,000 records.
 /// The index is built anew, with few segments, by the first search after a write
 /// that nobody watched, that the queue refused or that could not be indexed.
 const MAX_MERGED_IN_A_BATCH: usize = 600;
