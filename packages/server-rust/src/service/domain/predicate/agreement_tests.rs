@@ -10,8 +10,8 @@ use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
     compile_pattern, evaluate_leaf, evaluate_policy_condition_on, evaluate_predicate,
-    evaluate_where, execute_query, is_bad_pattern, malformed, matches_query, patterns_of,
-    EvalContext, PolicyScope,
+    evaluate_where, execute_query, malformed, matches_query, EvalContext, PolicyScope,
+    QueryPatterns, QueryScope,
 };
 use crate::dag::converter::QueryToDagConverter;
 use crate::dag::coordinator::make_supplier_from_descriptor;
@@ -1043,7 +1043,7 @@ impl Vector {
 
 /// Whether the server refuses the query for one of its patterns.
 fn has_bad_pattern(predicate: &PredicateNode) -> bool {
-    patterns_of(predicate).into_iter().any(is_bad_pattern)
+    QueryPatterns::compile_now(predicate).is_none()
 }
 
 /// The key of every record of the vectors.
@@ -1202,9 +1202,8 @@ fn a_null_value_in_where_matches_nothing() {
     assert!(evaluate_where(&wanted(yx()), &object(&[("o", xy())])));
 }
 
-/// TG-PRED-001: without a key, as in a filter over HTTP `/sync` and in vector and
-/// hybrid search, `_key` is a field like any other. HTTP `/sync` asks twice, by
-/// `evaluate_where` and by `execute_query`, which have to agree.
+/// TG-PRED-001: without a key, as in vector and hybrid search, `_key` is a field
+/// like any other, for `evaluate_where` and `execute_query` alike.
 #[test]
 fn without_a_key_the_name_is_a_field() {
     let data = object(&[("_key", text("own")), ("a", object(&[("b", V::from(1))]))]);
@@ -1528,7 +1527,7 @@ fn compared(node: &PredicateNode, setting: &Setting) -> Option<bool> {
             unknown,
             resource: Some(&setting.resource),
         };
-        evaluate_leaf(node, &ctx, Some(scope), None)
+        evaluate_leaf(node, &ctx, Some(scope), QueryScope::default())
     };
     let (allow, deny) = (answer(false), answer(true));
     (allow == deny).then_some(allow)

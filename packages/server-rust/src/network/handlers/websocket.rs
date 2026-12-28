@@ -7918,8 +7918,9 @@ mod tests {
             |svc| svc,
             |server| async move {
                 let (mut sink, mut rx) = read_frames(server.client);
+                // Each different, and small enough for its share of the limit.
                 let mut children = vec![predicate("regex", "a(?=b)")];
-                children.resize(5_000, predicate("regex", "^a"));
+                children.extend((0..5_000).map(|n| predicate("regex", &format!("^{n}"))));
                 let many = object(&[("op", "or".into()), ("children", children.into())]);
                 send_bytes(&mut sink, raw_query("QUERY_SUB", "many", false, many)).await;
                 send_frame(&mut sink, &query_sub("other", "m", true, None)).await;

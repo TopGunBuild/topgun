@@ -14,7 +14,7 @@ use topgun_core::messages::search::SearchOptions;
 use crate::service::domain::embedding::{EmbeddingError, EmbeddingProvider};
 
 use crate::service::domain::index::registry::IndexRegistry;
-use crate::service::domain::predicate::{evaluate_predicate, value_to_rmpv, EvalContext};
+use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns};
 use crate::service::domain::search::rrf::{self, FusedEntry, RankedEntry};
 use crate::service::domain::search::{read_visible, SearchService};
 use crate::storage::record::RecordValue;
@@ -82,6 +82,10 @@ pub enum HybridSearchError {
     /// With such a value every distance is meaningless (`TG-SRCH-003`).
     #[error("the query vector holds a value that is not a finite number")]
     VectorNotFinite,
+    /// A `regex` or `like` pattern of the predicate does not compile, is too large,
+    /// or is to be read from the record (`TG-PRED-001`).
+    #[error("a regular expression of the predicate does not compile on this server")]
+    Pattern,
 }
 
 /// Whether the `fullText` leg may start or join a population of the map's
@@ -164,6 +168,8 @@ impl HybridSearchEngine {
     ///
     /// Returns `HybridSearchError::Store` when the `exact` scan or the
     /// population the `fullText` leg waited for failed. Returns
+    /// `HybridSearchError::Pattern`, before anything is read, when `exact` has a
+    /// pattern this server refuses. Returns
     /// `HybridSearchError::NoEmbeddingProvider` when `Semantic` is in
     /// `methods`, no `query_vector` is provided, and no `EmbeddingProvider` is
     /// configured. Returns `HybridSearchError::Embedding` if the provider call
@@ -197,11 +203,15 @@ impl HybridSearchEngine {
         if params.methods.contains(&SearchMethod::Exact) {
             let keys = match (exact, params.predicate) {
                 (Some(keys), _) => keys,
-                (None, Some(predicate)) => self
-                    .exact_matches(params.map_name, &[predicate])
-                    .await?
-                    .pop()
-                    .unwrap_or_default(),
+                (None, Some(predicate)) => {
+                    let patterns = QueryPatterns::compile(predicate)
+                        .await
+                        .ok_or(HybridSearchError::Pattern)?;
+                    self.exact_matches(params.map_name, &[(predicate, patterns)])
+                        .await?
+                        .pop()
+                        .unwrap_or_default()
+                }
                 (None, None) => Vec::new(),
             };
             // Binary relevance: all matches receive rank 1, original_score = 1.0.
@@ -287,7 +297,8 @@ impl HybridSearchEngine {
     }
 
     /// The keys of `map_name` whose stored or resident `Lww` value matches each
-    /// of `predicates`, one list per predicate, from one `scan_merged` of the
+    /// of `predicates`, each with its compiled patterns: one list per predicate, from
+    /// one `scan_merged` of the
     /// map (`TG-READ-001`). No scalar index is consulted, so an index that
     /// misses a key cannot drop a match.
     ///
@@ -297,16 +308,15 @@ impl HybridSearchEngine {
     pub(crate) async fn exact_matches(
         &self,
         map_name: &str,
-        predicates: &[&PredicateNode],
+        predicates: &[(&PredicateNode, QueryPatterns)],
     ) -> Result<Vec<Vec<String>>, HybridSearchError> {
         let mut lists: Vec<Vec<String>> = vec![Vec::new(); predicates.len()];
         self.record_store_factory
             .scan_merged(map_name, &mut |key, value| {
                 if let RecordValue::Lww { value, .. } = value {
                     let row = value_to_rmpv(value);
-                    let ctx = EvalContext::data_only(&row);
-                    for (list, predicate) in lists.iter_mut().zip(predicates) {
-                        if evaluate_predicate(predicate, &ctx) {
+                    for (list, (predicate, patterns)) in lists.iter_mut().zip(predicates) {
+                        if patterns.matches(predicate, None, &row) {
                             list.push(key.to_string());
                         }
                     }

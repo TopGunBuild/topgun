@@ -44,7 +44,7 @@ use tracing::Instrument;
 use crate::network::connection::{ConnectionId, ConnectionRegistry, OutboundMessage, OwedLoss};
 use crate::service::domain::crdt::panic_payload_message;
 use crate::service::domain::index::IndexObserverFactory;
-use crate::service::domain::predicate::value_to_rmpv;
+use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns};
 use crate::service::operation::{
     service_names, Operation, OperationContext, OperationError, OperationResponse,
 };
@@ -2978,6 +2978,14 @@ impl SearchService {
             error_resp!(SEARCH_TEXT_TOO_LONG);
         }
 
+        let exact = match (&payload.predicate, methods.contains(&SearchMethod::Exact)) {
+            (Some(predicate), true) => match QueryPatterns::compile(predicate).await {
+                Some(patterns) => Some([(predicate, patterns)]),
+                None => error_resp!(HybridSearchError::Pattern),
+            },
+            _ => None,
+        };
+
         // Registered before the snapshot and unseeded: notifier passes skip it
         // until it is seeded below, and a skipped pass is made up for by one
         // more (`TG-LIVE-002`).
@@ -3025,10 +3033,16 @@ impl SearchService {
                     k: payload.k as usize,
                     include_value,
                 };
-                match engine
-                    .hybrid_search_with_exact(params, None, FullTextMode::CurrentIndex)
-                    .await
-                {
+                let found = async {
+                    let exact = match &exact {
+                        Some(exact) => engine.exact_matches(&payload.map_name, exact).await?.pop(),
+                        None => None,
+                    };
+                    engine
+                        .hybrid_search_with_exact(params, exact, FullTextMode::CurrentIndex)
+                        .await
+                };
+                match found.await {
                     Ok(mut results) => {
                         if let Some(min_score) = payload.min_score {
                             results.retain(|r| r.score >= min_score);
@@ -3167,15 +3181,21 @@ impl SearchService {
         // registry such subscriptions are skipped below, so they add nothing.
         // Each list has the place of its subscription, so one that is left out
         // of the pass cannot shift the lists of those after it.
-        let scanned: Vec<(usize, &topgun_core::messages::base::PredicateNode)> = subs
-            .iter()
-            .enumerate()
+        let exact_subs = (subs.iter().enumerate())
             .filter(|(_, sub)| map_registry.is_some() && sub.methods.contains(&SearchMethod::Exact))
-            .filter_map(|(at, sub)| Some((at, sub.predicate.as_ref()?)))
-            .collect();
+            .filter_map(|(at, sub)| Some((at, sub.predicate.as_ref()?)));
         let mut exact_lists: Vec<Option<Result<Vec<String>, String>>> = vec![None; subs.len()];
+        let (mut scanned, mut predicates) = (Vec::new(), Vec::new());
+        for (at, predicate) in exact_subs {
+            // For this pass only: a client may hold any number of subscriptions.
+            if let Some(patterns) = QueryPatterns::compile(predicate).await {
+                scanned.push(at);
+                predicates.push((predicate, patterns));
+            } else {
+                exact_lists[at] = Some(Err(HybridSearchError::Pattern.to_string()));
+            }
+        }
         if !scanned.is_empty() {
-            let predicates: Vec<_> = scanned.iter().map(|(_, predicate)| *predicate).collect();
             let scan = attempt(async {
                 #[cfg(test)]
                 self.panic_if_asked(map_name);
@@ -3184,13 +3204,13 @@ impl SearchService {
             .await;
             match scan {
                 Ok(lists) => {
-                    for ((at, _), list) in scanned.iter().zip(lists) {
-                        exact_lists[*at] = Some(Ok(list));
+                    for (at, list) in scanned.into_iter().zip(lists) {
+                        exact_lists[at] = Some(Ok(list));
                     }
                 }
                 Err(error) => {
-                    for (at, _) in &scanned {
-                        exact_lists[*at] = Some(Err(error.clone()));
+                    for at in scanned {
+                        exact_lists[at] = Some(Err(error.clone()));
                     }
                 }
             }
@@ -5493,6 +5513,121 @@ mod tests {
                     "these updates did not come: {missing:?}"
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn on_text(op: PredicateOp, value: &str) -> PredicateNode {
+            PredicateNode {
+                op,
+                attribute: Some("text".to_string()),
+                value: Some(value.into()),
+                ..PredicateNode::default()
+            }
+        }
+
+        /// A hybrid search by `exact` alone, live under the id `live` or once.
+        async fn ask_exact(
+            h: &Harness,
+            live: Option<&str>,
+            predicate: PredicateNode,
+        ) -> HybridSearchRespPayload {
+            let mut op = exact_sub_op(live.unwrap_or("once"));
+            let Operation::HybridSearchSubscribe { ctx, payload } = &mut op else {
+                unreachable!()
+            };
+            ctx.connection_id = Some(h.conn);
+            payload.predicate = Some(predicate);
+            payload.k = 100;
+            if live.is_none() {
+                op = Operation::HybridSearch {
+                    ctx: ctx.clone(),
+                    payload: HybridSearchPayload {
+                        request_id: "once".to_string(),
+                        map_name: M.to_string(),
+                        query_text: String::new(),
+                        methods: vec![WireSearchMethod::Exact],
+                        k: 100,
+                        query_vector: None,
+                        predicate: payload.predicate.clone(),
+                        include_value: None,
+                        min_score: None,
+                    },
+                };
+            }
+            hybrid_resp(call(&h.svc, op).await)
+        }
+
+        /// TG-PRED-001: `exact` compiles each pattern once for a search and once for
+        /// a pass of a live one, whatever the number of records.
+        #[tokio::test]
+        async fn an_exact_search_compiles_its_patterns_once_for_each_scan() {
+            let compilations = |pattern: &str| {
+                let counts = &crate::service::domain::predicate::CLIENT_COMPILATIONS;
+                counts.get(pattern).map_or(0, |count| *count)
+            };
+            let mut h = harness();
+            h.index_factory.register_map(M);
+            store_rows(&h, 200);
+            for (live, pattern) in [(None, "stored 1\\d$"), (Some("sub"), "stored 2\\d$|new")] {
+                let found = ask_exact(&h, live, on_text(PredicateOp::Regex, pattern)).await;
+                assert_eq!((found.error, found.results.len()), (None, 10));
+                assert_eq!(compilations(pattern), 1, "{pattern}");
+            }
+            for pass in 1..=3 {
+                let key = format!("k{pass}");
+                write_to(&h, M, &key, "new").await;
+                arrive(&mut h, &mut BTreeSet::new(), &[format!("sub ENTER {key}")]).await;
+            }
+            // At most one pass more for each write: the store tells the notifier of
+            // a write once.
+            let count = compilations("stored 2\\d$|new");
+            assert!((4..=7).contains(&count), "{count}");
+        }
+
+        /// TG-PRED-001: a refused pattern is an error before anything is read, once
+        /// and live, and nothing is registered.
+        #[tokio::test]
+        async fn a_hybrid_search_with_a_refused_pattern_is_an_error() {
+            let h = harness();
+            h.index_factory.register_map(M);
+            store_rows(&h, 3);
+            let referring = |op| PredicateNode {
+                value_ref: Some("data.text".to_string()),
+                ..on_text(op, "a")
+            };
+            let reads = h.store.calls();
+            for refused in [
+                on_text(PredicateOp::Regex, "("),
+                on_text(PredicateOp::Regex, r"\w{400}"),
+                on_text(PredicateOp::Like, &"_".repeat(4_000)),
+                referring(PredicateOp::Regex),
+                referring(PredicateOp::Like),
+            ] {
+                let not = PredicateNode {
+                    op: PredicateOp::Not,
+                    children: Some(vec![refused.clone()]),
+                    ..PredicateNode::default()
+                };
+                for predicate in [refused, not] {
+                    for live in [None, Some("sub")] {
+                        let answer = ask_exact(&h, live, predicate.clone()).await;
+                        assert_eq!(
+                            answer.error.as_deref(),
+                            Some(
+                                "a regular expression of the predicate does not compile on \
+                                 this server"
+                            ),
+                            "{live:?} {predicate:?}"
+                        );
+                        assert!(answer.results.is_empty());
+                    }
+                }
+            }
+            assert_eq!(h.store.calls(), reads, "nothing was read");
+            assert!(!h.svc.hybrid_registry.has_any_subscriptions());
+            for live in [None, Some("sub")] {
+                let answer = ask_exact(&h, live, referring(PredicateOp::Eq)).await;
+                assert_eq!((answer.error, answer.results.len()), (None, 3));
             }
         }
 

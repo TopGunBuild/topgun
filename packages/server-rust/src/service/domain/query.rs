@@ -62,8 +62,8 @@ use crate::service::domain::index::attribute::AttributeExtractor;
 use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
-    evaluate_predicate, execute_query as predicate_execute_query, is_bad_pattern, matches_query,
-    patterns_of, value_to_rmpv, EvalContext,
+    execute_query as predicate_execute_query, matches_query, patterns_of, value_to_rmpv,
+    QueryPatterns,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -215,7 +215,8 @@ fn query_resp(payload: QueryRespPayload) -> Message {
 pub(crate) enum UnreadableQuery {
     /// It does not decode, such as one with an operator the server does not know.
     Frame,
-    /// A regular expression in it does not compile.
+    /// A `regex` or `like` pattern in it does not compile, is too large, or is to
+    /// be read from the record.
     Pattern,
 }
 
@@ -2590,7 +2591,8 @@ impl QueryService {
             live,
         } = tail;
 
-        // Evaluated, a bad pattern would match nothing without a word. One frame
+        // Evaluated, a bad pattern would match nothing without a word, and one that
+        // is too large could hold up every other query (TG-PRED-001). One frame
         // can hold thousands of patterns that take long to compile, so this is
         // not the prefix's: the global worker would run nobody's subscribe
         // meanwhile. The yield lets this thread's other tasks run, and the
@@ -2598,8 +2600,14 @@ impl QueryService {
         // limit is a scan's: the check holds a node permit too.
         let limit = Duration::from_millis(QueryConfig::default().timeout_ms);
         let checked = tokio::time::timeout(limit, async {
-            for pattern in query.predicate.iter().flat_map(patterns_of) {
-                if is_bad_pattern(pattern) {
+            let Some(predicate) = query.predicate.as_ref() else {
+                return true;
+            };
+            let Some((patterns, share)) = patterns_of(predicate) else {
+                return false;
+            };
+            for pattern in patterns {
+                if pattern.compile(share).is_none() {
                     return false;
                 }
                 #[cfg(test)]
@@ -3509,6 +3517,14 @@ impl QueryService {
         if !query_f32.iter().all(|value| value.is_finite()) {
             error_resp!(crate::service::domain::search::HybridSearchError::VectorNotFinite);
         }
+        let filter = payload.options.as_ref().and_then(|o| o.filter.as_ref());
+        let filter = match filter {
+            Some(filter) => match QueryPatterns::compile(filter).await {
+                Some(patterns) => Some((filter, patterns)),
+                None => error_resp!(crate::service::domain::search::HybridSearchError::Pattern),
+            },
+            None => None,
+        };
 
         // 5. Run ANN search in spawn_blocking to keep tokio worker responsive.
         let k = payload.k as usize;
@@ -3548,7 +3564,6 @@ impl QueryService {
         // (TG-VEC-001, TG-TTL-001). Only candidate keys are read, resident or
         // stored; an absent, deleted, expired or unreadable key is dropped
         // before the cut and never takes a slot.
-        let filter = payload.options.as_ref().and_then(|o| o.filter.as_ref());
         let include_value = payload
             .options
             .as_ref()
@@ -3578,7 +3593,8 @@ impl QueryService {
                 continue;
             };
             let value = value_to_rmpv(&value);
-            if filter.is_some_and(|pred| !evaluate_predicate(pred, &EvalContext::data_only(&value)))
+            if (filter.as_ref())
+                .is_some_and(|(filter, patterns)| !patterns.matches(filter, None, &value))
             {
                 continue;
             }
@@ -6380,6 +6396,73 @@ mod tests {
         let resp = vector_search(&svc, &[1.0, 0.0], 1, None).await;
         assert!(resp.error.is_none());
         assert_eq!(result_keys(&resp), vec!["k2"]);
+    }
+
+    /// TG-PRED-001: the patterns of a filter are compiled once for all candidates; one
+    /// that is refused is an error before anything is read.
+    #[tokio::test]
+    async fn a_vector_search_compiles_the_patterns_of_its_filter_once() {
+        use crate::storage::factory::test_store::TestStore;
+        let store = Arc::new(TestStore::new(100));
+        let (svc, vi) = svc_over_test_store(Arc::clone(&store), None);
+        for n in 0..50_u8 {
+            let (key, data) = (format!("k{n}"), [1.0, f32::from(n) / 100.0]);
+            store.put_row("maps", &key, stored_row(&key, &data, vec![], 1_000, None));
+            vi.insert(&key, &make_vector_record("embedding", &data));
+        }
+        let by_name = |op, value: &str| PredicateNode {
+            op,
+            attribute: Some("name".to_string()),
+            value: Some(value.into()),
+            ..PredicateNode::default()
+        };
+        let search = async |filter: PredicateNode| {
+            let options = topgun_core::messages::vector::VectorSearchOptions {
+                filter: Some(filter),
+                ..Default::default()
+            };
+            vector_search(&svc, &[1.0, 0.0], 50, Some(options)).await
+        };
+        for (op, pattern) in [
+            (PredicateOp::Regex, "^k(filter|1)$"),
+            (PredicateOp::Like, "K_(filter)?"),
+        ] {
+            let resp = search(by_name(op.clone(), pattern)).await;
+            assert_eq!(resp.error, None);
+            assert_eq!(compilations(pattern), 1);
+            if op == PredicateOp::Regex {
+                assert_eq!(result_keys(&resp), ["k1"]);
+            }
+        }
+
+        let reads = store.calls();
+        let referring = |op| PredicateNode {
+            value_ref: Some("data.name".to_string()),
+            ..by_name(op, "k")
+        };
+        for refused in [
+            by_name(PredicateOp::Regex, "("),
+            by_name(PredicateOp::Regex, r"\w{400}"),
+            by_name(PredicateOp::Like, &"_".repeat(4_000)),
+            referring(PredicateOp::Regex),
+            referring(PredicateOp::Like),
+        ] {
+            let not = PredicateNode {
+                op: PredicateOp::Not,
+                children: Some(vec![refused.clone()]),
+                ..PredicateNode::default()
+            };
+            for filter in [refused, not] {
+                let resp = search(filter).await;
+                assert_eq!(
+                    resp.error.as_deref(),
+                    Some("a regular expression of the predicate does not compile on this server")
+                );
+                assert!(resp.results.is_empty());
+            }
+        }
+        assert_eq!(store.calls(), reads, "nothing was read");
+        assert_eq!(search(referring(PredicateOp::Eq)).await.results.len(), 50);
     }
 
     /// The `filter` is evaluated on the value read for a non-resident
@@ -12164,6 +12247,143 @@ mod tests {
                 ..PredicateNode::default()
             }),
             ..Query::default()
+        }
+    }
+
+    /// How often `pattern` was compiled. Tests run side by side, so each counts
+    /// patterns no other one uses.
+    fn compilations(pattern: &str) -> u64 {
+        crate::service::domain::predicate::CLIENT_COMPILATIONS
+            .get(pattern)
+            .map_or(0, |count| *count)
+    }
+
+    fn on_t(op: PredicateOp, value: &str) -> PredicateNode {
+        PredicateNode {
+            op,
+            attribute: Some("t".to_string()),
+            value: Some(value.into()),
+            ..PredicateNode::default()
+        }
+    }
+
+    fn filtered_by(predicate: PredicateNode) -> Query {
+        Query {
+            predicate: Some(predicate),
+            ..Query::default()
+        }
+    }
+
+    /// `{t: text}`.
+    fn worded(text: &str) -> rmpv::Value {
+        rmpv::Value::Map(vec![("t".into(), text.into())])
+    }
+
+    /// TG-PRED-001: a query compiles each pattern for its check and for its scan,
+    /// and the live queries once for all of them, whatever the number of records and
+    /// writes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_compiles_its_patterns_a_fixed_number_of_times() {
+        const QUERIES: usize = 33;
+        let mut fx = live();
+        for n in 0..2_000 {
+            fx.client(fx.w, put(&format!("k{n}"), worded(&format!("row {n}"))))
+                .await;
+        }
+        let pattern = |n: usize| format!("^(row|counted) {n}$");
+        for n in 0..QUERIES {
+            // Two operators and the same leaf twice.
+            let regex = on_t(PredicateOp::Regex, &pattern(n));
+            let like = on_t(PredicateOp::Like, &format!("%counted like {n}%"));
+            let query = filtered_by(PredicateNode {
+                op: PredicateOp::Or,
+                children: Some(vec![regex.clone(), like, regex]),
+                ..PredicateNode::default()
+            });
+            let id = format!("q{n}");
+            let end = fx.svc.test_tail_end(fx.s, &id);
+            fx.prefix(fx.subscribe_from(fx.s, &id, LIVE_MAP, query))
+                .await
+                .expect("admitted");
+            end.ended().await;
+            let (rows, _) = snapshot_first(query_frames(&mut fx.s_rx, &id));
+            assert_eq!(rows.into_keys().collect::<Vec<_>>(), [format!("k{n}")]);
+        }
+        for write in 0..100 {
+            fx.client(
+                fx.w,
+                put("k0", worded(&format!("counted {}", write % QUERIES))),
+            )
+            .await;
+        }
+        for n in 0..QUERIES {
+            for text in [pattern(n), format!("%counted like {n}%")] {
+                let count = compilations(&text);
+                assert!((1..=3).contains(&count), "{text}: {count} compilations");
+            }
+        }
+    }
+
+    /// TG-PRED-001: a pattern that does not compile, needs too much or is to be read
+    /// from the record refuses the query, one-shot and live, also under `not`.
+    #[tokio::test]
+    async fn a_query_with_a_refused_pattern_is_answered_with_an_error() {
+        let referring = |op| PredicateNode {
+            value_ref: Some("data.p".to_string()),
+            ..on_t(op, "a")
+        };
+        let mut fx = live();
+        let same = rmpv::Value::Map(vec![("t".into(), "a".into()), ("p".into(), "a".into())]);
+        fx.client(fx.w, put("k", same)).await;
+        for (at, (predicate, refused)) in [
+            (on_t(PredicateOp::Regex, "("), true),
+            (on_t(PredicateOp::Regex, r"\w{400}"), true),
+            (on_t(PredicateOp::Like, &"_".repeat(4_000)), true),
+            (referring(PredicateOp::Regex), true),
+            (referring(PredicateOp::Like), true),
+            (referring(PredicateOp::Eq), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let not = PredicateNode {
+                op: PredicateOp::Not,
+                children: Some(vec![predicate.clone()]),
+                ..PredicateNode::default()
+            };
+            for (under, predicate) in [("", predicate), ("not ", not)] {
+                for snapshot_only in [true, false] {
+                    let id = format!("{under}{at} {snapshot_only}");
+                    let query = filtered_by(predicate.clone());
+                    let mut op = fx.subscribe_from(fx.s, &id, LIVE_MAP, query);
+                    if let Operation::QuerySubscribe { payload, .. } = &mut op {
+                        payload.payload.snapshot_only = snapshot_only;
+                    }
+                    let end = fx.svc.test_tail_end(fx.s, &id);
+                    fx.prefix(op).await.expect("admitted");
+                    end.ended().await;
+                    let frames = query_frames(&mut fx.s_rx, &id);
+                    let [Message::QueryResp(resp)] = frames.as_slice() else {
+                        panic!("{id}: {frames:?}");
+                    };
+                    let registered = fx.registry.get_subscription(LIVE_MAP, fx.s, &id);
+                    if refused {
+                        assert_eq!(resp.payload.code.as_deref(), Some(QUERY_FAILED), "{id}");
+                        assert_eq!(
+                            resp.payload.error.as_deref(),
+                            Some(
+                                "a regular expression of the query does not compile on this server"
+                            )
+                        );
+                        assert!(registered.is_none(), "{id}");
+                    } else {
+                        assert_eq!(resp.payload.error, None, "{id}");
+                        let found = usize::from(under.is_empty());
+                        assert_eq!(resp.payload.results.len(), found, "{id}");
+                        assert_eq!(registered.is_some(), !snapshot_only, "{id}");
+                    }
+                }
+            }
         }
     }
 

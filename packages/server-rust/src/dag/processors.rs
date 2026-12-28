@@ -16,14 +16,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use topgun_core::hlc::Timestamp;
 use topgun_core::messages::base::{AggFunc, Aggregation, PredicateNode, SortDirection};
 
 use crate::dag::types::{Inbox, Outbox, Processor, ProcessorContext, ProcessorSupplier};
 use crate::query::full_scan_pager::FullScanPager;
 use crate::query::sort_key::SortKey;
-use crate::service::domain::predicate::evaluate_keyed;
+use crate::service::domain::predicate::QueryPatterns;
 use crate::storage::expiry::lww_is_live;
 use crate::storage::factory::RecordStoreFactory;
 use crate::storage::record::RecordValue;
@@ -589,11 +589,17 @@ impl ProcessorSupplier for ScanProcessorSupplier {
 /// under that name, and a record that is not a map has no fields (`TG-PRED-001`).
 pub struct FilterProcessor {
     predicate: PredicateNode,
+    /// `None` when a pattern of the predicate is refused.
+    patterns: Option<QueryPatterns>,
 }
 
 impl FilterProcessor {
     fn new(predicate: PredicateNode) -> Self {
-        Self { predicate }
+        let patterns = QueryPatterns::compile_now(&predicate);
+        Self {
+            predicate,
+            patterns,
+        }
     }
 }
 
@@ -608,12 +614,15 @@ impl Processor for FilterProcessor {
         inbox: &mut dyn Inbox,
         outbox: &mut dyn Outbox,
     ) -> Result<bool> {
+        // The subscribe refuses such a query before it scans.
+        let patterns = (self.patterns.as_ref())
+            .context("a regular expression of the query does not compile on this server")?;
         // Poll items one at a time up to BATCH_SIZE to avoid consuming items
         // beyond the batch limit (drain() would remove ALL items permanently).
         for _ in 0..BATCH_SIZE {
             let Some(item) = inbox.poll() else { break };
             let (key, record) = dag_row(&item);
-            if evaluate_keyed(&self.predicate, Some(key), record) {
+            if patterns.matches(&self.predicate, Some(key), record) {
                 outbox.offer(0, item);
             }
         }
@@ -1354,8 +1363,7 @@ impl ProcessorSupplier for LimitProcessorSupplier {
 /// filtering runs on the pre-sort result set. The cursor payload is decoded once during
 /// `init` and reused for every item in `process`.
 ///
-/// Reuses `crate::query::cursor` (the shared transport-neutral cursor module) so both
-/// the HTTP sync handler and this DAG stage share one keyset cursor implementation.
+/// `crate::query::cursor` holds the keyset cursor itself.
 pub struct CursorProcessor {
     /// Encoded cursor string read from the vertex config; decoded in `init`.
     raw_cursor: String,
