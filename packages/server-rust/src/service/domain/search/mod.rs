@@ -4192,12 +4192,38 @@ mod tests {
         }
     }
 
-    /// A record of 1 KB.
+    /// A record of 1 KB: a word that all have, one that it has alone, and others
+    /// that one in some 350 has.
     fn text_of(record: usize) -> String {
         let word = |i: usize| (record + 1).wrapping_mul(2_654_435_761) + i * i * 31;
-        (0..142)
+        (0..140)
             .map(|i| format!("w{:05} ", word(i) % 50_000))
+            .chain([format!("all r{record}")])
             .collect()
+    }
+
+    /// Prints how long searches of the index take, which open every segment.
+    fn report_searches(index: &TantivyMapIndex, records: usize) {
+        let words = |from: usize, count: usize| -> String {
+            let word = |i: usize| format!("w{:05} ", (from * 7_919 + i * 1_237) % 50_000);
+            (0..count).map(word).collect()
+        };
+        let texts: [(&str, &dyn Fn(usize) -> String); 3] = [
+            ("a rare word", &|run| format!("r{}", run * 7_919 % records)),
+            ("a common word", &|_| "all".to_string()),
+            ("8 words", &|run| words(run, 7) + "all"),
+        ];
+        for (name, text) in texts {
+            let mut times = Vec::new();
+            let mut hits = 0;
+            for run in 0..300 {
+                let text = text(run);
+                let start = std::time::Instant::now();
+                hits += index.search(&text, &SearchOptions::default()).len();
+                times.push(start.elapsed());
+            }
+            report(name, hits / 300, times, index);
+        }
     }
 
     /// How long a batch holds the lock that every search of the node waits for:
@@ -4253,15 +4279,18 @@ mod tests {
             run("grows", &index, 1_000, 100, &mut || records.next().unwrap());
             run("grown", &index, 500, 1, &mut || records.next().unwrap());
         }
+        report_searches(&index, 400_000);
         let index = filled(100_000);
         run("rewrites", &index, 1_500, 100, &mut || random(100_000));
         run("rewritten", &index, 500, 1, &mut || random(100_000));
+        report_searches(&index, 100_000);
         let index = filled(10_000);
         run("10,000 records", &index, 5_000, 1, &mut || random(10_000));
         assert!(longest <= LIMIT, "{longest:?}");
     }
 
-    /// Prints the times of batches of `size` and returns the longest.
+    /// Prints the times of batches of `size`, or of searches with so many results,
+    /// and returns the longest.
     fn report(
         name: &str,
         size: usize,
