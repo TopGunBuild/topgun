@@ -1,6 +1,7 @@
 # deploy/Dockerfile.server
 # Canonical production server image for TopGun (Rust)
-FROM rust:1.88-bookworm AS builder
+# The same Rust as rust-toolchain.toml, so the image is built with what was tested.
+FROM rust:1.93.1-bookworm AS builder
 
 WORKDIR /app
 
