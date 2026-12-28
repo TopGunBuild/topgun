@@ -12387,6 +12387,66 @@ mod tests {
         }
     }
 
+    /// TG-READ-001: where the store cannot be scanned to its end, a query is answered
+    /// with an error, not with the resident rows, bounded or not, one-shot and live;
+    /// once it can, with every row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_over_a_store_that_cannot_be_scanned_is_an_error() {
+        use crate::storage::factory::test_store::TestStore;
+        for first_batch in [true, false] {
+            let store = Arc::new(TestStore::new(1));
+            for key in ["stored-1", "stored-2"] {
+                let row = RecordValue::Lww {
+                    value: make_value_map(vec![("v", Value::Int(1))]),
+                    timestamp: crate::storage::factory::ttl_fixture::ts(1_000),
+                    ttl_ms: None,
+                };
+                store.put_row(LIVE_MAP, key, row);
+            }
+            let factory =
+                RecordStoreFactory::new(StorageConfig::default(), Arc::clone(&store) as _, vec![]);
+            let mut fx = live_over(Arc::new(factory), test_config().outbound_channel_capacity);
+            fx.client(fx.w, put("resident", v(1))).await;
+            for fails in [true, false] {
+                if first_batch {
+                    store.fail_scans(LIVE_MAP, fails);
+                } else if fails {
+                    store.fail_resumed_scans(LIVE_MAP);
+                } else {
+                    // A batch that failed once in the middle fails for good here.
+                    break;
+                }
+                for limit in [None, Some(10)] {
+                    for snapshot_only in [true, false] {
+                        let id = format!("{fails} {limit:?} {snapshot_only}");
+                        let query = Query {
+                            limit,
+                            ..Query::default()
+                        };
+                        let mut op = fx.subscribe_from(fx.s, &id, LIVE_MAP, query);
+                        if let Operation::QuerySubscribe { payload, .. } = &mut op {
+                            payload.payload.snapshot_only = snapshot_only;
+                        }
+                        let end = fx.svc.test_tail_end(fx.s, &id);
+                        fx.prefix(op).await.expect("admitted");
+                        end.ended().await;
+                        let frames = query_frames(&mut fx.s_rx, &id);
+                        let [Message::QueryResp(resp)] = frames.as_slice() else {
+                            panic!("{id}: {frames:?}");
+                        };
+                        let payload = &resp.payload;
+                        let code = payload.code.as_deref();
+                        assert_eq!(code, fails.then_some(QUERY_FAILED), "{id}");
+                        let rows = if fails { 0 } else { 3 };
+                        assert_eq!(payload.results.len(), rows, "{id}");
+                        let live = fx.registry.get_subscription(LIVE_MAP, fx.s, &id);
+                        assert_eq!(live.is_some(), !fails && !snapshot_only, "{id}");
+                    }
+                }
+            }
+        }
+    }
+
     /// TG-LIVE-006: while a live subscribe's regular expressions are compiled,
     /// an unsubscribe removes its reservation: the subscribe then sends nothing
     /// and counts nothing, though a pattern is bad. Left alone, it is answered

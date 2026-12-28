@@ -347,17 +347,22 @@ impl ScanProcessor {
     ///
     /// Only rows live at `now` reach the pager (TG-TTL-001), so an expired row never
     /// takes a top-N slot; the merge itself still decides on every row.
+    ///
+    /// # Errors
+    ///
+    /// The scan of the store failed: the resident rows alone would pass for the
+    /// whole answer (`TG-READ-001`).
     fn scan_bounded(
         &self,
         mut resident: BTreeMap<String, ScanRow>,
         limit: u32,
         now: u64,
-    ) -> Vec<rmpv::Value> {
+    ) -> Result<Vec<rmpv::Value>> {
         let mut pager = FullScanPager::new(self.sort_fields.clone(), limit as usize);
         let data_store = self.factory.data_store();
         if !data_store.is_null() {
             let map_name = self.map_name.clone();
-            let scan_result: anyhow::Result<()> = tokio::task::block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let batch_cost: u64 = 0; // use backend default
                     let mut batch = data_store.scan_values(&map_name, false, batch_cost).await?;
@@ -401,14 +406,7 @@ impl ScanProcessor {
                     }
                     anyhow::Ok(())
                 })
-            });
-            if let Err(e) = scan_result {
-                tracing::warn!(
-                    map = %self.map_name,
-                    error = %e,
-                    "datastore scan for bounded full-scan query failed; serving resident snapshot only"
-                );
-            }
+            })?;
         }
         // Feed the surviving resident rows (resident-only, or resident-wins keys).
         for (key, (value, timestamp, ttl_ms)) in resident {
@@ -416,11 +414,11 @@ impl ScanProcessor {
                 pager.push(&key, &value);
             }
         }
-        pager
+        Ok(pager
             .into_sorted_rows()
             .into_iter()
             .map(|(key, value)| inject_key(&key, value))
-            .collect()
+            .collect())
     }
 
     /// UNBOUNDED path (no limit): the caller asked for every matching row, so the
@@ -429,15 +427,19 @@ impl ScanProcessor {
     /// never hydrates the in-memory engine — so only the transient result set, which
     /// the caller explicitly requested in full, is O(result). The merge keeps every
     /// row; the rows not live at `now` are dropped when flattening (TG-TTL-001).
+    ///
+    /// # Errors
+    ///
+    /// As [`scan_bounded`](Self::scan_bounded).
     fn scan_unbounded(
         &self,
         mut resident: BTreeMap<String, ScanRow>,
         now: u64,
-    ) -> Vec<rmpv::Value> {
+    ) -> Result<Vec<rmpv::Value>> {
         let data_store = self.factory.data_store();
         if !data_store.is_null() {
             let map_name = self.map_name.clone();
-            let scan_result: anyhow::Result<()> = tokio::task::block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let batch_cost: u64 = 0; // use backend default
                     let mut batch = data_store.scan_values(&map_name, false, batch_cost).await?;
@@ -472,20 +474,13 @@ impl ScanProcessor {
                     }
                     anyhow::Ok(())
                 })
-            });
-            if let Err(e) = scan_result {
-                tracing::warn!(
-                    map = %self.map_name,
-                    error = %e,
-                    "datastore scan for full-scan query failed; serving resident snapshot only"
-                );
-            }
+            })?;
         }
-        resident
+        Ok(resident
             .into_iter()
             .filter(|(_, (_, timestamp, ttl_ms))| lww_is_live(timestamp, *ttl_ms, now))
             .map(|(key, (value, _, _))| inject_key(&key, value))
-            .collect()
+            .collect())
     }
 }
 
@@ -504,7 +499,11 @@ impl Processor for ScanProcessor {
         self.buffer = match self.bounded_limit {
             Some(limit) => self.scan_bounded(resident, limit, now),
             None => self.scan_unbounded(resident, now),
-        };
+        }
+        .inspect_err(|error| {
+            // The client gets a fixed text without the cause.
+            tracing::warn!(map = %self.map_name, %error, "the store scan of a query failed");
+        })?;
         self.initialized = true;
         Ok(())
     }
@@ -2555,7 +2554,7 @@ mod tests {
             ),
         );
 
-        let rows = processor.scan_bounded(resident, 5, 0);
+        let rows = processor.scan_bounded(resident, 5, 0).expect("scans");
 
         assert_eq!(
             keys_of(&rows),
