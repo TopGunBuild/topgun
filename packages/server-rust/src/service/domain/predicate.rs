@@ -161,7 +161,9 @@ pub fn evaluate_policy_condition(
 ///
 /// A malformed node ([`malformed`]) is unknown too, and so is a leaf whose
 /// `value_ref` names a pattern that does not compile, whatever the record holds
-/// and also without one: were it false, `Not` would open access.
+/// and also without one: were it false, `Not` would open access. That pattern can
+/// be a client's, so it has the limits of one: too large, or matched against a text
+/// too long for it, the leaf is unknown as well.
 ///
 /// `ctx.data` is `Nil` exactly where the operation does not show its record: a
 /// read, which is decided for a whole map, or the value of an OR-Map add. A leaf
@@ -424,16 +426,20 @@ fn evaluate_leaf(
     let mut policy_pattern = None;
     if let Some(scope) = scope {
         if let Some(source) = pattern_source(&predicate.op, expected) {
-            // One that a reference names can be a client's, so it is not kept.
-            let compiled = if predicate.value_ref.is_some() {
-                compile_pattern(&source)
+            // One that a reference names can be a client's, so it is not kept, and
+            // its size counts. One of the policy itself is the administrator's.
+            let (compiled, size) = if predicate.value_ref.is_some() {
+                let Some(named) = ClientPattern::compile(&source, MAX_PATTERN_BYTES) else {
+                    return scope.unknown;
+                };
+                (Arc::new(Ok(named.regex)), named.size)
             } else {
-                PATTERNS.get(&source)
+                (PATTERNS.get(&source), 0)
             };
             if compiled.is_err() {
                 return scope.unknown;
             }
-            policy_pattern = Some(compiled);
+            policy_pattern = Some((scope, compiled, size));
         }
     }
 
@@ -463,8 +469,12 @@ fn evaluate_leaf(
         return false;
     }
 
-    if let Some(Ok(pattern)) = policy_pattern.as_deref() {
-        return actual.as_str().is_some_and(|text| pattern.is_match(text));
+    if let Some((scope, compiled, size)) = policy_pattern {
+        return match (actual.as_str(), compiled.as_ref()) {
+            (Some(text), _) if cost(size, text) > MAX_RECORD_COST => scope.unknown,
+            (Some(text), Ok(pattern)) => pattern.is_match(text),
+            _ => false,
+        };
     }
 
     // By content in a policy too: a client chooses the order of the names in an
@@ -709,6 +719,8 @@ impl ClientPattern {
     /// `None` when `source` is too long, does not compile or needs more than `limit`
     /// bytes.
     fn compile(source: &str, limit: usize) -> Option<Self> {
+        #[cfg(test)]
+        COMPILATIONS.set(COMPILATIONS.get() + 1);
         if source.len() > MAX_PATTERN_TEXT {
             return None;
         }
@@ -1506,7 +1518,7 @@ fn compare_rmpv_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> std:
 
 #[cfg(test)]
 thread_local! {
-    /// How many patterns of policies were compiled on this thread.
+    /// How many patterns were compiled on this thread.
     pub(crate) static COMPILATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -4458,6 +4470,48 @@ mod tests {
         };
         assert!(matches_query(&query, None, &data));
         assert!(!PATTERNS.0.contains_key("^only of a client$"));
+    }
+
+    /// TG-AUTHZ-003: a pattern that a policy takes from the record is a client's. Too
+    /// large, or on a text too long for it, it is unknown, as one that does not
+    /// compile: an allow does not apply and a deny does, also under `not`. One of the
+    /// policy itself is matched.
+    #[test]
+    fn a_pattern_a_policy_takes_from_the_record_has_the_limits_of_a_client() {
+        let word = format!("{} word", "-".repeat(200_000));
+        let short = "a word".to_string();
+        let large = "_".repeat(4_000);
+        for (op, pattern, text, verdict) in [
+            (PredicateOp::Regex, r"\w+$", &short, Some(true)),
+            (PredicateOp::Regex, r"\d+$", &short, Some(false)),
+            (PredicateOp::Regex, r"[a-z]+$", &word, Some(true)),
+            (PredicateOp::Regex, r"\w+$", &word, None),
+            (PredicateOp::Regex, r"\w{400}", &short, None),
+            (PredicateOp::Regex, "(", &short, None),
+            (PredicateOp::Like, "%WORD", &short, Some(true)),
+            (PredicateOp::Like, &large, &short, None),
+        ] {
+            let mut named = leaf(op.clone(), "t", rmpv::Value::Nil);
+            (named.value, named.value_ref) = (None, Some("data.p".to_string()));
+            let not = combinator(PredicateOp::Not, vec![named.clone()]);
+            let data = make_map(vec![("t", s(text)), ("p", s(pattern))]);
+            let case = format!("{op:?} of {} on {}", pattern.len(), text.len());
+            for denies in [false, true] {
+                let applies = |condition| policy(condition, None, &data, denies);
+                assert_eq!(
+                    applies(&named),
+                    verdict.unwrap_or(denies),
+                    "{case}, {denies}"
+                );
+                let negated = verdict.map_or(denies, |found| !found);
+                assert_eq!(applies(&not), negated, "not {case}, {denies}");
+            }
+        }
+        let own = regex(r"\w+$");
+        let data = make_map(vec![("t", s(&word))]);
+        for denies in [false, true] {
+            assert!(policy(&own, None, &data, denies));
+        }
     }
 
     /// Its limit holds in a release build only, so the gate runs it by name.
