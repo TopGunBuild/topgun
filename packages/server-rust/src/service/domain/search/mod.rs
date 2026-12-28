@@ -409,8 +409,17 @@ const WRITER_BUFFER_BYTES: usize = 50_000_000;
 
 /// A write that holds the `indexes` lock merges only segments of at most this
 /// many records, and a population's swap adds about this many at most, because
-/// every search of the node waits for it.
-const MAX_MERGED_UNDER_LOCK: usize = 1_000;
+/// every search of the node waits for it. With records of 1 KB, batches of up to
+/// 100 took at most 0.14 s on a Mac, new and rewritten records alike.
+const MAX_MERGED_UNDER_LOCK: usize = 600;
+
+/// Segments of up to this many records are merged as if they were of one size.
+/// Larger ones are merged with those of their own size only, so a segment that has
+/// grown is not written again with every few small ones.
+const SMALL_SEGMENT: u32 = 50;
+
+/// How many segments of one size such a write merges into one, at the least.
+const MERGED_TOGETHER: usize = 4;
 
 /// The segments that batches may add to an index before it is filled again.
 /// Each batch opens every segment under the `indexes` lock.
@@ -513,6 +522,8 @@ impl TantivyMapIndex {
         if under_lock {
             let mut policy = LogMergePolicy::default();
             policy.set_max_docs_before_merge(MAX_MERGED_UNDER_LOCK);
+            policy.set_min_layer_size(SMALL_SEGMENT);
+            policy.set_min_num_segments(MERGED_TOGETHER);
             writer.set_merge_policy(Box::new(policy));
         }
         for (key, text) in docs {
@@ -7551,6 +7562,46 @@ mod tests {
                     assert!(times[times.len() - 1] <= Duration::from_millis(limit));
                 }
             }
+        }
+
+        /// TG-SRCH-003 (e): a batch merges a segment with others of its size only, so one
+        /// that has grown is not written again for every few single writes.
+        #[test]
+        fn a_batch_merges_segments_of_one_size() {
+            fn sizes(index: &TantivyMapIndex) -> Vec<u32> {
+                let searcher = index.reader.searcher();
+                let mut sizes: Vec<_> = (searcher.segment_readers().iter())
+                    .map(tantivy::SegmentReader::num_docs)
+                    .collect();
+                sizes.sort_unstable_by_key(|size| std::cmp::Reverse(*size));
+                sizes
+            }
+            let index = TantivyMapIndex::new().unwrap();
+            let mut next = 0..;
+            let mut write = |count: usize| {
+                let docs: Vec<_> = (next.by_ref().take(count))
+                    .map(|record| (format!("k{record}"), Some("text".to_string())))
+                    .collect();
+                index.write(true, docs).unwrap();
+            };
+            write(500);
+            let grown = index.index.searchable_segment_ids().unwrap();
+            for _ in 0..30 {
+                write(1);
+                let ids = index.index.searchable_segment_ids().unwrap();
+                assert!(ids.contains(&grown[0]), "{:?}", sizes(&index));
+                assert!(sizes(&index).len() < 9, "{:?}", sizes(&index));
+            }
+            write(500);
+            write(500);
+            assert_eq!(sizes(&index)[..3], [500, 500, 500]);
+            write(500);
+            assert_eq!(sizes(&index)[0], 2_000);
+            // Above the limit it is left alone, whatever comes.
+            for _ in 0..4 {
+                write(2_000);
+            }
+            assert_eq!(sizes(&index)[..5], [2_000; 5]);
         }
 
         /// How long a batch holds that lock on a map that grows, on one whose records

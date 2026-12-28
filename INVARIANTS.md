@@ -6821,7 +6821,9 @@ weaker than a test.
   ends only after the merges it has started, because a merge that is cut short is not made up for
   and the segments would grow without end. A batch writes under the `indexes` write lock and at most
   four populations run at a time, the others wait in the order they came, so a node has at most five
-  writers. What is written under that lock merges only segments of at most 1,000 records. When batches
+  writers. What is written under that lock merges only segments of at most 600 records, four or more of about one
+  size (all below 50 records count as one), so a segment that has grown is not written again for every few
+  small ones. When batches
   have added more than 100 segments to an index since it was last filled, the map is read into a new
   one behind its searches. This **refill** is a population that no search waits for: the old index
   answers until the swap, and the map stays as populated as it is. The refill counts among the four, and
@@ -6829,7 +6831,7 @@ weaker than a test.
   There is one population of a map at a time, but one that a search needs takes the place of a running
   refill, which then swaps nothing. A refill that fails is tried again only after 100 more segments.
   The writes made during any population go into the new index before the lock is taken while there are
-  more than 1,000 of them, for eight rounds at most, and the rest at the swap.
+  more than 600 of them, for eight rounds at most, and the rest at the swap.
   (f) **A batch that cannot be written is not lost.** When no writer can be made or a write to the
   index fails, also by a panic, the batch notifies nobody, its events stay before those of the next
   one, and that one runs a second later. A newer event of a key takes the place of the older one. So
@@ -6866,16 +6868,20 @@ weaker than a test.
   - while four large maps are read into their indexes, the first search of another map waits and can
     end with the 5 s of its operation. The population goes on, and a later search finds the index;
   - a batch holds the lock every search of the node waits for, so a merge makes them wait. Measured on a Mac
-    (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 0.17 s for
+    (`a_batch_holds_the_lock_for_a_short_time`) with 1,000,000 records of 1 KB: at most 0.11 s for
     batches of 1 or 100 records. The policy counts records and not bytes: with records of 100 KB it
-    was at most 0.3 s, with records of 1 MB 0.9 s;
+    was at most 0.43 s, with records of 1 MB 0.9 s;
+  - on a map that grows or whose records are rewritten at random (`a_batch_is_short_on_a_map_that_grows_or_is_rewritten`,
+    a Mac, records of 1 KB) batches of 100 took 18 to 25 ms in the mean and at most 0.14 s, batches of one record
+    2.3 to 5.6 ms in the mean and at most 0.11 s, up to 402,000 records and without a refill;
   - each batch opens every segment of the index under the lock. Measured on a busy Mac (load 9 to 14),
     the median batch of one record took 3 to 6 ms with 100 segments, 6 to 12 ms with 300 and 18 to
-    41 ms with 1,000. Segments of more than 1,000 records are not merged by batches, so new
-    records add about one for each 1,000, rewrites of records of a large map too, and the refill bounds their number at about 100 more than a filling
-    leaves (`a_batch_stays_short_while_a_watched_map_grows`: 440,000 records written live, batches of one
-    record at 2.2 to 4.4 ms in the median and 60 ms at most, never more than 157 segments);
-  - a refill reads the whole map, so a map that grows by 100,000 records under an open live search, or
+    41 ms with 1,000. Segments of more than 600 records are not merged by batches, so new
+    records add about one for each 1,600 in batches of 100, one for each 600 at the worst, rewrites of records of
+    a large map too, and the refill bounds their number at about 100 more than a filling
+    leaves (`a_batch_stays_short_while_a_watched_map_grows`: 280,000 records written live, batches of one
+    record at 1.8 to 2.0 ms in the median and 15 ms at most, never more than 139 segments);
+  - a refill reads the whole map, so a map that grows by some 160,000 records under an open live search, 60,000 at the worst, or
     has as many of its records rewritten, is read once more. One whose place a population has taken
     reads on to the end of its scan and holds its place that long. A refill starts in the task that serves the live hybrid searches, so a long pass there
     delays it. While it runs, both indexes are in memory;
@@ -6908,7 +6914,7 @@ weaker than a test.
   `a_costly_filter_ends_its_turn_after_a_record` (`dag/processors.rs`),
   `a_panic_ends_the_turn_of_one_live_hybrid_search`,
   `a_panic_in_the_shared_scan_ends_the_turn_of_the_exact_searches`,
-  `a_thousand_batches_leave_few_segments_and_every_record`,
+  `a_thousand_batches_leave_few_segments_and_every_record`, `a_batch_merges_segments_of_one_size`,
   `a_batch_that_fails_is_tried_again_and_loses_nothing`,
   `a_merge_that_fails_leaves_the_batch_written`,
   `a_failing_batch_takes_no_more_than_its_bound_from_the_queue`,
