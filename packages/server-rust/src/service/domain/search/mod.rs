@@ -451,6 +451,7 @@ impl TantivyMapIndex {
     ///
     /// Respects `options.limit` (default 10, at most [`MAX_SEARCH_RESULTS`]) and
     /// `options.min_score` (default 0.0).
+    #[must_use]
     pub fn search(&self, query_str: &str, options: &SearchOptions) -> Vec<ScoredDoc> {
         use tantivy::collector::TopDocs;
 
@@ -541,6 +542,7 @@ impl TantivyMapIndex {
     /// Uses a `BooleanQuery` combining a `_key` term filter with the user query,
     /// ensuring only the specific document is matched. Returns `None` if the
     /// document does not match.
+    #[must_use]
     pub fn score_single_document(&self, key: &str, query_str: &str) -> Option<ScoredDoc> {
         use tantivy::collector::TopDocs;
         use tantivy::query::{BooleanQuery, Occur, TermQuery};
@@ -571,6 +573,7 @@ impl TantivyMapIndex {
     }
 
     /// Returns the number of documents in the index (after the last commit).
+    #[must_use]
     pub fn doc_count(&self) -> u64 {
         self.reader.searcher().num_docs()
     }
@@ -2516,12 +2519,12 @@ mod tests {
         assert!(scored.score > 0.0);
     }
 
+    // A text, the keys it finds, its words when it is searched as words.
+    type Case<'a> = (&'a str, &'a [&'a str], Option<&'a [&'a str]>);
+
     /// What a text finds, by ranking and by scoring each
     /// document alone, and the terms it reports.
-    #[test]
-    fn a_search_text_is_read_as_documented_or_as_its_words() {
-        // A text, the keys it finds, its words when it is searched as words.
-        type Case<'a> = (String, &'a [&'a str], Option<&'a [&'a str]>);
+    fn check_texts(cases: &[Case]) {
         const DOCS: [(&str, &str); 9] = [
             ("ml", "machine learning"),
             ("mz", "machine zebra"),
@@ -2536,8 +2539,27 @@ mod tests {
         let idx = TantivyMapIndex::new().unwrap();
         idx.write(true, DOCS.map(|(key, text)| (key, Some(text.to_string()))))
             .unwrap();
-        let numbered: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
-        let cases: Vec<Case> = [
+        for (text, keys, words) in cases {
+            let mut found = idx.search(text, &SearchOptions::default());
+            found.sort_by(|a, b| a.key.cmp(&b.key));
+            let found_keys: Vec<&str> = found.iter().map(|doc| doc.key.as_str()).collect();
+            assert_eq!(found_keys, *keys, "{text:?}");
+            for (key, _) in DOCS {
+                let scored = idx.score_single_document(key, text);
+                assert_eq!(scored.is_some(), keys.contains(&key), "{key} for {text:?}");
+                found.extend(scored);
+            }
+            if let Some(words) = words {
+                for doc in found {
+                    assert_eq!(doc.matched_terms, *words, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_text_is_read_as_documented_or_as_its_words() {
+        check_texts(&[
             // As its words.
             ("machine's", &["ml", "mz"][..], Some(&["machine", "s"][..])),
             ("machine’s", &["ml", "mz"], Some(&["machine", "s"])),
@@ -2598,10 +2620,13 @@ mod tests {
             ("\"", &[], None),
             ("()", &[], None),
             ("", &[], None),
-        ]
-        .into_iter()
-        .map(|(text, keys, words)| (text.to_owned(), keys, words))
-        .chain([
+        ]);
+    }
+
+    #[test]
+    fn a_long_search_text_is_read_as_its_words() {
+        let numbered: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
+        let cases = [
             // 16 words keep the meaning of a sign, 17 lose it; a word that is
             // repeated is searched once; 64 different ones are searched.
             (
@@ -2625,23 +2650,9 @@ mod tests {
                 None,
             ),
             (format!("{} zebra", numbered.join(" ")), &[], None),
-        ])
-        .collect();
+        ];
         for (text, keys, words) in cases {
-            let mut found = idx.search(&text, &SearchOptions::default());
-            found.sort_by(|a, b| a.key.cmp(&b.key));
-            let found_keys: Vec<&str> = found.iter().map(|doc| doc.key.as_str()).collect();
-            assert_eq!(found_keys, keys, "{text:?}");
-            for (key, _) in DOCS {
-                let scored = idx.score_single_document(key, &text);
-                assert_eq!(scored.is_some(), keys.contains(&key), "{key} for {text:?}");
-                found.extend(scored);
-            }
-            if let Some(words) = words {
-                for doc in found {
-                    assert_eq!(doc.matched_terms, words, "{text:?}");
-                }
-            }
+            check_texts(&[(&text, keys, words)]);
         }
     }
 
@@ -4044,7 +4055,7 @@ mod tests {
         let of = |index: &TantivyMapIndex, records: u32| -> Vec<_> {
             let metas = index.index.searchable_segment_metas().unwrap();
             let large = metas.iter().filter(|meta| meta.max_doc() >= records);
-            large.map(|meta| meta.id()).collect()
+            large.map(tantivy::SegmentMeta::id).collect()
         };
         let index = TantivyMapIndex::new().unwrap();
         index.write(false, docs(0, 1_000)).unwrap();
