@@ -429,21 +429,11 @@ fn evaluate_leaf(
     let mut policy_pattern = None;
     if let Some(scope) = scope {
         if let Some(source) = pattern_source(&predicate.op, expected) {
-            // One that a reference names can be a client's, so it is not kept, and
-            // its size counts. One of the policy itself is the administrator's.
-            policy_pattern = Some(if predicate.value_ref.is_some() {
-                let named = ClientPattern::compile(&source, MAX_PATTERN_BYTES, &Arc::default());
-                match named {
-                    Some(named) => (scope, PolicyPattern::Named(named)),
-                    None => return scope.unknown,
-                }
-            } else {
-                let own = PATTERNS.get(&source);
-                if own.is_err() {
-                    return scope.unknown;
-                }
-                (scope, PolicyPattern::Own(own))
-            });
+            let named = predicate.value_ref.is_some();
+            let Some(pattern) = PolicyPattern::compile(&source, named) else {
+                return scope.unknown;
+            };
+            policy_pattern = Some((scope, pattern));
         }
     }
 
@@ -474,16 +464,8 @@ fn evaluate_leaf(
     }
 
     if let Some((scope, pattern)) = policy_pattern {
-        let Some(text) = actual.as_str() else {
-            return false;
-        };
-        return match pattern {
-            PolicyPattern::Own(own) => own.as_ref().as_ref().is_ok_and(|own| own.is_match(text)),
-            PolicyPattern::Named(named) if cost(named.size, text) > MAX_RECORD_COST => {
-                scope.unknown
-            }
-            PolicyPattern::Named(named) => named.is_match(text),
-        };
+        return (actual.as_str())
+            .is_some_and(|text| pattern.is_match(text).unwrap_or(scope.unknown));
     }
 
     // By content in a policy too: a client chooses the order of the names in an
@@ -1050,6 +1032,31 @@ impl LivePatterns {
 enum PolicyPattern {
     Own(Compiled),
     Named(ClientPattern),
+}
+
+impl PolicyPattern {
+    /// `None` when it is refused. One that is `named` is not kept, and it has the
+    /// limits of a client's.
+    fn compile(source: &str, named: bool) -> Option<Self> {
+        if named {
+            ClientPattern::compile(source, MAX_PATTERN_BYTES, &Arc::default()).map(Self::Named)
+        } else {
+            Some(PATTERNS.get(source))
+                .filter(|own| own.is_ok())
+                .map(Self::Own)
+        }
+    }
+
+    /// `None` when it is not matched, because the text is too long for a client's. How
+    /// long one may be matched that the policy itself holds is the administrator's to
+    /// choose.
+    fn is_match(&self, text: &str) -> Option<bool> {
+        match self {
+            Self::Own(own) => Some(own.as_ref().as_ref().is_ok_and(|own| own.is_match(text))),
+            Self::Named(named) if cost(named.size, text) > MAX_RECORD_COST => None,
+            Self::Named(named) => Some(named.is_match(text)),
+        }
+    }
 }
 
 /// A compiled pattern of a policy, or why it does not compile. Shared, because a
@@ -4878,6 +4885,7 @@ mod tests {
     /// for 1 to 500 live queries with patterns of their own on ten threads.
     #[test]
     #[ignore = "a measurement in a release build, by name"]
+    #[allow(clippy::cast_precision_loss, clippy::cast_lossless)]
     fn the_time_to_match_ordinary_patterns() {
         let base = "The quick brown fox jumps over 13 lazy dogs near the Größe of Київ. ";
         let texts = [

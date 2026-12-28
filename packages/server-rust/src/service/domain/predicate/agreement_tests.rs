@@ -1251,6 +1251,7 @@ fn an_escaped_sign_is_the_sign_itself() {
 /// refuses the same patterns as `regex::Regex` and gives the same answers, on every
 /// pattern and text of the vectors and on ordinary ones.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_client_pattern_means_what_it_means_to_regex() {
     fn collect(value: &V, texts: &mut Vec<String>) {
         match value {
