@@ -4908,7 +4908,7 @@ checksum = "f17aaa1c6e3dc22b1da4b6bba97d066e354c7945cac2f7852d4e4e7ca7a6b56d"
 
 [[package]]
 name = "topgun-core"
-version = "2.0.0"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "arrow-schema",
@@ -4925,7 +4925,7 @@ dependencies = [
 
 [[package]]
 name = "topgun-server"
-version = "2.0.0"
+version = "2.2.2"
 dependencies = [
  "ahash",
  "anyhow",
