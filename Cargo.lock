@@ -4955,6 +4955,7 @@ dependencies = [
  "rand 0.9.2",
  "redb",
  "regex",
+ "regex-automata",
  "reqwest",
  "rmp-serde",
  "rmpv",

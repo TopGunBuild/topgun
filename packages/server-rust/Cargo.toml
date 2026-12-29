@@ -46,6 +46,8 @@ rand = "0.9"
 ahash = "0.8"
 ordered-float = "4"
 regex = "1"
+# What `regex` is built on, for the patterns of clients: `regex` does not bound what matching takes. No feature that `regex` does not enable.
+regex-automata = { version = "0.4.14", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres"], optional = true }
 redb = { version = "2", optional = true }
 madsim = { workspace = true, optional = true }

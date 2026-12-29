@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use regex::Regex;
+use regex_automata::meta;
+use regex_automata::nfa::thompson::WhichCaptures;
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query, SortDirection};
 use topgun_core::messages::query::QueryResultEntry;
 use topgun_core::types::Value;
@@ -283,6 +284,30 @@ fn evaluate_null_check(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
     }
 }
 
+/// How long the text of a pattern may be. Its size is only known once it is read, and
+/// reading takes up to some 13 KiB for each byte of it.
+const MAX_PATTERN_TEXT: usize = 8 * 1024;
+
+/// How many bytes a pattern may take compiled.
+const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Compiles a pattern of a client; `None` when it does not compile or is above a limit.
+/// It means what it means to `regex::Regex`, which is a cover of the same matcher but
+/// does not bound what matching takes.
+fn pattern_matcher(pattern: &str) -> Option<meta::Regex> {
+    if pattern.len() > MAX_PATTERN_TEXT {
+        return None;
+    }
+    let config = meta::Config::new()
+        .nfa_size_limit(Some(MAX_PATTERN_BYTES))
+        // Nobody asks for the groups, and the slowest matcher would keep them for each
+        // state.
+        .which_captures(WhichCaptures::Implicit)
+        // Its stack grows with the states times the text.
+        .backtrack(false);
+    meta::Builder::new().configure(config).build(pattern).ok()
+}
+
 /// Evaluates LIKE pattern matching (SQL wildcards, case-insensitive).
 ///
 /// `%` matches any sequence of characters; `_` matches exactly one character.
@@ -298,19 +323,19 @@ fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
     let regex_str = escaped.replace('%', ".*").replace('_', ".");
     let full_pattern = format!("^(?i){regex_str}$");
 
-    Regex::new(&full_pattern).is_ok_and(|re| re.is_match(text))
+    pattern_matcher(&full_pattern).is_some_and(|matcher| matcher.is_match(text))
 }
 
 /// Evaluates REGEX pattern matching (case-sensitive by default).
 ///
 /// Users may embed `(?i)` in the pattern for case-insensitive matching.
-/// Compilation failures return `false` rather than panicking.
+/// A pattern that does not compile or is above a limit matches nothing.
 fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
     let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
         return false;
     };
 
-    Regex::new(pattern).is_ok_and(|re| re.is_match(text))
+    pattern_matcher(pattern).is_some_and(|matcher| matcher.is_match(text))
 }
 
 /// Evaluates IN operator with bidirectional array membership.
@@ -558,6 +583,8 @@ fn compare_rmpv_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> std:
 #[allow(clippy::doc_markdown)]
 mod tests {
     use super::*;
+    use regex::Regex;
+    use regex_automata::Input;
 
     /// Helper: build an rmpv Map from key-value pairs.
     fn make_map(pairs: Vec<(&str, rmpv::Value)>) -> rmpv::Value {
@@ -1002,6 +1029,158 @@ mod tests {
             rmpv::Value::String("(?i)^ali".into()),
         );
         assert!(evaluate_predicate(&pred, &EvalContext::data_only(&data)));
+    }
+
+    // ---- Limits of the patterns of like and regex ----
+
+    /// Whether `pattern` is found in `text`, asked as a query asks.
+    fn found(op: PredicateOp, pattern: &str, text: &str) -> bool {
+        let data = make_map(vec![("t", text.into())]);
+        evaluate_predicate(
+            &leaf(op, "t", pattern.into()),
+            &EvalContext::data_only(&data),
+        )
+    }
+
+    #[test]
+    fn a_pattern_above_8_kib_matches_nothing() {
+        // As long as `len` says, but little is compiled of it.
+        let commented = |len: usize| format!("{:c<len$}", "(?x)a.#");
+        assert!(found(PredicateOp::Regex, &commented(8 * 1024), "ab"));
+        assert!(!found(PredicateOp::Regex, &commented(8 * 1024 + 1), "ab"));
+
+        let letters = "a".repeat(8 * 1024 + 1);
+        assert!(found(
+            PredicateOp::Like,
+            &letters[..8_000],
+            &letters[..8_000]
+        ));
+        assert!(!found(PredicateOp::Like, &letters, &letters));
+    }
+
+    #[test]
+    fn a_pattern_above_2_mib_compiled_matches_nothing() {
+        let text = "a".repeat(4_000);
+        assert!(found(PredicateOp::Regex, r"^\w{40}$", &text[..40]));
+        assert!(!found(PredicateOp::Regex, r"^\w{150}$", &text[..150]));
+
+        assert!(found(PredicateOp::Like, &"_".repeat(2_000), &text[..2_000]));
+        assert!(!found(PredicateOp::Like, &"_".repeat(4_000), &text));
+    }
+
+    /// What matching keeps does not grow with the groups of a pattern. Both texts end the
+    /// fast matcher, which gives up at a `\b` beside a letter that is not ASCII.
+    #[test]
+    fn matching_a_pattern_takes_little_memory() {
+        let pattern = format!(r"\b\w{}[0-9]", "()".repeat(1_000));
+        let matcher = pattern_matcher(&pattern).expect("compiles");
+        for text in ["é ".repeat(600), "é ".repeat(30)] {
+            let mut cache = matcher.create_cache();
+            let input = Input::new(&text).earliest(true);
+            assert!(matcher.search_half_with(&mut cache, &input).is_none());
+            let kept = cache.memory_usage();
+            assert!(kept < 2 * 1024 * 1024, "{kept} bytes");
+        }
+        // The backtracker does not tell what its stack takes, so that it is not used is
+        // all that can be seen here.
+        assert!(!matcher.get_config().get_backtrack());
+    }
+
+    #[test]
+    fn a_pattern_means_what_it_means_to_regex() {
+        let patterns = [
+            "",
+            "^",
+            "$",
+            "^$",
+            "a",
+            "^a$",
+            "a|",
+            "ab|a",
+            "(?i)STRASSE|größe",
+            "(?i)k",
+            "a.b",
+            "(?s)a.b",
+            "(?m)^b$",
+            "(?x) a \\ b # a comment",
+            r"\bz",
+            r"\bé",
+            r"é\b",
+            r"\Bz\B",
+            r"\b\w()()[0-9]",
+            r"(é)\b|\b(z)\b",
+            r"\b(\w+) (\w+)\b (?P<last>x)$",
+            r"(?<year>\d{4})-(\d{2})",
+            r"\b\w(?:(?:b??){9}[^~\s])*[!-9]",
+            r"^(draft|review|done)$",
+            r"\p{Cyrillic}+",
+            r"[^\x00-\x7F]",
+            r"\d+$",
+            "(?-u:a)",
+            // None of these compiles.
+            r"(?-u:\xFF)",
+            r"\pX",
+            "[z-a]",
+            "(a)\\1",
+            "(?=a)",
+            "(",
+        ];
+        let mut texts: Vec<String> = [
+            "",
+            "a",
+            "ab",
+            "b",
+            "z",
+            "a b",
+            "a\nb",
+            "a\nb\n",
+            "\0",
+            "K",
+            "éz",
+            "é z",
+            "é7",
+            "éccc7",
+            "Größe",
+            "GRÖSSE",
+            "strasse",
+            "Київ",
+            "🦊",
+            "draft",
+            "drafts",
+            "2026-12",
+            "one two x",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        // Longer than 128 bytes and not ASCII, where the slowest matcher takes over.
+        texts.extend(
+            ["é7", "é z", "é x", "éccc7", "Größe", "z", ""].map(|end| "é ".repeat(100) + end),
+        );
+
+        for pattern in patterns {
+            let regex = Regex::new(pattern).ok();
+            for text in &texts {
+                let expected = regex.as_ref().is_some_and(|regex| regex.is_match(text));
+                let given = found(PredicateOp::Regex, pattern, text);
+                assert_eq!(given, expected, "{pattern:?} in {text:?}");
+            }
+        }
+        for (like, regex) in [
+            ("", "^(?i)$"),
+            ("%", "^(?i).*$"),
+            ("_", "^(?i).$"),
+            ("a_b", "^(?i)a.b$"),
+            ("%größe%", "^(?i).*größe.*$"),
+            ("é%z", "^(?i)é.*z$"),
+            ("d%t_", "^(?i)d.*t.$"),
+            ("(a.b)", r"^(?i)\(a\.b\)$"),
+        ] {
+            let regex = Regex::new(regex).unwrap();
+            for text in &texts {
+                let given = found(PredicateOp::Like, like, text);
+                assert_eq!(given, regex.is_match(text), "{like:?} on {text:?}");
+            }
+        }
     }
 
     // ---- In tests (AC3) ----
