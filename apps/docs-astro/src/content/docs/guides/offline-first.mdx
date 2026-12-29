@@ -170,6 +170,8 @@ prefs.set('theme', { value: 'dark' });`;
   <CodeBlock title="src/lib/local-only.ts" language="typescript" code={localOnlyCode} />
 </div>
 
+There is no limit on the number of writes in this mode. With a `serverUrl`, new writes wait once 1,000 are unacknowledged, also while the server cannot be reached; see [Backpressure](/docs/reference/client#backpressure). When you add a `serverUrl` later, everything written so far is sent.
+
 Local-only mode is useful for:
 
 - **Progressive disclosure** — ship a working local app first; add sync later
