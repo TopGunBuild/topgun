@@ -226,7 +226,17 @@ export class HTTPTransport {
     }
 
     this.httpServer = createServer((req, res) => {
-      this.handleRequest(req, res, mcpServer);
+      // A rejection nobody handles would end the process, for instance on a request target that
+      // does not parse as a URL.
+      this.handleRequest(req, res, mcpServer).catch((error) => {
+        this.log(`Request failed: ${error}`);
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'internal error' }));
+      });
     });
 
     return new Promise((resolve, reject) => {
