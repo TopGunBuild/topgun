@@ -245,7 +245,7 @@ In a JSON `condition` a record field is written without `data.` in `attribute` a
 }
 ```
 
-`regex`, `like` and `between` exist in a JSON `condition` only. Do not take a `regex` or `like` from a value that a client writes: it is compiled at each operation, and a bad one can cost tens of milliseconds. Such a pattern may be 64 KB long and need 2 MB compiled, and is not matched against a very long text; beyond that it is unknown, so it cannot make an allow match, nor keep a deny from applying. A pattern you write in the policy itself has no limit for long texts, so keep it small.
+`regex`, `like` and `between` exist in a JSON `condition` only. Do not take a `regex` or `like` from a value that a client writes: it is compiled at each operation, and a bad one can cost tens of milliseconds. Such a pattern may be 8 KB long and need 2 MB compiled, and is not matched against a very long text; beyond that it is unknown, so it cannot make an allow match, nor keep a deny from applying. A pattern you write in the policy itself has no limit for long texts, so keep it small.
 
 **Testing for a role.** `auth.roles` is a list, so ask what it contains:
 

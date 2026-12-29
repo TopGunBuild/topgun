@@ -4281,7 +4281,7 @@ weaker than a test.
   comparison or a null check with no attribute or an empty one; an `and` or `or` without
   `children`; a `not` with other than one child. A `value` beside a `valueRef` is not judged. What a
   `valueRef` names keeps its answer whatever its kind, except that for `regex` and `like` a text that
-  does not compile, is longer than 64 KiB or needs more than 2 MiB compiled, makes the leaf unknown, also before the attribute
+  does not compile, is longer than 8 KiB or needs more than 2 MiB compiled, makes the leaf unknown, also before the attribute
   is read, and so does a text of the record for which compiled size times length is above 4 GiB, judged for each leaf
   and not for the condition. A well-formed
   comparison that nothing meets (`in []`, a range upside down) is false. The kinds of the caller and
@@ -7087,7 +7087,7 @@ weaker than a test.
   *What patterns may cost on the server* (`regex` and `like`, in queries, live queries, vector and hybrid
   searches). A predicate may hold 32 different patterns that need compiling. Together they may need 2 MiB
   compiled, in equal shares. A predicate with more, or with one that does not compile, is longer than
-  64 KiB as a regular expression or is named by a `valueRef`, is refused before anything is read: a query
+  8 KiB as a regular expression or is named by a `valueRef`, is refused before anything is read: a query
   as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate is invalid, or its patterns
   are too many or too large`. Each is compiled at most twice for a one-shot query and once for a vector
   search, a hybrid search or a pass of a live one, whatever the number of records.
@@ -7103,7 +7103,11 @@ weaker than a test.
   the rest of the predicate decides.
   *Memory of matching.* A match works in a cache that no other match uses at the same time and that is
   kept for the next one. It is limited for each pattern by what its automaton needs at the start, and counted
-  with the most it can come to: about 0.1 MB for an ordinary pattern, 0.6 for one with several `\w+`. A cache
+  with the most it can come to: about 0.1 MB for an ordinary pattern, 0.6 for one with several `\w+`. The
+  figure covers the lazy automaton in both directions and the slow matcher that takes over where that gives up,
+  as at a `\b` beside a letter that is not ASCII. It has two conditions: the groups of a pattern are not kept,
+  and the matcher that goes back in the text (the backtracker) is off, because its stack grows with the pattern
+  times the text. A cache
   without room goes with its match, and the next one makes those that wait go too. One scan has 20 MiB for its
   caches and stays below 32 with its compiled patterns, also one that several live hybrid searches share: it
   takes no further search once its patterns pass 6 MiB. The live queries have 56 MiB for theirs and stay below
@@ -7135,6 +7139,12 @@ weaker than a test.
     text is too long for its pattern may be in that list until the server answers. `\w+` works up to about
     180 KB, `\w{40}` up to about 5 KB, `like '%machine learning%'` up to about 1.7 MB. Two writes at once may
     each compile a live query's pattern.
+  - the 128 MiB of the live queries for every mix of patterns. The allocator was asked for 64 live queries with
+    patterns of eleven kinds, 100 MiB at the most, there nearly all compiled patterns. For the caches at their
+    limit the bound is their number times the figure of each, which was asked for by itself.
+  - what reading a pattern takes for a moment, also of one that is then refused, because its size is only known
+    after that: at most 104 MiB for 8 KiB of `\W`, 28 for `\w`, less than 4 for letters and lists such as
+    `a|b`. As many may be read at once as the server has worker threads.
   - the memory of several scans together: 16 may run on a node, each with up to 32 MiB, all of one client
     if it asks so (TODO-1114). What an allocator keeps of memory that was given back is not
     counted.
@@ -7174,7 +7184,10 @@ weaker than a test.
   `the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes`,
   `the_live_queries_and_their_caches_stay_below_128_mebibytes`,
   `a_cache_is_used_by_one_match_and_dropped_without_room_or_when_broken`,
-  `count_alloc_the_charge_covers_a_cache` and `count_alloc_a_scan_and_the_live_queries_keep_their_bounds` (by hand, with the feature `count-alloc`),
+  `a_cache_keeps_nothing_for_the_groups_of_a_pattern`, `count_alloc_the_charge_covers_a_cache`,
+  `count_alloc_reading_a_pattern_stays_below_128_mebibytes` and
+  `count_alloc_a_scan_and_the_live_queries_keep_their_bounds` (the last three by hand, with the feature
+  `count-alloc`),
   `a_client_pattern_means_what_it_means_to_regex` (`agreement_tests.rs`),
   `the_store_of_the_policies_holds_no_pattern_of_a_client`,
   `the_costliest_patterns_take_less_than_a_second_for_a_record` (`predicate.rs`, the last in a release build,

@@ -111,13 +111,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.** So is
   a vector or hybrid search whose vector holds `NaN` or an infinite value.
 - **Changed (server): regular expressions in predicates (`TG-PRED-001`).** The patterns of a predicate
-  may be 32 different ones and need 2 MiB compiled, `like` included; more is refused, in vector and hybrid
-  searches too. What `contains` sends does not count. A large
+  may be 32 different ones, none longer than 8 KiB, and need 2 MiB compiled, `like` included; more is
+  refused, in vector and hybrid searches too. What `contains` sends does not count. A large
   one does not match a very long text: `\w+` up to about 180 KB. Queries with `regex` or `like` are much
   faster. A `regex` or `like` with a `valueRef`, which no client API makes, is refused in a query and a
   search.
 - **Changed (server): a policy condition whose `regex` or `like` takes its pattern from a record or a key
-  (`valueRef`) can be unknown where it was matched before:** when the pattern is longer than 64 KiB
+  (`valueRef`) can be unknown where it was matched before:** when the pattern is longer than 8 KiB
   or needs more than 2 MiB compiled, or is large and the text long. The last limit holds for each
   comparison. An `allow` then does not apply, a `deny` does
   (`TG-AUTHZ-003`). Patterns written in the policy are unchanged.

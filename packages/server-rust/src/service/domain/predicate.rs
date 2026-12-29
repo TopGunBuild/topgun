@@ -16,7 +16,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use regex::Regex;
-use regex_automata::nfa::thompson;
+use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_automata::{meta, util::syntax, Input, MatchKind};
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query, SortDirection, SortField};
 use topgun_core::messages::query::QueryResultEntry;
@@ -648,9 +648,9 @@ const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
 /// live queries has to hold all of one predicate at the same time.
 const MAX_PATTERNS: usize = 32;
 
-/// How long the text of a pattern may be that is compiled. Reading one of 2 MB
-/// takes half a second, and nearly all of that length are too large compiled.
-const MAX_PATTERN_TEXT: usize = 64 * 1024;
+/// How long the text of a pattern may be that is compiled. Its size is only known
+/// once it is read, and reading takes up to some 13 KiB for each byte of it.
+const MAX_PATTERN_TEXT: usize = 8 * 1024;
 
 /// What a match may keep, in each direction, of the automaton it builds as it goes:
 /// four times what the pattern needs at the start, between these two. An ordinary
@@ -786,6 +786,11 @@ impl ClientPattern {
                 .match_kind(MatchKind::LeftmostFirst)
                 .utf8_empty(true)
                 .nfa_size_limit(Some(limit))
+                // Nobody asks for the groups, and the slowest matcher would keep them
+                // for each state. Without the implicit one it finds nothing.
+                .which_captures(WhichCaptures::Implicit)
+                // Its stack grows with the states times the text, and it does not tell.
+                .backtrack(false)
                 .hybrid_cache_capacity(keeps);
             let builder = meta::Builder::new()
                 .configure(config)
@@ -807,7 +812,11 @@ impl ClientPattern {
         let parsed = syntax::parse_with(source, &syntax).ok()?;
         let automaton = |size: usize| {
             thompson::Compiler::new()
-                .configure(thompson::Config::new().nfa_size_limit(Some(size)))
+                .configure(
+                    thompson::Config::new()
+                        .nfa_size_limit(Some(size))
+                        .which_captures(WhichCaptures::Implicit),
+                )
                 .build_from_hir(&parsed)
                 .ok()
         };
@@ -849,7 +858,9 @@ impl ClientPattern {
 
     fn drop_caches(&self) {
         let spare = std::mem::take(&mut *self.spare.lock());
-        self.budget.give_back(spare.len() * self.cache);
+        let bytes = spare.len() * self.cache;
+        drop(spare);
+        self.budget.give_back(bytes);
     }
 
     /// The most it takes compiled, on the heap: the matcher's own figure leaves out what
@@ -4522,6 +4533,8 @@ mod tests {
         let emails: Vec<_> = (0..10)
             .map(|n| regex(&format!(r"\w+@\w+\.\w+{n}")))
             .collect();
+        // As long as `len` says, but little is compiled of it.
+        let commented = |len: usize| regex(&format!("{:c<len$}", "(?x)a.#"));
         for good in [
             regex(r"\w{40}"),
             // The same pattern again takes no share of its own.
@@ -4532,6 +4545,7 @@ mod tests {
             like("%machine learning%"),
             or(many(32)),
             or(free),
+            commented(8 * 1024),
         ] {
             assert!(accepted(&good));
         }
@@ -4541,8 +4555,7 @@ mod tests {
             regex(r"\w{400}"),
             regex("("),
             like(&"_".repeat(4_000)),
-            // Little is compiled of it, but reading it takes long.
-            regex(&format!("(?x)a.#{}", "c".repeat(64 * 1024))),
+            commented(8 * 1024 + 1),
             or(many(33)),
             or([many(32), vec![like("7%")]].concat()),
         ] {
@@ -4688,6 +4701,27 @@ mod tests {
         assert!(!none.was_full(), "told once");
     }
 
+    /// A pattern with many groups that needs one of the slow matchers: the automaton
+    /// gives up at a `\b` beside a letter that is not ASCII.
+    fn with_groups(times: usize) -> String {
+        format!(r"\b\w{}[0-9]", "()".repeat(times))
+    }
+
+    /// The groups of a pattern are not asked for, so a cache holds nothing for them.
+    #[test]
+    fn a_cache_keeps_nothing_for_the_groups_of_a_pattern() {
+        let budget = Arc::default();
+        let pattern = with_groups(1_000);
+        let pattern = ClientPattern::compile(&pattern, MAX_PATTERN_BYTES, &budget).unwrap();
+        // Of up to 128 bytes, and longer: each has a slow matcher of its own.
+        for times in [30, 600] {
+            assert!(!pattern.is_match(&"é ".repeat(times)));
+            assert!(pattern.is_match(&format!("{}é7", "é ".repeat(times))));
+            let told = pattern.spare.lock()[0].memory_usage();
+            assert!(told <= pattern.cache, "{told} of {}", pattern.cache);
+        }
+    }
+
     /// Lets eight threads ask `store` for `sources` in turn, each on `text` with four
     /// matches at the same moment, and gives the most it held by its own count.
     fn ask_for_all(store: &LivePatterns, sources: &[String], text: &str) -> usize {
@@ -4822,37 +4856,73 @@ mod tests {
             "^(?i).*machine learningN.*$",
             r"\d{4}-\d{2}-N",
         ];
+        let sizes = [1, 4, 12, 20, 40, 100, 400, 904, 2_000, 7_000, 20_000];
+        let mut sources: Vec<String> = (families.iter())
+            .flat_map(|family| sizes.map(|n| family.replace('N', &n.to_string())))
+            .collect();
+        sources.extend([20, 100, 1_000, 4_000].map(with_groups));
+        sources.push(format!(r"\b{}z", r"(\w)".repeat(20)));
+        sources.extend(
+            [100, 1_000, 3_000, 7_000].map(|n| format!(r"\b\w(?:(?:b??){{{n}}}[^~\s])*[!-9]")),
+        );
+        let slow = ["é ".repeat(10_000), format!("é{}", "c".repeat(20_000))];
         let (mut worst, mut worst_compiled) = (0.0_f64, 0.0_f64);
-        for family in families {
-            for n in [1, 4, 12, 20, 40, 100, 400, 904, 2_000, 7_000, 20_000] {
-                let source = family.replace('N', &n.to_string());
-                let budget = Arc::new(CacheBudget::of(usize::MAX));
-                drop(ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget));
-                let before = live_bytes();
-                let Some(pattern) = ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget)
-                else {
-                    continue;
-                };
-                let compiled = live_bytes() - before;
-                #[allow(clippy::cast_precision_loss)]
-                let part = |given: usize, counted: usize| given as f64 / counted as f64;
-                worst_compiled = worst_compiled.max(part(compiled, pattern.bytes()));
-                assert!(compiled <= pattern.bytes(), "{source}: {compiled} compiled");
-                for len in [72, 600, 2_000, 9_000, 20_000, 300] {
-                    for text in &texts {
-                        pattern.is_match(start(text, len));
-                        let given = live_bytes() - before - compiled;
-                        worst = worst.max(part(given, pattern.cache));
-                        assert!(
-                            given <= pattern.cache,
-                            "{source} on {len}: {given} of {}",
-                            pattern.cache
-                        );
-                    }
+        for source in sources {
+            let budget = Arc::new(CacheBudget::of(usize::MAX));
+            drop(ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget));
+            let before = live_bytes();
+            let Some(pattern) = ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget) else {
+                continue;
+            };
+            let compiled = live_bytes() - before;
+            #[allow(clippy::cast_precision_loss)]
+            let part = |given: usize, counted: usize| given as f64 / counted as f64;
+            worst_compiled = worst_compiled.max(part(compiled, pattern.bytes()));
+            assert!(compiled <= pattern.bytes(), "{source}: {compiled} compiled");
+            for len in [72, 100, 600, 1_800, 9_000, 20_000, 300] {
+                for text in texts.iter().chain(&slow) {
+                    pattern.is_match(start(text, len));
+                    let given = live_bytes() - before - compiled;
+                    worst = worst.max(part(given, pattern.cache));
+                    assert!(
+                        given <= pattern.cache,
+                        "{} … on {len}: {given} of {}",
+                        start(&source, 40),
+                        pattern.cache
+                    );
                 }
             }
         }
         println!("count_alloc: the fullest cache takes {worst:.2} of its charge, the fullest pattern {worst_compiled:.2}");
+    }
+
+    /// What reading a pattern takes for a moment, most for one that is then refused. Run
+    /// it as the one above.
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_reading_a_pattern_stays_below_128_mebibytes() {
+        for part in [
+            r"\w", r"\W", r"\d", r"\D", r"\s", r"\S", r"\b", r"\pL", r"\PL", r"[^\w]", r"[\W\d]",
+            r"(?i)\W", r"(?i:\w)", "(?i:k)", "(?i)k", "()", "(a)", "a|", "a?", "é", ".",
+        ] {
+            let source = part.repeat(MAX_PATTERN_TEXT / part.len());
+            let peak = (0..5).map(|_| {
+                most(&|| {
+                    drop(ClientPattern::compile(
+                        &source,
+                        MAX_PATTERN_BYTES,
+                        &Arc::default(),
+                    ));
+                })
+            });
+            let peak = peak.max().unwrap_or_default();
+            println!(
+                "count_alloc: reading 8 KiB of {part} takes {:.1} MiB",
+                mib(peak)
+            );
+            assert!(peak <= 128 * 1024 * 1024, "{part}: {peak}");
+        }
     }
 
     /// The bounds of `TG-PRED-001` (e) in what the allocator gave, asked again and again
@@ -5058,11 +5128,11 @@ mod tests {
         assert!(store.held.lock().charged <= LivePatterns::MAX_BYTES);
 
         // A long text of which little is compiled is charged for its length.
-        for n in 0..1_000 {
-            hold(&store, &format!("(?x)^{n}#{}", "c".repeat(60 * 1024)));
+        for n in 0..3_000 {
+            hold(&store, &format!("(?x)^{n}#{}", "c".repeat(8_000)));
         }
         let held = store.held.lock().by_pattern[0].len();
-        assert!((1..=680).contains(&held), "{held}");
+        assert!((1..=2_300).contains(&held), "{held}");
     }
 
     #[test]
@@ -5299,7 +5369,7 @@ mod tests {
             let leaves = (0..n).map(|i| regex(&format!("^{i}"))).collect();
             combinator(PredicateOp::Or, leaves)
         };
-        let commented = |pattern: &str| format!("(?x){pattern}#{}", "c".repeat(65_000));
+        let commented = |pattern: &str| format!("(?x){pattern}#{}", "c".repeat(8_000));
         for (what, predicate) in [
             ("abc.", regex("abc.")),
             ("like %machine learning%", like("%machine learning%")),
@@ -5312,10 +5382,10 @@ mod tests {
             (r"(\w{2}|\d{3}){12}", regex(r"(\w{2}|\d{3}){12}")),
             ("[01]*1[01]{29000}x", regex("[01]*1[01]{29000}x")),
             ("nested, 1,000,000 times", regex("((a{100}){100}){100}")),
-            ("like, 65 KB", like(&"a".repeat(65_000))),
+            ("like, 8 KB", like(&"a".repeat(8_000))),
             ("like, 2,000 signs", like(&"_".repeat(2_000))),
-            ("65 KB of comment", regex(&commented("abc."))),
-            (r"\w{40} and 65 KB of comment", regex(&commented(r"\w{40}"))),
+            ("8 KB of comment", regex(&commented("abc."))),
+            (r"\w{40} and 8 KB of comment", regex(&commented(r"\w{40}"))),
             ("32 patterns", many(32)),
             (
                 "32 large patterns",

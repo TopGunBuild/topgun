@@ -1296,6 +1296,11 @@ fn a_client_pattern_means_what_it_means_to_regex() {
         r"\pX",
         "[z-a]",
         "a{1000}{1000}",
+        r"\b\w()()[0-9]",
+        r"\b(\w+) (\w+)\b (?P<last>x)$",
+        r"(é)\b|\b(z)\b",
+        r"\b\w(?:(?:b??){9}[^~\s])*[!-9]",
+        r"\B(ß|ss)\B",
     ]
     .map(str::to_string)
     .to_vec();
@@ -1324,9 +1329,15 @@ fn a_client_pattern_means_what_it_means_to_regex() {
         "one two three zz",
         "\0",
         "🦊",
+        "é7",
+        "é z",
+        "éccc7",
+        "Größe",
     ]
     .map(str::to_string)
     .to_vec();
+    // Longer than 128 bytes and not ASCII, where a slow matcher takes over.
+    texts.extend(["é7", "é z", "é x", "écc7", "Größe", "é"].map(|end| "é ".repeat(100) + end));
     let Vectors { cases, differences } = vectors();
     for vector in cases.iter().chain(&differences) {
         collect(&vector.record(), &mut texts);
