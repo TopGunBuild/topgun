@@ -210,7 +210,7 @@ export class RecordSyncStateTracker {
   /**
    * Tells the changes `enter` reports as one: a snapshot costs a pass over the map's
    * keys, so one per op makes a load or an acknowledgement quadratic. `enter` must
-   * not run code of the application. No listener is called before every map is up to
+   * not run code of the application, nor nest. No listener is called before every map is up to
    * date, so one that reads another map, writes or closes the client finds it whole.
    */
   together<T>(enter: () => T): T {
@@ -219,8 +219,8 @@ export class RecordSyncStateTracker {
       return enter();
     } finally {
       this.untold = null;
-      const changed = [...untold].filter((mapName) => this.refreshSnapshot(mapName));
-      for (const mapName of changed) this.tellListeners(mapName);
+      const changed = [...untold].map((name) => [name, this.refreshSnapshot(name)] as const);
+      for (const [mapName, snapshot] of changed) this.tellListeners(mapName, snapshot);
     }
   }
 
@@ -364,32 +364,39 @@ export class RecordSyncStateTracker {
   /** Tells the listeners of a map of a change, at once or at the end of `together`. */
   private notifyMapChange(mapName: string): void {
     if (this.untold) this.untold.add(mapName);
-    else if (this.refreshSnapshot(mapName)) this.tellListeners(mapName);
+    else this.tellListeners(mapName, this.refreshSnapshot(mapName));
   }
 
   /**
-   * Recomputes the snapshot of a map with listeners, and says whether the projection of
-   * at least one key changed: they are not told otherwise.
+   * Recomputes the snapshot of a map with listeners. Gives it if the projection of at
+   * least one key changed, else `null`: there is nothing to tell them.
    */
-  private refreshSnapshot(mapName: string): boolean {
+  private refreshSnapshot(mapName: string): ReadonlyMap<string, RecordSyncState> | null {
     // A snapshot costs a pass over the map's keys, and nobody waits for this one.
     if (!this.listeners.has(mapName)) {
       this.snapshots.delete(mapName);
-      return false;
+      return null;
     }
     const fresh = this.buildSnapshot(mapName);
     const prev = this.snapshots.get(mapName);
-    if (prev && this.snapshotsEqual(prev, fresh)) return false;
+    if (prev && this.snapshotsEqual(prev, fresh)) return null;
     this.snapshots.set(mapName, fresh);
-    return true;
+    return fresh;
   }
 
-  private tellListeners(mapName: string): void {
-    for (const listener of this.listeners.get(mapName) ?? []) {
-      // By one of the listeners before it.
-      if (this.disposed) return;
+  private tellListeners(
+    mapName: string,
+    snapshot: ReadonlyMap<string, RecordSyncState> | null,
+  ): void {
+    if (!snapshot) return;
+    // A copy: a listener that subscribes itself again would be met again without end.
+    for (const listener of [...(this.listeners.get(mapName) ?? [])]) {
+      // A listener before it closed the client, or made a change, and then all were told
+      // of the newer snapshot.
+      if (this.snapshots.get(mapName) !== snapshot) return;
+      if (!this.listeners.get(mapName)?.has(listener)) continue;
       try {
-        listener(this.getMapSnapshot(mapName));
+        listener(snapshot);
       } catch {
         // Defensive: keep other listeners running.
       }

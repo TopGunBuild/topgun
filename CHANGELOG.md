@@ -587,9 +587,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With a server nothing changes, also while it cannot be reached.
 - **Fixed (client): many unsent writes no longer block the start of an app.** With a live query on a map
   (`useQuery`), the client worked out the sync state of the whole map again for every stored write it
-  read, and for every write the server acknowledged: with 20 000 the page stood still for about 30 s.
-  It now does so once for each start and each acknowledgement. A listener of the sync state is called
-  once for them, no longer once per write.
+  read, and for every write the server acknowledged. At the default limit of 1 000 that took 0.1 s; with
+  the limit raised, or without one, 20 000 writes took 30 s. It now does so once for each start and
+  each acknowledgement. A listener of the sync state is called once for them, no longer once per write.
 - **Fixed (client): a write costs the same however many writes wait.** Each write went through the whole
   log of unsent writes, and rebuilt the sync state of every key of its map also when nobody listened.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),

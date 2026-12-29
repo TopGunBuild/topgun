@@ -381,7 +381,36 @@ describe('RecordSyncStateTracker', () => {
       });
       tracker.onChange('b', (snapshot) => told.push(Object.fromEntries(snapshot)));
       acknowledge();
-      expect(told[told.length - 1]).toEqual({ k: 'synced', new: 'pending' });
+      expect(told).toEqual([{ k: 'synced', new: 'pending' }]);
+    });
+
+    it('a listener that writes to its own map does not have the others told twice', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const told: unknown[] = [];
+      let writes = 1;
+      tracker.onChange('a', () => {
+        if (writes-- > 0) tracker.onAppend(makeOp('a', 'new', ts(2)));
+      });
+      tracker.onChange('a', (snapshot) => told.push(Object.fromEntries(snapshot)));
+      acknowledge();
+      expect(told).toEqual([{ k: 'synced', new: 'pending' }]);
+    });
+
+    it('a listener that subscribes itself again is called once for a change', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      let calls = 0;
+      let stop = () => {};
+      const listener = () => {
+        if (++calls > 3) throw new Error('met again');
+        stop();
+        stop = tracker.onChange('a', listener);
+      };
+      stop = tracker.onChange('a', listener);
+      tracker.onChange('a', () => {});
+      acknowledge();
+      expect(calls).toBe(1);
+      tracker.onAppend(makeOp('a', 'k', ts(2)));
+      expect(calls).toBe(2);
     });
 
     it('a listener that throws or unsubscribes another does not keep the rest from being told', () => {
