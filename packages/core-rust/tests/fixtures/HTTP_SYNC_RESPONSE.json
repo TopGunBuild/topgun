@@ -7,28 +7,25 @@
   "ack": {
     "lastId": "op-1"
   },
-  "deltas": [
+  "queryResults": [
     {
-      "mapName": "users",
-      "records": [
+      "queryId": "q-1",
+      "results": [
         {
           "key": "user-1",
-          "record": {
-            "value": "Alice",
-            "timestamp": {
-              "millis": 1700000000000,
-              "counter": 1,
-              "nodeId": "node-1"
-            }
-          },
-          "eventType": "PUT"
+          "value": {
+            "name": "Alice"
+          }
         }
       ],
-      "serverSyncTimestamp": {
-        "millis": 1700000000000,
-        "counter": 1,
-        "nodeId": "node-1"
-      }
+      "hasMore": true,
+      "cursorStatus": "none"
+    },
+    {
+      "queryId": "q-2",
+      "results": [],
+      "error": "the query could not be served: forbidden",
+      "code": "QUERY_FAILED"
     }
   ]
 }

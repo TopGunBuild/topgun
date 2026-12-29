@@ -20,13 +20,15 @@
       }
     }
   ],
-  "syncMaps": [
+  "queries": [
     {
+      "queryId": "q-1",
       "mapName": "users",
-      "lastSyncTimestamp": {
-        "millis": 1700000000000,
-        "counter": 1,
-        "nodeId": "node-1"
+      "query": {
+        "where": {
+          "active": true
+        },
+        "limit": 10
       }
     }
   ]

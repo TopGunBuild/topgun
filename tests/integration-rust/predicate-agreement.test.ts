@@ -260,13 +260,13 @@ describe('Integration: a filter means the same on the client and the server', ()
     expect(keysOf(failure.localData)).toEqual(keysOf(online));
   });
 
-  test('over HTTP `/sync` `_key` is a field of the record', async () => {
+  test('over HTTP `/sync` `_key` is the key of the record, as over a WebSocket', async () => {
     const mapName = 'http-key';
     await put([
       { mapName, key: 'k', value: { n: 1, _key: 'own', a: { b: 1 } } },
       { mapName, key: 'own', value: { n: 2, a: { b: 2 } } },
     ]);
-    const found = async (filter: Record<string, unknown>) => {
+    const found = async (where: Record<string, unknown>) => {
       const response = await fetch(`http://localhost:${server.port}/sync`, {
         method: 'POST',
         headers: {
@@ -277,17 +277,17 @@ describe('Integration: a filter means the same on the client and the server', ()
           serialize({
             clientId: 'http-reader',
             clientHlc: { millis: Date.now(), counter: 0, nodeId: 'http-reader' },
-            queries: [{ queryId: 'q', mapName, filter }],
+            queries: [{ queryId: 'q', mapName, query: { where } }],
           }),
         ),
       });
-      const answer = deserialize<{ queryResults: { results: { n: number }[] }[] }>(
+      const answer = deserialize<{ queryResults: { results: { value: { n: number } }[] }[] }>(
         new Uint8Array(await response.arrayBuffer()),
       );
-      return answer.queryResults[0].results.map((row) => row.n);
+      return answer.queryResults[0].results.map((row) => row.value.n);
     };
-    expect(await found({ _key: 'own' })).toEqual([1]);
-    expect(await found({ _key: 'k' })).toEqual([]);
+    expect(await found({ _key: 'own' })).toEqual([2]);
+    expect(await found({ _key: 'k' })).toEqual([1]);
     expect(await found({ 'a.b': 2 })).toEqual([2]);
   });
 

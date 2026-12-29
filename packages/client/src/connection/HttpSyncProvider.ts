@@ -1,4 +1,3 @@
-import type { Timestamp } from '@topgunbuild/core';
 import { HLC, serialize, deserialize } from '@topgunbuild/core';
 import type {
   IConnectionProvider,
@@ -50,10 +49,12 @@ export interface HttpSyncProviderConfig {
   authToken?: string;
   /** Polling interval in milliseconds (default: 5000) */
   pollIntervalMs?: number;
-  /** HTTP request timeout in milliseconds (default: 30000) */
+  /**
+   * HTTP request timeout in milliseconds (default: 30000). Below the 20 s that the
+   * server gives the queries of a request, a slow query ends the whole request, and the
+   * writes beside it are sent again.
+   */
   requestTimeoutMs?: number;
-  /** Map names to sync deltas for on each poll */
-  syncMaps?: string[];
   /** Custom fetch implementation for testing or platform compatibility */
   fetchImpl?: typeof fetch;
 }
@@ -62,6 +63,10 @@ export interface HttpSyncProviderConfig {
 interface Session {
   /** The request in flight; a session has at most one. */
   inFlight?: Promise<void>;
+  /** Whether the request in flight is one made at once, not a poll. */
+  follows?: boolean;
+  /** A poll was due while such a request was in flight. */
+  due?: boolean;
   /** Fails the request in flight at once, whatever its `fetch` does. */
   endRequest?: (reason: Error) => void;
 }
@@ -72,6 +77,9 @@ interface OpsFrame {
   ops: any[];
   size: number;
 }
+
+/** Frames an ordinary engine sends unasked, and HTTP has another way or no use for. */
+const QUIET_FRAMES = new Set(['AUTH', 'SYNC_INIT', 'ORMAP_SYNC_INIT', 'QUERY_SYNC_INIT']);
 
 /** The ids of `ops`; an op without one is left out. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- operation shapes vary by type; only the id is read
@@ -86,9 +94,9 @@ const idsOf = (ops: any[]): string[] =>
  * polling intervals. Responses are translated back into synthetic message
  * events that SyncEngine understands.
  *
- * This provider is completely stateless on the server side -- each request
- * carries the client's HLC state and the server computes deltas without
- * maintaining per-client state.
+ * The server keeps nothing of this client between two requests, so writes go
+ * up and queries come back: a live query is asked again, whole, with every
+ * poll. Changes of maps are not brought.
  *
  * It recovers by itself: from `connect()` to `close()` it polls, whatever the
  * polls give, and the first answered one after a failure establishes the
@@ -107,7 +115,6 @@ export class HttpSyncProvider implements IConnectionProvider {
   private readonly hlc: HLC;
   private readonly pollIntervalMs: number;
   private readonly requestTimeoutMs: number;
-  private readonly syncMaps: string[];
   private readonly fetchImpl: typeof fetch;
 
   private authToken: string;
@@ -130,18 +137,19 @@ export class HttpSyncProvider implements IConnectionProvider {
    * failed request would lose it.
    */
   private pendingFloors = new Map<string, number>();
-  /** Queued one-shot queries to send on next poll */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query payload shape varies per query type; deserialized and dispatched at the handler layer
-  private pendingQueries: any[] = [];
+  /** The open queries by id: a live one is asked with every poll, a one-shot once. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the payload of a QUERY_SUB frame, passed on as it is
+  private queries = new Map<string, any>();
+  /** The ids of `queries` that the next request asks. */
+  private unasked = new Set<string>();
+  /** The kinds of frames that were dropped, each reported once. */
+  private droppedTypes = new Set<string>();
   /**
    * Ids of the ops queued here or in the request in flight. The engine flushes
    * on every establishment and resends what stays unanswered, while the same op
    * may still wait here behind a slow or failed request.
    */
   private heldOpIds: Set<string> = new Set();
-
-  /** Per-map last sync timestamps for delta tracking */
-  private lastSyncTimestamps: Map<string, Timestamp> = new Map();
 
   /** The open session; one that is not this is over, and nothing of it may act. */
   private session: Session | null = null;
@@ -157,7 +165,6 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.authToken = config.authToken || '';
     this.pollIntervalMs = config.pollIntervalMs ?? 5000;
     this.requestTimeoutMs = config.requestTimeoutMs ?? 30000;
-    this.syncMaps = config.syncMaps || [];
     this.fetchImpl = config.fetchImpl || globalThis.fetch.bind(globalThis);
   }
 
@@ -236,10 +243,9 @@ export class HttpSyncProvider implements IConnectionProvider {
    *
    * Deserializes the msgpackr binary to extract the message type and routes:
    * - OP_BATCH / CLIENT_OP: queued as operations for next poll
-   * - AUTH: silently ignored (auth via HTTP header)
-   * - SYNC_INIT: silently ignored (HTTP uses timestamp-based deltas)
-   * - QUERY_SUB: queued as one-shot query for next poll
-   * - All other types: silently dropped with debug log
+   * - QUERY_SUB: asked at once, and a live one again with every poll until its
+   *   QUERY_UNSUB
+   * - All other types: dropped, with a warning for what the application asked for
    */
   send(data: ArrayBuffer | Uint8Array, _key?: string): void {
     try {
@@ -260,35 +266,35 @@ export class HttpSyncProvider implements IConnectionProvider {
           }
           break;
 
-        case 'AUTH':
-          // Auth handled via HTTP Authorization header, ignore
-          break;
-
-        case 'SYNC_INIT':
-          // HTTP uses timestamp-based deltas, not Merkle sync, ignore
-          break;
-
         case 'QUERY_SUB':
-          if (message.payload) {
-            this.pendingQueries.push({
-              queryId: message.payload.requestId || `q-${Date.now()}`,
-              mapName: message.payload.mapName || message.mapName,
-              filter: message.payload.query?.where || message.payload.where,
-              limit: message.payload.query?.limit || message.payload.limit,
-            });
-          }
+          this.queries.set(message.payload.queryId, message.payload);
+          this.unasked.add(message.payload.queryId);
+          // Somebody waits for its rows; those of one turn go together.
+          queueMicrotask(() => {
+            const { session } = this;
+            if (session && !session.inFlight && this.unasked.size > 0) this.poll(session, true);
+          });
+          break;
+
+        case 'QUERY_UNSUB':
+          this.queries.delete(message.payload.queryId);
+          this.unasked.delete(message.payload.queryId);
           break;
 
         default:
-          logger.debug(
-            { type: message.type },
-            'HTTP sync provider: unsupported message type dropped',
-          );
+          if (QUIET_FRAMES.has(message.type) || this.droppedTypes.has(message.type)) break;
+          this.droppedTypes.add(message.type);
+          logger.warn(`${message.type} is not sent over HTTP; it needs a WebSocket connection`);
           break;
       }
     } catch (err) {
       logger.warn({ err }, 'HTTP sync provider: failed to deserialize message');
     }
+  }
+
+  private dropQueries(): void {
+    this.queries.clear();
+    this.unasked.clear();
   }
 
   /** Keep each floor of a floors frame, merged by max with what is kept. */
@@ -337,7 +343,7 @@ export class HttpSyncProvider implements IConnectionProvider {
     this.session = null;
     this.stopPolling();
     this.pendingFrames = [];
-    this.pendingQueries = [];
+    this.dropQueries();
     this.firstGoesAlone = false;
     this.heldOpIds.clear();
     this.connected = false;
@@ -360,17 +366,21 @@ export class HttpSyncProvider implements IConnectionProvider {
    */
   private request(session: Session, follows = false): Promise<void> {
     if (this.session !== session) return Promise.reject(new Error('HttpSyncProvider closed'));
-    return (session.inFlight ??= this.doSyncRequest(session, follows));
+    // Where requests follow one another without a gap, one of them is the poll that was
+    // due: a poll alone asks the live queries again.
+    return (session.inFlight ??= this.doSyncRequest(session, follows && !session.due));
   }
 
   /**
-   * Send an HTTP sync request with queued operations and receive deltas.
+   * Send an HTTP sync request with queued operations and open queries.
    *
    * A request carries at least one frame and as many as stay within the bound of one
    * together: the server refuses a body above 2 MiB whole, and the same frames would
    * go first in the next request. One large op leaves no room for the queries.
    */
   private async doSyncRequest(session: Session, follows: boolean): Promise<void> {
+    session.follows = follows;
+    if (!follows) session.due = false;
     const isAlone = this.firstGoesAlone;
     let size = 0;
     const past = this.pendingFrames.findIndex(
@@ -378,23 +388,32 @@ export class HttpSyncProvider implements IConnectionProvider {
     );
     const frames = this.pendingFrames.splice(0, past < 0 ? Infinity : past);
     const operations = frames.flatMap((frame) => frame.ops);
+    // A request made at once carries the new queries, not those just asked again.
+    if (!follows) this.unasked = new Set(this.queries.keys());
+    // A 2.x server refuses the whole request without `filter`, and sends no row of its
+    // answer, which has no keys, with `limit: 0`. A 3.x server reads neither.
     const queries =
-      isAlone || frames[0]?.size > MAX_FRAME_BYTES ? [] : this.pendingQueries.splice(0);
+      isAlone || frames[0]?.size > MAX_FRAME_BYTES
+        ? []
+        : [...this.unasked].map((id) => ({ filter: null, limit: 0, ...this.queries.get(id) }));
+    for (const { queryId, snapshotOnly } of queries) {
+      this.unasked.delete(queryId);
+      if (snapshotOnly) this.queries.delete(queryId);
+    }
     // What the bound left out goes at once after the answer.
-    let goesOn = this.pendingFrames.length + this.pendingQueries.length > 0;
+    let goesOn = this.pendingFrames.length > 0;
     const floors = isAlone ? {} : Object.fromEntries(this.pendingFloors);
-    const syncMaps = isAlone ? [] : this.syncMaps;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
     let syncResponse: any;
     try {
-      syncResponse = await this.exchange(session, operations, queries, floors, syncMaps);
+      syncResponse = await this.exchange(session, operations, queries, floors);
     } catch (err) {
       if (this.session === session) {
         const [opId] = operations.length + queries.length === 1 ? idsOf(operations) : [];
         const is413 = opId !== undefined && (err as { status?: number }).status === 413;
         // The rest of the body may be what was too much. Without it the op is judged.
-        const isTooLarge = is413 && syncMaps.length + Object.keys(floors).length === 0;
+        const isTooLarge = is413 && Object.keys(floors).length === 0;
         this.firstGoesAlone = isAlone ? !isTooLarge : is413 && !isTooLarge;
         // The same ops go first in the next request. The server refuses a request
         // over its budget without taking tokens, so repeating it whole is what
@@ -440,6 +459,7 @@ export class HttpSyncProvider implements IConnectionProvider {
       this.emit(session, 'connected', 'http');
       if (recovered) this.emit(session, 'reconnected', 'http');
     }
+    goesOn ||= this.unasked.size > 0;
     if (goesOn && this.session === session && !session.inFlight) this.poll(session, true);
   }
 
@@ -468,19 +488,8 @@ export class HttpSyncProvider implements IConnectionProvider {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- query shapes vary by type
     queries: any[],
     floors: Record<string, number>,
-    mapNames: string[],
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- HTTP sync response is a msgpack-decoded object with optional fields
   ): Promise<any> {
-    // Build syncMaps with lastSyncTimestamp per map
-    const syncMaps = mapNames.map((mapName) => ({
-      mapName,
-      lastSyncTimestamp: this.lastSyncTimestamps.get(mapName) || {
-        millis: 0,
-        counter: 0,
-        nodeId: '',
-      },
-    }));
-
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- request body is a dynamic object assembled from optional fields; serialized to msgpack before sending
     const requestBody: any = {
       clientId: this.clientId,
@@ -489,9 +498,6 @@ export class HttpSyncProvider implements IConnectionProvider {
 
     if (operations.length > 0) {
       requestBody.operations = operations;
-    }
-    if (syncMaps.length > 0) {
-      requestBody.syncMaps = syncMaps;
     }
     if (queries.length > 0) {
       requestBody.queries = queries;
@@ -587,19 +593,10 @@ export class HttpSyncProvider implements IConnectionProvider {
       // WebSocket transport delivers, so SyncEngine sees ONE verdict model on both
       // transports and retirement needs no second code path.
       //
-      // `context` names the request item an entry is attributed to, and the two
-      // halves of a `/sync` response both write into it: the operations half puts
-      // an operation id there, the queries half puts a query id there (an RBAC read
-      // denial, a malformed cursor). Branching on presence alone would translate a
-      // denied READ into a refusal of a write that was never refused, so the
-      // translation is narrowed to ids THIS request actually sent as operations.
-      // Every other entry — batch-level, or attributed to a query — is left exactly
-      // as it was before per-op refusals existed: ignored by this provider.
-      //
-      // The two id namespaces are disjoint by construction (op ids are stringified
-      // op-log integers, query ids are UUIDs or `q-<millis>`), but that is a
-      // convention rather than a type, so an id claimed by both sets is ambiguous
-      // and is never retired.
+      // Only an entry whose `context` is an id THIS request sent as an operation
+      // refuses a write. Every other one is ignored: a batch-level entry has no
+      // `context`, and a 2.x server names a refused query there, whose id, a UUID,
+      // is never that of an op.
       //
       // An operation-attributed entry is always a permanent verdict: the server
       // fold attributes nothing else to a single operation. These are emitted
@@ -609,23 +606,8 @@ export class HttpSyncProvider implements IConnectionProvider {
       // are then the whole exchange.
       if (Array.isArray(syncResponse.errors)) {
         const sentOpIds = new Set(idsOf(operations));
-        const sentQueryIds = new Set<string>(
-          queries
-            .map((query) => query?.queryId)
-            .filter((id): id is string => typeof id === 'string' && id.length > 0),
-        );
         for (const error of syncResponse.errors) {
           const opId = error?.context;
-          if (typeof opId !== 'string' || opId.length === 0) continue;
-          if (sentQueryIds.has(opId)) {
-            if (sentOpIds.has(opId)) {
-              logger.warn(
-                { context: opId },
-                'HTTP sync provider: error context names both an operation and a query, not retiring',
-              );
-            }
-            continue;
-          }
           if (!sentOpIds.has(opId)) continue;
           this.emitRefusal(
             session,
@@ -672,50 +654,27 @@ export class HttpSyncProvider implements IConnectionProvider {
       }
     });
 
-    // Process deltas as server events
-    for (const delta of Array.isArray(syncResponse.deltas) ? syncResponse.deltas : []) {
-      section('delta', () => {
-        // Emit each record as a server event
-        for (const record of delta.records) {
-          this.emit(
-            session,
-            'message',
-            'http',
-            serialize({
-              type: 'SERVER_EVENT',
-              payload: {
-                mapName: delta.mapName,
-                key: record.key,
-                record: record.record,
-                eventType: record.eventType,
-              },
-            }),
-          );
-        }
-        // Only now: a delta cut short by a broken record or a close() is asked for again.
-        if (this.session === session) {
-          this.lastSyncTimestamps.set(delta.mapName, delta.serverSyncTimestamp);
-        }
-      });
-    }
-
-    // Process query results
     section('queryResults', () => {
-      for (const result of syncResponse.queryResults ?? []) {
-        this.emit(
-          session,
-          'message',
-          'http',
-          serialize({
-            type: 'QUERY_RESP',
-            payload: {
-              requestId: result.queryId,
-              results: result.results,
-              hasMore: result.hasMore,
-              nextCursor: result.nextCursor,
-            },
-          }),
-        );
+      const answers = new Map(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each is the payload of a QUERY_RESP, or the item of a 2.x server
+        (syncResponse.queryResults ?? []).map((item: any) => [item.queryId, item]),
+      );
+      for (const { queryId } of queries) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as above
+        const answer = answers.get(queryId) as any;
+        // A 3.x server answers every query, a good one with the status of its cursor and
+        // a failed one with a code. A 2.x server does neither, and may name a refused
+        // query in `errors` alone.
+        const payload =
+          answer?.cursorStatus || answer?.code
+            ? answer
+            : {
+                queryId,
+                results: [],
+                code: 'QUERY_FAILED',
+                error: 'queries over HTTP need a 3.x server',
+              };
+        this.emit(session, 'message', 'http', serialize({ type: 'QUERY_RESP', payload }));
       }
     });
   }
@@ -726,7 +685,7 @@ export class HttpSyncProvider implements IConnectionProvider {
    * would travel beside its own re-subscription.
    */
   private loseConnection(session: Session): void {
-    this.pendingQueries = [];
+    this.dropQueries();
     if (!this.connected) return;
     this.connected = false;
     this.emit(session, 'disconnected', 'http');
@@ -746,6 +705,8 @@ export class HttpSyncProvider implements IConnectionProvider {
     // clears it (stopPolling), and then nothing of this provider is left.
     this.pollTimer = setInterval(() => {
       if (!session.inFlight) this.poll(session);
+      // A slow poll is not made up for: it asks the live queries itself.
+      else if (session.follows) session.due = true;
     }, this.pollIntervalMs);
   }
 

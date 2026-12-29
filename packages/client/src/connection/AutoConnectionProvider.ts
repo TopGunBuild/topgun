@@ -27,8 +27,6 @@ export interface AutoConnectionProviderConfig {
   httpOnly?: boolean;
   /** HTTP polling interval in ms (default: 5000) */
   httpPollIntervalMs?: number;
-  /** Map names to sync via HTTP */
-  syncMaps?: string[];
   /** Custom fetch implementation for HTTP mode */
   fetchImpl?: typeof fetch;
   /**
@@ -166,7 +164,6 @@ export class AutoConnectionProvider implements IConnectionProvider {
       hlc: this.config.hlc,
       authToken: this.config.authToken,
       pollIntervalMs: this.config.httpPollIntervalMs,
-      syncMaps: this.config.syncMaps,
       fetchImpl: this.config.fetchImpl,
     });
 

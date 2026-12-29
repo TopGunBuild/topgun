@@ -19,13 +19,14 @@ use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use bytes::Bytes;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use topgun_core::hash_to_partition;
-use topgun_core::messages::base::{OpOriginFloors, Query};
+use topgun_core::messages::base::OpOriginFloors;
 use topgun_core::messages::{
-    HttpQueryRequest, HttpQueryResult, HttpSyncAck, HttpSyncError, HttpSyncRequest,
-    HttpSyncResponse,
+    HttpSyncAck, HttpSyncError, HttpSyncRequest, HttpSyncResponse, Message, QueryRespPayload,
+    QuerySubMessage,
 };
-use topgun_core::types::tenant_owns;
 use topgun_core::Timestamp;
 
 use super::websocket::{
@@ -36,18 +37,13 @@ use super::AppState;
 use crate::network::rate_limit::{
     client_address, CallerKeys, Charge, METRIC_OP_RATE_REFUSALS_TOTAL,
 };
-use crate::query::cursor::{
-    build_next_cursor, decode_cursor, is_after_cursor, validate_cursor_expiry,
-};
 use crate::service::dispatch::PartitionDispatcher;
-use crate::service::domain::predicate::{evaluate_where, execute_query, value_to_rmpv};
-use crate::service::middleware::authorization::is_reserved_map_name;
-use crate::service::operation::{CallerOrigin, OpVerdict};
-use crate::service::policy::{
-    GateDecision, PermissionAction, PolicyDecision, PolicyEvaluator, PolicyStore,
+use crate::service::domain::query::{
+    count_query_sub_failure, query_sub_failed, unreadable_query, UnreadableQuery,
 };
-use crate::storage::factory::RecordStoreFactory;
-use crate::storage::record::RecordValue;
+use crate::service::operation::{
+    CallerOrigin, OpVerdict, Operation, OperationError, SubscribeSlot,
+};
 
 // ---------------------------------------------------------------------------
 // ClientAuthError
@@ -378,255 +374,120 @@ async fn dispatch_operations(
     });
 }
 
-/// Executes one-shot queries directly against the record stores and the data store, bypassing the
-/// partition dispatcher pipeline to avoid unnecessary operation overhead for reads.
-///
-/// Each query reads the map through `RecordStoreFactory::scan_merged`, so records
-/// that are stored but not resident (after a restart or eviction) are served too
-/// (TG-READ-001). A failed scan answers that query with a 500 error entry.
-#[allow(clippy::too_many_lines)]
+/// How long the queries of one request may take together, counted from where the
+/// handler began. It is below the 30 s after which the HTTP layer drops the
+/// handler: by then the request's operations are stored, and with their
+/// acknowledgement lost the client would send them again.
+const QUERIES_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Answers the queries of a request, one after the other, each as the one-shot
+/// `QUERY_SUB` the WebSocket serves (TG-LIVE-006). Returns one item for each
+/// query with a readable `queryId`, in the order asked; one without could not be
+/// told from the others and is skipped.
 async fn dispatch_queries(
-    queries: Vec<HttpQueryRequest>,
-    store_factory: &RecordStoreFactory,
+    items: Vec<rmpv::Value>,
+    classify_svc: &crate::service::classify::OperationService,
+    dispatcher: &Arc<PartitionDispatcher>,
+    caller_origin: CallerOrigin,
     principal: Option<&topgun_core::Principal>,
-    policy_store: Option<&Arc<dyn PolicyStore>>,
-    admin_subjects: &Arc<std::collections::HashSet<String>>,
-    tenancy: bool,
-    response: &mut HttpSyncResponse,
-) {
-    for q in queries {
-        let map_name = q.map_name.clone();
-
-        // The reserved maps are never served to a client, and with tenancy on a
-        // query is served only for a map its principal's tenant owns
-        // (TG-TEN-001). Both are decided before the policy gate, which runs only
-        // when a policy store is wired, so neither an unwired or never-configured
-        // store nor the admin-subject bypass can widen them.
-        let outside_boundary = is_reserved_map_name(&map_name)
-            || (tenancy
-                && !principal
-                    .and_then(|p| p.tenant.as_deref())
-                    .is_some_and(|tenant| tenant_owns(tenant, &map_name)));
-
-        // RBAC map-level read access check. The admin bypass is anchored to the
-        // server-trusted admin-subject allow-list (never to a roles claim), so the
-        // evaluator is built with the same allow-list the middleware uses.
-        let deny_read = outside_boundary
-            || match policy_store {
-                None => false,
-                Some(store) => {
-                    let evaluator = PolicyEvaluator::with_admin_subjects(
-                        Arc::clone(store),
-                        Arc::clone(admin_subjects),
-                    );
-                    // Single fail-closed gate shared with the authorization middleware.
-                    // AllowAll = never-configured store (allow the read for backward
-                    // compat); Evaluate = configured store, enforce policy (default-deny
-                    // even if rules were deleted); Deny = store read failure, reject the
-                    // read rather than silently open access on a backend outage.
-                    match evaluator.should_evaluate().await {
-                        GateDecision::AllowAll => false,
-                        GateDecision::Evaluate => {
-                            let decision = evaluator
-                                .evaluate(
-                                    principal,
-                                    PermissionAction::Read,
-                                    &map_name,
-                                    &rmpv::Value::Nil,
-                                )
-                                .await;
-                            decision == PolicyDecision::Deny
-                        }
-                        GateDecision::Deny => true,
-                    }
-                }
-            };
-        if deny_read {
-            let errors = response.errors.get_or_insert_with(Vec::new);
-            errors.push(HttpSyncError {
-                code: 403,
-                message: "access denied".into(),
-                context: Some(q.query_id.clone()),
-            });
-            // Skip adding any queryResults entry for this denied query.
+    deadline: Instant,
+) -> Vec<QueryRespPayload> {
+    let mut answers = Vec::new();
+    for item in items {
+        let Some(query_id) = query_id_of(&item) else {
             continue;
-        }
-
-        // Build a Query struct from the filter field.
-        // filter is a MsgPack Map -> use it as a where-clause (field equality).
-        // filter is Nil/anything else -> match all (no filter).
-        let where_clause: Option<HashMap<String, rmpv::Value>> =
-            if let rmpv::Value::Map(ref pairs) = q.filter {
-                let map: HashMap<String, rmpv::Value> = pairs
-                    .iter()
-                    .filter_map(|(k, v)| k.as_str().map(|s| (s.to_string(), v.clone())))
-                    .collect();
-                Some(map)
-            } else {
-                None
-            };
-
-        // Every stored record of the map, resident or not (TG-READ-001). Only
-        // the LWW rows that match are kept, so the retained set is the result,
-        // not the map.
-        let mut entries: Vec<(String, rmpv::Value)> = Vec::new();
-        let scanned = store_factory
-            .scan_merged(&map_name, &mut |key, value| {
-                if let RecordValue::Lww { value, .. } = value {
-                    let row = value_to_rmpv(value);
-                    if where_clause
-                        .as_ref()
-                        .is_none_or(|wh| evaluate_where(wh, &row))
-                    {
-                        entries.push((key.to_string(), row));
-                    }
-                }
-            })
-            .await;
-        if let Err(error) = scanned {
-            // A partial or resident-only answer would look complete to the
-            // client, so the query fails as a whole.
-            tracing::warn!(map = %map_name, error = %error, "http sync: store scan for a query failed");
-            let errors = response.errors.get_or_insert_with(Vec::new);
-            errors.push(HttpSyncError {
-                code: 500,
-                message: "store scan failed".into(),
-                context: Some(q.query_id.clone()),
-            });
-            continue;
-        }
-
-        let query = Query {
-            r#where: where_clause,
-            predicate: None,
-            // Do not pass limit/cursor/sort to execute_query; apply pagination manually.
-            limit: None,
-            cursor: None,
-            sort: None,
-            group_by: None,
-            aggregations: None,
         };
-
-        // Execute the query synchronously against the collected entries.
-        // Sort by key for stable cursor-based pagination when no explicit sort is given.
-        let mut filtered = execute_query(entries, &query);
-        filtered.sort_by(|a, b| a.key.cmp(&b.key));
-
-        // Current timestamp for cursor generation and expiry validation.
-        let now_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(i64::MAX);
-
-        // Determine pagination strategy: cursor takes precedence over offset.
-        let (page_entries, has_more, next_cursor) = if let Some(ref cursor_str) = q.cursor {
-            // --- Cursor-based pagination ---
-            let Some(cursor_data) = decode_cursor(cursor_str) else {
-                // Malformed cursor: return a 400 error and skip this query.
-                let errors = response.errors.get_or_insert_with(Vec::new);
-                errors.push(HttpSyncError {
-                    code: 400,
-                    message: "invalid or expired cursor".into(),
-                    context: Some(q.query_id.clone()),
-                });
-                continue;
-            };
-
-            // Validate cursor expiry: cursors older than 10 minutes are rejected.
-            if !validate_cursor_expiry(&cursor_data, now_ms) {
-                let errors = response.errors.get_or_insert_with(Vec::new);
-                errors.push(HttpSyncError {
-                    code: 400,
-                    message: "invalid or expired cursor".into(),
-                    context: Some(q.query_id.clone()),
-                });
-                continue;
-            }
-
-            // Filter to only entries strictly after the cursor position.
-            let after_cursor: Vec<_> = filtered
-                .into_iter()
-                .filter(|entry| is_after_cursor(&entry.key, &entry.value, &cursor_data))
-                .collect();
-
-            let total_after = after_cursor.len();
-
-            if let Some(limit) = q.limit {
-                let lim = limit as usize;
-                let truncated = total_after > lim;
-                let page_entries: Vec<_> = after_cursor.into_iter().take(lim).collect();
-
-                // Use the shared emission helper with the incoming cursor's hashes so the
-                // follow-up page uses the same predicate/sort context as the current page.
-                let nc = if truncated {
-                    page_entries.last().map(|last| {
-                        build_next_cursor(
-                            &last.key,
-                            &last.value,
-                            &cursor_data.sort_values,
-                            cursor_data.predicate_hash,
-                            cursor_data.sort_hash,
-                            now_ms,
-                        )
-                    })
-                } else {
-                    None
-                };
-
-                let values: Vec<rmpv::Value> = page_entries.into_iter().map(|e| e.value).collect();
-                (values, Some(truncated), nc)
-            } else {
-                // No limit: return all results after cursor, no next_cursor needed.
-                let values: Vec<rmpv::Value> = after_cursor.into_iter().map(|e| e.value).collect();
-                (values, None, None)
-            }
-        } else {
-            // --- Offset-based pagination (backward compatible) ---
-            let total_filtered = filtered.len();
-            let offset = q.offset.unwrap_or(0) as usize;
-
-            if let Some(limit) = q.limit {
-                let lim = limit as usize;
-                // Keep entries as QueryResultEntry to access keys for cursor generation.
-                let page_entries: Vec<_> = filtered.into_iter().skip(offset).take(lim).collect();
-                let truncated = total_filtered > offset + lim;
-
-                // Offset-based pagination uses an empty sort template (key tie-break only)
-                // and hard-coded 0/0 hashes because offset cursors do not validate hashes
-                // via CursorProcessor — they rely solely on the last_key position.
-                let nc = if truncated {
-                    page_entries
-                        .last()
-                        .map(|last| build_next_cursor(&last.key, &last.value, &[], 0, 0, now_ms))
-                } else {
-                    None
-                };
-
-                let values: Vec<rmpv::Value> = page_entries.into_iter().map(|e| e.value).collect();
-                (values, Some(truncated), nc)
-            } else {
-                let values: Vec<rmpv::Value> = filtered
-                    .into_iter()
-                    .skip(offset)
-                    .map(|entry| entry.value)
-                    .collect();
-                (values, None, None)
-            }
-        };
-
-        let result = HttpQueryResult {
-            query_id: q.query_id,
-            results: page_entries,
-            has_more,
-            next_cursor,
-        };
-
-        let query_results = response.query_results.get_or_insert_with(Vec::new);
-        query_results.push(result);
+        answers.push(match decode_query(item) {
+            None => unreadable_query(&query_id, UnreadableQuery::Frame),
+            Some(query) => answer_query(
+                query,
+                classify_svc,
+                dispatcher,
+                caller_origin,
+                principal,
+                deadline,
+            )
+            .await
+            // Whoever builds a failure counts it: one that arrives as an answer
+            // was counted by the query's own task.
+            .unwrap_or_else(|error| {
+                count_query_sub_failure(&error);
+                query_sub_failed(&query_id, &error)
+            }),
+        });
     }
+    answers
+}
+
+/// The `queryId` of an item of `queries`, if it is a string.
+fn query_id_of(item: &rmpv::Value) -> Option<String> {
+    let (_, id) = item
+        .as_map()?
+        .iter()
+        .find(|(name, _)| name.as_str() == Some("queryId"))?;
+    id.as_str().map(str::to_string)
+}
+
+/// `item` as a one-shot `QUERY_SUB`; `None` if this server cannot read it. It is
+/// put back into the frame a socket would bring it in, so that both transports
+/// read the same queries.
+fn decode_query(item: rmpv::Value) -> Option<QuerySubMessage> {
+    let frame = rmpv::Value::Map(vec![
+        ("type".into(), "QUERY_SUB".into()),
+        ("payload".into(), item),
+    ]);
+    let bytes = rmp_serde::to_vec_named(&frame).ok()?;
+    match super::decode::decode_depth_checked::<Message>(&bytes) {
+        Ok(Message::QuerySub(mut query)) => {
+            // One answer is all a request can take.
+            query.payload.snapshot_only = true;
+            Some(query)
+        }
+        _ => None,
+    }
+}
+
+/// Dispatches one query and waits for its answer, or for `deadline`.
+async fn answer_query(
+    query: QuerySubMessage,
+    classify_svc: &crate::service::classify::OperationService,
+    dispatcher: &Arc<PartitionDispatcher>,
+    caller_origin: CallerOrigin,
+    principal: Option<&topgun_core::Principal>,
+    deadline: Instant,
+) -> Result<QueryRespPayload, OperationError> {
+    let overdue = || OperationError::Timeout {
+        timeout_ms: u64::try_from(QUERIES_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+    };
+    // `timeout_at` polls once also when the time is up, which would start it.
+    if Instant::now() >= deadline {
+        return Err(overdue());
+    }
+    let mut op = classify_svc
+        .classify(Message::QuerySub(query), None, caller_origin)
+        .map_err(|e| OperationError::Internal(anyhow::anyhow!("{e:?}")))?;
+    // The authorization middleware reads it, for the policies and the tenant.
+    if let Some(principal) = principal {
+        op.set_principal(principal.clone());
+    }
+    let (answer, answered) = oneshot::channel();
+    if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+        // No copy stays here: with one left, a sender lost on the way would be
+        // noticed only at the deadline.
+        ctx.subscribe_slot = Some(SubscribeSlot::for_answer(answer));
+    }
+    // At the deadline, and when the request is dropped, the receiver goes with
+    // this future, which is what ends the query's task and its scan.
+    tokio::time::timeout_at(deadline, async {
+        // First the dispatch, alone: a refused operation drops the sender before
+        // its error gets here, and the lost sender would hide the reason.
+        dispatcher.dispatch(op).await?;
+        answered.await.map_err(|_| {
+            OperationError::Internal(anyhow::anyhow!("the query ended without an answer"))
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err(overdue()))
 }
 
 /// What a `/sync` request costs the caller's op budget (`TG-RATE-002`): one for
@@ -634,8 +495,8 @@ async fn dispatch_queries(
 /// carries, at least one, so a poll that carries none of them is bounded too.
 /// A floors entry of an authenticated request inserts replay evidence like an
 /// applied op, so every entry is charged like one, whether or not the request
-/// is authenticated (`TG-SYNC-005` (i)). `sync_maps` and `searches` are not dispatched,
-/// so they are not charged.
+/// is authenticated (`TG-SYNC-005` (i)). A query is charged before it is decoded,
+/// so one that cannot be read costs the same.
 fn sync_cost(request: &HttpSyncRequest) -> u32 {
     let operations = request.operations.as_ref().map_or(0, Vec::len);
     let floors = request
@@ -656,9 +517,9 @@ fn saturating_cost(operations: usize, queries: usize) -> u32 {
 
 /// The answer to a request the caller's op budget does not cover.
 ///
-/// A status, not an in-body error: a client puts the operations and the queries
-/// of a request back in its queues when the request fails, and an in-body error
-/// would leave the queries unanswered.
+/// A status, not an in-body error: a client puts the operations of a request
+/// back in its queue and asks its queries again when the request fails, and an
+/// in-body error would leave the queries unanswered.
 fn rate_limited_response(retry_after: Duration) -> axum::response::Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -673,10 +534,11 @@ fn rate_limited_response(retry_after: Duration) -> axum::response::Response {
 
 /// Handles POST /sync requests with `MsgPack`-encoded bodies.
 ///
-/// Decodes the request body as `HttpSyncRequest`, dispatches operations through
-/// the `OperationService`/`PartitionDispatcher` pipeline, and returns an
-/// `HttpSyncResponse` with the server's current HLC timestamp and an ack for
-/// any submitted operations.
+/// Decodes the request body as `HttpSyncRequest`, dispatches its operations and
+/// then its queries through the `OperationService`/`PartitionDispatcher`
+/// pipeline, and returns an `HttpSyncResponse` with the server's current HLC
+/// timestamp, an ack for any submitted operations and one item for each query.
+/// The queries have [`QUERIES_DEADLINE`] together, so they never hold up the ack.
 ///
 /// Returns HTTP 401 with a JSON error body when the server has a `jwt_secret`,
 /// or sets `require_auth`, and the request carries no valid Bearer JWT
@@ -700,6 +562,8 @@ pub async fn http_sync_handler(
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> impl IntoResponse {
+    let queries_deadline = Instant::now() + QUERIES_DEADLINE;
+
     // A server with a secret asks for a token here as its WebSocket handshake
     // does, or this route would be the way around it (`TG-AUTH-003`). An
     // embedder can ask for one through `require_auth` as well; the server
@@ -805,19 +669,18 @@ pub async fn http_sync_handler(
         .await;
     }
 
+    // After the operations, so that a query sees those of its own request.
     if let Some(queries) = request.queries {
-        if let Some(store_factory) = state.store_factory.as_ref() {
-            dispatch_queries(
-                queries,
-                store_factory,
-                principal.as_ref(),
-                state.policy_store.as_ref(),
-                &state.admin_subjects,
-                state.config.tenant_claim.is_some(),
-                &mut http_response,
-            )
-            .await;
-        }
+        let answers = dispatch_queries(
+            queries,
+            classify_svc,
+            dispatcher,
+            caller_origin,
+            principal.as_ref(),
+            queries_deadline,
+        )
+        .await;
+        http_response.query_results = (!answers.is_empty()).then_some(answers);
     }
 
     msgpack_response(&http_response)
@@ -855,8 +718,6 @@ mod tests {
     use super::*;
     use crate::network::handlers::auth::AuthHandler;
     use crate::network::NetworkConfig;
-    use crate::query::cursor::{decode_cursor, encode_cursor, CursorData, SortValue};
-    use crate::storage::key_writer::KeyWriteToken;
     use arc_swap::ArcSwap;
     use jsonwebtoken::{EncodingKey, Header};
     use serde::Serialize;
@@ -1320,554 +1181,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // dispatch_queries tests (R4)
-    // -----------------------------------------------------------------------
-
-    use crate::storage::datastores::NullDataStore;
-    use crate::storage::factory::RecordStoreFactory;
-    use crate::storage::impls::StorageConfig;
-    use crate::storage::record::RecordValue as StoreRecordValue;
-    use crate::storage::record_store::CallerProvenance;
-    use topgun_core::hlc::Timestamp as HlcTimestamp;
-    use topgun_core::messages::HttpQueryRequest as QueryReq;
-    use topgun_core::types::Value as TgValue;
-
-    /// Helper to build a minimal AppState with a pre-seeded RecordStoreFactory.
-    ///
-    /// Seeds `map_name` with `records` (key -> string value) into partition 0.
-    async fn state_with_map_data(map_name: &str, records: Vec<(&str, &str)>) -> AppState {
-        let factory = Arc::new(RecordStoreFactory::new(
-            StorageConfig::default(),
-            Arc::new(NullDataStore),
-            Vec::new(),
-        ));
-        let store = factory.get_or_create(map_name, 0);
-        for (key, val) in records {
-            store
-                .put(
-                    &KeyWriteToken::for_test(store.name(), key),
-                    key,
-                    StoreRecordValue::Lww {
-                        value: TgValue::Map(
-                            [("name".to_string(), TgValue::String(val.to_string()))]
-                                .into_iter()
-                                .collect(),
-                        ),
-                        timestamp: HlcTimestamp {
-                            millis: 1_000_000,
-                            counter: 0,
-                            node_id: "node-1".to_string(),
-                        },
-                        ttl_ms: None,
-                    },
-                    CallerProvenance::Client,
-                )
-                .await
-                .expect("seeding store should not fail");
-        }
-        AppState {
-            store_factory: Some(factory),
-            ..AppState::for_test()
-        }
-    }
-
-    /// Executes a dispatch_queries call directly and returns the response.
-    async fn run_dispatch_queries(queries: Vec<QueryReq>, state: &AppState) -> HttpSyncResponse {
-        let mut response = HttpSyncResponse::default();
-        if let Some(sf) = state.store_factory.as_ref() {
-            dispatch_queries(
-                queries,
-                sf,
-                None,
-                state.policy_store.as_ref(),
-                &state.admin_subjects,
-                false,
-                &mut response,
-            )
-            .await;
-        }
-        response
-    }
-
-    /// AC7 (TG-READ-001): a query whose store scan fails gets a 500 error entry
-    /// and no result entry, and another query of the same request is served
-    /// from the store.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_store_scan_fails_only_its_own_query() {
-        use crate::storage::factory::test_store::TestStore;
-        use crate::storage::impls::StorageConfig;
-
-        let store = Arc::new(TestStore::new(100));
-        store.fail_scans("bad", true);
-        store.put_row(
-            "good",
-            "g1",
-            RecordValue::Lww {
-                value: topgun_core::types::Value::Map(std::collections::BTreeMap::from([(
-                    "name".to_string(),
-                    topgun_core::types::Value::String("Good".to_string()),
-                )])),
-                timestamp: Timestamp {
-                    millis: 1_000,
-                    counter: 0,
-                    node_id: "n".to_string(),
-                },
-                ttl_ms: None,
-            },
-        );
-        let factory = Arc::new(RecordStoreFactory::new(
-            StorageConfig::default(),
-            store,
-            Vec::new(),
-        ));
-        let state = AppState {
-            store_factory: Some(factory),
-            ..AppState::for_test()
-        };
-        let query = |id: &str, map: &str| QueryReq {
-            query_id: id.to_string(),
-            map_name: map.to_string(),
-            filter: rmpv::Value::Nil,
-            limit: None,
-            offset: None,
-            cursor: None,
-        };
-
-        let response =
-            run_dispatch_queries(vec![query("qbad", "bad"), query("qgood", "good")], &state).await;
-
-        let errors = response.errors.expect("the bad query must answer an error");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code, 500);
-        assert_eq!(errors[0].context.as_deref(), Some("qbad"));
-        let results = response.query_results.expect("the good query answers");
-        assert!(
-            results.iter().all(|r| r.query_id != "qbad"),
-            "the bad query must have no result entry"
-        );
-        let good = results
-            .iter()
-            .find(|r| r.query_id == "qgood")
-            .expect("the good query has a result entry");
-        assert_eq!(good.results.len(), 1, "{:?}", good.results);
-    }
-
-    /// Query with a matching where-filter returns only the matching records.
-    #[tokio::test]
-    async fn query_returns_matching_results() {
-        let state = state_with_map_data(
-            "users",
-            vec![("alice", "Alice"), ("bob", "Bob"), ("charlie", "Charlie")],
-        )
-        .await;
-
-        // Filter: name == "Alice"
-        let filter = rmpv::Value::Map(vec![(
-            rmpv::Value::String("name".into()),
-            rmpv::Value::String("Alice".into()),
-        )]);
-        let query = QueryReq {
-            query_id: "q1".to_string(),
-            map_name: "users".to_string(),
-            filter,
-            limit: None,
-            offset: None,
-            cursor: None,
-        };
-
-        let response = run_dispatch_queries(vec![query], &state).await;
-        let results = response
-            .query_results
-            .expect("queryResults must be present");
-        assert_eq!(results.len(), 1, "should have one query result entry");
-        assert_eq!(results[0].query_id, "q1");
-        assert_eq!(
-            results[0].results.len(),
-            1,
-            "filter should return exactly 1 matching record"
-        );
-    }
-
-    /// Query against a non-existent map returns empty results, not an error.
-    #[tokio::test]
-    async fn query_empty_map_returns_empty_results() {
-        let state = state_with_map_data("users", vec![]).await;
-
-        let query = QueryReq {
-            query_id: "q-empty".to_string(),
-            map_name: "nonexistent-map".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: None,
-            offset: None,
-            cursor: None,
-        };
-
-        let response = run_dispatch_queries(vec![query], &state).await;
-        // No error entries.
-        assert!(
-            response.errors.is_none(),
-            "missing map must not produce errors"
-        );
-        let results = response
-            .query_results
-            .expect("queryResults must be present");
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results[0].results.len(),
-            0,
-            "empty map returns empty results array"
-        );
-    }
-
-    /// Query with limit and offset paginates correctly, with hasMore = true.
-    #[tokio::test]
-    async fn query_with_limit_and_offset() {
-        // 5 records: a, b, c, d, e
-        let state = state_with_map_data(
-            "items",
-            vec![("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")],
-        )
-        .await;
-
-        // limit=2, offset=1 → skip 1, take 2. With 5 total, has_more should be true (5 > 1+2).
-        let query = QueryReq {
-            query_id: "q-page".to_string(),
-            map_name: "items".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: Some(1),
-            cursor: None,
-        };
-
-        let response = run_dispatch_queries(vec![query], &state).await;
-        let results = response
-            .query_results
-            .expect("queryResults must be present");
-        assert_eq!(results.len(), 1);
-        let qr = &results[0];
-        assert_eq!(qr.results.len(), 2, "limit=2 must return exactly 2 records");
-        assert_eq!(
-            qr.has_more,
-            Some(true),
-            "has_more must be true when more records exist beyond the page"
-        );
-    }
-
-    /// Query with Nil filter returns all records in the map.
-    #[tokio::test]
-    async fn query_no_filter_returns_all() {
-        let state = state_with_map_data(
-            "products",
-            vec![("p1", "Widget"), ("p2", "Gadget"), ("p3", "Gizmo")],
-        )
-        .await;
-
-        let query = QueryReq {
-            query_id: "q-all".to_string(),
-            map_name: "products".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: None,
-            offset: None,
-            cursor: None,
-        };
-
-        let response = run_dispatch_queries(vec![query], &state).await;
-        let results = response
-            .query_results
-            .expect("queryResults must be present");
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results[0].results.len(),
-            3,
-            "nil filter should return all 3 records"
-        );
-        assert!(
-            results[0].has_more.is_none(),
-            "has_more must be None when no limit is set"
-        );
-    }
-
-    /// When store_factory is None, queries are silently skipped and queryResults is None.
-    #[tokio::test]
-    async fn query_skipped_when_no_store_factory() {
-        let state = test_state(); // store_factory = None
-
-        let req = HttpSyncRequest {
-            client_id: "c1".to_string(),
-            client_hlc: Timestamp {
-                millis: 1000,
-                counter: 0,
-                node_id: "n1".to_string(),
-            },
-            queries: Some(vec![QueryReq {
-                query_id: "q-skip".to_string(),
-                map_name: "users".to_string(),
-                filter: rmpv::Value::Nil,
-                limit: None,
-                offset: None,
-                cursor: None,
-            }]),
-            ..Default::default()
-        };
-        let body = Bytes::from(rmp_serde::to_vec_named(&req).unwrap());
-
-        let response = http_sync_handler(
-            State(state),
-            None,
-            axum::Extension(TokenPresence::Absent),
-            HeaderMap::new(),
-            None,
-            body,
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-
-        let body_bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let decoded: HttpSyncResponse = rmp_serde::from_slice(&body_bytes).unwrap();
-        assert!(
-            decoded.query_results.is_none(),
-            "queryResults must be None when store_factory is not wired"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // R5: Cursor-based pagination tests
-    // -----------------------------------------------------------------------
-
-    /// R5 test 1: Two-page cursor traversal returns all records without duplicates.
-    ///
-    /// Seeds 5 records (keys a–e). Queries with limit=2 to get page 1, extracts
-    /// next_cursor, then queries with that cursor + limit=2 to get page 2.
-    /// Verifies page 2 contains 2 records not in page 1, and that a third query
-    /// with the page-2 cursor returns the remaining 1 record.
-    #[tokio::test]
-    async fn query_with_cursor_paginates_correctly() {
-        // Records keyed a–e; key sort gives stable order: a, b, c, d, e.
-        let state = state_with_map_data(
-            "paged",
-            vec![("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")],
-        )
-        .await;
-
-        // Page 1: limit=2, no cursor → first 2 records.
-        let page1_query = QueryReq {
-            query_id: "p1".to_string(),
-            map_name: "paged".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: None,
-            cursor: None,
-        };
-        let resp1 = run_dispatch_queries(vec![page1_query], &state).await;
-        let results1 = resp1.query_results.expect("page 1 must have results");
-        let qr1 = &results1[0];
-        assert_eq!(qr1.results.len(), 2, "page 1 must have 2 results");
-        assert_eq!(qr1.has_more, Some(true), "has_more must be true for page 1");
-        let cursor1 = qr1
-            .next_cursor
-            .clone()
-            .expect("page 1 must have next_cursor");
-
-        // Page 2: use cursor from page 1.
-        let page2_query = QueryReq {
-            query_id: "p2".to_string(),
-            map_name: "paged".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: None,
-            cursor: Some(cursor1),
-        };
-        let resp2 = run_dispatch_queries(vec![page2_query], &state).await;
-        let results2 = resp2.query_results.expect("page 2 must have results");
-        let qr2 = &results2[0];
-        assert_eq!(qr2.results.len(), 2, "page 2 must have 2 results");
-        assert_eq!(qr2.has_more, Some(true), "has_more must be true for page 2");
-        let cursor2 = qr2
-            .next_cursor
-            .clone()
-            .expect("page 2 must have next_cursor");
-
-        // Page 3: use cursor from page 2, should get 1 remaining record.
-        let page3_query = QueryReq {
-            query_id: "p3".to_string(),
-            map_name: "paged".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: None,
-            cursor: Some(cursor2),
-        };
-        let resp3 = run_dispatch_queries(vec![page3_query], &state).await;
-        let results3 = resp3.query_results.expect("page 3 must have results");
-        let qr3 = &results3[0];
-        assert_eq!(qr3.results.len(), 1, "page 3 must have 1 remaining record");
-        assert_eq!(
-            qr3.has_more,
-            Some(false),
-            "has_more must be false for last page"
-        );
-        assert!(
-            qr3.next_cursor.is_none(),
-            "next_cursor must be None on last page"
-        );
-
-        // Verify no duplicates across pages.
-        let all_count = qr1.results.len() + qr2.results.len() + qr3.results.len();
-        assert_eq!(all_count, 5, "all 5 records must appear across pages");
-    }
-
-    /// R5 test 2: Invalid cursor string produces a 400 error for that query.
-    #[tokio::test]
-    async fn query_with_invalid_cursor_returns_error() {
-        let state = state_with_map_data("items2", vec![("x", "X"), ("y", "Y")]).await;
-
-        let query = QueryReq {
-            query_id: "q-bad-cursor".to_string(),
-            map_name: "items2".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(5),
-            offset: None,
-            cursor: Some("not-valid-base64!!!".to_string()),
-        };
-        let response = run_dispatch_queries(vec![query], &state).await;
-
-        // Should produce an error, not query results for this query.
-        let errors = response
-            .errors
-            .expect("errors must be present for invalid cursor");
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].code, 400);
-        assert!(errors[0].message.contains("invalid or expired cursor"));
-        assert_eq!(errors[0].context.as_deref(), Some("q-bad-cursor"));
-        // No query result entry for the failed query.
-        assert!(
-            response.query_results.is_none(),
-            "queryResults must be absent when cursor is invalid"
-        );
-    }
-
-    /// R5 test 3: When both cursor and offset are provided, cursor takes precedence.
-    #[tokio::test]
-    async fn query_cursor_precedence_over_offset() {
-        // Seed 5 records a–e; key sort: a, b, c, d, e.
-        let state = state_with_map_data(
-            "prec",
-            vec![("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")],
-        )
-        .await;
-
-        // First, get page 1 to obtain a real cursor (last key should be "b").
-        let page1 = QueryReq {
-            query_id: "prec-p1".to_string(),
-            map_name: "prec".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: None,
-            cursor: None,
-        };
-        let resp1 = run_dispatch_queries(vec![page1], &state).await;
-        let cursor = resp1.query_results.unwrap()[0]
-            .next_cursor
-            .clone()
-            .expect("page 1 must produce a cursor");
-
-        // Query with both cursor and offset=0; cursor must win (should skip a, b).
-        let query = QueryReq {
-            query_id: "prec-both".to_string(),
-            map_name: "prec".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: Some(0), // would return a, b if offset path taken
-            cursor: Some(cursor),
-        };
-        let response = run_dispatch_queries(vec![query], &state).await;
-        let results = response.query_results.expect("results must be present");
-        let qr = &results[0];
-        // Cursor path: should return c, d (the two records after b).
-        // Offset=0 path would return a, b. If cursor won, len=2 and records != a, b.
-        assert_eq!(
-            qr.results.len(),
-            2,
-            "cursor + offset must return cursor-based page (2 records)"
-        );
-    }
-
-    /// R5 test 4: encode_cursor / decode_cursor roundtrip via shared cursor module.
-    ///
-    /// A single-field cursor is a 1-element `sort_values` list, keeping the
-    /// degenerate single-field case backward-compatible with the multi-field type.
-    #[test]
-    fn query_cursor_encode_decode_roundtrip() {
-        use topgun_core::messages::base::SortDirection;
-
-        let original = CursorData {
-            sort_values: vec![SortValue {
-                field: "score".to_string(),
-                value: serde_json::Value::Number(serde_json::Number::from(42i64)),
-                direction: SortDirection::Asc,
-            }],
-            last_key: "record-abc".to_string(),
-            predicate_hash: 12345u64,
-            sort_hash: 67890u64,
-            timestamp: 1_700_000_000_000i64,
-        };
-
-        let encoded = encode_cursor(&original);
-        let decoded = decode_cursor(&encoded).expect("valid cursor must decode");
-
-        assert_eq!(decoded.last_key, original.last_key);
-        assert_eq!(decoded.predicate_hash, original.predicate_hash);
-        assert_eq!(decoded.sort_hash, original.sort_hash);
-        assert_eq!(decoded.timestamp, original.timestamp);
-        assert_eq!(decoded.sort_values.len(), 1);
-        assert_eq!(decoded.sort_values[0].field, "score");
-        assert_eq!(decoded.sort_values[0].direction, SortDirection::Asc);
-        assert_eq!(
-            decoded.sort_values[0].value,
-            serde_json::Value::Number(serde_json::Number::from(42i64))
-        );
-
-        // Invalid inputs must return None.
-        assert!(decode_cursor("!!!not-base64!!!").is_none());
-        assert!(decode_cursor("aGVsbG8=").is_none()); // valid base64 but not JSON cursor
-    }
-
-    /// R5 test 5: Offset pagination continues to work (regression guard).
-    #[tokio::test]
-    async fn query_offset_still_works() {
-        let state = state_with_map_data(
-            "offset-guard",
-            vec![("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")],
-        )
-        .await;
-
-        // limit=2, offset=2 → should return records 3 and 4 (c, d in key order).
-        let query = QueryReq {
-            query_id: "offset-test".to_string(),
-            map_name: "offset-guard".to_string(),
-            filter: rmpv::Value::Nil,
-            limit: Some(2),
-            offset: Some(2),
-            cursor: None,
-        };
-        let response = run_dispatch_queries(vec![query], &state).await;
-        let results = response.query_results.expect("results must be present");
-        let qr = &results[0];
-        assert_eq!(
-            qr.results.len(),
-            2,
-            "offset=2 limit=2 must return 2 records"
-        );
-        assert_eq!(qr.has_more, Some(true), "has_more must be true (5 > 2+2)");
-        assert!(
-            response.errors.is_none(),
-            "offset pagination must not produce errors"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // AuthValidator integration tests
     // -----------------------------------------------------------------------
 
@@ -1969,10 +1282,14 @@ mod tests {
     use crate::service::middleware::pipeline::build_operation_pipeline;
     use crate::service::operation::{service_names, Operation, OperationError, OperationResponse};
     use crate::service::policy::{
-        InMemoryPolicyStore, PermissionPolicy, PolicyEffect, PolicyEvaluator,
+        InMemoryPolicyStore, PermissionAction, PermissionPolicy, PolicyEffect, PolicyEvaluator,
+        PolicyStore,
     };
     use crate::service::router::OperationRouter;
     use crate::service::security::{SecurityConfig, WriteAdmission};
+    use crate::storage::datastores::NullDataStore;
+    use crate::storage::factory::RecordStoreFactory;
+    use crate::storage::impls::StorageConfig;
     use topgun_core::messages::base::{PredicateNode, PredicateOp};
     use topgun_core::messages::ClientOp;
     use topgun_core::{hash_to_partition, LWWRecord, Principal, SystemClock, HLC};
@@ -2949,116 +2266,12 @@ mod tests {
         assert!(http_client_flips(&batch, &response).is_empty());
     }
 
-    /// Both halves of one `/sync` response write an id into `errors[].context`:
-    /// the operations half an operation id, the queries half a query id. A
-    /// caller that reads `context` as "an operation was refused" would retire a
-    /// write on a denied READ, so the two kinds must be distinguishable by the
-    /// id itself and never by the presence of the field.
-    #[tokio::test]
-    async fn http_sync_ops_and_queries_both_attribute_errors_by_request_item_id() {
-        let keys = keys_in_one_partition(2);
-        let ops = vec![
-            put_op("41", &keys[0], allowed_fields("first")),
-            put_op("42", &keys[1], blocked_fields()),
-        ];
-
-        let (classify_svc, dispatcher) =
-            build_http_pipeline(Shed::None, deny_blocked_evaluator().await);
-        let principal = Principal {
-            id: "writer-1".to_string(),
-            roles: vec!["user".to_string()],
-            tenant: None,
-            kind: PrincipalKind::User,
-        };
-        let mut response = HttpSyncResponse {
-            server_hlc: Timestamp {
-                millis: 1_700_000_000_000,
-                counter: 0,
-                node_id: "http-fold-node".to_string(),
-            },
-            ..Default::default()
-        };
-
-        dispatch_operations(
-            ops,
-            &classify_svc,
-            &dispatcher,
-            CallerOrigin::HttpClient,
-            Some(&principal),
-            &mut response,
-        )
-        .await;
-
-        // The queries half of the SAME response. The policy store carries write
-        // rules only, so an evaluated read finds no allow rule and is denied.
-        let store_factory = RecordStoreFactory::new(
-            StorageConfig::default(),
-            Arc::new(NullDataStore),
-            Vec::new(),
-        );
-        let policy_store = Arc::new(InMemoryPolicyStore::new());
-        for policy in deny_blocked_records() {
-            policy_store
-                .upsert_policy(policy)
-                .await
-                .expect("policy upsert");
-        }
-        let policy_store: Arc<dyn PolicyStore> = policy_store;
-        let admin_subjects = Arc::new(std::collections::HashSet::new());
-
-        dispatch_queries(
-            vec![HttpQueryRequest {
-                query_id: "q-1788000000000".to_string(),
-                map_name: HTTP_MAP.to_string(),
-                filter: rmpv::Value::Nil,
-                ..Default::default()
-            }],
-            &store_factory,
-            Some(&principal),
-            Some(&policy_store),
-            &admin_subjects,
-            false,
-            &mut response,
-        )
-        .await;
-
-        let errors = response.errors.expect("both halves reported an entry");
-        assert_eq!(errors.len(), 2, "one operation refusal, one query denial");
-
-        let op_entry = &errors[0];
-        assert_eq!(op_entry.code, 403);
-        assert_eq!(
-            op_entry.context.as_deref(),
-            Some("42"),
-            "the operations half attributes its entry to an operation id"
-        );
-
-        let query_entry = &errors[1];
-        assert_eq!(query_entry.code, 403);
-        assert_eq!(
-            query_entry.context.as_deref(),
-            Some("q-1788000000000"),
-            "the queries half attributes its entry to a query id, in the SAME \
-             errors[] array — so `context` is present on an entry that refuses \
-             no operation at all"
-        );
-
-        let ack = response
-            .ack
-            .expect("the accepted operation is acknowledged");
-        assert_eq!(acked_ids(&ack), vec!["41"]);
-        assert!(
-            !acked_ids(&ack).contains(&"q-1788000000000".to_string()),
-            "a query id is never an acknowledged operation"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Tenant claim on HTTP `/sync`
     // -----------------------------------------------------------------------
 
-    /// Stands in for the CRDT service and records the principal of every
-    /// operation the handler dispatched, which is the principal the handler
+    /// Stands in for the CRDT and the query service and records the principal of
+    /// every operation the handler dispatched, which is the principal the handler
     /// itself built from the extractor's claims.
     #[derive(Clone, Default)]
     struct RecordPrincipal(Arc<std::sync::Mutex<Vec<Option<Principal>>>>);
@@ -3108,6 +2321,7 @@ mod tests {
             Arc::new(PartitionDispatcher::new(&dispatch_config, move || {
                 let mut router = OperationRouter::new();
                 router.register(service_names::CRDT, recorder.clone());
+                router.register(service_names::QUERY, recorder.clone());
                 build_operation_pipeline(router, &server_config, None)
             }))
         };
@@ -3297,131 +2511,428 @@ mod tests {
         assert_eq!(acked_ids(&ack), vec!["52"]);
     }
 
-    /// Runs one query per map for `principal` and returns, per query id,
-    /// whether it was refused with a 403 entry and the rows it returned.
-    async fn query_outcomes(
-        factory: &RecordStoreFactory,
+    // -----------------------------------------------------------------------
+    // Queries (TG-LIVE-006 (f))
+    // -----------------------------------------------------------------------
+
+    use crate::service::domain::query::{QueryService, TailEnd};
+    use crate::storage::key_writer::KeyWriteToken;
+    use crate::storage::record::RecordValue;
+    use crate::storage::record_store::CallerProvenance;
+
+    /// An item of `queries` that asks for every row of `map`.
+    fn query_item(query_id: &str, map: &str) -> rmpv::Value {
+        rmpv::Value::Map(vec![
+            ("queryId".into(), query_id.into()),
+            ("mapName".into(), map.into()),
+            ("query".into(), rmpv::Value::Map(Vec::new())),
+        ])
+    }
+
+    /// An `AppState` whose pipeline ends in the real query service, built through
+    /// `with`, and in a CRDT service that accepts every write. Each of `maps`
+    /// holds one row, `k`, in memory: a scan of a store blocks its thread, which
+    /// a runtime with a paused clock does not allow.
+    async fn query_state(
         maps: &[&str],
-        principal: Option<&Principal>,
-        policy_store: Option<&Arc<dyn PolicyStore>>,
-        tenancy: bool,
-    ) -> Vec<(String, bool, usize)> {
-        let admin_subjects = Arc::new(std::iter::once(ADMIN.to_string()).collect());
-        let mut response = HttpSyncResponse::default();
-        dispatch_queries(
-            maps.iter()
-                .map(|map| HttpQueryRequest {
-                    query_id: (*map).to_string(),
-                    map_name: (*map).to_string(),
-                    filter: rmpv::Value::Nil,
-                    ..Default::default()
-                })
-                .collect(),
+        evaluator: Option<PolicyEvaluator>,
+        with: impl FnOnce(QueryService) -> QueryService,
+    ) -> (AppState, Arc<QueryService>) {
+        let factory = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::new(NullDataStore),
+            Vec::new(),
+        ));
+        for map in maps {
+            let store = factory.get_or_create(map, 0);
+            let row = RecordValue::Lww {
+                value: topgun_core::types::Value::String("v".to_string()),
+                timestamp: Timestamp {
+                    millis: 1_000,
+                    counter: 0,
+                    node_id: "n".to_string(),
+                },
+                ttl_ms: None,
+            };
+            store
+                .put(
+                    &KeyWriteToken::for_test(store.name(), "k"),
+                    "k",
+                    row,
+                    CallerProvenance::Client,
+                )
+                .await
+                .expect("seeding a store");
+        }
+        let queries = Arc::new(with(QueryService::new(
+            Arc::new(QueryRegistry::new()),
             factory,
-            principal,
-            policy_store,
-            &admin_subjects,
-            tenancy,
-            &mut response,
+            Arc::new(ConnectionRegistry::new()),
+            10_000,
+            None,
+            #[cfg(feature = "datafusion")]
+            None,
+        )));
+        let evaluator = evaluator.map(Arc::new);
+        let server_config = Arc::new(ServerConfig::default());
+        let dispatch_config = DispatchConfig {
+            worker_count: 1,
+            channel_buffer_size: 64,
+        };
+        let dispatcher = PartitionDispatcher::new(&dispatch_config, || {
+            let mut router = OperationRouter::new();
+            router.register(service_names::CRDT, RecordPrincipal::default());
+            router.register(service_names::QUERY, Arc::clone(&queries));
+            build_operation_pipeline(router, &server_config, evaluator.clone())
+        });
+        let hlc = HLC::new("http-query-node".to_string(), Box::new(SystemClock));
+        let state = AppState {
+            operation_service: Some(Arc::new(crate::service::classify::OperationService::new(
+                Arc::new(parking_lot::Mutex::new(hlc)),
+                Arc::clone(&server_config),
+            ))),
+            dispatcher: Some(Arc::new(dispatcher)),
+            ..AppState::for_test()
+        };
+        (state, queries)
+    }
+
+    /// Posts `request` as `principal` and decodes the 200 answer.
+    async fn answered(
+        state: &AppState,
+        principal: Option<Principal>,
+        request: &HttpSyncRequest,
+    ) -> HttpSyncResponse {
+        let presence = if principal.is_some() {
+            TokenPresence::Present
+        } else {
+            TokenPresence::Absent
+        };
+        let response = http_sync_handler(
+            State(state.clone()),
+            principal.map(|principal| ClientClaims { principal }),
+            axum::Extension(presence),
+            HeaderMap::new(),
+            None,
+            encoded(request),
         )
-        .await;
-        let refused: Vec<String> = response
-            .errors
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body read must succeed");
+        rmp_serde::from_slice(&bytes).expect("a sync response")
+    }
+
+    fn asking(queries: Vec<rmpv::Value>) -> HttpSyncRequest {
+        HttpSyncRequest {
+            queries: Some(queries),
+            ..sync_request(0, 0)
+        }
+    }
+
+    /// Per answer its query id and, for a failed one, its error text, else how
+    /// many rows it has.
+    fn outcomes(response: HttpSyncResponse) -> Vec<(String, Result<usize, String>)> {
+        assert_eq!(response.errors, None, "a query puts nothing into `errors`");
+        response
+            .query_results
             .unwrap_or_default()
             .into_iter()
-            .filter(|e| e.code == 403)
-            .filter_map(|e| e.context)
-            .collect();
-        let results = response.query_results.unwrap_or_default();
-        maps.iter()
-            .map(|map| {
-                let rows = results
-                    .iter()
-                    .find(|r| r.query_id == *map)
-                    .map_or(0, |r| r.results.len());
-                ((*map).to_string(), refused.iter().any(|id| id == map), rows)
+            .map(|answer| {
+                let outcome = match answer.error {
+                    None => Ok(answer.results.len()),
+                    Some(error) => {
+                        assert_eq!(answer.code.as_deref(), Some("QUERY_FAILED"));
+                        assert!(answer.results.is_empty());
+                        Err(error)
+                    }
+                };
+                (answer.query_id, outcome)
             })
             .collect()
     }
 
-    /// AC4: with tenancy on, a query on another tenant's map is refused with
-    /// a 403 entry and no rows — with no policy store wired, with a
-    /// never-configured one, with one that allows everything, and for an
-    /// admin subject; the caller's own map is served.
+    fn failed(query_id: &str, kind: &str) -> (String, Result<usize, String>) {
+        let error = format!("the query could not be served: {kind}");
+        (query_id.to_string(), Err(error))
+    }
+
+    fn rows(query_id: &str, n: usize) -> (String, Result<usize, String>) {
+        (query_id.to_string(), Ok(n))
+    }
+
+    /// Runs `body` on a current-thread runtime whose clock is paused, under a
+    /// recorder of its own, and returns the failures it counted, by kind.
+    fn failures_of<F: std::future::Future<Output = ()>>(
+        body: impl FnOnce() -> F,
+    ) -> Vec<(String, String)> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime")
+                .block_on(body());
+        });
+        recorder
+            .handle()
+            .render()
+            .lines()
+            .filter_map(|line| line.strip_prefix("topgun_query_sub_failures_total{kind=\""))
+            .filter_map(|rest| rest.split_once("\"} "))
+            .filter(|(_, count)| *count != "0")
+            .map(|(kind, count)| (kind.to_string(), count.to_string()))
+            .collect()
+    }
+
+    fn counted(kind: &str, n: usize) -> Vec<(String, String)> {
+        vec![(kind.to_string(), n.to_string())]
+    }
+
+    /// The queries of a request end together, 20 s after it began, and do not
+    /// hold up the acknowledgement of its operations: the one that runs then and
+    /// the one behind it, which is never dispatched, are each answered, and
+    /// counted, as timed out. The scan of the first has ended.
+    #[test]
+    fn queries_past_the_deadline_time_out_and_the_operations_are_acknowledged() {
+        let counts = failures_of(|| async {
+            let (state, queries) = query_state(&["m"], None, |svc| {
+                svc.with_scan_permits(1).with_subscribe_tasks_max(1)
+            })
+            .await;
+            let _hold = queries.test_hold_after_scan("held");
+            let end = queries.test_tail_end(None, "held");
+            let request = HttpSyncRequest {
+                queries: Some(vec![
+                    query_item("first", "m"),
+                    query_item("held", "m"),
+                    query_item("behind", "m"),
+                ]),
+                ..sync_request(1, 0)
+            };
+            let began = Instant::now();
+            let response = answered(&state, None, &request).await;
+            let took = began.elapsed();
+            assert!(
+                took >= Duration::from_secs(20) && took < Duration::from_millis(20_100),
+                "{took:?}"
+            );
+            assert_eq!(response.ack.as_ref().expect("the ack").last_id, "0");
+            assert_eq!(
+                outcomes(response),
+                vec![
+                    rows("first", 1),
+                    failed("held", "timeout"),
+                    failed("behind", "timeout")
+                ]
+            );
+            let dispatched: Vec<_> = state
+                .dispatcher
+                .as_ref()
+                .expect("a dispatcher")
+                .test_enqueue_log()
+                .into_iter()
+                .filter_map(|record| record.query_id)
+                .collect();
+            assert_eq!(dispatched, vec!["first", "held"]);
+            assert!(matches!(end.ended().await, TailEnd::Cancelled));
+            // The one task and the one scan are free again.
+            let again = answered(&state, None, &asking(vec![query_item("again", "m")])).await;
+            assert_eq!(outcomes(again), vec![rows("again", 1)]);
+        });
+        assert_eq!(counts, counted("timeout", 2));
+    }
+
+    /// A request that is dropped, as it is when its client hangs up, takes the
+    /// scan of its query with it.
     #[tokio::test]
-    async fn http_tenant_query_on_another_tenants_map_is_refused_whatever_the_policy() {
-        let state = state_with_map_data("b.orders", vec![("o1", "theirs")]).await;
-        let factory = state.store_factory.as_ref().unwrap();
-        let never_configured: Arc<dyn PolicyStore> = Arc::new(InMemoryPolicyStore::new());
-        let allow_all = Arc::new(InMemoryPolicyStore::new());
-        allow_all
+    async fn a_dropped_request_ends_its_query() {
+        let (state, queries) = query_state(&["m"], None, |svc| {
+            svc.with_scan_permits(1).with_subscribe_tasks_max(1)
+        })
+        .await;
+        let mut hold = queries.test_hold_after_scan("held");
+        let end = queries.test_tail_end(None, "held");
+        let request = {
+            let state = state.clone();
+            let request = asking(vec![query_item("held", "m")]);
+            tokio::spawn(async move { answered(&state, None, &request).await })
+        };
+        hold.wait_reached().await;
+        request.abort();
+        assert!(matches!(end.ended().await, TailEnd::Cancelled));
+        let again = answered(&state, None, &asking(vec![query_item("again", "m")])).await;
+        assert_eq!(outcomes(again), vec![rows("again", 1)]);
+    }
+
+    /// A query whose task is gone without an answer, here because the service
+    /// drops the operation and says nothing, is answered at once: no time passes
+    /// on the paused clock.
+    #[test]
+    fn a_query_that_loses_its_answer_fails_at_once() {
+        let counts = failures_of(|| async {
+            let (state, _) = tenant_state(false, None, None);
+            let state = AppState {
+                jwt_secret: None,
+                ..state
+            };
+            let began = Instant::now();
+            let response = answered(&state, None, &asking(vec![query_item("q", "m")])).await;
+            assert_eq!(began.elapsed(), Duration::ZERO);
+            assert_eq!(outcomes(response), vec![failed("q", "internal")]);
+        });
+        assert_eq!(counts, counted("internal", 1));
+    }
+
+    /// The scan's own failure is answered to its query alone, and counted once,
+    /// by the task.
+    #[test]
+    fn a_failed_scan_fails_only_its_own_query() {
+        let counts = failures_of(|| async {
+            let (state, queries) = query_state(&["m"], None, |svc| svc).await;
+            queries.panic_tail_once("bad");
+            let request = asking(vec![query_item("bad", "m"), query_item("good", "m")]);
+            let response = answered(&state, None, &request).await;
+            assert_eq!(
+                outcomes(response),
+                vec![failed("bad", "internal"), rows("good", 1)]
+            );
+        });
+        assert_eq!(counts, counted("internal", 1));
+    }
+
+    /// With no free subscribe task the reason the dispatch gives is the answer,
+    /// not the sender that was dropped on the way to it.
+    #[test]
+    fn a_query_without_a_free_task_is_overloaded() {
+        let counts = failures_of(|| async {
+            let (state, _) = query_state(&["m"], None, |svc| svc.with_subscribe_tasks_max(0)).await;
+            let response = answered(&state, None, &asking(vec![query_item("q", "m")])).await;
+            assert_eq!(outcomes(response), vec![failed("q", "overloaded")]);
+        });
+        assert_eq!(counts, counted("overloaded", 1));
+    }
+
+    /// An item that cannot be read harms no other; one without an id that is a
+    /// string is skipped.
+    #[test]
+    fn an_unreadable_query_is_answered_alone() {
+        let counts = failures_of(|| async {
+            let (state, _) = query_state(&["m"], None, |svc| svc).await;
+            let id = |id: rmpv::Value| rmpv::Value::Map(vec![("queryId".into(), id)]);
+            let request = asking(vec![
+                id("no-map".into()),
+                id(7.into()),
+                "no query".into(),
+                query_item("good", "m"),
+            ]);
+            let response = answered(&state, None, &request).await;
+            let unreadable = "the query could not be read by this server".to_string();
+            assert_eq!(
+                outcomes(response),
+                vec![("no-map".to_string(), Err(unreadable)), rows("good", 1)]
+            );
+        });
+        assert_eq!(counts, counted("unreadable_query", 1));
+    }
+
+    /// Without the services there is nobody to answer, as for operations.
+    #[tokio::test]
+    async fn queries_are_skipped_without_a_pipeline() {
+        let response = answered(&test_state(), None, &asking(vec![query_item("q", "m")])).await;
+        assert_eq!(response.query_results, None);
+        assert_eq!(response.errors, None);
+    }
+
+    /// The outcome of one query for each of `maps`, asked by `principal`.
+    async fn asked(
+        maps: &[&str],
+        principal: Option<Principal>,
+        policies: Option<Arc<dyn PolicyStore>>,
+        tenancy: bool,
+    ) -> Vec<(String, Result<usize, String>)> {
+        let policies = policies.unwrap_or_else(|| Arc::new(InMemoryPolicyStore::new()));
+        let admins = Arc::new(std::iter::once(ADMIN.to_string()).collect());
+        let evaluator =
+            PolicyEvaluator::with_admin_subjects(policies, admins).with_tenancy(tenancy);
+        let stored = ["a.orders", "b.orders", "_topgun_device_credentials"];
+        let (state, _) = query_state(&stored, Some(evaluator), |svc| svc).await;
+        let queries = maps.iter().map(|map| query_item(map, map)).collect();
+        outcomes(answered(&state, principal, &asking(queries)).await)
+    }
+
+    async fn policy(map_pattern: &str, effect: PolicyEffect) -> Arc<dyn PolicyStore> {
+        let store = Arc::new(InMemoryPolicyStore::new());
+        store
             .upsert_policy(PermissionPolicy {
-                id: "allow-all".to_string(),
-                map_pattern: "*".to_string(),
+                id: "p".to_string(),
+                map_pattern: map_pattern.to_string(),
                 key_pattern: None,
                 action: PermissionAction::All,
-                effect: PolicyEffect::Allow,
+                effect,
                 condition: None,
             })
             .await
-            .unwrap();
-        let allow_all: Arc<dyn PolicyStore> = allow_all;
-        for store in [None, Some(&never_configured), Some(&allow_all)] {
+            .expect("policy upsert");
+        store
+    }
+
+    /// With tenancy on, a query on another tenant's map is refused — with a
+    /// never-configured policy store, with one that allows everything, and for an
+    /// admin subject; the caller's own map is served. A refusal is `forbidden` in
+    /// every run: the reason is the dispatch's, never the lost sender's.
+    #[tokio::test]
+    async fn http_tenant_query_on_another_tenants_map_is_refused_whatever_the_policy() {
+        for policies in [None, Some(policy("*", PolicyEffect::Allow).await)] {
             for id in ["user-a", ADMIN] {
-                let a = tenant_principal(id, "a");
-                let outcomes =
-                    query_outcomes(factory, &["b.orders", "a.orders"], Some(&a), store, true).await;
+                let a = Some(tenant_principal(id, "a"));
                 assert_eq!(
-                    outcomes,
-                    vec![
-                        ("b.orders".to_string(), true, 0),
-                        ("a.orders".to_string(), false, 0)
-                    ],
-                    "store={} subject={id}",
-                    store.is_some()
+                    asked(&["b.orders", "a.orders"], a, policies.clone(), true).await,
+                    vec![failed("b.orders", "forbidden"), rows("a.orders", 1)],
+                    "configured={} subject={id}",
+                    policies.is_some()
                 );
             }
         }
-        // The same tenant-`b` principal reads its own rows, so the refusal
-        // above withheld rows that exist.
-        let b = tenant_principal("user-b", "b");
-        assert_eq!(
-            query_outcomes(factory, &["b.orders"], Some(&b), None, true).await,
-            vec![("b.orders".to_string(), false, 1)]
-        );
     }
 
-    /// AC4: with tenancy on an anonymous query is refused; with tenancy on or
-    /// off a query on a reserved map is refused, policy store wired or not.
+    /// With tenancy on a query without a tenant is refused, anonymous or not;
+    /// with tenancy on or off one on a reserved map; a policy decides about the
+    /// rest, for the principal the request came with.
     #[tokio::test]
-    async fn http_query_without_a_tenant_or_on_a_reserved_map_is_refused() {
-        let state = state_with_map_data("_topgun_device_credentials", vec![("d1", "hash")]).await;
-        let factory = state.store_factory.as_ref().unwrap();
-        assert_eq!(
-            query_outcomes(factory, &["a.orders"], None, None, true).await,
-            vec![("a.orders".to_string(), true, 0)]
-        );
+    async fn http_query_without_a_tenant_on_a_reserved_map_or_against_a_policy_is_refused() {
         let user = Principal {
             id: "user".to_string(),
             roles: vec![],
             tenant: None,
             kind: PrincipalKind::User,
         };
-        assert_eq!(
-            query_outcomes(factory, &["a.orders"], Some(&user), None, true).await,
-            vec![("a.orders".to_string(), true, 0)]
-        );
-        let never_configured: Arc<dyn PolicyStore> = Arc::new(InMemoryPolicyStore::new());
-        for store in [None, Some(&never_configured)] {
+        let admin = Principal {
+            id: ADMIN.to_string(),
+            ..user.clone()
+        };
+        for principal in [None, Some(user.clone())] {
             assert_eq!(
-                query_outcomes(factory, &["_topgun_device_credentials"], None, store, false).await,
-                vec![("_topgun_device_credentials".to_string(), true, 0)]
+                asked(&["a.orders"], principal, None, true).await,
+                vec![failed("a.orders", "forbidden")]
             );
         }
-        // Tenancy off leaves every other map as it was: served without a tenant.
+        let reserved = "_topgun_device_credentials";
         assert_eq!(
-            query_outcomes(factory, &["b.orders"], Some(&user), None, false).await,
-            vec![("b.orders".to_string(), false, 0)]
+            asked(&[reserved, "b.orders"], Some(user.clone()), None, false).await,
+            vec![failed(reserved, "forbidden"), rows("b.orders", 1)]
+        );
+        let closed = policy("b.orders", PolicyEffect::Deny).await;
+        assert_eq!(
+            asked(&["b.orders"], Some(user), Some(Arc::clone(&closed)), false).await,
+            vec![failed("b.orders", "forbidden")]
+        );
+        assert_eq!(
+            asked(&["b.orders"], Some(admin), Some(closed), false).await,
+            vec![rows("b.orders", 1)]
         );
     }
 
@@ -3459,11 +2970,7 @@ mod tests {
             ),
             queries: Some(
                 (0..queries)
-                    .map(|i| QueryReq {
-                        query_id: format!("q{i}"),
-                        map_name: HTTP_MAP.to_string(),
-                        ..QueryReq::default()
-                    })
+                    .map(|i| query_item(&format!("q{i}"), HTTP_MAP))
                     .collect(),
             ),
             ..HttpSyncRequest::default()
@@ -3502,31 +3009,12 @@ mod tests {
     fn an_empty_poll_costs_one() {
         assert_eq!(sync_cost(&HttpSyncRequest::default()), 1);
         assert_eq!(sync_cost(&sync_request(0, 0)), 1);
-        // Not dispatched, so not charged.
-        let poll = HttpSyncRequest {
-            sync_maps: Some(vec![
-                topgun_core::messages::SyncMapEntry {
-                    map_name: HTTP_MAP.to_string(),
-                    last_sync_timestamp: Timestamp {
-                        millis: 0,
-                        counter: 0,
-                        node_id: String::new(),
-                    },
-                };
-                4
-            ]),
-            searches: Some(vec![
-                topgun_core::messages::HttpSearchRequest {
-                    search_id: "s".to_string(),
-                    map_name: HTTP_MAP.to_string(),
-                    query: "x".to_string(),
-                    options: None,
-                };
-                4
-            ]),
+        // Charged before it is decoded.
+        let unreadable = HttpSyncRequest {
+            queries: Some(vec!["no query".into(); 2]),
             ..HttpSyncRequest::default()
         };
-        assert_eq!(sync_cost(&poll), 1);
+        assert_eq!(sync_cost(&unreadable), 2);
     }
 
     /// `n` decoded floors entries, one per distinct origin.
@@ -3569,19 +3057,11 @@ mod tests {
     /// Paused time: no token refills while the test runs.
     #[tokio::test(start_paused = true)]
     async fn a_refused_sync_request_is_429_with_retry_after_and_dispatches_nothing() {
-        use crate::storage::factory::test_store::TestStore;
-
         let (state, recorder) = tenant_state(false, None, None);
-        let store = Arc::new(TestStore::new(100));
         let state = limited(
             AppState {
                 // Without a secret, so that the anonymous request is served.
                 jwt_secret: None,
-                store_factory: Some(Arc::new(RecordStoreFactory::new(
-                    StorageConfig::default(),
-                    Arc::clone(&store) as Arc<dyn crate::storage::map_data_store::MapDataStore>,
-                    Vec::new(),
-                ))),
                 ..state
             },
             10,
@@ -3592,10 +3072,8 @@ mod tests {
         let response = post_anonymous(&state, TokenPresence::Absent, body.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);
         // One dispatch per partition group: how the operations fall is the
-        // partition hash's business, that some were dispatched is not.
-        assert!(!recorder.0.lock().expect("recorder lock").is_empty());
-        let scans = store.scans(HTTP_MAP);
-        assert!(scans > 0, "the queries scanned the store");
+        // partition hash's business. The two queries are one dispatch each.
+        assert!(recorder.0.lock().expect("recorder lock").len() > 2);
 
         // 10 − 4 − 5 leaves 1; the request costs 4, so 3 s are missing. A cost
         // of the operations alone would miss 1 s.
@@ -3614,12 +3092,7 @@ mod tests {
         );
         assert!(
             recorder.0.lock().expect("recorder lock").is_empty(),
-            "no operation of the refused request is dispatched"
-        );
-        assert_eq!(
-            store.scans(HTTP_MAP),
-            scans,
-            "no query of the refused request is dispatched"
+            "no operation and no query of the refused request is dispatched"
         );
 
         // The refusal took nothing: the one token that was left is still there.

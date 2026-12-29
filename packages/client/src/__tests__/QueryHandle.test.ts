@@ -885,6 +885,21 @@ describe('QueryHandle server error state', () => {
     expect(handle.getError()).toBeNull();
   });
 
+  test('the same error again keeps its object and tells nobody; another one is told', () => {
+    const handle = new QueryHandle<any>(mockSyncEngine, 'm', {});
+    const seen: Array<QueryError | null> = [];
+    handle.onError((error) => seen.push(error));
+    const error = overflow();
+    handle.setServerError(error);
+    handle.setServerError(overflow());
+    expect(handle.getError()).toBe(error);
+    const otherText = new QueryError('QUERY_SNAPSHOT_OVERFLOW: y', 'QUERY_SNAPSHOT_OVERFLOW', 'm');
+    const otherCode = new QueryError('QUERY_SNAPSHOT_OVERFLOW: y', 'QUERY_FAILED', 'm');
+    handle.setServerError(otherText);
+    handle.setServerError(otherCode);
+    expect(seen).toEqual([null, error, otherText, otherCode]);
+  });
+
   test('a throwing error listener is isolated from the others', () => {
     const handle = new QueryHandle<any>(mockSyncEngine, 'm', {});
     const seen: Array<QueryError | null> = [];

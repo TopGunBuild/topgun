@@ -184,22 +184,30 @@ fn register_query_sub_metrics() {
 /// (TG-LIVE-006). The transport and the subscribe task both build it here.
 #[must_use]
 pub(crate) fn query_sub_failed_frame(query_id: &str, error: &OperationError) -> Message {
-    query_failed_frame(
+    query_resp(query_sub_failed(query_id, error))
+}
+
+/// The payload of [`query_sub_failed_frame`], which is also the item of a query
+/// that failed over HTTP `/sync`.
+pub(crate) fn query_sub_failed(query_id: &str, error: &OperationError) -> QueryRespPayload {
+    query_failed(
         query_id,
         format!("the query could not be served: {}", error.error_kind()),
     )
 }
 
 /// `QUERY_FAILED` for `query_id`; `error` is a text of the server's own.
-fn query_failed_frame(query_id: &str, error: String) -> Message {
-    Message::QueryResp(QueryRespMessage {
-        payload: QueryRespPayload {
-            query_id: query_id.to_string(),
-            error: Some(error),
-            code: Some(QUERY_FAILED.to_string()),
-            ..Default::default()
-        },
-    })
+fn query_failed(query_id: &str, error: String) -> QueryRespPayload {
+    QueryRespPayload {
+        query_id: query_id.to_string(),
+        error: Some(error),
+        code: Some(QUERY_FAILED.to_string()),
+        ..Default::default()
+    }
+}
+
+fn query_resp(payload: QueryRespPayload) -> Message {
+    Message::QueryResp(QueryRespMessage { payload })
 }
 
 /// Why a `QUERY_SUB` cannot be read by this server.
@@ -215,6 +223,11 @@ pub(crate) enum UnreadableQuery {
 /// its own. The text says which of the two it is and holds nothing of the
 /// request (TG-LIVE-006).
 pub(crate) fn unreadable_query_frame(query_id: &str, why: UnreadableQuery) -> Message {
+    query_resp(unreadable_query(query_id, why))
+}
+
+/// The payload of [`unreadable_query_frame`], counted as it is built.
+pub(crate) fn unreadable_query(query_id: &str, why: UnreadableQuery) -> QueryRespPayload {
     metrics::counter!(QUERY_SUB_FAILURES_TOTAL, "kind" => UNREADABLE_QUERY).increment(1);
     let error = match why {
         UnreadableQuery::Frame => "the query could not be read by this server",
@@ -222,7 +235,7 @@ pub(crate) fn unreadable_query_frame(query_id: &str, why: UnreadableQuery) -> Me
             "a regular expression of the query does not compile on this server"
         }
     };
-    query_failed_frame(query_id, error.to_string())
+    query_failed(query_id, error.to_string())
 }
 
 /// Counts one error answer sent to a `QUERY_SUB`.
@@ -1426,21 +1439,40 @@ enum SubscribeStart {
     Admitted(Box<AdmittedSubscribe>),
 }
 
-/// An admitted subscribe: its tail, its subscribe-task permit and its
-/// connection's cancel token (not the connection's handle, which would keep
-/// the connection's channel open past its teardown).
+/// Where a subscribe's answer goes. Its end is also what ends the task: nobody
+/// is left to read the answer, so the scan stops and its permits go back
+/// (TG-LIVE-006).
+enum Asker {
+    /// The connection that sent the `QUERY_SUB`, by its id and its cancel token
+    /// (not its handle, which would keep its channel open past its teardown).
+    Connection(ConnectionId, CancellationToken),
+    /// The caller of a one-shot query who has no connection and waits for this
+    /// one answer. Dropped unsent, the sender tells it that none will come.
+    Caller(tokio::sync::oneshot::Sender<QueryRespPayload>),
+}
+
+impl Asker {
+    /// Resolves once nobody waits for the answer any more.
+    async fn gone(&mut self) {
+        match self {
+            Self::Connection(_, cancel) => cancel.cancelled().await,
+            Self::Caller(answer) => answer.closed().await,
+        }
+    }
+}
+
+/// An admitted subscribe: its tail, its subscribe-task permit and who asked.
 struct AdmittedSubscribe {
     tail: SubscribeTail,
     task_permit: OwnedSemaphorePermit,
     /// The connection's subscribe slot, if the operation carried one; held
     /// until the subscribe task has answered or been cancelled.
     connection_slot: Option<OwnedSemaphorePermit>,
-    cancel: CancellationToken,
+    asker: Asker,
 }
 
 /// What the tail of a subscribe needs.
 struct SubscribeTail {
-    connection_id: ConnectionId,
     query_id: String,
     map_name: String,
     query: Query,
@@ -1452,6 +1484,7 @@ struct SubscribeTail {
 
 /// A live subscribe's parts, built and reserved by its prefix.
 struct LiveReservation {
+    connection_id: ConnectionId,
     window: Arc<LiveWindow>,
     buffer: Arc<DeltaBuffer>,
     reservation: Arc<Reservation>,
@@ -1468,6 +1501,11 @@ enum TailOutcome {
     ReservationLost,
 }
 
+/// Whose subscribe task a test's tail-end signal is of: its connection, `None`
+/// for a caller without one, and its query id.
+#[cfg(test)]
+type TailEndKey = (Option<ConnectionId>, String);
+
 /// How a subscribe task ended, as a test observes it.
 #[derive(Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1476,7 +1514,7 @@ pub(crate) enum TailEnd {
     Completed(Result<OperationResponse, OperationError>),
     /// The tail panicked.
     Panicked,
-    /// The connection's token was cancelled first.
+    /// Its connection's token was cancelled, or its caller had left, first.
     Cancelled,
     /// The reservation was gone at the registration.
     ReservationLost,
@@ -1842,8 +1880,7 @@ pub struct QueryService {
     scan_waiters: Arc<Waiters>,
     /// The tail-end signal a test armed, per `(connection, query id)`.
     #[cfg(test)]
-    tail_ends:
-        parking_lot::Mutex<HashMap<(ConnectionId, String), tokio::sync::oneshot::Sender<TailEnd>>>,
+    tail_ends: parking_lot::Mutex<HashMap<TailEndKey, tokio::sync::oneshot::Sender<TailEnd>>>,
     /// Query ids whose next live snapshot fails to encode, once each.
     #[cfg(test)]
     snapshot_encode_fails: parking_lot::Mutex<HashSet<String>>,
@@ -1865,8 +1902,8 @@ pub struct QueryService {
     /// its scan.
     register_hold: DrainHold,
     #[cfg(test)]
-    /// The hold a test may arm between the end of a live subscribe's scan and
-    /// the seeding of its window, with its buffer active.
+    /// The hold a test may arm between the end of a subscribe's scan and its
+    /// page; a live one's buffer is active and its window not yet seeded.
     scan_hold: DrainHold,
 }
 
@@ -2189,7 +2226,10 @@ impl QueryService {
     ///
     /// A live request (no `snapshot_only`) that groups or aggregates is refused
     /// first with `QUERY_LIVE_AGGREGATE_UNSUPPORTED`; a cursor that does not
-    /// decode is refused; a connection with no handle is answered `Empty`. Then
+    /// decode is refused; a connection with no handle, or a caller that has left,
+    /// is answered `Empty`. A one-shot query is answered to the caller whose
+    /// place for an answer the context carries, which then needs no connection;
+    /// every other subscribe needs one. Then
     /// it takes a subscribe-task permit (none free: `Overloaded`) and, for a
     /// live request, builds the window and the inactive buffer and reserves the
     /// query id, so a later `QUERY_UNSUB` of the id, which runs on the same
@@ -2200,17 +2240,25 @@ impl QueryService {
         ctx: &crate::service::operation::OperationContext,
         payload: &topgun_core::messages::query::QuerySubMessage,
     ) -> Result<SubscribeStart, OperationError> {
-        let connection_id = ctx.connection_id.ok_or_else(|| {
-            OperationError::Internal(anyhow::anyhow!(
-                "QuerySubscribe requires connection_id in OperationContext"
-            ))
-        })?;
+        let snapshot_only = payload.payload.snapshot_only;
+        let slot = ctx.subscribe_slot.as_ref();
+        // Only a one-shot has a single answer; a live subscribe goes on sending.
+        let caller = slot
+            .filter(|_| snapshot_only)
+            .and_then(SubscribeSlot::take_answer);
+        let connection_id = match &caller {
+            Some(_) => None,
+            None => Some(ctx.connection_id.ok_or_else(|| {
+                OperationError::Internal(anyhow::anyhow!(
+                    "QuerySubscribe requires connection_id in OperationContext"
+                ))
+            })?),
+        };
 
         let query_id = payload.payload.query_id.clone();
         let map_name = payload.payload.map_name.clone();
         let query = payload.payload.query.clone();
         let fields = payload.payload.fields.clone();
-        let snapshot_only = payload.payload.snapshot_only;
 
         // A live subscription's fan-out sends per-record deltas, which cannot keep a
         // grouped result coherent; refuse it before anything is built or registered,
@@ -2253,24 +2301,25 @@ impl QueryService {
         };
 
         // The task sends through the connection, so one that is gone gets
-        // nothing, and nothing is reserved for it.
-        let Some(handle) = self.connection_registry.get(connection_id) else {
-            return Ok(SubscribeStart::Answered(OperationResponse::Empty));
+        // nothing, and nothing is reserved for it. A caller that left while the
+        // operation was in the worker's inbox gets no scan either.
+        let connection = connection_id.and_then(|id| Some((id, self.connection_registry.get(id)?)));
+        let asker = match (caller, &connection) {
+            (Some(caller), _) if !caller.is_closed() => Asker::Caller(caller),
+            (None, Some((id, handle))) => Asker::Connection(*id, handle.cancel.clone()),
+            _ => return Ok(SubscribeStart::Answered(OperationResponse::Empty)),
         };
-        let cancel = handle.cancel.clone();
         let task_permit = Arc::clone(&self.subscribe_tasks)
             .try_acquire_owned()
             .map_err(|_| OperationError::Overloaded)?;
         // The slot is taken only once the subscribe is admitted: every earlier
         // return leaves it in the context, and the dispatch releases it there.
-        let connection_slot = ctx.subscribe_slot.as_ref().and_then(SubscribeSlot::take);
+        let connection_slot = slot.and_then(SubscribeSlot::take);
 
         // A one-shot request needs no window, buffer or registration: nothing is
         // registered for it, so no live update can follow its snapshot, and a
         // subscription already registered under the same id is left untouched.
-        let live = if snapshot_only {
-            None
-        } else {
+        let live = if let (false, Some((connection_id, handle))) = (snapshot_only, connection) {
             let mut live_window =
                 LiveWindow::new(query.sort.clone().unwrap_or_default(), query.limit);
             if let Some(cursor) = &input_cursor {
@@ -2289,17 +2338,18 @@ impl QueryService {
             // it; this one's stream is installed by its close (TG-LIVE-004).
             handle.stage.discard(Some(&map_name), &query_id);
             Some(LiveReservation {
+                connection_id,
                 window: Arc::new(live_window),
                 buffer: Arc::new(DeltaBuffer::new(SNAPSHOT_BUFFER_CAPACITY)),
                 reservation,
                 guard,
             })
+        } else {
+            None
         };
-        drop(handle);
 
         Ok(SubscribeStart::Admitted(Box::new(AdmittedSubscribe {
             tail: SubscribeTail {
-                connection_id,
                 query_id,
                 map_name,
                 query,
@@ -2309,18 +2359,18 @@ impl QueryService {
             },
             task_permit,
             connection_slot,
-            cancel,
+            asker,
         })))
     }
 
-    /// Runs the rest of an admitted subscribe in a task bounded by its
-    /// connection's lifetime, not by the operation timeout (TG-LIVE-006). An
-    /// outer task runs the tail as an inner task and waits for it or for the
-    /// connection's cancel token: on cancel it aborts the tail and sends
-    /// nothing. The node permit goes with the tail and is gone once the tail
-    /// is joined, so no send below waits on the client while holding it.
-    /// Otherwise it sends what the tail answered through the
-    /// connection — its response's frames, or `QUERY_FAILED` for an error or a
+    /// Runs the rest of an admitted subscribe in a task bounded by the lifetime
+    /// of its connection, or of the caller who waits for its one answer, not by
+    /// the operation timeout (TG-LIVE-006). An outer task runs the tail as an
+    /// inner task and waits for it or for the end of the connection or the
+    /// caller: then it aborts the tail and sends nothing. The node permit goes
+    /// with the tail and is gone once the tail is joined, so no send below waits
+    /// on the client while holding it. Otherwise it sends what the tail answered
+    /// to whoever asked — its response, or `QUERY_FAILED` for an error or a
     /// panic, unless the failed live registration was no longer its own — and
     /// counts a panic as the dispatcher does (TG-DISP-002).
     fn spawn_subscribe_task(self: &Arc<Self>, admitted: AdmittedSubscribe) {
@@ -2330,15 +2380,18 @@ impl QueryService {
             tail,
             task_permit,
             connection_slot,
-            cancel,
+            mut asker,
         } = admitted;
         #[cfg(test)]
-        let tail_end = self
-            .tail_ends
-            .lock()
-            .remove(&(tail.connection_id, tail.query_id.clone()));
+        let tail_end = {
+            let connection_id = match &asker {
+                Asker::Connection(id, _) => Some(*id),
+                Asker::Caller(_) => None,
+            };
+            let key = (connection_id, tail.query_id.clone());
+            self.tail_ends.lock().remove(&key)
+        };
         tokio::spawn(async move {
-            let connection_id = tail.connection_id;
             let query_id = tail.query_id.clone();
             let live = tail.live.is_some();
             let owned_at_end = Arc::new(AtomicBool::new(false));
@@ -2349,7 +2402,7 @@ impl QueryService {
             ));
             let joined = tokio::select! {
                 biased;
-                () = cancel.cancelled() => None,
+                () = asker.gone() => None,
                 joined = &mut inner => Some(joined),
             };
             // A live failure is answered only if its registration was still its
@@ -2366,20 +2419,11 @@ impl QueryService {
                 }
                 Some(Ok(TailOutcome::ReservationLost)) => TailEnd::ReservationLost,
                 Some(Ok(TailOutcome::Done(result))) => {
-                    let frames = match &result {
-                        // An answer that cannot be encoded would leave the
-                        // client waiting for it: it gets the failure instead.
-                        Ok(response) => encode_response_frames(response).unwrap_or_else(|e| {
-                            failure_frames(
-                                &query_id,
-                                &OperationError::Internal(anyhow::anyhow!("{e}")),
-                            )
-                        }),
-                        Err(error) if answer_failure() => failure_frames(&query_id, error),
-                        Err(_) => Vec::new(),
-                    };
-                    svc.send_to_connection(connection_id, &cancel, frames).await;
-                    TailEnd::Completed(result)
+                    TailEnd::Completed(if result.is_ok() || answer_failure() {
+                        svc.answer(asker, &query_id, result).await
+                    } else {
+                        result
+                    })
                 }
                 Some(Err(joined)) if joined.is_panic() => {
                     let payload = joined.into_panic();
@@ -2408,8 +2452,7 @@ impl QueryService {
                         let error = OperationError::Internal(anyhow::anyhow!(
                             "the query subscribe task panicked"
                         ));
-                        let frames = failure_frames(&query_id, &error);
-                        svc.send_to_connection(connection_id, &cancel, frames).await;
+                        let _ = svc.answer(asker, &query_id, Err(error)).await;
                     }
                     TailEnd::Panicked
                 }
@@ -2425,6 +2468,50 @@ impl QueryService {
             #[cfg(not(test))]
             drop(end);
         });
+    }
+
+    /// Sends what a subscribe's tail answered to whoever asked, and counts the
+    /// failure it builds (TG-LIVE-006). Returns `result` for the test's tail-end
+    /// signal, with the payload a caller was given taken out of it.
+    async fn answer(
+        &self,
+        asker: Asker,
+        query_id: &str,
+        mut result: Result<OperationResponse, OperationError>,
+    ) -> Result<OperationResponse, OperationError> {
+        match asker {
+            Asker::Connection(connection_id, cancel) => {
+                let frames = match &result {
+                    // An answer that cannot be encoded would leave the client
+                    // waiting for it: it gets the failure instead.
+                    Ok(response) => encode_response_frames(response).unwrap_or_else(|e| {
+                        failure_frames(query_id, &OperationError::Internal(anyhow::anyhow!("{e}")))
+                    }),
+                    Err(error) => failure_frames(query_id, error),
+                };
+                self.send_to_connection(connection_id, &cancel, frames)
+                    .await;
+            }
+            Asker::Caller(caller) => {
+                let payload = match &mut result {
+                    Ok(OperationResponse::Message(message)) => match message.as_mut() {
+                        Message::QueryResp(resp) => Some(std::mem::take(&mut resp.payload)),
+                        _ => None,
+                    },
+                    Ok(_) => None,
+                    Err(error) => {
+                        count_query_sub_failure(error);
+                        Some(query_sub_failed(query_id, error))
+                    }
+                };
+                // Without a payload the sender is dropped, which the caller
+                // answers as a failure of its own.
+                if let Some(payload) = payload {
+                    let _ = caller.send(payload);
+                }
+            }
+        }
+        result
     }
 
     /// Sends `frames` through `connection_id`'s channel, looked up now; stops
@@ -2495,7 +2582,6 @@ impl QueryService {
         owned_at_end: Arc<AtomicBool>,
     ) -> TailOutcome {
         let SubscribeTail {
-            connection_id,
             query_id,
             map_name,
             query,
@@ -2562,11 +2648,9 @@ impl QueryService {
         // before the scan permit, so a slow reader never holds one, and before
         // the registration, so nothing is captured while it waits: the scan
         // reads what is written meanwhile.
-        let connection = if live.is_some() {
-            self.connection_registry.get(connection_id)
-        } else {
-            None
-        };
+        let connection = live
+            .as_ref()
+            .and_then(|live| self.connection_registry.get(live.connection_id));
         let (live, _task_permit) = match live {
             None => (None, task_permit),
             Some(mut reservation) => {
@@ -2619,6 +2703,7 @@ impl QueryService {
             None => None,
             Some((
                 LiveReservation {
+                    connection_id,
                     window,
                     buffer,
                     reservation,
@@ -2702,7 +2787,7 @@ impl QueryService {
             snapshot,
             &page_cursor,
             &delta_buffer,
-            (&map_name, connection_id, &query_id),
+            (&map_name, guard.connection_id, &query_id),
             CloseBy::Subscribe { permit, handle },
         );
         // A close that did not run leaves the registration to the guard, which
@@ -3084,9 +3169,9 @@ impl QueryService {
     /// The scan of a subscribe and of a re-snapshot: the query's rows with the
     /// engine the service runs (the linear test engine, the coordinator or the
     /// local DAG), clamped to `max_query_records`, unprojected, and whether
-    /// more follow. A live scan passes the test's and the fault build's holds
-    /// after it, with its buffer active.
-    #[cfg_attr(not(any(test, feature = "fault-injection")), allow(unused_variables))]
+    /// more follow. After it every scan passes the test's hold and a live one the
+    /// fault build's, a live one with its buffer active.
+    #[cfg_attr(not(feature = "fault-injection"), allow(unused_variables))]
     async fn scan(
         &self,
         query_id: &str,
@@ -3201,9 +3286,7 @@ impl QueryService {
         };
 
         #[cfg(test)]
-        if live {
-            self.scan_hold.pass(query_id).await;
-        }
+        self.scan_hold.pass(query_id).await;
         #[cfg(feature = "fault-injection")]
         if live {
             fault_query_hold(query_id).await;
@@ -3807,10 +3890,10 @@ impl DrainHoldHandle {
 
 #[cfg(test)]
 impl QueryService {
-    /// Arms the hold for the next live subscribe of `query_id` on this service:
-    /// it stops between the end of its scan (after the `max_query_records`
-    /// clamp) and the seeding of its window, with the buffer active, the scan
-    /// rows fixed and the window still empty.
+    /// Arms the hold for the next subscribe of `query_id` on this service: it
+    /// stops right after its scan (after the `max_query_records` clamp), with the
+    /// scan rows fixed, holding its permits; a live one with the buffer active
+    /// and the window still empty.
     pub(crate) fn test_hold_after_scan(&self, query_id: &str) -> DrainHoldHandle {
         self.scan_hold.arm(query_id)
     }
@@ -3854,19 +3937,19 @@ impl QueryService {
     }
 
     /// Arms the signal of the end of the next subscribe task of
-    /// `(connection_id, query_id)`; arm it before the subscribe is sent. The
-    /// task sends it as its last action, after every frame it sends. Panics if
+    /// `(connection_id, query_id)`, `None` for a caller without a connection;
+    /// arm it before the subscribe is sent. The task sends it as its last action, after every frame it sends. Panics if
     /// one is armed already.
     pub(crate) fn test_tail_end(
         &self,
-        connection_id: ConnectionId,
+        connection_id: impl Into<Option<ConnectionId>>,
         query_id: &str,
     ) -> TailEndHandle {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let previous = self
             .tail_ends
             .lock()
-            .insert((connection_id, query_id.to_string()), tx);
+            .insert((connection_id.into(), query_id.to_string()), tx);
         assert!(
             previous.is_none(),
             "a tail-end signal is armed already for {query_id}"
@@ -3880,11 +3963,9 @@ impl QueryService {
     /// Drops the tail-end signal of a subscribe whose prefix spawned no task,
     /// so a test waiting on it fails at once instead of hanging.
     fn forget_tail_end(&self, connection_id: Option<ConnectionId>, query_id: &str) {
-        if let Some(connection_id) = connection_id {
-            self.tail_ends
-                .lock()
-                .remove(&(connection_id, query_id.to_string()));
-        }
+        self.tail_ends
+            .lock()
+            .remove(&(connection_id, query_id.to_string()));
     }
 }
 
@@ -11770,6 +11851,160 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             assert!(query_frames(&mut fx.s_rx, LIVE_ID).is_empty());
         });
+    }
+
+    /// A one-shot of `query_id` on the live map whose answer goes to the
+    /// returned receiver; it names no connection.
+    fn one_shot_of_a_caller(
+        fx: &Live,
+        query_id: &str,
+    ) -> (Operation, tokio::sync::oneshot::Receiver<QueryRespPayload>) {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let mut op = fx.subscribe_op(query_id, LIVE_MAP, None);
+        if let Operation::QuerySubscribe { ctx, payload } = &mut op {
+            ctx.connection_id = None;
+            ctx.subscribe_slot = Some(SubscribeSlot::for_answer(answer));
+            payload.payload.snapshot_only = true;
+        }
+        (op, answered)
+    }
+
+    /// Neither a task nor a permit of the fixture's one task and one scan is
+    /// left, and no connection saw or registered anything.
+    fn nothing_is_left(fx: &mut Live, connections: usize) {
+        assert_eq!(fx.svc.subscribe_tasks.available_permits(), 1, "task permit");
+        assert_eq!(fx.svc.scan_permits.available_permits(), 1, "scan permit");
+        assert_eq!(fx.registry.subscription_count(), 0);
+        assert_eq!(fx.conns.count(), connections, "no connection was made");
+        assert!(fx.s_rx.try_recv().is_err(), "no connection was sent to");
+    }
+
+    /// TG-LIVE-006 (f): a caller without a connection gets the one answer of its
+    /// one-shot, or the counted failure of a scan that panicked, and the task has
+    /// then given everything back.
+    #[test]
+    fn a_one_shot_without_a_connection_is_answered_to_its_caller() {
+        with_recorder(|render| async move {
+            let failures = || {
+                rendered_value(
+                    &render.render(),
+                    "topgun_query_sub_failures_total{kind=\"internal\"}",
+                )
+            };
+            let mut fx = live_bounded(1, 1);
+            let connections = fx.conns.count();
+            fx.client(fx.w, put("k", v(1))).await;
+            while fx.s_rx.try_recv().is_ok() {}
+
+            let end = fx.svc.test_tail_end(None, "good");
+            let (op, answered) = one_shot_of_a_caller(&fx, "good");
+            assert!(matches!(fx.prefix(op).await, Ok(OperationResponse::Empty)));
+            let answer = answered.await.expect("an answer");
+            assert_eq!(answer.query_id, "good");
+            assert_eq!(answer.error, None);
+            let rows: Vec<_> = answer
+                .results
+                .into_iter()
+                .map(|r| (r.key, r.value))
+                .collect();
+            assert_eq!(rows, vec![("k".to_string(), v(1))]);
+            assert!(matches!(end.ended().await, TailEnd::Completed(Ok(_))));
+            nothing_is_left(&mut fx, connections);
+            assert_eq!(failures(), Some(0.0));
+
+            let end = fx.svc.test_tail_end(None, "bad");
+            fx.svc.panic_tail_once("bad");
+            let (op, answered) = one_shot_of_a_caller(&fx, "bad");
+            assert!(matches!(fx.prefix(op).await, Ok(OperationResponse::Empty)));
+            let answer = answered.await.expect("a panic is answered too");
+            assert_eq!(
+                answer,
+                query_sub_failed("bad", &OperationError::Internal(anyhow::anyhow!("any")))
+            );
+            assert!(matches!(end.ended().await, TailEnd::Panicked));
+            nothing_is_left(&mut fx, connections);
+            assert_eq!(failures(), Some(1.0), "counted once");
+        });
+    }
+
+    /// TG-LIVE-006 (f): a caller that leaves ends its query at once: while the
+    /// scan is held, while it waits for a scan permit, and while the operation is
+    /// still in the worker's inbox, where no task starts.
+    #[test]
+    fn a_one_shot_ends_when_its_caller_leaves() {
+        with_recorder(|render| async move {
+            let tasks = || rendered_value(&render.render(), "topgun_query_subscribe_tasks");
+            let mut fx = live_bounded(1, 1);
+            let connections = fx.conns.count();
+
+            // In its scan. The hold is not released, so only the caller ends it.
+            let mut hold = fx.svc.test_hold_after_scan("held");
+            let end = fx.svc.test_tail_end(None, "held");
+            let (op, answered) = one_shot_of_a_caller(&fx, "held");
+            assert!(matches!(fx.prefix(op).await, Ok(OperationResponse::Empty)));
+            hold.wait_reached().await;
+            assert_eq!(fx.svc.scan_permits.available_permits(), 0);
+            assert_eq!(tasks(), Some(1.0));
+            drop(answered);
+            let ended = tokio::time::timeout(Duration::from_secs(1), end.ended())
+                .await
+                .expect("the task ends within 1 s");
+            assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+            assert_eq!(tasks(), Some(0.0));
+            nothing_is_left(&mut fx, connections);
+
+            // Waiting for its scan permit.
+            let busy = Arc::clone(&fx.svc.scan_permits)
+                .try_acquire_owned()
+                .expect("the one scan permit");
+            let end = fx.svc.test_tail_end(None, "waiting");
+            let (op, answered) = one_shot_of_a_caller(&fx, "waiting");
+            assert!(matches!(fx.prefix(op).await, Ok(OperationResponse::Empty)));
+            let waiters = || rendered_value(&render.render(), SCAN_WAITERS);
+            eventually("a scan waiter", Duration::from_secs(2), || {
+                waiters() == Some(1.0)
+            })
+            .await;
+            drop(answered);
+            let ended = tokio::time::timeout(Duration::from_secs(1), end.ended())
+                .await
+                .expect("the task ends within 1 s");
+            assert!(matches!(ended, TailEnd::Cancelled), "{ended:?}");
+            assert_eq!(waiters(), Some(0.0));
+            drop(busy);
+            nothing_is_left(&mut fx, connections);
+
+            // In the inbox: the prefix finds the caller gone.
+            let (op, answered) = one_shot_of_a_caller(&fx, "queued");
+            drop(answered);
+            assert!(matches!(fx.prefix(op).await, Ok(OperationResponse::Empty)));
+            assert_eq!(tasks(), Some(0.0), "no task was started");
+            nothing_is_left(&mut fx, connections);
+        });
+    }
+
+    /// TG-LIVE-006 (f): the place for one answer does not stand for a
+    /// connection: a live subscribe with it, and a one-shot with neither, are
+    /// errors, and the caller learns that no answer comes.
+    #[tokio::test]
+    async fn a_subscribe_with_nobody_to_send_to_is_an_error() {
+        let mut fx = live_bounded(1, 1);
+        let connections = fx.conns.count();
+        let (mut op, answered) = one_shot_of_a_caller(&fx, "live");
+        if let Operation::QuerySubscribe { payload, .. } = &mut op {
+            payload.payload.snapshot_only = false;
+        }
+        let refused = fx.prefix(op).await;
+        assert!(matches!(refused, Err(OperationError::Internal(_))));
+        assert!(answered.await.is_err());
+
+        let (mut op, _) = one_shot_of_a_caller(&fx, "nobody");
+        if let Operation::QuerySubscribe { ctx, .. } = &mut op {
+            ctx.subscribe_slot = None;
+        }
+        let refused = fx.prefix(op).await;
+        assert!(matches!(refused, Err(OperationError::Internal(_))));
+        nothing_is_left(&mut fx, connections);
     }
 
     /// TG-LIVE-006: an unsubscribe that runs while the subscribe scans leaves

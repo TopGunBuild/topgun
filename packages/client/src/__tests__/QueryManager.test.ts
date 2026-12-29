@@ -581,7 +581,7 @@ describe('QueryManager error QUERY_RESP routing', () => {
       jest.advanceTimersByTime(60_000);
       expect(querySubs(handle)).toBe(1);
       expect(handle.getError()?.code).toBe(OVERFLOW);
-      // Terminal kind: a chain start does not clear it, a clean answer in that later chain does.
+      // Terminal kind: a chain start does not clear it, a clean answer does.
       manager.resubscribeAll();
       expect(handle.getError()?.code).toBe(OVERFLOW);
       clean(handle);
@@ -639,11 +639,11 @@ describe('QueryManager error QUERY_RESP routing', () => {
       expect(seen).toEqual([null]);
     });
 
-    test('terminal error: a clean answer in the chain that raised it does not clear it', () => {
+    test('terminal error: a clean answer in the chain that raised it clears it', () => {
       const handle = liveHandleWithRows();
       refuse(handle);
       clean(handle);
-      expect(handle.getError()?.code).toBe(REFUSAL);
+      expect(handle.getError()).toBeNull();
     });
 
     test('unsubscribeFromQuery with a pending timer sends no later QUERY_SUB', () => {
@@ -720,14 +720,11 @@ describe('QueryManager error QUERY_RESP routing', () => {
       expect(await outcome(handle.whenSettled())).toBe('resolved');
     });
 
-    test('an error before settlement, settled in the same chain, then cleared: whenSettled resolves', async () => {
+    test('an error before settlement, then a clean answer in the same chain: whenSettled resolves', async () => {
       const handle = new QueryHandle<any>(mockSyncEngine, 'm', {});
       manager.subscribeToQuery(handle);
       refuse(handle);
-      clean(handle);
-      expect(handle.isSettled).toBe(true);
       expect(await outcome(handle.whenSettled())).toBe('rejected');
-      manager.resubscribeAll();
       clean(handle);
       expect(handle.getError()).toBeNull();
       expect(await outcome(handle.whenSettled())).toBe('resolved');

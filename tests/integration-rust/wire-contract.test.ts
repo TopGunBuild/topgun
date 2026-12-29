@@ -32,7 +32,6 @@ const EXCEPTIONS: (Difference & { todo: string })[] = [
   { type: 'OP_BATCH', path: 'payload.ops.*.timestamp', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'ORMAP_SYNC_INIT', path: 'claimedEpoch', kind: 'unknown key', todo: 'TODO-1216' },
   { type: 'QUERY_SUB', path: 'payload.query.fields', kind: 'unknown key', todo: 'TODO-1216' },
-  { type: 'QUERY_SUB', path: 'payload.query.sort', kind: 'invalid value', todo: 'TODO-1216' },
 ];
 
 /** Frame types in the client's source that never reach the socket. */
@@ -40,7 +39,6 @@ const NEVER_SENT: Record<string, string> = {
   OP_ACK: 'the HTTP provider builds it for its own client',
   OP_REJECTED: 'the HTTP provider builds it for its own client',
   QUERY_RESP: 'the HTTP provider builds it for its own client',
-  SERVER_EVENT: 'the HTTP provider builds it for its own client',
   QUERY_SYNC_INIT: 'needs a root hash in a query answer, and the server sends none',
 };
 

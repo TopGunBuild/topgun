@@ -126,7 +126,7 @@ async function httpQuery(port: number, tenant: string, mapName: string): Promise
       serialize({
         clientId: 'tenant-delete-http',
         clientHlc: { millis: Date.now(), counter: 0, nodeId: 'tenant-delete-http' },
-        queries: [{ queryId: 'q', mapName, filter: null }],
+        queries: [{ queryId: 'q', mapName, query: {} }],
       }),
     ),
   });
@@ -134,8 +134,11 @@ async function httpQuery(port: number, tenant: string, mapName: string): Promise
   return deserialize(new Uint8Array(await resp.arrayBuffer()));
 }
 
+/** The rows of the one query; a failed query must not read as an empty map. */
 function httpRows(body: any): unknown[] {
-  return (body.queryResults ?? []).find((r: any) => r.queryId === 'q')?.results ?? [];
+  const [answer] = body.queryResults;
+  expect(answer.error).toBeUndefined();
+  return answer.results;
 }
 
 /** The frames that arrived from `from` up to and including the `QUERY_RESP` of `queryId`. */
@@ -338,8 +341,14 @@ describe('Integration: tenant deletion (DELETE /api/admin/tenants/{tenant})', ()
     expect(refused.payload?.code).toBe(403);
 
     const read = await httpQuery(port, 'b', 'b.x');
-    expect((read.errors ?? []).map((e: any) => [e.code, e.context])).toEqual([[403, 'q']]);
-    expect(httpRows(read)).toEqual([]);
+    expect(read.queryResults).toEqual([
+      {
+        queryId: 'q',
+        results: [],
+        error: 'the query could not be served: forbidden',
+        code: 'QUERY_FAILED',
+      },
+    ]);
 
     const from = b.messages.length;
     b.send({ type: 'QUERY_SUB', payload: { queryId: 'b-sub', mapName: 'b.x', query: {} } });
@@ -380,13 +389,12 @@ describe('Integration: tenant deletion (DELETE /api/admin/tenants/{tenant})', ()
     const c = await connect('user-c2', 'c');
     const control = await keysFromEveryReadPath(port, c, 'c', 'c.keep');
     process.stderr.write(`[tenant-delete] c.keep after the restart: ${JSON.stringify(control)}\n`);
-    // HTTP query rows carry values only, so that path is checked by its count.
-    expect({ ...control, http: (control.http as unknown[]).length }).toEqual({
+    expect(control).toEqual({
       query: ['k1'],
       search: ['k1'],
       hybrid: ['k1'],
       vector: [],
-      http: 1,
+      http: ['k1'],
     });
     expect(await indexes(port, dir)).toEqual({
       scalarFile: ['c.keep'],

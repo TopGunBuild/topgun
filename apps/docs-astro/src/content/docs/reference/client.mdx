@@ -102,10 +102,10 @@ Supplying both `serverUrl` and `cluster` throws at construction.
 
 ### Advanced: HTTP-sync and auto-connection providers
 
-For environments without WebSockets (Cloudflare Workers, serverless, restrictive proxies), build a custom `SyncEngine` with `HttpSyncProvider` or `AutoConnectionProvider`. These are advanced and bypass the `TopGunClient` wrapper.
+For a browser behind a proxy that blocks WebSockets, build a custom `SyncEngine` with `HttpSyncProvider` or `AutoConnectionProvider`. These are advanced and bypass the `TopGunClient` wrapper. In an edge or serverless function send [one request](/docs/deploy/self-host#serverless) instead.
 
 ```typescript
-import { HttpSyncProvider, SyncEngine } from '@topgunbuild/client';
+import { HttpSyncProvider, QueryHandle, SyncEngine } from '@topgunbuild/client';
 import { HLC } from '@topgunbuild/core';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
@@ -115,7 +115,6 @@ const provider = new HttpSyncProvider({
   clientId: 'client-1',
   hlc,
   authToken: 'your-jwt-token',
-  syncMaps: ['todos'],
   pollIntervalMs: 5000,
 });
 
@@ -124,9 +123,19 @@ const engine = new SyncEngine({
   connectionProvider: provider,
   storageAdapter: new IDBAdapter(),
 });
+
+const openTodos = new QueryHandle<{ text: string; done: boolean }>(engine, 'todos', {
+  where: { done: false },
+  limit: 100,
+});
+const unsubscribe = openTodos.subscribe((todos) => {
+  console.log(todos.map((todo) => todo.text));
+});
 ```
 
-`AutoConnectionProvider` attempts WebSocket first, then falls back to HTTP polling. Same setup pattern.
+**Read with queries.** Over HTTP a live query is asked again with every poll, and each poll brings its whole result. Maps are not filled from the server, and search, topics, counters and locks need a WebSocket; see [what HTTP does not do](/docs/concepts/sync-protocol#what-http-does-not-do).
+
+`AutoConnectionProvider` attempts WebSocket first, then falls back to HTTP polling. Same setup pattern. **The fallback works only on a server without authentication:** the WebSocket takes its token from the engine, and an engine with a token does not connect over HTTP.
 
 After a failed poll (no network, a timeout, a 401, 429 or 5xx answer) the engine reports itself disconnected, keeps your writes, and connects again by itself at the next answered poll. A first `connect()` that fails rejects **and** keeps polling until you call `close()`; in Node, the process stays alive until then. Writes are delivered at least once: if the answer to a request is lost, its writes are sent again and applied a second time, which can overwrite a value another client stored in between or add an OR-Map element twice. The token is the provider's `authToken`; after a 401, give it a valid one with `provider.setAuthToken()` (`setAuthToken` and `setTokenProvider` on an engine do not work over HTTP). With a server op budget of at most one operation per poll interval, writes are still delivered if nothing else of the same caller (another tab, another client with the same token subject) spends the budget, but the client alternates between connected and disconnected and its queries may never be answered.
 
@@ -326,7 +335,7 @@ A server error never replaces the rows a handle shows: the last good rows stay, 
 
 - `QUERY_SNAPSHOT_OVERFLOW` — the server could not keep every change made while it built the live query's snapshot. The handle resubscribes on its own, at most three times per subscription (after about 250 ms, 1 s and 4 s, each scaled by a random factor between 0.5 and 1), and the error is raised only when a fourth overflow follows. The rows shown may then miss changes. The server has removed that subscription, so no live change arrives for it. A reconnect, or a new `subscribe` after every listener has left, clears this error and starts again.
 - `QUERY_LIVE_AGGREGATE_UNSUPPORTED` — the server refused the live query. The error stays across reconnects until the server answers the query cleanly.
-- `QUERY_FAILED` — the server could not read the query (an operator it does not know, a regular expression that does not compile) or could not serve it, or it sent an error code this client does not know; the server's own code is at the start of the message.
+- `QUERY_FAILED` — the server could not read the query (an operator it does not know, a regular expression that does not compile) or could not serve it, or it sent an error code this client does not know; the server's own code is at the start of the message. The next good answer clears it: after a reconnect, or over HTTP at a later poll. The same error again is not reported twice.
 
 `queryOnce()`, `queryOncePaged()` and `loadMore()` reject with the `QueryError` instead of resolving to an empty result.
 

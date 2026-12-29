@@ -64,7 +64,7 @@ async function post(port: number, authorization: string | undefined, half: objec
 const write = (mapName: string, key: string) => ({
   operations: [{ id: '1', mapName, opType: 'PUT', key, record: createLWWRecord({ key }) }],
 });
-const query = (mapName: string) => ({ queries: [{ queryId: 'q', mapName, filter: null }] });
+const query = (mapName: string) => ({ queries: [{ queryId: 'q', mapName, query: {} }] });
 
 /** The keys a WebSocket reader finds in `mapName`. */
 async function serverKeys(port: number, mapName: string): Promise<string[]> {
@@ -101,7 +101,10 @@ describe('Integration: POST /sync asks for a token when the server has a secret'
     const wrote = await post(port, alice, write(mapName, 'valid'));
     expect([wrote.status, wrote.body.ack.lastId]).toEqual([200, '1']);
     const asked = await post(port, alice, query(mapName));
-    expect([asked.status, asked.body.queryResults[0].results]).toEqual([200, [{ key: 'valid' }]]);
+    expect([asked.status, asked.body.queryResults[0].results]).toEqual([
+      200,
+      [{ key: 'valid', value: { key: 'valid' } }],
+    ]);
     // Expired, but within the leeway the WebSocket handshake grants as well.
     const lately = await post(port, `Bearer ${sign({ exp: now() - 30 })}`, query(mapName));
     expect(lately.status).toBe(200);
@@ -153,7 +156,10 @@ describe('Integration: POST /sync asks for a token when the server has a secret'
       const wrote = await post(port, header, write('open', 'k'));
       expect([wrote.status, wrote.body.ack.lastId]).toEqual([200, '1']);
       const asked = await post(port, header, query('open'));
-      expect([asked.status, asked.body.queryResults[0].results]).toEqual([200, [{ key: 'k' }]]);
+      expect([asked.status, asked.body.queryResults[0].results]).toEqual([
+        200,
+        [{ key: 'k', value: { key: 'k' } }],
+      ]);
     }
   });
 

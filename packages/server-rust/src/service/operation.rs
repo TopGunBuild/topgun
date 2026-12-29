@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use topgun_core::messages;
 use topgun_core::Timestamp;
 
@@ -51,7 +51,8 @@ pub enum CallerOrigin {
     Client,
     /// HTTP client request authenticated via Bearer JWT.
     HttpClient,
-    /// Unauthenticated HTTP request (no Bearer token). Subject to RBAC evaluation.
+    /// HTTP request on a server that asks for no token, whatever token it
+    /// carries (`TG-AUTH-003`). Subject to RBAC evaluation.
     Anonymous,
     /// Forwarded from another cluster node.
     Forwarded,
@@ -67,27 +68,62 @@ pub enum CallerOrigin {
 // SubscribeSlot
 // ---------------------------------------------------------------------------
 
-/// One of a connection's subscribe slots, carried by a `QUERY_SUB`'s context
-/// (TG-LIVE-006).
+/// What a `QUERY_SUB`'s context carries for its subscribe task (TG-LIVE-006):
+/// one of its connection's subscribe slots, or, for a one-shot query of a caller
+/// without a connection, the place its one answer goes to.
 ///
-/// The permit must outlive the operation when the subscribe prefix admits a
-/// task, which then holds it until it has answered, and must be freed when the
-/// prefix does not. Clones of the context share one permit, and exactly one
-/// taker gets it; a slot nobody took is freed with the last clone.
+/// Either must outlive the operation when the subscribe prefix admits a task,
+/// which then holds it until it has answered, and must be freed when the prefix
+/// does not. Clones of the context share it, and exactly one taker gets it; what
+/// nobody took is freed with the last clone. For an answer that is what tells
+/// the caller that none will come.
 #[derive(Debug, Clone)]
-pub struct SubscribeSlot(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+pub struct SubscribeSlot(Arc<Mutex<Option<Slot>>>);
+
+#[derive(Debug)]
+enum Slot {
+    Permit(OwnedSemaphorePermit),
+    Answer(oneshot::Sender<messages::QueryRespPayload>),
+}
 
 impl SubscribeSlot {
     /// Wraps a connection's subscribe-slot permit.
     #[must_use]
     pub fn new(permit: OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(Mutex::new(Some(permit))))
+        Self(Arc::new(Mutex::new(Some(Slot::Permit(permit)))))
     }
 
-    /// Takes the permit; `None` once a clone has taken it.
+    /// Takes the permit; `None` once a clone has taken it, and for an answer's
+    /// place, which stays where it is.
     #[must_use]
     pub fn take(&self) -> Option<OwnedSemaphorePermit> {
-        self.0.lock().take()
+        let mut slot = self.0.lock();
+        match slot.take() {
+            Some(Slot::Permit(permit)) => Some(permit),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    /// The place for the one answer of a one-shot query, whose caller waits on
+    /// the other end.
+    pub(crate) fn for_answer(answer: oneshot::Sender<messages::QueryRespPayload>) -> Self {
+        Self(Arc::new(Mutex::new(Some(Slot::Answer(answer)))))
+    }
+
+    /// Takes the answer's place; `None` once a clone has taken it, and for a
+    /// permit, which stays where it is.
+    pub(crate) fn take_answer(&self) -> Option<oneshot::Sender<messages::QueryRespPayload>> {
+        let mut slot = self.0.lock();
+        match slot.take() {
+            Some(Slot::Answer(answer)) => Some(answer),
+            other => {
+                *slot = other;
+                None
+            }
+        }
     }
 }
 
@@ -128,8 +164,9 @@ pub struct OperationContext {
     pub timestamp: Timestamp,
     /// Timeout for this operation in milliseconds.
     pub call_timeout_ms: u64,
-    /// The connection's subscribe slot, set only by the WebSocket dispatch for
-    /// a `QUERY_SUB` (TG-LIVE-006); `None` everywhere else.
+    /// Set only for a `QUERY_SUB` (TG-LIVE-006): by the WebSocket dispatch to
+    /// the connection's subscribe slot, by HTTP `/sync`, which has no
+    /// connection, to the place for the answer; `None` everywhere else.
     pub subscribe_slot: Option<SubscribeSlot>,
 }
 
@@ -1027,6 +1064,30 @@ mod tests {
             from_fn, expected,
             "labels must stay byte-identical to the ones the operation-error metric already emits"
         );
+    }
+
+    /// Each taker gets only what it asks for and leaves the other where it is,
+    /// and a clone of the slot finds it taken.
+    #[test]
+    fn a_subscribe_slot_gives_its_one_content_to_one_taker() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&permits).try_acquire_owned().expect("a permit");
+        let slot = SubscribeSlot::new(permit);
+        let clone = slot.clone();
+        assert!(slot.take_answer().is_none());
+        assert!(slot.take().is_some());
+        assert!(clone.take().is_none());
+
+        let (answer, mut answered) = oneshot::channel();
+        let slot = SubscribeSlot::for_answer(answer);
+        let clone = slot.clone();
+        assert!(slot.take().is_none());
+        let empty = oneshot::error::TryRecvError::Empty;
+        assert_eq!(answered.try_recv(), Err(empty), "the sender is still there");
+        assert!(slot.take_answer().is_some());
+        assert!(clone.take_answer().is_none());
+        let closed = oneshot::error::TryRecvError::Closed;
+        assert_eq!(answered.try_recv(), Err(closed), "nobody can send any more");
     }
 
     /// Pins the classification table. `Unauthorized` being Transient is the
