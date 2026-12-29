@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
-## [2.2.2] - 2026-12-28
+## [2.2.2] - 2026-12-29
 
 > A patch of the server, `@topgunbuild/server` 2.2.x. Upgrade every server that
 > clients you do not trust can reach. The store format is unchanged and no
