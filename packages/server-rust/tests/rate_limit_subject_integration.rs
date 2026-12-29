@@ -513,14 +513,18 @@ async fn an_anonymous_sync_request_is_keyed_by_its_address() {
         "the anonymous request and the anonymous socket are one address"
     );
 
-    // A refused token on a server that does not require one is anonymous too.
+    // With a secret there is no anonymous caller: a refused and a missing token
+    // are answered 401, also after more requests than the address has budget
+    // for, so none of them was held to it.
     let server = boot(true).await;
-    assert_eq!(
-        sync_status(server.port, 60, Some("not-a-token"), None).await,
-        200
-    );
-    assert_eq!(sync_status(server.port, 60, None, None).await, 429);
-    // Control: a verified token from that address has a budget of its own.
+    for _ in 0..3 {
+        assert_eq!(
+            sync_status(server.port, 60, Some("not-a-token"), None).await,
+            401
+        );
+        assert_eq!(sync_status(server.port, 60, None, None).await, 401);
+    }
+    // Control: a verified token from that address is served.
     let alice = token("alice", Some("a"), false);
     assert_eq!(sync_status(server.port, 60, Some(&alice), None).await, 200);
 }

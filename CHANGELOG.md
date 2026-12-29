@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
   dropping a query it cannot read.
+- **Security (server, breaking): `POST /sync` requires a token when the server has a `JWT_SECRET`
+  (`TG-AUTH-003`).** Before, a request without a valid token was served as an anonymous caller and could
+  read and write every map that no policy closed to it. This holds for every 2.x server before
+  2.2.2, which repairs it too: until you upgrade, block `/sync` at your proxy if you do not use it. A client with a missing or expired token
+  now gets 401, also one whose `Authorization` scheme is not written `Bearer`. At `DEBUG`
+  the server's log shows each 401, and the reason when a token was read and refused. For visitors
+  without an account, mint guest tokens. `TOPGUN_NO_AUTH` servers are unchanged.
 - **Changed (breaking, core and client): a filter means the same offline and on the server
   (`TG-PRED-001`).** Before, the first list from the device, `evaluatePredicate` and your own
   unconfirmed writes followed other rules than the server's answer, so rows appeared and vanished
@@ -280,7 +287,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as `${TOPGUN_ADMIN_PASSWORD:-}` in a compose file gives when nobody set one, it was taken as
   the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.
   An empty value now counts as no password: the server starts, and every login is answered 500
-  `admin password not configured`. On an earlier version, set a password or remove the variable.
+  `admin password not configured`. On an earlier version, set a password or remove the variable. Repaired in 2.2.2 too.
 - **Security (server): the admin API checks `TOPGUN_JWT_ISSUER` and `TOPGUN_JWT_AUDIENCE`.** Only
   client connections did. With `JWT_SECRET` = the key of a shared identity provider, a token issued
   for another application with `admin` in `roles` opened the admin API. Now a token without the
@@ -908,7 +915,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TG-LIVE-003`).
 - **Changed (server): the data-plane op-rate limit is one budget per caller, not per connection
   (`TG-RATE-002`).** The data-plane op-rate limit (20 000 ops/s, burst 40 000) is now one budget per
-  authenticated principal (tenant, `sub`, kind) or, without a verified token, per client address,
+  authenticated principal (tenant, `sub`, kind) or, on a `TOPGUN_NO_AUTH` server, per client address,
   shared by all of its WebSocket connections and HTTP `/sync` requests on a node; guests of one
   tenant from one address also share a second budget. A client that relied on several connections
   for more throughput is now held to one budget. `/sync` answers 429 with `Retry-After` when the
@@ -1267,7 +1274,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     one-shot query as before.
 
 - **Security (breaking for `topgun-mcp --http` and `HTTPTransport` users): the MCP HTTP transport
-  requires a bearer secret, binds loopback by default and refuses cross-origin requests.**
+  requires a bearer secret, binds loopback by default and refuses cross-origin requests.** Released
+  in `@topgunbuild/mcp-server` 2.0.3 too.
   - `topgun-mcp --http` now binds `127.0.0.1` (it bound `0.0.0.0`) and requires
     `TOPGUN_MCP_HTTP_TOKEN`: at least 32 characters of `A-Z a-z 0-9 - . _ ~ + /` with optional
     trailing `=` (`openssl rand -base64 32`), read from the environment only. Every request,
@@ -1777,7 +1785,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security (server):** OR-Map push-diff events were delivered to connections not subscribed to
   the map. They now reach only the connections with a query subscription on that map, other than
   the one that pushed, as events of ordinary writes already did. A client that subscribes to the
-  map receives them as before.
+  map receives them as before. Repaired in 2.2.2 too.
 - **Security (server):** a lock release, a counter read, and the unsubscribe operations of
   queries, search, hybrid search and the event journal did not check the caller's ownership or
   policy. A lock is now released only by the connection that holds it; a counter read is checked
@@ -2241,6 +2249,151 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `merkleRootHash` is no longer returned. Reconnect falls back to a full snapshot
   (correct, less efficient) until the map-level Merkle tree-walk SYNC lands; clients
   degrade gracefully (`merkleRootHash` undefined → full snapshot).
+
+## [2.2.2] - 2026-12-29
+
+> A patch of the server, `@topgunbuild/server` 2.2.x. Upgrade every server that
+> clients you do not trust can reach. The store format is unchanged and no
+> client needs a new version. **2.2.2 does not have every security repair of
+> 3.0.0.**
+
+### Security
+
+- **`POST /sync` needs a valid token on a server with a `JWT_SECRET`** — it
+  served requests without one, while the WebSocket of the same server refused
+  them. Such a request now gets 401 and nothing of it is applied. _Affected:_
+  every server with a `JWT_SECRET`. _To do:_ your own callers of `/sync` must
+  send `Authorization: Bearer <token>`; the HTTP mode of the client does so
+  already. A server with `TOPGUN_NO_AUTH=1` serves everybody, as before.
+- **An empty `TOPGUN_ADMIN_PASSWORD` admits nobody** — an empty value was taken
+  as the password. It now counts as not set, and the login answers 500
+  `admin password not configured`. _Affected:_ servers where the variable is set
+  but empty, as `TOPGUN_ADMIN_PASSWORD=${TOPGUN_ADMIN_PASSWORD:-}` in a compose
+  file gives. _To do:_ set a password. **If your server ran with an empty one,
+  change `JWT_SECRET` as well:** an admin token from the login is valid for 24
+  hours, and the upgrade does not end it. If your app backend signs the tokens of
+  your users, give it the new secret at the same time, or their logins are
+  refused. All tokens signed with the old secret end, so your users log in again.
+  Where `JWT_SECRET` holds a PEM public key, there is nothing to change: such a
+  server accepts no token from the login.
+- **Records pushed by a reconnecting client go to subscribers only** — the
+  OR-Map records a client pushes when it reconnects were sent to every open
+  WebSocket, also to one that had not logged in and to one the policies allow no
+  read. They now go to the connections with a live query on that map, as
+  ordinary writes do, and not back to the client that pushed them. _Affected:_
+  apps with OR-Maps. A client that only holds an OR-Map (`client.getORMap(name)`)
+  and has no query on it gets such records when it next reconnects. _To do:_
+  subscribe to `client.query(name, {})` where they are needed at once. As before,
+  a connection that cannot keep up with a large push misses some of them until it
+  reconnects.
+- **Policies cover topic subscriptions, counter reads and vector searches** —
+  a server with policies let every client read every topic and every counter,
+  and decided a `VECTOR_SEARCH` message without looking at its map. Each is now a
+  `read` of the topic, the counter or the map by its name. (The packaged server
+  does not answer `VECTOR_SEARCH` at all, before and after this release; hybrid
+  searches were decided by their map already.) _Affected:_ servers with policies;
+  without policies, and for clients with the role `admin`, nothing changes.
+  _To do:_ **on a server with policies, allow the `read` of every topic and
+  counter your app uses.** A refused client is not told: no message of the topic
+  arrives, and its request for the counter gets no answer. A client that may
+  `write` a counter also receives its value and its later changes, without a
+  `read`.
+
+  The permission is an ordinary policy whose `mapPattern` is the name, sent with
+  a token of the role `admin`. **Only for servers that already have policies:**
+  the first policy of a server denies everything it does not allow, all maps
+  included, to every client but admins.
+
+  ```bash
+  curl -X POST http://localhost:8080/api/admin/policies \
+    -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+    -d '{"id":"read-chat","mapPattern":"chat.*","action":"read","effect":"allow"}'
+  ```
+
+  A pattern is compared segment by segment, split at dots: `chat.*` covers
+  `chat.lobby`, but neither `chat`, `chat.lobby.eu` nor `chat/lobby`; `*` alone
+  covers every name, maps included. Publishing to a topic and changing a counter
+  need `write`, as before. Policies are kept in memory, so send this one again
+  after each restart, with the others, and before clients connect: it is checked
+  when a client subscribes, and a subscription made earlier stays.
+
+- **A search request that fails no longer ends searches and queries for
+  everybody** — some search requests ended a task that all clients of the server
+  share, until the restart. A request that fails in this way now ends alone, and
+  the server logs it at `ERROR`. A costly query can still delay the searches and
+  queries of other clients while it runs. _Affected:_ every server. Search
+  requests are also held to limits, which an app may notice:
+  - A full-text search returns at most 10,000 results. A larger `limit` counts as
+    10,000, and the answer does not say so. A `limit` of 0 returns no results.
+  - A hybrid search whose query vector has another length than the vector index
+    of the map, or holds `NaN` or infinity, is answered with an error.
+  - A live hybrid search whose first search fails is answered with the error and
+    is not registered. Before, it got an empty result. The live search of the 2.x
+    client does not report the error and stays empty, so look for it in what the
+    server sends. _To do:_ correct the request and subscribe again.
+- **A search text cannot stop the server, and searched maps no longer use up
+  its threads** — some search texts ended the server process or held up the
+  searches and queries of all clients, and each map that was searched or had a
+  live search kept threads until the restart, also one without a record. A text
+  is now held to limits, and only an index that is being written uses threads.
+  _Affected:_ every server. What an app may notice, in `search`,
+  `searchSubscribe` and the `fullText` part of a hybrid search:
+  - Words, `"a phrase"`, `-word`, `AND` and `OR` (in capitals) mean what they
+    did. A text with any other operator sign (brackets, `:`, `*`, `~`, `^`, `+`,
+    an apostrophe and the like), with `NOT`, with more than 16 words, or that
+    cannot be read otherwise is now searched as its words, the first 64
+    different ones, and phrases and `-word` lose their meaning in it. So a word
+    with an apostrophe is searched as its parts: `machine's` finds every record
+    with `machine` or `s`, where it found only records with `machine's`. A
+    half-typed `"machine learn` now finds records, where it found none, and
+    `title:machine` finds records with either word. The syntax of these signs
+    was never documented. _To do:_ nothing for texts that users type; if your app
+    builds texts with such signs, send plain words.
+  - A text above 4,096 bytes is answered with the error
+    `the search text is too long`, and a live search with it is not registered.
+    The one-shot searches of the 2.x client reject; its live searches do not
+    report the error and stay empty. _To do:_ cut long texts before the search.
+  - When the index of a map cannot be written, for example because the system
+    gives the server no more threads, live searches of the map get their updates
+    later instead of losing them, and a search that needs a new index is answered
+    with an error.
+- **Large messages before the login are dropped** — on a server with a
+  `JWT_SECRET`, a message above 64 KiB from a connection that has not logged in
+  is dropped before it is decoded. Nothing changes after the login. _To do:_
+  nothing, unless your login message with its token is larger than that.
+
+### Known, not repaired in 2.2.x
+
+- **Removing one entry of an OR-Map key removes its other entries on the
+  server** — the server replaces everything it holds under that key by the mark
+  of the removed entry. This is so in 2.0.0 to 2.2.2 and is repaired in 3.0.0,
+  which is not released yet. _What helps:_ keep one entry per key, or an LWW-Map
+  with a key for each entry, where entries are removed one by one.
+
+## @topgunbuild/mcp-server [2.0.3] - 2026-12-29
+
+- **Security (breaking for `topgun-mcp --http` and `HTTPTransport` users): the MCP HTTP transport
+  requires a bearer secret, binds loopback by default and refuses cross-origin requests.** Before,
+  anyone who reached the port ran every enabled tool, mutations included, with the server's TopGun
+  identity. stdio mode is unchanged and needs nothing new.
+  - `topgun-mcp --http` binds `127.0.0.1` (it bound `0.0.0.0`) and requires `TOPGUN_MCP_HTTP_TOKEN`,
+    read from the environment only: at least 32 characters of `A-Z a-z 0-9 - . _ ~ + /` with optional
+    trailing `=` (`openssl rand -base64 32`). Every request, `/health` included, must send
+    `Authorization: Bearer <secret>`; without it the answer is `401` and nothing runs.
+  - An authenticated request whose `Origin` is not allowlisted gets `403`. The default allowlist is
+    empty (it was `*`), and `*` is refused.
+  - New `--host <ip>` / `TOPGUN_MCP_HOST` and `--allow-public-bind` / `TOPGUN_MCP_ALLOW_PUBLIC_BIND=1`,
+    required for an address outside `127.0.0.0/8` and `::1`.
+  - An unsafe or malformed secret, host or port exits with code 1 and one line on stderr.
+  - Library: `HTTPServerConfig.bearerToken` is required, `host` defaults to `127.0.0.1` and
+    `corsOrigins` to `[]`; the constructor throws `HTTPTransportConfigError` on an unsafe setting.
+  - A malformed `Host` header or request path no longer ends the process.
+  - `GET /mcp` reports `"transport": "http"` (it said `http+sse`) and no `eventPath`, because
+    sessions over the event stream are not supported.
+  - An empty `TOPGUN_MCP_PORT` is refused; it was read as 3000.
+  - The config line of `--debug` names its fields and leaves out the auth token. Tool calls are still
+    logged with their arguments under `--debug`, and the TopGun URL at every start, so put no secret
+    into that URL.
 
 ## [2.0.0] - 2026-05-23
 

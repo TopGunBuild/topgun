@@ -168,7 +168,10 @@ const reader = (): string => `ttl-reader-${readerSeq++}`;
 async function httpValues(port: number, mapName: string): Promise<unknown[]> {
   const resp = await fetch(`http://127.0.0.1:${port}/sync`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/msgpack' },
+    headers: {
+      'Content-Type': 'application/msgpack',
+      Authorization: `Bearer ${createTestToken('ttl-http')}`,
+    },
     body: Buffer.from(
       serialize({
         clientId: reader(),

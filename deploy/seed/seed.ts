@@ -11,7 +11,7 @@
  *
  * Optional env:
  *   JWT_SECRET   — if set, authenticates before writing (not needed when
- *                  the server runs with require_auth: false)
+ *                  the server runs with TOPGUN_NO_AUTH)
  */
 
 import { pack, unpack } from 'msgpackr';

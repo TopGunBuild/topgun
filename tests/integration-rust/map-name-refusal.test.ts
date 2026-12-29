@@ -36,7 +36,7 @@ import * as path from 'path';
 
 import { serialize, deserialize } from '@topgunbuild/core';
 
-import { createLWWRecord, TestClient } from './helpers';
+import { createLWWRecord, createTestToken, TestClient } from './helpers';
 import {
   spawnBinary,
   connectWithin,
@@ -283,7 +283,10 @@ describe.each(BACKENDS)(
             });
             const response = await fetch(`http://127.0.0.1:${port}/sync`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/msgpack' },
+              headers: {
+                'Content-Type': 'application/msgpack',
+                Authorization: `Bearer ${createTestToken('refusal-http')}`,
+              },
               body: Buffer.from(body),
               signal: AbortSignal.timeout(5_000),
             });
