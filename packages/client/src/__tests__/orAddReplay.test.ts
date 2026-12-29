@@ -18,8 +18,8 @@ import { logger } from '../utils/logger';
 import { Disk, ServerModel, Storage, Wire, settle } from './helpers/orMapHarness';
 import type { Frame } from './helpers/orMapHarness';
 
-jest.mock('../connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('./helpers/orMapHarness').Wire;
   },
 }));
@@ -40,7 +40,12 @@ function start(disk: Disk, config: Partial<TopGunClientConfig> = {}) {
   const storage = new Storage(disk);
   const wire = new Wire();
   Wire.next = wire;
-  const client = new TopGunClient({ nodeId: `device-${clients.length}`, storage, ...config });
+  const client = new TopGunClient({
+    nodeId: `device-${clients.length}`,
+    serverUrl: 'ws://wire',
+    storage,
+    ...config,
+  });
   clients.push(client);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
   return { disk, storage, wire, client, engine: (client as any).syncEngine };

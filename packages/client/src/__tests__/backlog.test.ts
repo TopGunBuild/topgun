@@ -817,6 +817,24 @@ describe('what a client sends of its writes', () => {
       expect(Math.max(...cost['the next write'])).toBeLessThan(400);
     });
 
+    test('and a write without a server, with 1 000 and with 5 000 before it', async () => {
+      const cost: Record<string, number[]> = { 'a write': [] };
+      for (const count of [1_000, 5_000]) {
+        disk = new Disk();
+        const client = await online({ serverUrl: undefined, backpressure: undefined });
+        const map = client.getMap<string, number>(MAP);
+        for (let i = 0; i < count; i++) map.set(`k${i}`, i);
+        await settle();
+        const { opLog } = engineOf(client) as unknown as { opLog: OpLogEntry[] };
+        expect(opLog).toHaveLength(count);
+        cost['a write'].push(
+          await stepsOf(client, opLog.slice(5, -5), () => map.set('one-more', 1)),
+        );
+        expect(opLog).toHaveLength(count + 1);
+      }
+      expectNoGrowth(cost);
+    });
+
     /** Not to the step: the hash trees of the map differ a little. */
     function expectNoGrowth(cost: Record<string, number[]>): void {
       for (const [what, [few, many]] of Object.entries(cost)) {
@@ -825,6 +843,119 @@ describe('what a client sends of its writes', () => {
         expect({ what, few, many, isWithin }).toEqual({ what, few, many, isWithin: true });
       }
     }
+  });
+
+  describe('the limit of pending writes', () => {
+    const EVENTS = ['high', 'low', 'paused', 'resumed'] as const;
+
+    /** Every back-pressure event the client emits from now on, by name. */
+    function eventsOf(client: TopGunClient): string[] {
+      const events: string[] = [];
+      for (const name of EVENTS) {
+        client.onBackpressure(`backpressure:${name}` as 'backpressure:paused', () =>
+          events.push(name),
+        );
+      }
+      client.onBackpressure('operation:dropped', () => events.push('dropped'));
+      return events;
+    }
+
+    const write = (client: TopGunClient, from: number, to: number) => {
+      const map = client.getMap<string, number>(MAP);
+      for (let i = from; i < to; i++) map.set(`k${i}`, i);
+    };
+
+    test.each([
+      ['by default', 'pause', undefined],
+      ['with `throw`', 'throw', { strategy: 'throw' }],
+      ['with `drop-oldest`', 'drop-oldest', { strategy: 'drop-oldest' }],
+      ['with a limit of its own', 'pause', { maxPendingOps: 10 }],
+    ] as const)(
+      'there is none without a server, %s: every write is stored, and sent once there is one',
+      async (_, strategy, backpressure) => {
+        const local = { serverUrl: undefined, backpressure };
+        const status = (pending: number) => ({
+          pending,
+          max: Infinity,
+          percentage: 0,
+          isPaused: false,
+          strategy,
+        });
+        const first = await online(local);
+        const events = eventsOf(first);
+        // The last one apart: a write counts once its commit has returned.
+        write(first, 0, 1_000);
+        await settle();
+        write(first, 1_000, 1_001);
+        await settle();
+        expect(disk.rows.size).toBe(1_001);
+        expect(first.getBackpressureStatus()).toEqual(status(1_001));
+        expect(events).toEqual([]);
+        first.close();
+
+        const second = await online(local);
+        const eventsAfterReload = eventsOf(second);
+        const map = second.getMap<string, number>(MAP);
+        write(second, 1_001, 1_002);
+        await settle();
+        expect(disk.rows.size).toBe(1_002);
+        expect(second.getBackpressureStatus()).toEqual(status(1_002));
+        expect(eventsAfterReload).toEqual([]);
+        for (let i = 0; i < 1_002; i++) expect(map.get(`k${i}`)).toBe(i);
+        second.close();
+
+        const third = await online({ backpressure });
+        await within(5_000, 'every write is acknowledged', () => disk.rows.size === 0);
+        expect(server.state.size).toBe(1_002);
+        for (let i = 0; i < 1_002; i++) expect(server.state.get(`${MAP}/k${i}`)).toBe(i);
+        expect(third.getBackpressureStatus()).toMatchObject({ pending: 0, isPaused: false });
+      },
+    );
+
+    test('it holds for a client whose server is never reached', async () => {
+      server.down = true;
+      const client = await online({ backpressure: undefined });
+      const events = eventsOf(client);
+      write(client, 0, 1_000);
+      await settle();
+      write(client, 1_000, 1_001);
+      await settle();
+      expect(client.getConnectionState()).not.toBe('CONNECTED');
+      expect(disk.rows.size).toBe(1_000);
+      expect(client.getBackpressureStatus()).toEqual({
+        pending: 1_000,
+        max: 1_000,
+        percentage: 1,
+        isPaused: true,
+        strategy: 'pause',
+      });
+      expect(events).toEqual(['high', 'paused']);
+    });
+
+    test('it holds from the start for a store that has more than that when it gets a server', async () => {
+      const local = await online({ serverUrl: undefined, backpressure: undefined });
+      write(local, 0, 1_100);
+      await settle();
+      expect(disk.rows.size).toBe(1_100);
+      local.close();
+
+      server.held = true;
+      const client = await online({ backpressure: undefined });
+      write(client, 1_100, 1_101);
+      await settle();
+      expect(client.getBackpressureStatus()).toMatchObject({
+        pending: 1_100,
+        max: 1_000,
+        isPaused: true,
+      });
+      expect(disk.rows.size).toBe(1_100);
+
+      server.held = false;
+      server.release();
+      await within(5_000, 'every write is acknowledged', () => server.state.size === 1_101);
+      await settle();
+      expect(disk.rows.size).toBe(0);
+    });
   });
 
   describe('no other message ends the connection by its size', () => {

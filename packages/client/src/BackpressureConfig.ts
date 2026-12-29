@@ -10,6 +10,7 @@ export interface BackpressureConfig {
   /**
    * Maximum number of operations waiting for server acknowledgment.
    * When this limit is reached, the configured strategy will be applied.
+   * A client made without a server has no limit, whatever is set here.
    * @default 1000
    */
   maxPendingOps: number;
@@ -56,7 +57,7 @@ export const DEFAULT_BACKPRESSURE_CONFIG: BackpressureConfig = {
 export interface BackpressureStatus {
   /** Current number of pending (unacknowledged) operations */
   pending: number;
-  /** Maximum allowed pending operations */
+  /** Maximum allowed pending operations; `Infinity` for a client made without a server */
   max: number;
   /** Percentage of capacity used (0-1) */
   percentage: number;

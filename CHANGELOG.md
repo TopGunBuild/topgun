@@ -576,6 +576,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   others, and `onWriteRejected` reports it with `cause: 'value_too_large'`, at once when connected.
   Over HTTP the same follows a `413` for one write that was sent alone, also from a proxy with a smaller
   limit.
+- **Fixed (client): an app without a server keeps every write.** After 1 000 writes it stored nothing
+  more: new values showed up but were gone after a reload, because the limit of pending writes
+  (`maxPendingOps`) waits for a server's answer. With `throw` new writes failed, with `drop-oldest` the
+  oldest were left out when a server was added later. A client made without `serverUrl` and `cluster`
+  now has no limit, whatever its `backpressure` option says, and `getBackpressureStatus()` gives
+  `max: Infinity`. Once you add a `serverUrl`, everything stored is sent and the limit applies. With a
+  server nothing changes, also while it cannot be reached.
 - **Fixed (client): a write costs the same however many writes wait.** Each write went through the whole
   log of unsent writes, and rebuilt the sync state of every key of its map also when nobody listened.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),
