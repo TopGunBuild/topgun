@@ -7091,22 +7091,26 @@ weaker than a test.
   as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate is invalid, or its patterns
   are too many or too large`. Each is compiled at most twice for a one-shot query and once for a vector
   search, a hybrid search or a pass of a live one, whatever the number of records.
-  *Live queries* share a store of 32 MiB, in which a pattern counts with what it takes on the heap and its
+  *Live queries* share a store of 40 MiB, in which a pattern counts with what it takes on the heap and its
   text, at least 16 KiB; the one used longest ago goes first. So each is compiled at most three times for a
   live query, whatever the number of writes, for as long as the patterns in use on the node fit into the
-  store: 2,048 small ones, some 14 of the largest. The widest predicate alone always fits. Beyond that the
+  store: 2,560 small ones, some 500 like `\w+`, some 15 of the largest. The widest predicate alone always fits. Beyond that the
   patterns that were dropped are compiled again at the next write that needs them, those of other live
   queries too. The store of the policies holds none of them.
   *Time.* For one record, compiled size times length of the text, summed over the leaves that are matched, is
   at most 4 GiB, a text that is searched counted as 16 bytes compiled and no pattern as less than 1 KiB. A
   leaf that would pass that is not matched and is unknown: the record is left out, also under `not`, unless
   the rest of the predicate decides.
-  *Memory of matching.* A match works in a cache that no other match uses at the same time. It is kept for
-  the next one if it is at most 256 KiB, and counted. One scan holds one cache for each pattern and stays
-  below 32 MiB with its compiled patterns, also a scan that several live hybrid searches share: it takes no
-  further search once its patterns pass 6 MiB, and drops its caches above 12. The live queries drop all
-  theirs above 48 MiB and stay below 128 MiB with their compiled patterns. What their store holds, caches
-  included, stays when the clients have left, until other patterns take its place or the node restarts.
+  *Memory of matching.* A match works in a cache that no other match uses at the same time and that is
+  kept for the next one. It is limited for each pattern by what its automaton needs at the start, and counted
+  with the most it can come to: about 0.1 MB for an ordinary pattern, 0.6 for one with several `\w+`. A cache
+  without room goes with its match, and the next one makes those that wait go too. One scan has 20 MiB for its
+  caches and stays below 32 with its compiled patterns, also one that several live hybrid searches share: it
+  takes no further search once its patterns pass 6 MiB. The live queries have 56 MiB for theirs and stay below
+  128 with their compiled patterns and the matches under way. That is room for the caches of some 600 ordinary
+  patterns or some 150 with `\w+`; where more are in use, a match often has to build its cache again, which takes
+  some tens of microseconds. What their store holds, caches included, stays when the
+  clients have left, until other patterns take its place or the node restarts.
   (f) *`where`.* Each entry is an `eq` of its name and value, paths included, and all must hold; with no
   entry every record matches. If a query has `where` and a predicate, both must hold.
   (g) *The key.* `_key` in the `where` or the predicate of a query is the record's key, whatever the
@@ -7169,7 +7173,8 @@ weaker than a test.
   `the_store_of_the_live_queries_is_bounded_by_size`,
   `the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes`,
   `the_live_queries_and_their_caches_stay_below_128_mebibytes`,
-  `a_cache_is_used_by_one_match_and_dropped_when_large_or_broken`,
+  `a_cache_is_used_by_one_match_and_dropped_without_room_or_when_broken`,
+  `count_alloc_the_charge_covers_a_cache` and `count_alloc_a_scan_and_the_live_queries_keep_their_bounds` (by hand, with the feature `count-alloc`),
   `a_client_pattern_means_what_it_means_to_regex` (`agreement_tests.rs`),
   `the_store_of_the_policies_holds_no_pattern_of_a_client`,
   `the_costliest_patterns_take_less_than_a_second_for_a_record` (`predicate.rs`, the last in a release build,

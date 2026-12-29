@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -652,13 +652,13 @@ const MAX_PATTERNS: usize = 32;
 /// takes half a second, and nearly all of that length are too large compiled.
 const MAX_PATTERN_TEXT: usize = 64 * 1024;
 
-/// What the search of a pattern may keep of the automaton it builds as it goes, in
-/// each direction. With a quarter of it `\w` is some hundred times slower.
-const MATCH_CACHE_BYTES: usize = 256 * 1024;
+/// What a match may keep, in each direction, of the automaton it builds as it goes:
+/// four times what the pattern needs at the start, between these two. An ordinary
+/// pattern stays below that, so it never builds a part twice.
+const MATCH_CACHE_BYTES: std::ops::RangeInclusive<usize> = 32 * 1024..=256 * 1024;
 
-/// The largest cache that is kept for the next match of its pattern. Those of
-/// ordinary patterns take up to 170 KiB, those of costly ones up to 800.
-const MAX_SPARE_CACHE: usize = 256 * 1024;
+/// What the caches of the patterns of one scan may take.
+const MAX_SCAN_CACHES: usize = 20 * 1024 * 1024;
 
 /// Compiled size times length of the text, in bytes, that one record may cost one
 /// predicate; about 0.3 s for the costliest pattern.
@@ -689,17 +689,64 @@ pub(crate) struct Pattern<'a> {
     text: &'a str,
 }
 
-/// A compiled pattern of a client. The matching itself needs a cache, which
-/// `regex::Regex` would keep for every thread that ever matched, without telling how
-/// many and how large. So these are held here, where they can be counted and dropped.
+/// The memory the matching of some patterns may take together. A cache does not tell
+/// what it holds, because it keeps the room of what it has dropped, so each is counted
+/// with the most it can come to.
+pub(crate) struct CacheBudget {
+    max: usize,
+    kept: AtomicUsize,
+    /// One had no room, so it is time to drop those that wait.
+    full: AtomicBool,
+}
+
+impl Default for CacheBudget {
+    fn default() -> Self {
+        Self::of(MAX_SCAN_CACHES)
+    }
+}
+
+impl CacheBudget {
+    fn of(max: usize) -> Self {
+        Self {
+            max,
+            kept: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+        }
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let fits = self.kept.fetch_add(bytes, Ordering::Relaxed) + bytes <= self.max;
+        if !fits {
+            self.give_back(bytes);
+            self.full.store(true, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.kept.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether one had no room since this was asked.
+    fn was_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed) && self.full.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// A compiled pattern of a client. Its matching needs a cache, which `regex::Regex`
+/// would keep for every thread that ever matched, without telling how many. So these
+/// are held here, where they can be counted and dropped.
 pub(crate) struct ClientPattern {
     regex: meta::Regex,
     /// What a match of it costs for each byte of a text, in bytes compiled.
     size: usize,
-    /// The caches no match is using, each with its bytes.
-    spare: Mutex<Vec<(Box<meta::Cache>, usize)>>,
-    /// The bytes of the caches, of all the patterns it is counted with.
-    kept: Arc<AtomicUsize>,
+    /// The most one cache takes.
+    cache: usize,
+    /// The caches no match is using. Boxed, because moving one twice for each match
+    /// takes longer than many a match.
+    #[allow(clippy::vec_box)]
+    spare: Mutex<Vec<Box<meta::Cache>>>,
+    budget: Arc<CacheBudget>,
 }
 
 impl Pattern<'_> {
@@ -709,7 +756,7 @@ impl Pattern<'_> {
     }
 
     /// `None` when it does not compile or needs more than `limit` bytes.
-    pub(crate) fn compile(self, limit: usize, kept: &Arc<AtomicUsize>) -> Option<ClientPattern> {
+    pub(crate) fn compile(self, limit: usize, budget: &Arc<CacheBudget>) -> Option<ClientPattern> {
         #[cfg(test)]
         {
             *(CLIENT_COMPILATIONS.entry(self.text.to_string())).or_default() += 1;
@@ -719,7 +766,7 @@ impl Pattern<'_> {
         } else {
             Cow::Borrowed(self.text)
         };
-        ClientPattern::compile(&source, limit, kept)
+        ClientPattern::compile(&source, limit, budget)
     }
 }
 
@@ -727,51 +774,66 @@ impl ClientPattern {
     /// `None` when `source` is too long, does not compile or needs more than `limit`
     /// bytes. It means what it means to `regex::Regex`, which is a cover of the same
     /// matcher with these settings.
-    fn compile(source: &str, limit: usize, kept: &Arc<AtomicUsize>) -> Option<Self> {
+    fn compile(source: &str, limit: usize, budget: &Arc<CacheBudget>) -> Option<Self> {
         if source.len() > MAX_PATTERN_TEXT {
             return None;
         }
         #[cfg(test)]
         COMPILATIONS.set(COMPILATIONS.get() + 1);
         let syntax = syntax::Config::new().unicode(true).utf8(true);
-        let regex = meta::Builder::new()
-            .configure(
-                meta::Config::new()
-                    .match_kind(MatchKind::LeftmostFirst)
-                    .utf8_empty(true)
-                    .nfa_size_limit(Some(limit))
-                    .hybrid_cache_capacity(MATCH_CACHE_BYTES),
-            )
-            .syntax(syntax)
-            .build(source)
-            .ok()?;
+        let build = |keeps: usize| {
+            let config = meta::Config::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .utf8_empty(true)
+                .nfa_size_limit(Some(limit))
+                .hybrid_cache_capacity(keeps);
+            let builder = meta::Builder::new()
+                .configure(config)
+                .syntax(syntax)
+                .build(source);
+            builder.ok()
+        };
+        let (least, most) = MATCH_CACHE_BYTES.into_inner();
+        let mut regex = build(most)?;
+        let mut first = regex.create_cache();
+        regex.search_half_with(&mut first, &Input::new("a").earliest(true));
+        let keeps = (4 * first.memory_usage()).clamp(least, most);
+        if keeps < most {
+            regex = build(keeps)?;
+        }
+
         // The matcher does not tell the size of the automaton inside it, so that is
         // built again. A build ends where it passes its limit.
         let parsed = syntax::parse_with(source, &syntax).ok()?;
-        let fits = |size: usize| {
+        let automaton = |size: usize| {
             thompson::Compiler::new()
                 .configure(thompson::Config::new().nfa_size_limit(Some(size)))
                 .build_from_hir(&parsed)
-                .is_ok()
+                .ok()
         };
         let below = PATTERN_SIZES.partition_point(|size| *size < limit);
-        let at = PATTERN_SIZES[..below].partition_point(|size| !fits(*size));
+        let at = PATTERN_SIZES[..below].partition_point(|size| automaton(*size).is_none());
+        let size = PATTERN_SIZES[at];
+        let states = automaton(size)?.states().len();
         Some(Self {
             regex,
-            size: PATTERN_SIZES[at],
+            size,
+            // Measured: the two directions, their tables, and what the slower matchers
+            // keep for each state (`count_alloc_the_charge_covers_a_cache`).
+            cache: 2 * keeps + 32 * 1024 + 64 * states,
             spare: Mutex::default(),
-            kept: Arc::clone(kept),
+            budget: Arc::clone(budget),
         })
     }
 
     /// Holds no lock while it matches. A match that panics loses its cache.
     fn is_match(&self, text: &str) -> bool {
         let spare = self.spare.lock().pop();
-        let (cache, bytes) = spare.unwrap_or_else(|| (Box::new(self.regex.create_cache()), 0));
         let mut lent = Lent {
-            cache: Some(cache),
-            bytes,
-            kept: &self.kept,
+            // One more than the budget has room for goes with this match.
+            counted: spare.is_some() || self.budget.take(self.cache),
+            cache: Some(spare.unwrap_or_else(|| Box::new(self.regex.create_cache()))),
+            of: self,
         };
         #[cfg(test)]
         assert!(text != PANICKING_TEXT, "injected");
@@ -779,24 +841,21 @@ impl ClientPattern {
         let found = (lent.cache.as_mut())
             .and_then(|cache| self.regex.search_half_with(cache, &input))
             .is_some();
-        let bytes = lent.cache.as_ref().map_or(0, |cache| cache.memory_usage());
-        if bytes <= MAX_SPARE_CACHE {
-            if bytes != lent.bytes {
-                self.kept.fetch_add(bytes, Ordering::Relaxed);
-                self.kept.fetch_sub(lent.bytes, Ordering::Relaxed);
-                lent.bytes = bytes;
-            }
-            if let Some(cache) = lent.cache.take() {
-                self.spare.lock().push((cache, bytes));
-            }
+        if lent.counted {
+            self.spare.lock().extend(lent.cache.take());
         }
         found
     }
 
     fn drop_caches(&self) {
         let spare = std::mem::take(&mut *self.spare.lock());
-        let bytes = spare.iter().map(|(_, bytes)| bytes).sum();
-        self.kept.fetch_sub(bytes, Ordering::Relaxed);
+        self.budget.give_back(spare.len() * self.cache);
+    }
+
+    /// The most it takes compiled, on the heap: the matcher's own figure leaves out what
+    /// it does not fill.
+    fn bytes(&self) -> usize {
+        self.regex.memory_usage() * 5 / 4 + 8 * 1024
     }
 }
 
@@ -809,15 +868,15 @@ impl Drop for ClientPattern {
 /// A cache while one match uses it. Dropped with it, the cache is not counted any
 /// more.
 struct Lent<'a> {
+    counted: bool,
     cache: Option<Box<meta::Cache>>,
-    bytes: usize,
-    kept: &'a AtomicUsize,
+    of: &'a ClientPattern,
 }
 
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
-        if self.cache.is_some() {
-            self.kept.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.counted && self.cache.is_some() {
+            self.of.budget.give_back(self.of.cache);
         }
     }
 }
@@ -863,7 +922,7 @@ type ByPattern<T> = [HashMap<String, T>; 2];
 #[derive(Default)]
 pub(crate) struct QueryPatterns {
     compiled: ByPattern<Arc<ClientPattern>>,
-    kept: Arc<AtomicUsize>,
+    budget: Arc<CacheBudget>,
 }
 
 impl QueryPatterns {
@@ -873,14 +932,14 @@ impl QueryPatterns {
         Self::compile_with(predicate, &Arc::default()).await
     }
 
-    /// As [`compile`](Self::compile); their caches are counted in `kept`, with those
-    /// of the other predicates of one scan.
+    /// As [`compile`](Self::compile); their caches share `budget` with those of the
+    /// other predicates of one scan.
     pub(crate) async fn compile_with(
         predicate: &PredicateNode,
-        kept: &Arc<AtomicUsize>,
+        budget: &Arc<CacheBudget>,
     ) -> Option<Self> {
         let mut patterns = Self {
-            kept: Arc::clone(kept),
+            budget: Arc::clone(budget),
             ..Self::default()
         };
         let (sources, share) = patterns_of(predicate)?;
@@ -902,7 +961,7 @@ impl QueryPatterns {
     }
 
     fn add(&mut self, pattern: Pattern, share: usize) -> Option<()> {
-        let compiled = Arc::new(pattern.compile(share, &self.kept)?);
+        let compiled = Arc::new(pattern.compile(share, &self.budget)?);
         self.compiled[usize::from(pattern.like)].insert(pattern.text.to_string(), compiled);
         Some(())
     }
@@ -910,12 +969,18 @@ impl QueryPatterns {
     /// What they take compiled, on the heap.
     pub(crate) fn bytes(&self) -> usize {
         let held = self.compiled.iter().flat_map(HashMap::values);
-        held.map(|pattern| pattern.regex.memory_usage()).sum()
+        held.map(|pattern| pattern.bytes()).sum()
     }
 
-    /// The bytes of the caches they are counted with.
-    pub(crate) fn kept(&self) -> usize {
-        self.kept.load(Ordering::Relaxed)
+    /// Whether a match of the scan had no room for its cache since this was asked.
+    pub(crate) fn lack_room(&self) -> bool {
+        self.budget.was_full()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_some(&self) -> bool {
+        let mut held = self.compiled.iter().flat_map(HashMap::values);
+        held.any(|pattern| !pattern.spare.lock().is_empty())
     }
 
     pub(crate) fn drop_caches(&self) {
@@ -944,11 +1009,18 @@ impl QueryPatterns {
 
 /// The compiled patterns of the live queries, shared by all of them and bounded by
 /// their size. Apart from the store of the policies, which a client must not fill.
-#[derive(Default)]
 struct LivePatterns {
     held: Mutex<HeldPatterns>,
-    /// The bytes of the caches of all of them.
-    kept: Arc<AtomicUsize>,
+    budget: Arc<CacheBudget>,
+}
+
+impl Default for LivePatterns {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            budget: Arc::new(CacheBudget::of(Self::MAX_CACHES)),
+        }
+    }
 }
 
 static LIVE_PATTERNS: LazyLock<LivePatterns> = LazyLock::new(LivePatterns::default);
@@ -970,14 +1042,14 @@ struct HeldPattern {
 }
 
 impl LivePatterns {
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_BYTES: usize = 40 * 1024 * 1024;
 
-    /// The least a pattern is charged; a short one takes 5 KiB on the heap.
+    /// The least a pattern is charged; a short one takes 6 KiB on the heap.
     const MIN_CHARGE: usize = 16 * 1024;
 
-    /// What all caches may take before they are dropped. A thread that is matching
-    /// meanwhile can add its own.
-    const MAX_CACHES: usize = 48 * 1024 * 1024;
+    /// What all caches that are kept may take. When one has no room, those that wait
+    /// are dropped.
+    const MAX_CACHES: usize = 56 * 1024 * 1024;
 
     /// Compiles outside the lock, so two threads may compile one pattern at the
     /// same moment.
@@ -985,7 +1057,7 @@ impl LivePatterns {
         let kind = usize::from(pattern.like);
         {
             let mut store = self.held.lock();
-            if self.kept.load(Ordering::Relaxed) > Self::MAX_CACHES {
+            if self.budget.was_full() {
                 for held in store.by_pattern.iter().flat_map(HashMap::values) {
                     held.compiled.drop_caches();
                 }
@@ -997,10 +1069,10 @@ impl LivePatterns {
                 return Some(Arc::clone(&held.compiled));
             }
         }
-        let compiled = Arc::new(pattern.compile(MAX_PATTERN_BYTES, &self.kept)?);
+        let compiled = Arc::new(pattern.compile(MAX_PATTERN_BYTES, &self.budget)?);
         // The text can be long where little is compiled of it, as with the comments of
         // `(?x)`.
-        let charge = (compiled.regex.memory_usage() + pattern.text.len()).max(Self::MIN_CHARGE);
+        let charge = (compiled.bytes() + pattern.text.len()).max(Self::MIN_CHARGE);
         let mut store = self.held.lock();
         let store = &mut *store;
         let held = HeldPattern {
@@ -4517,16 +4589,10 @@ mod tests {
         }
     }
 
-    /// The costliest patterns for the memory of matching, `n` of them, and a text.
-    /// After its first 620 bytes a cache is small enough to be kept, after all of it not.
+    /// Patterns whose matching takes much memory, `n` of them, and a text.
     fn hoarders(n: usize) -> (Vec<String>, String) {
-        let patterns = (0..n).map(|n| format!("[01]*1[01]{{40}}[a-f]{n}"));
-        let mut state = 1_u32;
-        let bits = std::iter::repeat_with(|| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            char::from(b'0' + u8::from(state >> 31 == 1))
-        });
-        (patterns.collect(), bits.take(20_000).collect())
+        let patterns = (0..n).map(|n| format!(r"\w+@\w+[a-f]\w+{n}"));
+        (patterns.collect(), "ab@cd ".repeat(100))
     }
 
     /// Runs `work` on eight threads at the same moment.
@@ -4542,47 +4608,55 @@ mod tests {
         });
     }
 
+    fn kept(budget: &CacheBudget) -> usize {
+        budget.kept.load(Ordering::Relaxed)
+    }
+
     fn counted(pattern: &ClientPattern) -> usize {
-        pattern.spare.lock().iter().map(|(_, bytes)| bytes).sum()
+        pattern.spare.lock().len() * pattern.cache
     }
 
     /// A one-shot scan matches a record at a time, on whatever thread.
     #[test]
     fn the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes() {
-        let (patterns, text) = hoarders(MAX_PATTERNS);
-        let leaves = patterns.iter().map(|pattern| regex(pattern)).collect();
-        let predicate = combinator(PredicateOp::Or, leaves);
-        let patterns = QueryPatterns::compile_now(&predicate).expect("accepted");
-        for len in [620, 20_000] {
-            let data = make_map(vec![("t", s(&text[..len]))]);
+        // No more of these fit into the size of one predicate.
+        let (large, text) = hoarders(13);
+        let states = (0..MAX_PATTERNS).map(|n| format!("[01]*1[01]{{850}}[a-f]{n}"));
+        let bits = "0110100110010110".repeat(100);
+        for (sources, text) in [(large, text), (states.collect(), bits)] {
+            let leaves = sources.iter().map(|pattern| regex(pattern)).collect();
+            let predicate = combinator(PredicateOp::Or, leaves);
+            let patterns = QueryPatterns::compile_now(&predicate).expect("accepted");
+            let data = make_map(vec![("t", s(&text))]);
             for _ in 0..12 {
                 std::thread::scope(|scope| {
                     scope.spawn(|| assert!(!patterns.matches(&predicate, None, &data)));
                 });
             }
             let held: Vec<_> = patterns.compiled[0].values().collect();
-            let most = held.iter().map(|held| held.spare.lock().len()).max();
-            let kept = held.iter().map(|held| counted(held)).sum::<usize>();
-            assert_eq!(patterns.kept(), kept);
-            if len == 620 {
-                assert_eq!(most, Some(1), "one for each");
-            }
-            let all = patterns.bytes() + kept;
+            assert!(
+                held.iter().all(|held| held.spare.lock().len() == 1),
+                "one for each"
+            );
+            let caches = held.iter().map(|held| counted(held)).sum::<usize>();
+            assert_eq!(kept(&patterns.budget), caches);
+            let all = patterns.bytes() + caches;
             assert!(all < 32 * 1024 * 1024, "{all}");
-            if len == 620 {
-                patterns.drop_caches();
-                assert_eq!(patterns.kept(), 0);
-                assert!(kept > 2 * 1024 * 1024, "{kept}: they keep little");
-            }
+            assert!(
+                !patterns.budget.was_full(),
+                "a predicate has room for all of its own"
+            );
+            patterns.drop_caches();
+            assert_eq!(kept(&patterns.budget), 0);
         }
     }
 
-    /// Two matches never share a cache, and one that has grown too large or whose
-    /// match panicked is gone, with its bytes.
+    /// Two matches never share a cache. One without room in the budget goes with its
+    /// match, and so does one whose match panicked, with its bytes.
     #[test]
-    fn a_cache_is_used_by_one_match_and_dropped_when_large_or_broken() {
-        let kept = Arc::default();
-        let small = ClientPattern::compile(r"\d+-\w+$", MAX_PATTERN_BYTES, &kept).unwrap();
+    fn a_cache_is_used_by_one_match_and_dropped_without_room_or_when_broken() {
+        let budget = Arc::default();
+        let small = ClientPattern::compile(r"\d+-\w+$", MAX_PATTERN_BYTES, &budget).unwrap();
         together(|| {
             for _ in 0..200 {
                 assert!(small.is_match("no 12-word"));
@@ -4590,49 +4664,41 @@ mod tests {
             }
         });
         assert!((1..=8).contains(&small.spare.lock().len()));
-        assert_eq!(kept.load(Ordering::Relaxed), counted(&small));
+        assert_eq!(kept(&budget), counted(&small));
 
         small.drop_caches();
         assert!(small.is_match("12-word"));
-        let one = counted(&small);
-        assert!(one > 0);
-        let quiet = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(kept(&budget), small.cache);
+        let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             small.is_match(PANICKING_TEXT)
         }));
-        assert!(quiet.is_err());
-        assert_eq!(
-            (small.spare.lock().len(), kept.load(Ordering::Relaxed)),
-            (0, 0)
-        );
+        assert!(broken.is_err());
+        assert_eq!((small.spare.lock().len(), kept(&budget)), (0, 0));
         assert!(small.is_match("12-word"));
-        assert_eq!(kept.load(Ordering::Relaxed), one);
-
-        let (patterns, text) = hoarders(1);
-        let large = ClientPattern::compile(&patterns[0], MAX_PATTERN_BYTES, &kept).unwrap();
-        assert!(!large.is_match(&text));
-        assert_eq!(large.spare.lock().len(), 0);
-        assert_eq!(kept.load(Ordering::Relaxed), one);
+        assert_eq!(kept(&budget), small.cache);
         drop(small);
-        assert_eq!(kept.load(Ordering::Relaxed), 0);
+        assert_eq!(kept(&budget), 0);
+
+        let none = Arc::new(CacheBudget::of(1_000));
+        let small = ClientPattern::compile("ab.d", MAX_PATTERN_BYTES, &none).unwrap();
+        assert!(!none.was_full());
+        assert!(small.is_match("abcd"));
+        assert_eq!((small.spare.lock().len(), kept(&none)), (0, 0));
+        assert!(none.was_full());
+        assert!(!none.was_full(), "told once");
     }
 
-    /// The compiled patterns of the live queries take 32 MiB, their caches 48 and what
-    /// the threads that match add meanwhile.
-    #[test]
-    fn the_live_queries_and_their_caches_stay_below_128_mebibytes() {
-        let store = LivePatterns::default();
-        let (patterns, text) = hoarders(1_500);
-        let text = &text[..620];
-        let most = AtomicUsize::new(0);
-        let next = AtomicUsize::new(0);
+    /// Lets eight threads ask `store` for `sources` in turn, each on `text` with four
+    /// matches at the same moment, and gives the most it held by its own count.
+    fn ask_for_all(store: &LivePatterns, sources: &[String], text: &str) -> usize {
+        let (most, next) = (AtomicUsize::new(0), AtomicUsize::new(0));
         together(|| {
-            while let Some(text_of) = patterns.get(next.fetch_add(1, Ordering::Relaxed)) {
+            while let Some(text_of) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let pattern = Pattern {
                     like: false,
                     text: text_of,
                 };
                 let held = store.get(pattern).expect("compiles");
-                // As several threads that need it at the same moment do.
                 let mut caches = Vec::new();
                 for _ in 0..4 {
                     caches.push(std::mem::take(&mut *held.spare.lock()));
@@ -4640,24 +4706,258 @@ mod tests {
                 }
                 held.spare.lock().extend(caches.into_iter().flatten());
                 let charged = store.held.lock().charged;
-                most.fetch_max(
-                    charged + store.kept.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
+                most.fetch_max(charged + kept(&store.budget), Ordering::Relaxed);
             }
         });
-        let most = most.into_inner();
+        most.into_inner()
+    }
+
+    /// The live queries have 40 MiB for their compiled patterns and 56 for the caches
+    /// that are kept; a thread that matches meanwhile adds one at the most.
+    #[test]
+    fn the_live_queries_and_their_caches_stay_below_128_mebibytes() {
+        let store = LivePatterns::default();
+        let (patterns, text) = hoarders(300);
+        let most = ask_for_all(&store, &patterns, &text);
         assert!(
-            most > 48 * 1024 * 1024,
+            most > 56 * 1024 * 1024,
             "the caches never filled up: {most}"
         );
-        assert!(most < 128 * 1024 * 1024, "{most}");
+        assert!(most <= 96 * 1024 * 1024, "{most}");
         let held = store.held.lock();
-        let kept = held.by_pattern[0]
+        let caches = held.by_pattern[0]
             .values()
             .map(|held| counted(&held.compiled))
             .sum::<usize>();
-        assert_eq!(store.kept.load(Ordering::Relaxed), kept);
+        assert_eq!(kept(&store.budget), caches);
+        assert!(caches > 0, "dropped once, not each time");
+        // The most one cache takes, of the largest pattern there is.
+        let largest = Pattern {
+            like: false,
+            text: "[01]{29000}",
+        };
+        let one = largest
+            .compile(MAX_PATTERN_BYTES, &Arc::default())
+            .unwrap()
+            .cache;
+        assert!(16 * one <= 32 * 1024 * 1024, "{one} for each of 16 lanes");
+    }
+
+    #[cfg(feature = "count-alloc")]
+    fn live_bytes() -> usize {
+        let stats = stats_alloc::INSTRUMENTED_SYSTEM.stats();
+        stats
+            .bytes_allocated
+            .saturating_sub(stats.bytes_deallocated)
+    }
+
+    #[cfg(feature = "count-alloc")]
+    #[allow(clippy::cast_precision_loss)]
+    fn mib(bytes: usize) -> f64 {
+        bytes as f64 / 1_048_576.0
+    }
+
+    #[cfg(feature = "count-alloc")]
+    fn random_texts() -> [String; 3] {
+        let mut state = 1_u32;
+        ["01", "aéя1文 x_٣", "abcdefgh"].map(|letters| {
+            let letters: Vec<char> = letters.chars().collect();
+            let mut letter = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                letters[state as usize / 65_536 % letters.len()]
+            };
+            (0..20_000).map(|_| letter()).collect()
+        })
+    }
+
+    /// The first `len` bytes of `text`, or a few less.
+    #[cfg(feature = "count-alloc")]
+    fn start(text: &str, len: usize) -> &str {
+        let mut ends = (0..=len.min(text.len())).rev();
+        &text[..ends.find(|at| text.is_char_boundary(*at)).unwrap_or(0)]
+    }
+
+    /// The most that was live while `work` ran, above what was before.
+    #[cfg(feature = "count-alloc")]
+    fn most(work: &dyn Fn()) -> usize {
+        let (before, most, done) = (live_bytes(), AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    most.fetch_max(live_bytes().saturating_sub(before), Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+            // Also when it fails, or the scope would wait for ever.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            done.store(true, Ordering::Relaxed);
+            ended.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+        });
+        most.into_inner()
+    }
+
+    /// What is counted is not less than what the allocator gives: the matcher's own
+    /// figures do not say it.
+    ///
+    /// A local allocation proof, not a CI guard: CI never enables `count-alloc`, and
+    /// the counters are process-global, so it is meaningful only when run alone and
+    /// single-threaded:
+    /// `cargo test --release -p topgun-server --lib --features count-alloc -- --ignored --test-threads=1 count_alloc_`
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_the_charge_covers_a_cache() {
+        let texts = random_texts();
+        let families = [
+            "[01]*1[01]{N}[a-f]7",
+            "(?:[01]*1[01]{N}a|0[01]{N}b)",
+            "(?i)[a-h]*b[a-h]{N}$",
+            r"\w{N}$",
+            r"\w*\d\w{N}[!-~]$",
+            r"(?:\pL\d?|\s){N}$",
+            r"^(?i).*[a0].{N}$",
+            r"(?:\w+ ){N}zz",
+            r"\w+N",
+            "x1.*N",
+            "^(?i).*machine learningN.*$",
+            r"\d{4}-\d{2}-N",
+        ];
+        let (mut worst, mut worst_compiled) = (0.0_f64, 0.0_f64);
+        for family in families {
+            for n in [1, 4, 12, 20, 40, 100, 400, 904, 2_000, 7_000, 20_000] {
+                let source = family.replace('N', &n.to_string());
+                let budget = Arc::new(CacheBudget::of(usize::MAX));
+                drop(ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget));
+                let before = live_bytes();
+                let Some(pattern) = ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget)
+                else {
+                    continue;
+                };
+                let compiled = live_bytes() - before;
+                #[allow(clippy::cast_precision_loss)]
+                let part = |given: usize, counted: usize| given as f64 / counted as f64;
+                worst_compiled = worst_compiled.max(part(compiled, pattern.bytes()));
+                assert!(compiled <= pattern.bytes(), "{source}: {compiled} compiled");
+                for len in [72, 600, 2_000, 9_000, 20_000, 300] {
+                    for text in &texts {
+                        pattern.is_match(start(text, len));
+                        let given = live_bytes() - before - compiled;
+                        worst = worst.max(part(given, pattern.cache));
+                        assert!(
+                            given <= pattern.cache,
+                            "{source} on {len}: {given} of {}",
+                            pattern.cache
+                        );
+                    }
+                }
+            }
+        }
+        println!("count_alloc: the fullest cache takes {worst:.2} of its charge, the fullest pattern {worst_compiled:.2}");
+    }
+
+    /// The bounds of `TG-PRED-001` (e) in what the allocator gave, asked again and again
+    /// while the matches run, for the patterns whose caches grow most. Run it as the
+    /// one above.
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_a_scan_and_the_live_queries_keep_their_bounds() {
+        const MIB: usize = 1024 * 1024;
+        let texts = random_texts();
+        let families = [
+            "[01]*1[01]{100}[a-f]N",
+            "[01]*1[01]{40}[a-f]N",
+            "[01]*1[01]{850}[a-f]N",
+            r"\w+@\w+[a-f]\w+N",
+            r"\w{4}N$",
+            r"\w*\d\w[!-~]N$",
+            r"(?:\pL\d?|\s){3}N$",
+            "x1.*N",
+            "N[a-h]{850}",
+            "N[01]*1[01]{28000}",
+            r"N\w{39}",
+        ];
+        let (mut scan, mut shared, mut store) = (0, 0, 0);
+        for family in families {
+            let sources: Vec<String> = (0..2_048)
+                .map(|n| family.replace('N', &format!("{n:04}")))
+                .collect();
+            let or = |some: &[String]| {
+                combinator(PredicateOp::Or, some.iter().map(|one| regex(one)).collect())
+            };
+            // As many in one predicate as its size allows.
+            let each = (1..=MAX_PATTERNS)
+                .rev()
+                .find(|each| QueryPatterns::compile_now(&or(&sources[..*each])).is_some())
+                .expect("one fits");
+            let rows: Vec<_> = (texts.iter())
+                .flat_map(|text| {
+                    [72, 1_960, 4_000].map(|len| make_map(vec![("t", s(start(text, len)))]))
+                })
+                .collect();
+            let predicates: Vec<_> = sources.chunks(each).take(64).map(or).collect();
+
+            let one = most(&|| {
+                let patterns = QueryPatterns::compile_now(&predicates[0]).expect("accepted");
+                for row in rows.iter().chain(&rows) {
+                    patterns.matches(&predicates[0], None, row);
+                }
+            });
+            // As the notifier fills and runs a scan that live hybrid searches share.
+            let many = most(&|| {
+                let (budget, mut taken, mut bytes) = (Arc::default(), Vec::new(), 0);
+                for predicate in &predicates {
+                    let mut patterns = QueryPatterns {
+                        budget: Arc::clone(&budget),
+                        ..QueryPatterns::default()
+                    };
+                    let (sources, share) = patterns_of(predicate).expect("accepted");
+                    for source in sources {
+                        patterns.add(source, share).expect("compiles");
+                    }
+                    bytes += patterns.bytes();
+                    taken.push((predicate, patterns));
+                    if bytes >= crate::service::domain::search::MAX_SCAN_PATTERN_BYTES {
+                        break;
+                    }
+                }
+                for row in &rows {
+                    for (predicate, patterns) in &taken {
+                        if patterns.lack_room() {
+                            for (_, patterns) in &taken {
+                                patterns.drop_caches();
+                            }
+                        }
+                        patterns.matches(predicate, None, row);
+                    }
+                }
+            });
+            // 64 live queries of 32 patterns each, whose writes 16 threads judge.
+            let live = most(&|| {
+                let (store, next) = (LivePatterns::default(), AtomicUsize::new(0));
+                std::thread::scope(|scope| {
+                    for _ in 0..16 {
+                        scope.spawn(|| loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            if at >= 3 * predicates.len() {
+                                break;
+                            }
+                            let ctx = EvalContext::data_only(&rows[at % rows.len()]);
+                            let predicate = &predicates[at % predicates.len()];
+                            evaluate_query(predicate, &ctx, None, &|pattern| store.get(pattern));
+                        });
+                    }
+                });
+            });
+            println!(
+                "count_alloc: {family}, {each} in each: a scan {:.1} MiB, a shared one {:.1}, 64 live queries {:.1}",
+                mib(one), mib(many), mib(live)
+            );
+            (scan, shared, store) = (scan.max(one), shared.max(many), store.max(live));
+        }
+        assert!(scan <= 32 * MIB, "{scan}");
+        assert!(shared <= 32 * MIB, "{shared}");
+        assert!(store <= 128 * MIB, "{store}");
     }
 
     #[test]
@@ -4747,13 +5047,13 @@ mod tests {
             hold(&store, "^used$");
         }
         let held = store.held.lock().by_pattern[0].len();
-        assert_eq!(held, 2_048, "one at 16 KiB each");
+        assert_eq!(held, 2_560, "one at 16 KiB each");
         assert!(has(&store, "^used$"));
-        assert!(names[10_000 - 2_047..].iter().all(|name| has(&store, name)));
+        assert!(names[10_000 - 2_559..].iter().all(|name| has(&store, name)));
 
-        // One of 2 MiB takes the place of some 120 of these, those used longest ago.
+        // One of 2 MiB takes the place of some 170 of these, those used longest ago.
         hold(&store, r"\w{40}");
-        assert!(!has(&store, &names[10_000 - 2_047]));
+        assert!(!has(&store, &names[10_000 - 2_559]));
         assert!(has(&store, &names[9_999]) && has(&store, "^used$"));
         assert!(store.held.lock().charged <= LivePatterns::MAX_BYTES);
 
@@ -4762,7 +5062,7 @@ mod tests {
             hold(&store, &format!("(?x)^{n}#{}", "c".repeat(60 * 1024)));
         }
         let held = store.held.lock().by_pattern[0].len();
-        assert!((1..=560).contains(&held), "{held}");
+        assert!((1..=680).contains(&held), "{held}");
     }
 
     #[test]

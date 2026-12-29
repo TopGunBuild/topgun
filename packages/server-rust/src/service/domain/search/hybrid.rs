@@ -93,10 +93,6 @@ pub enum HybridSearchError {
     TooSlow,
 }
 
-/// What matching may keep in a scan that several predicates share, before it is
-/// dropped. One predicate can add 8 MiB meanwhile.
-const MAX_SCAN_CACHES: usize = 12 * 1024 * 1024;
-
 /// Whether the `fullText` leg may start or join a population of the map's
 /// full-text index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +343,7 @@ impl HybridSearchEngine {
                         };
                         let row = value_to_rmpv(value);
                         for (at, (predicate, patterns)) in predicates.iter().enumerate() {
-                            if patterns.kept() > MAX_SCAN_CACHES {
+                            if patterns.lack_room() {
                                 for (_, patterns) in predicates {
                                     patterns.drop_caches();
                                 }

@@ -2366,7 +2366,7 @@ const MAX_SCAN_TIME: Duration = Duration::from_secs(1);
 /// predicates. The live searches of a map that need more are served by several scans,
 /// because a client may hold any number of them. With one predicate more and with what
 /// matching keeps, a scan stays below 32 MiB.
-const MAX_SCAN_PATTERN_BYTES: usize = 6 * 1024 * 1024;
+pub(super) const MAX_SCAN_PATTERN_BYTES: usize = 6 * 1024 * 1024;
 
 /// How long the evaluation of one live hybrid search may take in a pass, as long as
 /// a search that is asked once. Its `fullText` part does not give way, but the
@@ -3262,9 +3262,9 @@ impl SearchService {
         let mut exact_lists: Vec<Option<Result<Vec<String>, String>>> = vec![None; subs.len()];
         loop {
             let (mut scanned, mut predicates, mut bytes) = (Vec::new(), Vec::new(), 0);
-            let kept = Arc::default();
+            let budget = Arc::default();
             for (at, predicate) in exact_subs.by_ref() {
-                let Some(patterns) = QueryPatterns::compile_with(predicate, &kept).await else {
+                let Some(patterns) = QueryPatterns::compile_with(predicate, &budget).await else {
                     exact_lists[at] = Some(Err(HybridSearchError::Pattern.to_string()));
                     continue;
                 };
@@ -5963,44 +5963,37 @@ mod tests {
             assert!(h.rx.try_recv().is_ok());
         }
 
-        /// TG-PRED-001 (e): the caches of a shared scan are dropped before they and the
-        /// patterns take 32 MiB.
+        /// TG-PRED-001 (e): a match without room for its cache makes the scan drop those that
+        /// wait, once, so later matches find room again.
         #[tokio::test]
-        async fn the_scan_of_many_live_searches_stays_below_32_mebibytes() {
+        async fn the_scan_of_many_live_searches_drops_the_caches_that_wait() {
             let h = harness();
             h.index_factory.register_map(M);
-            let mut state = 1_u32;
-            let bits = std::iter::repeat_with(|| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                char::from(b'0' + u8::from(state >> 31 == 1))
-            });
-            h.store
-                .put_row(M, "k", doc(&bits.take(620).collect::<String>()));
-            let kept = Arc::default();
-            let of_one = |n: usize| {
-                let leaves = (0..32).map(|i| {
-                    let pattern = format!("[01]*1[01]{{40}}[a-f]{}", n * 32 + i);
-                    on_text(PredicateOp::Regex, &pattern)
-                });
-                PredicateNode {
-                    op: PredicateOp::Or,
-                    children: Some(leaves.collect()),
-                    ..PredicateNode::default()
-                }
-            };
-            let nodes: Vec<_> = (0..8).map(of_one).collect();
+            for n in 0..3 {
+                h.store.put_row(M, &format!("k{n}"), doc("ab@cd"));
+            }
+            let budget = Arc::default();
+            let mut nodes = Vec::new();
+            for n in 0..64 {
+                nodes.push(on_text(PredicateOp::Regex, &format!(r"\w+@\w+[a-f]\w+{n}")));
+            }
             let mut predicates = Vec::new();
             for node in &nodes {
-                let patterns = QueryPatterns::compile_with(node, &kept).await.unwrap();
+                let patterns = QueryPatterns::compile_with(node, &budget).await.unwrap();
                 predicates.push((node, patterns));
             }
             let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
             let scan = engine.exact_matches(M, &predicates, Duration::MAX);
-            assert_eq!(scan.await.unwrap(), vec![Some(Vec::new()); 8]);
-            // Above 12 MiB they are dropped; one predicate can add 8.
-            let kept = kept.load(Ordering::Relaxed);
-            assert!(kept > 1024 * 1024, "{kept}: they keep little");
-            assert!(kept <= 20 * 1024 * 1024, "{kept}");
+            assert_eq!(scan.await.unwrap(), vec![Some(Vec::new()); 64]);
+            let holding = |range: std::ops::Range<usize>| {
+                predicates[range]
+                    .iter()
+                    .filter(|(_, patterns)| patterns.keep_some())
+                    .count()
+            };
+            // 64 do not fit; without the drops only the first ones would ever be kept.
+            assert!(holding(0..64) < 60, "{} fit", holding(0..64));
+            assert!(holding(48..64) > 8, "{} of the last", holding(48..64));
         }
 
         /// An embedding that takes a minute for one text.
