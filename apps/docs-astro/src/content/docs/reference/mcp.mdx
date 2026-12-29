@@ -94,6 +94,7 @@ npx @topgunbuild/mcp-server --http --port 3000 \
   request without the secret gets the same `401` whatever its `Origin`. The command line allowlists none, on purpose;
   a browser deployment passes `corsOrigins` to `HTTPTransport` (below). `*` is refused.
 - **What it serves.** `POST /mcp` with `tools/call`; other MCP methods, and SSE sessions, are not supported over HTTP.
+  A request body above 2 MiB is answered with `413`.
 - **Refused starts.** An unsafe or malformed setting — the secret, the host, or a `--port` / `TOPGUN_MCP_PORT` that is
   not an integer from 1 to 65535 — exits with code 1 and one line on stderr, `topgun-mcp: refusing to start: …`.
 

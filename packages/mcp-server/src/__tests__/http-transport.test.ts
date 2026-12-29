@@ -623,6 +623,74 @@ describe('HTTP Transport', () => {
     });
   });
 
+  describe('Request body', () => {
+    /** Writes `parts` one after the other, each in a chunk of its own. */
+    function postInParts(parts: Buffer[]): Promise<{ statusCode: number; body: string }> {
+      return new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/mcp',
+            headers: { authorization: `Bearer ${TOKEN}`, connection: 'close' },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => (body += chunk));
+            res.on('end', () => resolve({ statusCode: res.statusCode!, body }));
+          },
+        );
+        req.on('error', reject);
+        req.setNoDelay(true);
+        void (async () => {
+          for (const part of parts) {
+            await new Promise((written) => req.write(part, written));
+            // Lets the server read this part before the next one is sent.
+            await new Promise((later) => setTimeout(later, 50));
+          }
+          req.end();
+        })();
+      });
+    }
+
+    const call = (args: unknown) =>
+      Buffer.from(
+        JSON.stringify({
+          method: 'tools/call',
+          params: { name: 'topgun_mutate', arguments: args },
+        }),
+      );
+
+    it('keeps a character whose bytes arrive in two chunks', async () => {
+      const callTool = jest.spyOn(server, 'callTool').mockResolvedValue({ content: [] });
+      const args = { map: 'notes', key: 'k', data: { text: 'Привет, 世界 🎉' } };
+      const body = call(args);
+      const at = body.indexOf(Buffer.from('🎉')) + 2;
+
+      const response = await postInParts([body.subarray(0, at), body.subarray(at)]);
+
+      expect(response.statusCode).toBe(200);
+      expect(callTool).toHaveBeenCalledWith('topgun_mutate', args);
+    });
+
+    it('refuses a body above 2 MiB with 413, runs no tool and goes on serving', async () => {
+      const callTool = jest.spyOn(server, 'callTool').mockResolvedValue({ content: [] });
+      const frame = call({ text: '' }).length;
+      const most = call({ text: 'x'.repeat(2 * 1024 * 1024 - frame) });
+
+      expect((await postInParts([most])).statusCode).toBe(200);
+      expect(callTool).toHaveBeenCalledTimes(1);
+
+      const refused = await postInParts([most, Buffer.from(' ')]);
+      expect(refused.statusCode).toBe(413);
+      expect(callTool).toHaveBeenCalledTimes(1);
+
+      expect((await makeRequest({ method: 'GET', path: '/health' })).statusCode).toBe(200);
+    });
+  });
+
   describe('Error Handling', () => {
     it('should return 500 for invalid JSON body', async () => {
       const response = await makeRequest({

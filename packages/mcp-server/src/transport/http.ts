@@ -14,6 +14,9 @@ import { parsePort } from '../port';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { TopGunMCPServer } from '../TopGunMCPServer';
 
+/** The most bytes of one request body: what the TopGun server takes in one message. */
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 /**
  * HTTP Server configuration
  */
@@ -409,6 +412,11 @@ export class HTTPTransport {
     try {
       // Read body
       const body = await this.readBody(req);
+      if (body === null) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `The request body is above ${MAX_BODY_BYTES} bytes` }));
+        return;
+      }
       const request = JSON.parse(body);
 
       this.log('MCP request', request);
@@ -445,13 +453,25 @@ export class HTTPTransport {
   }
 
   /**
-   * Read request body
+   * The request body, or `null` if it is above `MAX_BODY_BYTES`.
    */
-  private readBody(req: IncomingMessage): Promise<string> {
+  private readBody(req: IncomingMessage): Promise<string | null> {
     return new Promise((resolve, reject) => {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', () => resolve(body));
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size <= MAX_BODY_BYTES) {
+          chunks.push(chunk);
+          return;
+        }
+        // The rest is read and thrown away: a caller that is still sending would
+        // meet a reset connection and never see the answer.
+        chunks.length = 0;
+        resolve(null);
+      });
+      // Decoded whole: a chunk may end inside a character.
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       req.on('error', reject);
     });
   }
