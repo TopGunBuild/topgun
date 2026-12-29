@@ -337,6 +337,9 @@ for (const r of results) {
 - **Each result holds the record** in `value`, as `map.get` returns it. For a key of an OR-Map, which has several values, `value` is `null`.
 - **`limit` is 10 if you give none, and at most 10,000.** The records travel with the answer, so ask for what you show.
 - `minScore` leaves out results below a score.
+- **What a text may hold.** Words are joined by "or": `machine learning` finds records with either word. `"machine learning"` in double quotes is a phrase, `-draft` leaves out records with that word, and `machine AND learning` (in capitals) needs both. A text that only leaves out, such as `-draft`, finds nothing.
+- A text with an apostrophe or another sign of `( ) [ ] { } < > : ^ ~ * + \`, with the word `NOT`, or that cannot be read otherwise, such as with an open quote, or with a `-` or an `AND` that nothing follows, is searched as its words, so you can pass on what a user types. So is a text of more than 16 words, of which the first 64 different words count. **Phrases and `-` lose their meaning there:** `-draft` then looks for `draft`.
+- A text may have at most 4,096 bytes; a longer one is answered with an error.
 
 For a live, auto-updating ranked result set, use `client.searchSubscribe()` with the same options — see the [Client API reference](/docs/reference/client).
 

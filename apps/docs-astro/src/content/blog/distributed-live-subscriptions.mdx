@@ -227,14 +227,14 @@ Distributed live subscriptions unlock patterns that weren't practical before:
 
 **Real-time dashboards across sharded data:**
 ```typescript
-// Monitor orders across all regions
-const handle = client.searchSubscribe('orders', 'status:pending', {
+// Monitor the orders that mention a word
+const handle = client.searchSubscribe('orders', 'pending', {
   limit: 100,
 });
 
 handle.subscribe((orders) => {
-  // Shows pending orders from ALL cluster nodes
-  // Updates in real-time as orders are created/fulfilled
+  // Orders with the word "pending" in any of their texts
+  // Updates in real-time as orders get or lose that word
   updateDashboard(orders);
 });
 ```

@@ -3505,6 +3505,10 @@ impl QueryService {
             Ok(v) => v,
             Err(e) => error_resp!(e),
         };
+        // With such a value every distance is meaningless (TG-SRCH-003).
+        if !query_f32.iter().all(|value| value.is_finite()) {
+            error_resp!(crate::service::domain::search::HybridSearchError::VectorNotFinite);
+        }
 
         // 5. Run ANN search in spawn_blocking to keep tokio worker responsive.
         let k = payload.k as usize;
@@ -3557,7 +3561,7 @@ impl QueryService {
             .unwrap_or(false);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         let now = self.record_store_factory.now_ms();
-        let mut kept: Vec<(String, f64, rmpv::Value)> = Vec::with_capacity(k);
+        let mut kept: Vec<(String, f64, rmpv::Value)> = Vec::with_capacity(k.min(scored.len()));
         for (key, score) in scored {
             if kept.len() == k {
                 break;
@@ -5737,6 +5741,50 @@ mod tests {
         }
     }
 
+    /// TG-SRCH-003 (d): what a vector search allocates follows the candidates it
+    /// has, not the `k` it was sent.
+    ///
+    /// A local allocation proof, not a CI guard: CI never enables `count-alloc`,
+    /// and the counters are process-global, so it is meaningful only when run
+    /// alone and single-threaded:
+    /// `cargo test --release -p topgun-server --lib --features count-alloc -- --ignored --test-threads=1 count_alloc_`
+    #[cfg(feature = "count-alloc")]
+    #[tokio::test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    async fn count_alloc_vector_search_reserves_for_its_candidates() {
+        let (svc, index_registry) =
+            make_svc_with_vector_index("maps", "embedding", 2, DistanceMetric::Cosine);
+        let vi = index_registry.get_vector_index("embedding").unwrap();
+        for i in 1u8..=10 {
+            index_and_store(&svc, &vi, &format!("k{i}"), &[f32::from(i), 1.0]).await;
+        }
+        vi.commit_pending();
+        let mut bytes = Vec::new();
+        for k in [10, 10, u32::MAX] {
+            let op = Operation::VectorSearch {
+                ctx: make_ctx(None),
+                payload: VectorSearchPayload {
+                    id: "vs-alloc".to_string(),
+                    map_name: "maps".to_string(),
+                    index_name: Some("embedding".to_string()),
+                    query_vector: make_query_vec(&[0.9f32, 1.8f32]),
+                    k,
+                    ef_search: None,
+                    options: None,
+                },
+            };
+            let before = stats_alloc::INSTRUMENTED_SYSTEM.stats().bytes_allocated;
+            let resp = extract_vector_resp(Arc::clone(&svc).oneshot(op).await.unwrap());
+            bytes.push(stats_alloc::INSTRUMENTED_SYSTEM.stats().bytes_allocated - before);
+            assert_eq!((resp.error, resp.results.len()), (None, 10));
+        }
+        println!("count_alloc_vector_search k=10 and k=u32::MAX: {bytes:?} bytes");
+        assert!(
+            bytes[2] <= 2 * bytes[1],
+            "k sizes an allocation: {bytes:?} bytes"
+        );
+    }
+
     #[tokio::test]
     async fn handle_vector_search_unknown_map_returns_error_resp() {
         let (svc, _) = make_svc_with_vector_index("maps", "embedding", 2, DistanceMetric::Cosine);
@@ -5806,6 +5854,35 @@ mod tests {
             "expected error for dimension mismatch"
         );
         assert!(resp.results.is_empty());
+    }
+
+    /// TG-SRCH-003 (b): with such a value every distance is meaningless.
+    #[tokio::test]
+    async fn a_vector_search_with_a_value_that_is_not_finite_is_an_error() {
+        let (svc, index_registry) =
+            make_svc_with_vector_index("maps", "embedding", 2, DistanceMetric::Cosine);
+        let vi = index_registry.get_vector_index("embedding").unwrap();
+        vi.insert("k1", &make_vector_record("embedding", &[0.1, 0.2]));
+        vi.commit_pending();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let payload = VectorSearchPayload {
+                id: "vs-not-finite".to_string(),
+                map_name: "maps".to_string(),
+                index_name: None,
+                query_vector: make_query_vec(&[0.1, value]),
+                k: 1,
+                ef_search: None,
+                options: None,
+            };
+            let ctx = make_ctx(None);
+            let op = Operation::VectorSearch { ctx, payload };
+            let resp = extract_vector_resp(Arc::clone(&svc).oneshot(op).await.unwrap());
+            assert_eq!(
+                resp.error.as_deref(),
+                Some("the query vector holds a value that is not a finite number")
+            );
+            assert!(resp.results.is_empty());
+        }
     }
 
     #[tokio::test]
