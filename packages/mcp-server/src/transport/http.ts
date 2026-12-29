@@ -417,7 +417,9 @@ export class HTTPTransport {
         res.end(JSON.stringify({ error: `The request body is above ${MAX_BODY_BYTES} bytes` }));
         return;
       }
-      const request = JSON.parse(body);
+      // Decoded whole, since a chunk may end inside a character, and strictly: a tool must
+      // not run with a character that stands in for bytes that are not UTF-8.
+      const request = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
 
       this.log('MCP request', request);
 
@@ -453,25 +455,33 @@ export class HTTPTransport {
   }
 
   /**
-   * The request body, or `null` if it is above `MAX_BODY_BYTES`.
+   * The bytes of the request body, or `null` if they are above `MAX_BODY_BYTES`.
+   *
+   * A body above the limit is read to its end and thrown away before it is answered:
+   * with `Connection: close` the socket goes with the answer, and a caller that is
+   * still sending would meet a broken pipe instead.
    */
-  private readBody(req: IncomingMessage): Promise<string | null> {
+  private readBody(req: IncomingMessage): Promise<Buffer | null> {
     return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
+      // One buffer that grows: a chunk kept as it came costs far more than its bytes
+      // when a caller sends very small ones.
+      let body = Buffer.alloc(0);
       let size = 0;
       req.on('data', (chunk: Buffer) => {
+        const at = size;
         size += chunk.length;
-        if (size <= MAX_BODY_BYTES) {
-          chunks.push(chunk);
+        if (size > MAX_BODY_BYTES) {
+          body = Buffer.alloc(0);
           return;
         }
-        // The rest is read and thrown away: a caller that is still sending would
-        // meet a reset connection and never see the answer.
-        chunks.length = 0;
-        resolve(null);
+        if (size > body.length) {
+          const grown = Buffer.alloc(Math.min(MAX_BODY_BYTES, Math.max(size, 2 * body.length)));
+          body.copy(grown, 0, 0, at);
+          body = grown;
+        }
+        chunk.copy(body, at);
       });
-      // Decoded whole: a chunk may end inside a character.
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      req.on('end', () => resolve(size > MAX_BODY_BYTES ? null : body.subarray(0, size)));
       req.on('error', reject);
     });
   }

@@ -675,6 +675,22 @@ describe('HTTP Transport', () => {
       expect(callTool).toHaveBeenCalledWith('topgun_mutate', args);
     });
 
+    it('runs no tool for a body that is not UTF-8', async () => {
+      const callTool = jest.spyOn(server, 'callTool').mockResolvedValue({ content: [] });
+      const body = call({ key: 'k?' });
+      body[body.indexOf('?')] = 0xff;
+
+      expect((await postInParts([body])).statusCode).toBe(500);
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    it('lets a caller that closes the connection see the 413 after a long body', async () => {
+      const body = Buffer.alloc(8 * 1024 * 1024, 'x');
+      for (let i = 0; i < 10; i++) {
+        expect((await postInParts([body])).statusCode).toBe(413);
+      }
+    });
+
     it('refuses a body above 2 MiB with 413, runs no tool and goes on serving', async () => {
       const callTool = jest.spyOn(server, 'callTool').mockResolvedValue({ content: [] });
       const frame = call({ text: '' }).length;
