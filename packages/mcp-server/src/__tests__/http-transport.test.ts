@@ -317,6 +317,13 @@ describe('HTTP Transport', () => {
       expect((await makeRequest({ method: 'GET', path: '/health' })).statusCode).toBe(200);
     });
 
+    it('should answer a request target that is not a valid URL and go on serving', async () => {
+      const response = await makeRequest({ method: 'GET', path: '//' });
+      expect(response.statusCode).toBe(500);
+      expect(JSON.parse(response.body)).toEqual({ error: 'internal error' });
+      expect((await makeRequest({ method: 'GET', path: '/health' })).statusCode).toBe(200);
+    }, 20_000);
+
     it('should return 404 for unknown routes', async () => {
       const response = await makeRequest({
         method: 'GET',

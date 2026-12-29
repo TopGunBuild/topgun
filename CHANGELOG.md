@@ -1289,6 +1289,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `address()` returns the bound address. `GET /mcp` reports `transport: 'http'` (it said
     `http+sse`) and no longer lists `eventPath`: only stateless `tools/call` works over HTTP.
   - `topgun-mcp --debug` logs only named config fields; the TopGun URL is reduced to its origin.
+  - An authenticated request that cannot be handled, as one whose target is not a URL, is answered
+    500; it ended the process.
   - A request with a `Host` header that is not a valid URL authority no longer crashes the
     process.
 - **Changed (defaults): writes reach the store without a 1 s delay.** A write the server has
