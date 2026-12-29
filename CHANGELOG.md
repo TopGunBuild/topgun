@@ -8,6 +8,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
+## [2.2.3] - unreleased
+
+> A patch of the server, `@topgunbuild/server` 2.2.x, with one security repair.
+> Upgrade every server that clients you do not trust can reach. The store format
+> is unchanged and no client needs a new version. **2.2.3 does not have every
+> security repair of 3.0.0.**
+
+### Security
+
+- **The memory that a pattern in a query takes is bounded** — a client
+  that may read one map could send a query with a `regex` whose matching took
+  far more memory than its size suggests. What matching a record takes no longer
+  grows that way, and a pattern is held to limits. _Affected:_ every server, 2.0.0
+  to 2.2.2, that clients you do not trust can send queries to.
+  _To do:_ upgrade; there is no setting that helps instead. What an app may
+  notice, in `regex` and `like`, in queries and in the conditions of policies:
+  - A pattern longer than 8 KiB matches nothing. The server turns a `like` into a
+    `regex` first, so each `%` in it counts double, as does each sign that has a
+    meaning in a `regex`, and six bytes are added.
+  - A pattern that takes more than 2 MiB once compiled matches nothing; before,
+    this was so above 10 MiB. Few patterns come near: `\w{40}` and a `like` with
+    2,000 `_` stay below, `\w{150}` and 4,000 `_` do not.
+  - As with a pattern that is not valid, the client gets no error, only no
+    records. Every other pattern finds what it found.
+
+  _To do_ where an app or a policy uses longer patterns: split them into several
+  joined by `or`, or use `in` for a list of values.
+
+### Known, not repaired in 2.2.x
+
+- **A costly query can still delay other clients** — a pattern is still compiled
+  for each record it is compared with, so a query with a large pattern over many
+  records holds up the queries and searches of others while it runs, as in 2.2.2.
+  Reading a pattern near 8 KiB can take about 100 MB for a moment, once for each
+  thread that does so, so leave the server that room.
+- Removing one entry of an OR-Map key removes its other entries on the server,
+  as described under 2.2.2.
+
 ## [2.2.2] - 2026-12-29
 
 > A patch of the server, `@topgunbuild/server` 2.2.x. Upgrade every server that
