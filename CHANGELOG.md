@@ -1336,11 +1336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     500; it ended the process.
   - A request with a `Host` header that is not a valid URL authority no longer crashes the
     process.
-- **Fixed (mcp-server): text sent over the MCP HTTP transport is stored as it was sent.** A
-  character outside ASCII whose bytes arrived in two chunks was replaced by `�`, without an
-  error, so `topgun_mutate` could store a damaged value; long requests were the likely ones. _Affected:_
-  `topgun-mcp --http` and `HTTPTransport` up to 2.0.3; stdio mode is not. A request body above 2 MiB
-  is now answered with 413, and one that is not UTF-8 runs no tool.
+- **Fixed (mcp-server): text sent over the MCP HTTP transport is stored as it was sent.** Released in
+  `@topgunbuild/mcp-server` 2.0.4 too. A character outside ASCII whose bytes arrived in two chunks was
+  replaced by `�`, without an error, so `topgun_mutate` could store a damaged value; long requests
+  were the likely ones. _Affected:_ `topgun-mcp --http` and `HTTPTransport` up to 2.0.3; stdio mode is
+  not. A request body above 2 MiB is now answered with 413, and one that is not UTF-8 runs no tool.
 - **Changed (defaults): writes reach the store without a 1 s delay.** A write the server has
   acknowledged used to wait in the write-behind buffer for at least one second before it was
   stored, which limited the writes of new keys a node accepts to about
@@ -2409,6 +2409,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the removed entry. This is so in 2.0.0 to 2.2.2 and is repaired in 3.0.0,
   which is not released yet. _What helps:_ keep one entry per key, or an LWW-Map
   with a key for each entry, where entries are removed one by one.
+
+## @topgunbuild/mcp-server [2.0.4] - 2026-12-29
+
+- **Fixed: text sent over the MCP HTTP transport is stored as it was sent.** A character outside ASCII
+  whose bytes arrived in two chunks was replaced by `�`, without an error, so `topgun_mutate` could
+  store a damaged value; long requests were the likely ones. _Affected:_ `topgun-mcp --http` and
+  `HTTPTransport` in every version up to 2.0.3; stdio mode is not. Values that were stored damaged stay
+  so: look for `�` in what was written over HTTP.
+- **Changed:** over HTTP, a request body above 2 MiB is answered with 413, and one that is not UTF-8 runs
+  no tool.
 
 ## @topgunbuild/mcp-server [2.0.3] - 2026-12-29
 
