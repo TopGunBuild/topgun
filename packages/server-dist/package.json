@@ -1,6 +1,6 @@
 {
   "name": "@topgunbuild/server",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "TopGun server — prebuilt binary distribution. Zero Rust toolchain required.",
   "private": false,
   "license": "Apache-2.0",
@@ -8,8 +8,8 @@
     "topgun-server": "./bin/topgun-server.cjs"
   },
   "optionalDependencies": {
-    "@topgunbuild/server-darwin-arm64": "2.2.2",
-    "@topgunbuild/server-linux-x64": "2.2.2"
+    "@topgunbuild/server-darwin-arm64": "2.2.3",
+    "@topgunbuild/server-linux-x64": "2.2.3"
   },
   "scripts": {
     "postinstall": "node scripts/postinstall.cjs"
