@@ -6,6 +6,7 @@
  */
 import { deserialize, serialize } from '@topgunbuild/core';
 import type { WriteRejection } from '@topgunbuild/core';
+import { RecordSyncStateTracker } from '../RecordSyncState';
 import type { SyncEngine, OpLogEntry } from '../SyncEngine';
 import { TopGunClient } from '../TopGunClient';
 import type { TopGunClientConfig } from '../TopGunClient';
@@ -843,6 +844,200 @@ describe('what a client sends of its writes', () => {
         expect({ what, few, many, isWithin }).toEqual({ what, few, many, isWithin: true });
       }
     }
+  });
+
+  describe('the sync state of a map is told once per load and per ack', () => {
+    const OTHER = 'other';
+    /** The maps a snapshot was built of since the last `mockClear`. */
+    let built: jest.SpyInstance;
+    const builtOf = () => built.mock.calls.map(([mapName]) => mapName);
+
+    beforeEach(() => {
+      built = jest.spyOn(
+        RecordSyncStateTracker.prototype as unknown as { buildSnapshot(name: string): unknown },
+        'buildSnapshot',
+      );
+      server.held = true;
+    });
+
+    const trackerOf = (client: TopGunClient) => engineOf(client).getRecordSyncStateTracker();
+
+    /** What a map's listener is told, call by call: how many keys are in each state. */
+    function toldOf(client: TopGunClient, mapName: string): Array<Record<string, number>> {
+      const told: Array<Record<string, number>> = [];
+      trackerOf(client).onChange(mapName, (snapshot) => {
+        const count: Record<string, number> = {};
+        for (const state of snapshot.values()) count[state] = (count[state] ?? 0) + 1;
+        told.push(count);
+      });
+      return told;
+    }
+
+    const clear = (...told: unknown[][]) => {
+      built.mockClear();
+      for (const each of told) each.length = 0;
+    };
+
+    /** A provider that sends the ops of each frame to the node of their map. */
+    function splitByMap(client: TopGunClient): void {
+      const provider = engineOf(client).getConnectionProvider();
+      provider.sendBatch = (operations, onBatchSent) => {
+        for (const node of [MAP, OTHER]) {
+          const ops = operations.map((o) => o.message).filter((op) => op.mapName === node);
+          if (ops.length === 0) continue;
+          provider.send(serialize({ type: 'OP_BATCH', payload: { ops } }));
+          onBatchSent?.(ops.map((op) => op.id));
+        }
+        return new Map(operations.map(({ key }) => [key, true]));
+      };
+    }
+
+    test('of 5 000 stored writes and a frame of them acknowledged', async () => {
+      for (let i = 0; i < 4_990; i++) seed(`k${i}`, i);
+      for (let i = 0; i < 10; i++) seed(`o${i}`, i, disk.nextId, OTHER);
+      server.down = true;
+      const client = open();
+      const [told, others, none] = [MAP, OTHER, 'untouched'].map((name) => toldOf(client, name));
+      built.mockClear();
+      await settle();
+      expect(told).toEqual([{ 'local-only': 4_990 }]);
+      expect(others).toEqual([{ 'local-only': 10 }]);
+      expect(builtOf().sort()).toEqual([MAP, OTHER]);
+
+      server.down = false;
+      await within(5_000, 'the first frame', () => server.frames.length > 0);
+      clear(told, others);
+      const [first] = server.frames;
+      server.release((frame) => frame === first);
+      expect(told).toEqual([{ synced: first.ids.length, pending: 4_990 - first.ids.length }]);
+      expect(others).toEqual([]);
+      expect(none).toEqual([]);
+      expect(builtOf()).toEqual([MAP]);
+    });
+
+    test('of 5 000 stored writes nobody listens to: no snapshot until one is asked for', async () => {
+      for (let i = 0; i < 5_000; i++) seed(`k${i}`, i);
+      const client = await online();
+      server.release((frame) => frame === server.frames[0]);
+      expect(built).not.toHaveBeenCalled();
+      const states = [...trackerOf(client).getMapSnapshot(MAP).values()];
+      expect(states.filter((state) => state === 'synced')).toHaveLength(
+        server.frames[0].ids.length,
+      );
+      expect(states).toHaveLength(5_000);
+    });
+
+    test('of a frame with ops of two maps, each once, and of a map with no change nothing', async () => {
+      for (let i = 0; i < 300; i++) seed(`k${i}`, i, disk.nextId, i % 3 === 0 ? OTHER : MAP);
+      seed('k', 1, disk.nextId, 'same');
+      const client = await online();
+      // Writes behind the frame: their keys stay pending when the older ones are acknowledged.
+      client.getMap<string, number>(OTHER).set('k0', -1);
+      client.getMap<string, number>('same').set('k', -1);
+      await settle();
+      const [told, others, same] = [MAP, OTHER, 'same'].map((name) => toldOf(client, name));
+      built.mockClear();
+      server.release();
+      expect(told).toEqual([{ synced: 200 }]);
+      expect(others).toEqual([{ synced: 99, pending: 1 }]);
+      expect(same).toEqual([]);
+      expect(builtOf().sort()).toEqual([MAP, OTHER]);
+
+      clear(told, others);
+      client.getMap<string, number>(MAP).set('k1', -1);
+      await settle();
+      expect(told).toEqual([{ synced: 199, pending: 1 }]);
+      expect(builtOf()).toEqual([MAP]);
+    });
+
+    test('of an ack from each of two nodes', async () => {
+      for (let i = 0; i < 300; i++) seed(`k${i}`, i, disk.nextId, i % 3 === 0 ? OTHER : MAP);
+      const client = open();
+      splitByMap(client);
+      const [told, others] = [MAP, OTHER].map((name) => toldOf(client, name));
+      await settle();
+      expect(server.frames).toHaveLength(2);
+      clear(told, others);
+      server.release();
+      expect(told).toEqual([{ synced: 200 }]);
+      expect(others).toEqual([{ synced: 100 }]);
+      expect(builtOf().sort()).toEqual([MAP, OTHER]);
+    });
+
+    test('of an ack that lists its ops, after a refusal and with one that failed', async () => {
+      for (let i = 0; i < 300; i++) seed(`k${i}`, i);
+      const client = await online();
+      const told = toldOf(client, MAP);
+      const [{ ids: sent, socket }] = server.frames;
+      const [refused, failed, ...taken] = sent;
+      built.mockClear();
+      socket.say({
+        type: 'OP_REJECTED',
+        payload: { opId: refused, reason: 'no', code: 403, permanent: true },
+      });
+      const result = (opId: string, success: boolean) => ({
+        opId,
+        success,
+        achievedLevel: 'APPLIED',
+      });
+      const results = [result(failed, false), ...taken.map((id) => result(id, true))];
+      socket.say({
+        type: 'OP_ACK',
+        payload: { lastId: sent[299], achievedLevel: 'APPLIED', results },
+      });
+      expect(told).toEqual([
+        { conflicted: 1, pending: 299 },
+        { conflicted: 1, pending: 1, synced: 298 },
+      ]);
+      expect(builtOf()).toEqual([MAP, MAP]);
+    });
+
+    test('a listener that writes and unsubscribes, at the load and at an ack, breaks nothing', async () => {
+      for (let i = 0; i < 300; i++) seed(`k${i}`, i, disk.nextId, i % 3 === 0 ? OTHER : MAP);
+      const client = open();
+      const own = client.getMap<string, string>('own');
+      const tracker = trackerOf(client);
+      const stopFirst = tracker.onChange(OTHER, () => {
+        stopFirst();
+        own.set('k', 'at the load');
+      });
+      const told = toldOf(client, MAP);
+      await settle();
+      expect(told[0]).toEqual({ 'local-only': 200 });
+
+      const stopSecond = tracker.onChange(OTHER, () => {
+        stopSecond();
+        own.set('k', 'at the ack');
+      });
+      server.held = false;
+      server.release();
+      await within(5_000, 'every write is acknowledged', () => disk.rows.size === 0);
+      await settle();
+      expect(told[told.length - 1]).toEqual({ synced: 200 });
+      expect(server.state.size).toBe(301);
+      expect(server.state.get('own/k')).toBe('at the ack');
+      expect(disk.rows.size).toBe(0);
+    });
+
+    test('a listener that closes the client at the load: no write is sent, none is lost', async () => {
+      const error = jest.spyOn(logger, 'error');
+      seedSmall(300);
+      const client = open();
+      trackerOf(client).onChange(MAP, () => void client.close());
+      await settle();
+      expect(server.frames).toHaveLength(0);
+      expect(disk.rows.size).toBe(300);
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    test('and at an ack: the acknowledged writes are not sent again', async () => {
+      seedSmall(300);
+      const client = await online();
+      trackerOf(client).onChange(MAP, () => void client.close());
+      server.release();
+      await settle();
+      expect(disk.rows.size).toBe(0);
+    });
   });
 
   describe('the limit of pending writes', () => {

@@ -252,6 +252,28 @@ describe('recovery of the HTTP transport', () => {
     expect(engine.getPendingOpsCount()).toBe(0);
   });
 
+  it('the answer to 300 writes builds the sync state of their map once and tells it once', async () => {
+    server.next((request) => accepted(request));
+    const rows = Array.from({ length: 300 }, (_, i) => {
+      const timestamp = hlc.now();
+      const op = { mapName: 'users', opType: 'PUT', key: `k${i}`, timestamp };
+      return { ...op, id: i + 1, synced: 0, record: { value: i, timestamp } };
+    });
+    storage.getPendingOps.mockResolvedValue(rows);
+    const engine = newEngine(newProvider());
+    const tracker = engine.getRecordSyncStateTracker();
+    const build = jest.spyOn(tracker as never, 'buildSnapshot');
+    const told: string[][] = [];
+    tracker.onChange('users', (states) => told.push([...new Set(states.values())]));
+    build.mockClear();
+    await advance(2 * POLL_MS);
+    expect(engine.getPendingOpsCount()).toBe(0);
+    expect(server.opRequests()).toHaveLength(1);
+    // The load, the connection, the ack.
+    expect(told).toEqual([['local-only'], ['pending'], ['synced']]);
+    expect(build).toHaveBeenCalledTimes(3);
+  });
+
   describe('2. whatever made the poll fail', () => {
     const REQUEST_TIMEOUT_MS = 3_000;
 
