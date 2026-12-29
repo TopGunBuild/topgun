@@ -351,6 +351,125 @@ describe('RecordSyncStateTracker', () => {
     });
   });
 
+  describe('changes reported together', () => {
+    /** Two maps with an op each that is not acknowledged. */
+    function pendingInTwoMaps() {
+      const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);
+      const ops = ['a', 'b'].map((name) => makeOp(name, 'k', ts(1)));
+      for (const op of ops) tracker.onAppend(op);
+      const acknowledge = () =>
+        tracker.together(() => ops.forEach((op) => tracker.onAcknowledge(op)));
+      return { tracker, acknowledge };
+    }
+    const synced = new Map([['k', 'synced']]);
+
+    it('a listener finds the other maps up to date', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const seen: unknown[] = [];
+      tracker.onChange('a', () => seen.push(tracker.getMapSnapshot('b')));
+      tracker.onChange('b', () => seen.push(tracker.getMapSnapshot('a')));
+      acknowledge();
+      expect(seen).toEqual([synced, synced]);
+    });
+
+    it('a listener that writes is told of the write, and the next map of the changes', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const told: unknown[] = [];
+      const stop = tracker.onChange('a', () => {
+        stop();
+        tracker.onAppend(makeOp('b', 'new', ts(2)));
+      });
+      tracker.onChange('b', (snapshot) => told.push(Object.fromEntries(snapshot)));
+      acknowledge();
+      expect(told).toEqual([{ k: 'synced', new: 'pending' }]);
+    });
+
+    it('a listener that writes to its own map does not have the others told twice', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const told: unknown[] = [];
+      let writes = 1;
+      tracker.onChange('a', () => {
+        if (writes-- > 0) tracker.onAppend(makeOp('a', 'new', ts(2)));
+      });
+      tracker.onChange('a', (snapshot) => told.push(Object.fromEntries(snapshot)));
+      acknowledge();
+      expect(told).toEqual([{ k: 'synced', new: 'pending' }]);
+    });
+
+    it('a listener that subscribes itself again is called once for a change', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      let calls = 0;
+      let stop = () => {};
+      const listener = () => {
+        if (++calls > 3) throw new Error('met again');
+        stop();
+        stop = tracker.onChange('a', listener);
+      };
+      stop = tracker.onChange('a', listener);
+      tracker.onChange('a', () => {});
+      acknowledge();
+      expect(calls).toBe(1);
+      tracker.onAppend(makeOp('a', 'k', ts(2)));
+      expect(calls).toBe(2);
+    });
+
+    it('a listener that throws or unsubscribes another does not keep the rest from being told', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const [removed, second, other] = [jest.fn(), jest.fn(), jest.fn()];
+      tracker.onChange('a', () => {
+        stopRemoved();
+        throw new Error('listener');
+      });
+      const stopRemoved = tracker.onChange('a', removed);
+      tracker.onChange('a', second);
+      tracker.onChange('b', other);
+      acknowledge();
+      expect(removed).not.toHaveBeenCalled();
+      expect(second.mock.calls).toEqual([[synced]]);
+      expect(other.mock.calls).toEqual([[synced]]);
+    });
+
+    it('after a listener disposed the tracker nobody is told', () => {
+      const { tracker, acknowledge } = pendingInTwoMaps();
+      const [second, other] = [jest.fn(), jest.fn()];
+      tracker.onChange('a', () => tracker.dispose());
+      tracker.onChange('a', second);
+      tracker.onChange('b', other);
+      acknowledge();
+      expect(second).not.toHaveBeenCalled();
+      expect(other).not.toHaveBeenCalled();
+    });
+
+    it('a map whose states end as they were is not told', () => {
+      const { tracker } = pendingInTwoMaps();
+      const [same, other] = [jest.fn(), jest.fn()];
+      tracker.onChange('a', same);
+      tracker.onChange('b', other);
+      tracker.together(() => {
+        tracker.onAcknowledge(makeOp('a', 'k', ts(1), true));
+        tracker.onAppend(makeOp('a', 'k', ts(2)));
+        tracker.onAcknowledge(makeOp('b', 'k', ts(1), true));
+      });
+      expect(same).not.toHaveBeenCalled();
+      expect(other.mock.calls).toEqual([[synced]]);
+    });
+
+    it('changes reported before an error are told, and later ones at once', () => {
+      const { tracker } = pendingInTwoMaps();
+      const told = jest.fn();
+      tracker.onChange('a', told);
+      expect(() =>
+        tracker.together(() => {
+          tracker.onAcknowledge(makeOp('a', 'k', ts(1), true));
+          throw new Error('half way');
+        }),
+      ).toThrow('half way');
+      expect(told.mock.calls).toEqual([[synced]]);
+      tracker.onAppend(makeOp('a', 'k', ts(2)));
+      expect(told).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('AC #4 late-arrival branch — dual assertion', () => {
     it('rejection > latest local write -> conflicted; rejection < latest local write -> NOT conflicted', () => {
       const tracker = new RecordSyncStateTracker(SyncState.CONNECTED);

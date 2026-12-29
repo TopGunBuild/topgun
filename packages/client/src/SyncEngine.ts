@@ -1163,7 +1163,8 @@ export class SyncEngine {
     this.watchOpLogRead();
     await this.storage.ended;
     try {
-      const loaded = this.mergeStoredOps(await this.storage.getPendingOps());
+      const rows = await this.storage.getPendingOps();
+      const loaded = this.recordSyncStateTracker.together(() => this.mergeStoredOps(rows));
       this.applyLoadedOrOps(loaded);
     } catch (err) {
       logger.error(
@@ -3035,7 +3036,9 @@ export class SyncEngine {
     // The ops leave the op log first, so that whoever is told of the ack finds it done.
     // The durable KV record is the source of truth; a synced op has no further use.
     this.outgoing.removed(accepted);
-    for (const op of accepted) this.recordSyncStateTracker.onAcknowledge(op);
+    this.recordSyncStateTracker.together(() => {
+      for (const op of accepted) this.recordSyncStateTracker.onAcknowledge(op);
+    });
     this.settleAckedLww(candidates, accepted, adopted);
     const acceptedIds = accepted.map((op) => op.id);
     this.opOrigins.accepted(acceptedIds);

@@ -167,7 +167,7 @@ export interface TopGunClientConfig {
   /** Backoff configuration for reconnection */
   backoff?: Partial<BackoffConfig>;
 
-  /** Backpressure configuration */
+  /** Backpressure configuration. Without `serverUrl` and `cluster` no limit applies. */
   backpressure?: Partial<BackpressureConfig>;
 
   /** Auth provider for automatic token management */
@@ -317,7 +317,8 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
         connectionProvider: nullProvider,
         storageAdapter: config.storage,
         backoff: config.backoff,
-        backpressure: config.backpressure,
+        // Only an acknowledgement makes room under a limit, and here none ever comes.
+        backpressure: { ...config.backpressure, maxPendingOps: Infinity },
         onAuthRequired: config.onAuthRequired,
       });
       logger.info({}, 'TopGunClient initialized in local-only mode (no sync target)');

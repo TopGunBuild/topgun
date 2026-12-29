@@ -10,6 +10,7 @@ export interface BackpressureConfig {
   /**
    * Maximum number of operations waiting for server acknowledgment.
    * When this limit is reached, the configured strategy will be applied.
+   * A client made without a server has no limit, whatever is set here.
    * @default 1000
    */
   maxPendingOps: number;
@@ -17,7 +18,8 @@ export interface BackpressureConfig {
   /**
    * Strategy when maxPendingOps is reached:
    * - 'pause': Wait for capacity (returns Promise that resolves when space available)
-   * - 'throw': Throw BackpressureError immediately
+   * - 'throw': The write is not stored and a BackpressureError is logged; `set()` itself
+   *   does not throw
    * - 'drop-oldest': Remove oldest pending op to make room (data loss!)
    * @default 'pause'
    */
@@ -56,9 +58,9 @@ export const DEFAULT_BACKPRESSURE_CONFIG: BackpressureConfig = {
 export interface BackpressureStatus {
   /** Current number of pending (unacknowledged) operations */
   pending: number;
-  /** Maximum allowed pending operations */
+  /** Maximum allowed pending operations; `Infinity` for a client made without a server */
   max: number;
-  /** Percentage of capacity used (0-1) */
+  /** `pending / max`: 1 at the limit, above it when more than that were stored */
   percentage: number;
   /** Whether writes are currently paused due to backpressure */
   isPaused: boolean;

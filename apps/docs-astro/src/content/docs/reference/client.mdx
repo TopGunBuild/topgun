@@ -47,14 +47,14 @@ new TopGunClient<TSchema>(config: TopGunClientConfig)
 | `cluster` | `TopGunClusterConfig` | Optional. Cluster configuration. Mutually exclusive with `serverUrl`. |
 | `nodeId` | `string` | Optional. Auto-generated UUID if omitted — the generated id is always valid. If you set your own, it must not contain `:`, `\|` or `#`: the constructor throws an `Error` if it does. It must also be unique per live client instance — not shared by two tabs or two devices at once — because OR-Map entries are identified by tags built from it: two clients with one `nodeId` can make one tag for two different adds. |
 | `backoff` | `Partial<BackoffConfig>` | Optional. Reconnect backoff tuning (see [Reconnection & offline recovery](#reconnection--offline-recovery)). |
-| `backpressure` | `Partial<BackpressureConfig>` | Optional. Backpressure thresholds and strategy. |
+| `backpressure` | `Partial<BackpressureConfig>` | Optional. Limit of pending writes and what happens at it (see [Backpressure](#backpressure)). Has no effect without a server. |
 | `auth` | `AuthProvider` | Optional. Pluggable auth provider (Clerk, Firebase, BetterAuth, Custom). |
 
 The constructor branches on three mutually exclusive modes:
 
 ### Local-only mode (default)
 
-When neither `serverUrl` nor `cluster` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. This is the default for offline demos, tests, and prototype apps.
+When neither `serverUrl` nor `cluster` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. This is the default for offline demos, tests, and prototype apps. There is no limit of pending writes; what that costs, and what happens when you add a `serverUrl` later, is under [Backpressure](#backpressure).
 
 ```typescript
 import { TopGunClient } from '@topgunbuild/client';
@@ -715,6 +715,16 @@ failures — the client simply keeps cycling through `DISCONNECTED` and reconnec
 
 ## Backpressure
 
+With a server, connected or not, `maxPendingOps` (1,000 by default) limits the writes the server has not acknowledged. Your own device shows every write at once; the `strategy` decides what else happens to one made at the limit:
+
+- `'pause'` (the default): it waits in memory until enough writes are acknowledged (by default half of the limit), then it is stored and sent. If the page closes or reloads before that, it is lost.
+- `'throw'`: it is neither stored nor sent, and a `BackpressureError` is logged; the call itself does not throw. For an OR-Map this is not final: the value stays in memory, so the next stored write of its key or a sync with the server can still store or send it.
+- `'drop-oldest'`: it is stored, and the oldest pending write is given up: it may never reach the server.
+
+Without a server (neither `serverUrl` nor `cluster`) there is no limit, whatever the `backpressure` option says: no write waits, fails or is dropped, and no backpressure event fires. Each write, also a repeated one of the same key, is kept in storage and in memory until a server has accepted it, and all of them are read at every start: 100,000 small writes take about 50 MB of memory, or 25 MB if they are all of one key. So store a value that changes many times a second, such as a slider, only when it settles.
+
+When you open the same storage with a `serverUrl` later, the stored writes are sent, except a write above about 2 MB, which the client refuses and reports to [`onWriteRejected`](#onwriterejectedlistener). The limit applies from then on. While more writes than that are stored, new ones follow the strategy: with `'pause'` they are lost if the page closes before their turn, and with `'drop-oldest'` each gives up one stored write.
+
 ### `getPendingOpsCount()`
 
 ```typescript
@@ -729,7 +739,7 @@ Number of unacknowledged operations waiting for server ack.
 public getBackpressureStatus(): BackpressureStatus
 ```
 
-Snapshot: `{ pending, maxPending, strategy, paused, droppedCount }`.
+Snapshot: `{ pending, max, percentage, isPaused, strategy }`; `percentage` is `pending / max`, so 1 at the limit, and above 1 when more writes than that are stored. Without a server `max` is `Infinity` (which `JSON.stringify` turns into `null`), `percentage` is `0` and `isPaused` is `false`, while `pending` counts as usual.
 
 ### `isBackpressurePaused()`
 
