@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
-## @topgunbuild/mcp-server [2.0.3] - Unreleased
+## @topgunbuild/mcp-server [2.0.3] - 2026-12-29
 
 - **Security (breaking for `topgun-mcp --http` and `HTTPTransport` users): the MCP HTTP transport
   requires a bearer secret, binds loopback by default and refuses cross-origin requests.** Before,
