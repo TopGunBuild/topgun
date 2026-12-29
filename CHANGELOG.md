@@ -581,8 +581,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`maxPendingOps`) waits for a server's answer. With `throw` new writes failed, with `drop-oldest` the
   oldest were left out when a server was added later. A client made without `serverUrl` and `cluster`
   now has no limit, whatever its `backpressure` option says, and `getBackpressureStatus()` gives
-  `max: Infinity`. Once you add a `serverUrl`, everything stored is sent and the limit applies. With a
-  server nothing changes, also while it cannot be reached.
+  `max: Infinity`. Every write stays in storage and in memory until a server has accepted it, so store
+  a value that changes many times a second only when it settles. Once you add a `serverUrl`, the stored
+  writes are sent and the limit applies; the client reference names the exceptions under Backpressure.
+  With a server nothing changes, also while it cannot be reached.
+- **Fixed (client): many unsent writes no longer block the start of an app.** With a live query on a map
+  (`useQuery`), the client worked out the sync state of the whole map again for every stored write it
+  read, and for every write the server acknowledged: with 20 000 the page stood still for about 30 s.
+  It now does so once for each start and each acknowledgement. A listener of the sync state is called
+  once for them, no longer once per write.
 - **Fixed (client): a write costs the same however many writes wait.** Each write went through the whole
   log of unsent writes, and rebuilt the sync state of every key of its map also when nobody listened.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),

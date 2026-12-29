@@ -170,7 +170,9 @@ prefs.set('theme', { value: 'dark' });`;
   <CodeBlock title="src/lib/local-only.ts" language="typescript" code={localOnlyCode} />
 </div>
 
-There is no limit on the number of writes in this mode. With a `serverUrl`, new writes wait once 1,000 are unacknowledged, also while the server cannot be reached; see [Backpressure](/docs/reference/client#backpressure). When you add a `serverUrl` later, everything written so far is sent.
+There is no limit on the number of writes in this mode, but each one costs: every write, also a repeated one of the same key, stays in storage and in memory until a server has accepted it. 100,000 small writes take about 50 MB of memory. So store a value that changes many times a second, such as a slider, only when it settles.
+
+When you add a `serverUrl` later, the writes stored so far are sent; only one above about 2 MB cannot be, and `onWriteRejected` reports it. From then on there is a limit, also while the server cannot be reached: once 1,000 writes are unacknowledged, new ones wait in memory, and one that still waits is gone after a reload. [Backpressure](/docs/reference/client#backpressure) says how to change that.
 
 Local-only mode is useful for:
 
