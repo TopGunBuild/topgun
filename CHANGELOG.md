@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
+## @topgunbuild/mcp-server [2.0.4] - 2026-12-29
+
+- **Fixed: text sent over the MCP HTTP transport is stored as it was sent.** A character outside ASCII
+  whose bytes arrived in two chunks was replaced by `�`, without an error, so `topgun_mutate` could
+  store a damaged value; long requests were the likely ones. _Affected:_ `topgun-mcp --http` and
+  `HTTPTransport` in every version up to 2.0.3; stdio mode is not. Values that were stored damaged stay
+  so: look for `�` in what was written over HTTP.
+- **Changed:** over HTTP, a request body above 2 MiB is answered with 413, and one that is not UTF-8 runs
+  no tool.
+
 ## @topgunbuild/mcp-server [2.0.3] - 2026-12-29
 
 - **Security (breaking for `topgun-mcp --http` and `HTTPTransport` users): the MCP HTTP transport

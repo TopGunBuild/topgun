@@ -14,6 +14,9 @@ import { parsePort } from '../port';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { TopGunMCPServer } from '../TopGunMCPServer';
 
+/** The most bytes of one request body: what the TopGun server takes in one message. */
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 /**
  * HTTP Server configuration
  */
@@ -409,7 +412,14 @@ export class HTTPTransport {
     try {
       // Read body
       const body = await this.readBody(req);
-      const request = JSON.parse(body);
+      if (body === null) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `The request body is above ${MAX_BODY_BYTES} bytes` }));
+        return;
+      }
+      // Decoded whole, since a chunk may end inside a character, and strictly: a tool must
+      // not run with a character that stands in for bytes that are not UTF-8.
+      const request = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
 
       this.log('MCP request', request);
 
@@ -445,13 +455,33 @@ export class HTTPTransport {
   }
 
   /**
-   * Read request body
+   * The bytes of the request body, or `null` if they are above `MAX_BODY_BYTES`.
+   *
+   * A body above the limit is read to its end and thrown away before it is answered:
+   * with `Connection: close` the socket goes with the answer, and a caller that is
+   * still sending would meet a broken pipe instead.
    */
-  private readBody(req: IncomingMessage): Promise<string> {
+  private readBody(req: IncomingMessage): Promise<Buffer | null> {
     return new Promise((resolve, reject) => {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', () => resolve(body));
+      // One buffer that grows: a chunk kept as it came costs far more than its bytes
+      // when a caller sends very small ones.
+      let body = Buffer.alloc(0);
+      let size = 0;
+      req.on('data', (chunk: Buffer) => {
+        const at = size;
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) {
+          body = Buffer.alloc(0);
+          return;
+        }
+        if (size > body.length) {
+          const grown = Buffer.alloc(Math.min(MAX_BODY_BYTES, Math.max(size, 2 * body.length)));
+          body.copy(grown, 0, 0, at);
+          body = grown;
+        }
+        chunk.copy(body, at);
+      });
+      req.on('end', () => resolve(size > MAX_BODY_BYTES ? null : body.subarray(0, size)));
       req.on('error', reject);
     });
   }
