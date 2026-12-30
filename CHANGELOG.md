@@ -569,8 +569,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (client): `queryOnce` and `queryOncePaged` with `allowLocal: true` wait for the device's
   storage.** Offline, `localData` was empty although rows were stored, because the call did not wait for
   IndexedDB. It now waits, at most `timeoutMs`, and an empty `localData` means that nothing stored
-  matches. **If the storage cannot answer** (it is not open, fails, is too slow, or only the server can
-  evaluate the filter), the call rejects with `QueryOnceUnsettledError`, whose new field `cause` says why.
+  matches. **If the device cannot answer** (its storage is not open, fails or is too slow, or only the
+  server can evaluate the query), the call rejects with `QueryOnceUnsettledError`, whose new field `cause` says why.
   Before, it was always `QueryOnceLocalError` with an empty list: code that catches only that one must
   catch both.
 - **Changed (client): a client without a server says so.** Its connection state is `INITIAL`, where it
@@ -580,8 +580,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `setAuthTokenProvider` on an open connection to a single server take the state to `CONNECTING` at once;
   it was `DISCONNECTED` for about a second first. In that second `queryOnce` failed as offline, a search
   field said "nothing found", and an offline sign showed. `DISCONNECTED` now follows only if the new
-  connection cannot be made. If the network is lost right after a login, the state may stay
-  `CONNECTING` until the network is back.
+  connection cannot be made, also when the network is lost right after the login.
+- **Fixed (client): a login while the client is reconnecting no longer leaves it offline.** The login
+  made one connection, the retry that was already planned made another, and the end of the unused one was
+  taken for the end of both: on a slow network the client could say `DISCONNECTED` for good while it had
+  an open connection. With a single server it now has at most one connection or one planned retry.
+- **Fixed (client): an app that logs in each time it sees `DISCONNECTED` no longer hangs without a
+  network.** Without a network, `setAuthToken` on a disconnected client now only stores the token, and the
+  state stays `DISCONNECTED`. The client logs in with it once the network is back.
 - **Fixed (client): a login the server never answers is given up after 15 s.** On a connection that had
   died without a sign the client waited, and synced nothing, until the system closed it. This holds for a
   connection to a single server over a WebSocket.
