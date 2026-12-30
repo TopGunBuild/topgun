@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_automata::{meta, util::syntax, Input, MatchKind};
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query, SortDirection, SortField};
@@ -649,13 +649,27 @@ const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATTERNS: usize = 32;
 
 /// How long the text of a pattern may be that is compiled. Its size is only known
-/// once it is read, and reading takes up to some 13 KiB for each byte of it.
+/// once it is read, and reading takes up to some 15 KiB for each byte of it.
 const MAX_PATTERN_TEXT: usize = 8 * 1024;
 
 /// What a match may keep, in each direction, of the automaton it builds as it goes:
-/// four times what the pattern needs at the start, between these two. An ordinary
-/// pattern stays below that, so it never builds a part twice.
+/// four times what the pattern needs at the start, between these two, and beside that
+/// the [`Shape::room`] of its branches. An ordinary pattern stays below that, so it never builds a
+/// part twice.
 const MATCH_CACHE_BYTES: std::ops::RangeInclusive<usize> = 32 * 1024..=256 * 1024;
+
+/// The most one cache may take; a pattern that may need more is refused. Every match
+/// under way can add one to what the budgets hold.
+const MAX_CACHE: usize = 2 * 1024 * 1024;
+
+/// The most one pattern may take compiled, on the heap. The matcher builds an automaton
+/// for the words a pattern stands for outside its own limit, and a short pattern can
+/// stand for many long words.
+const MAX_COMPILED: usize = 4 * 1024 * 1024;
+
+/// The most the patterns of one predicate may take compiled together, so that one scan
+/// stays below 32 MiB with its caches ([`MAX_SCAN_CACHES`]).
+const MAX_PREDICATE_COMPILED: usize = 8 * 1024 * 1024;
 
 /// What the caches of the patterns of one scan may take.
 const MAX_SCAN_CACHES: usize = 20 * 1024 * 1024;
@@ -781,6 +795,44 @@ impl ClientPattern {
         #[cfg(test)]
         COMPILATIONS.set(COMPILATIONS.get() + 1);
         let syntax = syntax::Config::new().unicode(true).utf8(true);
+
+        // The matcher does not tell the size and the shape of the automata inside it, so
+        // they are built here too. A build ends where it passes its limit.
+        let parsed = syntax::parse_with(source, &syntax).ok()?;
+        let automaton = |size: usize, reverse: bool| {
+            let captures = if reverse {
+                WhichCaptures::None
+            } else {
+                WhichCaptures::Implicit
+            };
+            let config = thompson::Config::new()
+                .nfa_size_limit(Some(size))
+                .reverse(reverse)
+                .which_captures(captures);
+            let mut compiler = thompson::Compiler::new();
+            compiler.configure(config).build_from_hir(&parsed).ok()
+        };
+        let reverse = Shape::of(&automaton(limit, true)?);
+        let below = PATTERN_SIZES.partition_point(|size| *size < limit);
+        let at = PATTERN_SIZES[..below].partition_point(|size| automaton(*size, false).is_none());
+        let size = PATTERN_SIZES[at];
+        let shape = Shape::of(&automaton(size, false)?);
+        let both = shape.or(reverse);
+
+        let (least, most) = MATCH_CACHE_BYTES.into_inner();
+        let lazy = both.stays() <= most;
+        // Two directions with their tables, and what the slow matcher keeps for each
+        // state and for each branch that waits, in a stack that doubles as it grows
+        // (`count_alloc_the_charge_covers_a_cache`).
+        let charge = |keeps: usize| {
+            let lazily = if lazy { 2 * (keeps + both.room()) } else { 0 };
+            lazily + 32 * 1024 + 64 * shape.states + 32 * shape.waiting
+        };
+        // Judged before the first match, that on "a" below included.
+        if charge(most) > MAX_CACHE {
+            return None;
+        }
+
         let build = |keeps: usize| {
             let config = meta::Config::new()
                 .match_kind(MatchKind::LeftmostFirst)
@@ -791,45 +843,32 @@ impl ClientPattern {
                 .which_captures(WhichCaptures::Implicit)
                 // Its stack grows with the states times the text, and it does not tell.
                 .backtrack(false)
-                .hybrid_cache_capacity(keeps);
+                .hybrid(lazy)
+                .hybrid_cache_capacity(keeps + both.room());
             let builder = meta::Builder::new()
                 .configure(config)
                 .syntax(syntax)
                 .build(source);
             builder.ok()
         };
-        let (least, most) = MATCH_CACHE_BYTES.into_inner();
         let mut regex = build(most)?;
-        let mut first = regex.create_cache();
-        regex.search_half_with(&mut first, &Input::new("a").earliest(true));
-        let keeps = (4 * first.memory_usage()).clamp(least, most);
-        if keeps < most {
-            regex = build(keeps)?;
+        if compiled_bytes(&regex) > MAX_COMPILED {
+            return None;
         }
-
-        // The matcher does not tell the size of the automaton inside it, so that is
-        // built again. A build ends where it passes its limit.
-        let parsed = syntax::parse_with(source, &syntax).ok()?;
-        let automaton = |size: usize| {
-            thompson::Compiler::new()
-                .configure(
-                    thompson::Config::new()
-                        .nfa_size_limit(Some(size))
-                        .which_captures(WhichCaptures::Implicit),
-                )
-                .build_from_hir(&parsed)
-                .ok()
-        };
-        let below = PATTERN_SIZES.partition_point(|size| *size < limit);
-        let at = PATTERN_SIZES[..below].partition_point(|size| automaton(*size).is_none());
-        let size = PATTERN_SIZES[at];
-        let states = automaton(size)?.states().len();
+        let mut keeps = most;
+        if lazy {
+            let mut first = regex.create_cache();
+            regex.search_half_with(&mut first, &Input::new("a").earliest(true));
+            keeps = (4 * first.memory_usage()).clamp(least, most);
+            if keeps < most {
+                regex = build(keeps)?;
+            }
+        }
+        let cache = charge(keeps);
         Some(Self {
             regex,
             size,
-            // Measured: the two directions, their tables, and what the slower matchers
-            // keep for each state (`count_alloc_the_charge_covers_a_cache`).
-            cache: 2 * keeps + 32 * 1024 + 64 * states,
+            cache,
             spare: Mutex::default(),
             budget: Arc::clone(budget),
         })
@@ -866,7 +905,54 @@ impl ClientPattern {
     /// The most it takes compiled, on the heap: the matcher's own figure leaves out what
     /// it does not fill.
     fn bytes(&self) -> usize {
-        self.regex.memory_usage() * 5 / 4 + 8 * 1024
+        compiled_bytes(&self.regex)
+    }
+}
+
+fn compiled_bytes(regex: &meta::Regex) -> usize {
+    regex.memory_usage() * 5 / 4 + 8 * 1024
+}
+
+/// What of an automaton decides how much its matching keeps.
+#[derive(Clone, Copy)]
+struct Shape {
+    states: usize,
+    /// The most branches that can wait on the stack of a match: all but the first of
+    /// each state that has several.
+    waiting: usize,
+}
+
+impl Shape {
+    fn of(automaton: &thompson::NFA) -> Self {
+        let waiting = automaton.states().iter().map(|state| match state {
+            thompson::State::Union { alternates } => alternates.len().saturating_sub(1),
+            thompson::State::BinaryUnion { .. } => 1,
+            _ => 0,
+        });
+        Self {
+            states: automaton.states().len(),
+            waiting: waiting.sum(),
+        }
+    }
+
+    /// The larger of each.
+    fn or(self, other: Self) -> Self {
+        Self {
+            states: self.states.max(other.states),
+            waiting: self.waiting.max(other.waiting),
+        }
+    }
+
+    /// What a cache of the lazy automaton must always have room for, but for the
+    /// [`room`](Self::room) of the branches: about 24 bytes a state. A pattern for which
+    /// that is more than a cache may take is matched without it (`TG-PRED-001`).
+    fn stays(self) -> usize {
+        24 * self.states + 8 * 1024
+    }
+
+    /// What a cache needs beside that for the branches of a pattern.
+    fn room(self) -> usize {
+        8 * self.waiting
     }
 }
 
@@ -974,7 +1060,8 @@ impl QueryPatterns {
     fn add(&mut self, pattern: Pattern, share: usize) -> Option<()> {
         let compiled = Arc::new(pattern.compile(share, &self.budget)?);
         self.compiled[usize::from(pattern.like)].insert(pattern.text.to_string(), compiled);
-        Some(())
+        // The automata of the words in a pattern are not held to its share.
+        (self.bytes() <= MAX_PREDICATE_COMPILED).then_some(())
     }
 
     /// What they take compiled, on the heap.
@@ -1159,7 +1246,16 @@ fn pattern_source<'a>(op: &PredicateOp, value: &'a rmpv::Value) -> Option<Cow<'a
 pub(crate) fn compile_pattern(source: &str) -> Compiled {
     #[cfg(test)]
     COMPILATIONS.set(COMPILATIONS.get() + 1);
-    Arc::new(Regex::new(source).map_err(|error| {
+    // The cache is never smaller than the limit of the compiled size, so it has room for
+    // what a match holds (`TG-PRED-001`). These are the crate's own two limits.
+    let build = |bytes: usize| {
+        RegexBuilder::new(source)
+            .size_limit(bytes)
+            .dfa_size_limit(bytes)
+            .build()
+    };
+    let compiled = build(2 * 1024 * 1024).or_else(|_| build(10 * 1024 * 1024));
+    Arc::new(compiled.map_err(|error| {
         // The lines before the last repeat the pattern.
         let text = error.to_string();
         text.lines().last().unwrap_or_default().to_string()
@@ -4707,19 +4803,74 @@ mod tests {
         format!(r"\b\w{}[0-9]", "()".repeat(times))
     }
 
-    /// The groups of a pattern are not asked for, so a cache holds nothing for them.
+    /// Some hundred bytes that stand for `words` long words: the classes at the start are
+    /// multiplied out, and the matcher builds an automaton for all of them, outside the
+    /// limit it is given.
+    fn standing_for_words(words: usize) -> String {
+        let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        assert_eq!(words % 25, 0);
+        format!(
+            "[a-{}][0-4][0-4]{letters}",
+            char::from(b'a' + u8::try_from(words / 25).unwrap() - 1)
+        )
+    }
+
+    /// The groups of a pattern are not asked for, so a cache holds nothing for them. The
+    /// matcher does not tell the stack of the backtracker, so only its setting is asked
+    /// for; what it would take is seen by `count_alloc_the_charge_covers_a_cache` alone,
+    /// which is run by hand.
     #[test]
     fn a_cache_keeps_nothing_for_the_groups_of_a_pattern() {
         let budget = Arc::default();
         let pattern = with_groups(1_000);
         let pattern = ClientPattern::compile(&pattern, MAX_PATTERN_BYTES, &budget).unwrap();
-        // Of up to 128 bytes, and longer: each has a slow matcher of its own.
+        assert!(!pattern.regex.get_config().get_backtrack());
+        // Of up to 128 bytes, and longer: with the backtracker each would have a slow
+        // matcher of its own.
         for times in [30, 600] {
             assert!(!pattern.is_match(&"é ".repeat(times)));
             assert!(pattern.is_match(&format!("{}é7", "é ".repeat(times))));
             let told = pattern.spare.lock()[0].memory_usage();
             assert!(told <= pattern.cache, "{told} of {}", pattern.cache);
         }
+    }
+
+    /// A pattern whose states alone would fill the cache is matched without the lazy
+    /// automaton; a small one keeps it. The reverse automaton counts too: a pattern
+    /// bounded by anchors has far more states backwards (`TG-PRED-001`).
+    #[test]
+    fn a_pattern_whose_states_fill_the_cache_has_no_lazy_automaton() {
+        for (source, text, lazy) in [
+            (r"\w{4}", "aaaa".to_string(), true),
+            (r"^\w{10}$", "a".repeat(10), false),
+            (r"\w{40}", "a".repeat(40), false),
+        ] {
+            let pattern =
+                ClientPattern::compile(source, MAX_PATTERN_BYTES, &Arc::default()).unwrap();
+            assert_eq!(pattern.regex.get_config().get_hybrid(), lazy, "{source}");
+            assert!(pattern.is_match(&text), "{source}");
+        }
+        // The branches have their room beside the most a cache is given otherwise.
+        let words = r"^\w+ \w+ \w+ \w+ \w+ \w+$";
+        let pattern = ClientPattern::compile(words, MAX_PATTERN_BYTES, &Arc::default()).unwrap();
+        let config = pattern.regex.get_config();
+        assert!(config.get_hybrid());
+        assert!(config.get_hybrid_cache_capacity() > *MATCH_CACHE_BYTES.end());
+    }
+
+    /// The automata of the words a pattern stands for are not held to its share, so one
+    /// pattern or a predicate of them is bounded by what is compiled.
+    #[test]
+    fn the_words_of_patterns_are_limited_with_what_is_compiled() {
+        let compile = |text: &str| ClientPattern::compile(text, MAX_PATTERN_BYTES, &Arc::default());
+        assert!(compile(&standing_for_words(250)).is_none());
+        let each = |n: usize| format!("{}{n}", standing_for_words(75));
+        let one = compile(&each(1)).expect("accepted").bytes();
+        assert!((2 * 1024 * 1024..MAX_COMPILED).contains(&one), "{one}");
+        let or = |n| combinator(PredicateOp::Or, (0..n).map(|n| regex(&each(n))).collect());
+        let fit = MAX_PREDICATE_COMPILED / one;
+        assert!(accepted(&or(fit)));
+        assert!(!accepted(&or(fit + 1)));
     }
 
     /// Lets eight threads ask `store` for `sources` in turn, each on `text` with four
@@ -4775,6 +4926,10 @@ mod tests {
             .unwrap()
             .cache;
         assert!(16 * one <= 32 * 1024 * 1024, "{one} for each of 16 lanes");
+        // One that may need more for a match is refused, though little is compiled of it.
+        let compile = |text| ClientPattern::compile(text, MAX_PATTERN_BYTES, &Arc::default());
+        assert!(compile("a{30000}").is_some());
+        assert!(compile("a{40000}").is_none());
     }
 
     #[cfg(feature = "count-alloc")]
@@ -4865,6 +5020,11 @@ mod tests {
         sources.extend(
             [100, 1_000, 3_000, 7_000].map(|n| format!(r"\b\w(?:(?:b??){{{n}}}[^~\s])*[!-9]")),
         );
+        // An inner literal builds a third automaton (the core backwards): a `\w` with a
+        // much larger form backwards, beside a `\b`.
+        sources.push(r"\b\w{40} machine \w{40}\b".to_string());
+        sources.push(r"(?i)\b\w{30} learning \w{30}\b".to_string());
+        sources.extend([25, 50, 75].map(standing_for_words));
         let slow = ["é ".repeat(10_000), format!("é{}", "c".repeat(20_000))];
         let (mut worst, mut worst_compiled) = (0.0_f64, 0.0_f64);
         for source in sources {
@@ -4901,12 +5061,17 @@ mod tests {
     #[cfg(feature = "count-alloc")]
     #[test]
     #[ignore = "local allocation proof: run single-threaded under count-alloc"]
-    fn count_alloc_reading_a_pattern_stays_below_128_mebibytes() {
-        for part in [
-            r"\w", r"\W", r"\d", r"\D", r"\s", r"\S", r"\b", r"\pL", r"\PL", r"[^\w]", r"[\W\d]",
-            r"(?i)\W", r"(?i:\w)", "(?i:k)", "(?i)k", "()", "(a)", "a|", "a?", "é", ".",
-        ] {
-            let source = part.repeat(MAX_PATTERN_TEXT / part.len());
+    fn count_alloc_reading_a_pattern_has_a_bound() {
+        // Without case the classes are folded, before a limit of the size is looked at.
+        let parts = [
+            r"\w", r"\W", r"\d", r"\D", r"\s", r"\S", r"\b", r"\pL", r"\PL", r"[\w]", r"[^\w]",
+            r"[\W\d]", "[^a]", "[!-~]", "()", "(a)", "a|", "a?", "k", "é", ".",
+        ];
+        for (case, part) in ["", "(?i)"]
+            .iter()
+            .flat_map(|case| parts.map(|part| (case, part)))
+        {
+            let source = format!("{case}{}", part.repeat((MAX_PATTERN_TEXT - 4) / part.len()));
             let peak = (0..5).map(|_| {
                 most(&|| {
                     drop(ClientPattern::compile(
@@ -4918,10 +5083,10 @@ mod tests {
             });
             let peak = peak.max().unwrap_or_default();
             println!(
-                "count_alloc: reading 8 KiB of {part} takes {:.1} MiB",
+                "count_alloc: reading 8 KiB of {case}{part} takes {:.1} MiB",
                 mib(peak)
             );
-            assert!(peak <= 128 * 1024 * 1024, "{part}: {peak}");
+            assert!(peak <= 256 * 1024 * 1024, "{case}{part}: {peak}");
         }
     }
 
@@ -5271,6 +5436,7 @@ mod tests {
                 ns[ns.len() - 1]
             );
         };
+        let words: Vec<String> = (0..300).map(|n| format!("w{}x", n * 7_919)).collect();
         let leaves = [
             like("%machine learning%"),
             like("john%"),
@@ -5283,6 +5449,12 @@ mod tests {
             regex(r"\p{L}+ \p{L}+$"),
             regex("^(draft|review|done)$"),
             regex(r"\w+\s+\w+\s+\w+ zz"),
+            regex(r"^\w+ \w+ \w+ \w+ \w+ \w+"),
+            regex(r"^\w{40}$"),
+            like(&"_".repeat(72)),
+            like(&"_".repeat(500)),
+            regex(&words.join("|")),
+            regex(&format!("(?i)^({})$", words.join("|"))),
         ];
         for leaf in &leaves {
             let patterns = QueryPatterns::compile_now(leaf).expect("accepted");
@@ -5297,7 +5469,7 @@ mod tests {
                 });
                 let name = leaf.value.as_ref().and_then(rmpv::Value::as_str).unwrap();
                 line(
-                    &format!("scan, ns a record | {name} | {} bytes", text.len()),
+                    &format!("scan, ns a record | {name:.60} | {} bytes", text.len()),
                     rounds.collect(),
                 );
             }

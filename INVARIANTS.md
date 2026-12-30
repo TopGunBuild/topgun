@@ -4281,8 +4281,8 @@ weaker than a test.
   comparison or a null check with no attribute or an empty one; an `and` or `or` without
   `children`; a `not` with other than one child. A `value` beside a `valueRef` is not judged. What a
   `valueRef` names keeps its answer whatever its kind, except that for `regex` and `like` a text that
-  does not compile, is longer than 8 KiB or needs more than 2 MiB compiled, makes the leaf unknown, also before the attribute
-  is read, and so does a text of the record for which compiled size times length is above 4 GiB, judged for each leaf
+  does not compile or passes a limit of one pattern in `TG-PRED-001` (e) (8 KiB long, 2 MiB compiled)
+  makes the leaf unknown, also before the attribute is read, and so does a text of the record for which compiled size times length is above 4 GiB, judged for each leaf
   and not for the condition. A well-formed
   comparison that nothing meets (`in []`, a range upside down) is false. The kinds of the caller and
   the resource are known, and a comparison with a kind they never have is malformed as well.
@@ -6813,7 +6813,7 @@ weaker than a test.
   the handle of 3.0 takes it as a new answer, which ends the error, and that of 2.2, which removes no row
   for an answer, has the `LEAVE`s before it. Both frames are owed (`TG-LIVE-003`): where the queue is full the
   connection ends. The searches of a map share one scan while their patterns
-  take less than 6 MiB compiled; beyond that the others wait for the next one (`TG-PRED-001` (e)). A scan ends
+  take less than 4 MiB compiled; beyond that the others wait for the next one (`TG-PRED-001` (e)). A scan ends
   early once every predicate in it is out of time. A list of the shared
   scan is found by its subscription, never by its place among those that are left.
   (d) **A client's number sizes no allocation.** A `VECTOR_SEARCH` reserves room for the candidates
@@ -7086,8 +7086,13 @@ weaker than a test.
   exactly the escaped form of a text is searched as that text, whatever its length, not compiled.
   *What patterns may cost on the server* (`regex` and `like`, in queries, live queries, vector and hybrid
   searches). A predicate may hold 32 different patterns that need compiling. Together they may need 2 MiB
-  compiled, in equal shares. A predicate with more, or with one that does not compile, is longer than
-  8 KiB as a regular expression or is named by a `valueRef`, is refused before anything is read: a query
+  compiled, in equal shares. The automata that the matcher builds for the words a pattern stands for are not
+  held to that, and a short pattern can stand for many long words. So one pattern may
+  take 4 MiB on the heap with them, and those of one predicate 8 MiB together; the largest
+  without such words (`\w{40}`) takes 2.8. A pattern may also need no
+  more than 2 MiB for one match. A predicate with more of any of these, or with a pattern that does not
+  compile, is longer than 8 KiB as a regular expression or is named by a `valueRef`, is refused before
+  anything is read: a query
   as in `TG-LIVE-006` (d), a search with `a regular expression of the predicate is invalid, or its patterns
   are too many or too large`. Each is compiled at most twice for a one-shot query and once for a vector
   search, a hybrid search or a pass of a live one, whatever the number of records.
@@ -7105,12 +7110,18 @@ weaker than a test.
   kept for the next one. It is limited for each pattern by what its automaton needs at the start, and counted
   with the most it can come to: about 0.1 MB for an ordinary pattern, 0.6 for one with several `\w+`. The
   figure covers the lazy automaton in both directions and the slow matcher that takes over where that gives up,
-  as at a `\b` beside a letter that is not ASCII. It has two conditions: the groups of a pattern are not kept,
-  and the matcher that goes back in the text (the backtracker) is off, because its stack grows with the pattern
-  times the text. A cache
-  without room goes with its match, and the next one makes those that wait go too. One scan has 20 MiB for its
+  as at a `\b` beside a letter that is not ASCII, and what the branches of a pattern need. It has two
+  conditions: the groups of a pattern are not kept, and the matcher that goes back in the text (the
+  backtracker) is off, because its stack grows with the pattern times the text. That it is off is asserted in
+  the ordinary tests; what it would take is seen only in the run by hand.
+  *Room for a match.* A cache always has room for what a match holds, about 24 bytes for each state of the
+  pattern and 8 for each of its branches, forwards or backwards, whichever is more. A pattern whose states need
+  more than 256 KiB of that is matched without the lazy automaton. Both are decided before the first match. A
+  pattern written in a policy may need 10 MiB compiled; its cache is never smaller than the limit it was
+  compiled under, 2 MiB, or 10 where that is too little.
+  *Caches.* A cache without room goes with its match, and the next one makes those that wait go too. One scan has 20 MiB for its
   caches and stays below 32 with its compiled patterns, also one that several live hybrid searches share: it
-  takes no further search once its patterns pass 6 MiB. The live queries have 56 MiB for theirs and stay below
+  takes no further search once its patterns pass 4 MiB. The live queries have 56 MiB for theirs and stay below
   128 with their compiled patterns and the matches under way. That is room for the caches of some 600 ordinary
   patterns or some 150 with `\w+`; where more are in use, a match often has to build its cache again, which takes
   some tens of microseconds. What their store holds, caches included, stays when the
@@ -7140,19 +7151,20 @@ weaker than a test.
     180 KB, `\w{40}` up to about 5 KB, `like '%machine learning%'` up to about 1.7 MB. Two writes at once may
     each compile a live query's pattern.
   - the 128 MiB of the live queries for every mix of patterns. The allocator was asked for 64 live queries with
-    patterns of eleven kinds, 100 MiB at the most, there nearly all compiled patterns. For the caches at their
+    patterns of eleven kinds, 79 MiB at the most. For the caches at their
     limit the bound is their number times the figure of each, which was asked for by itself.
+  - two sums of (e) with room to spare, though both were far below in what was measured. A shared scan: just
+    below 4 MiB compiled, one predicate more of 8 and 20 of caches are 32, and a match without room for its
+    cache adds up to 2. The live store: 40, 56 and 32 for the matches under way are 128, and a pattern that is
+    dropped while a match uses it lives on until that ends, up to 4 MiB for each thread.
+  - the time to refuse a large pattern: up to about 39 ms in a query too (`\w{400}`, on a Mac), less than the
+    longest accepted one takes to compile.
   - what reading a pattern takes for a moment, also of one that is then refused, because its size is only known
-    after that: at most 104 MiB for 8 KiB of `\W`, 28 for `\w`, less than 4 for letters and lists such as
-    `a|b`. As many may be read at once as the server has worker threads.
-  - the memory of several scans together: 16 may run on a node, each with up to 32 MiB, all of one client
-    if it asks so (TODO-1114). What an allocator keeps of memory that was given back is not
+    after that. It is not kept, and not part of the figures of (e).
+  - the memory of several scans together. What an allocator keeps of memory that was given back is not
     counted.
   - what many costly queries take together. Each holds a scan permit (`TG-LIVE-006`) until its 30 s are over,
-    and the queries of other clients wait for one: with 32 of the costliest pattern over 2,000 texts of
-    16 KiB from four connections, another client's query took 85 s, while its writes took 0.07 s and
-    `/health/ready` at most 0.08 s (a Mac with 10 cores). The number for each connection is not limited
-    (TODO-1114).
+    and the queries of other clients wait for one; their writes do not.
   - `valueRef`, which the client ignores and offers nowhere, which the server refuses for `regex` and `like`
     in a query or search, and for whose `data._key` the first answer
     and the live updates of one query may differ; a field set to `undefined` inside an object
@@ -7184,8 +7196,10 @@ weaker than a test.
   `the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes`,
   `the_live_queries_and_their_caches_stay_below_128_mebibytes`,
   `a_cache_is_used_by_one_match_and_dropped_without_room_or_when_broken`,
-  `a_cache_keeps_nothing_for_the_groups_of_a_pattern`, `count_alloc_the_charge_covers_a_cache`,
-  `count_alloc_reading_a_pattern_stays_below_128_mebibytes` and
+  `a_cache_keeps_nothing_for_the_groups_of_a_pattern`,
+  `a_pattern_whose_states_fill_the_cache_has_no_lazy_automaton`,
+  `the_words_of_patterns_are_limited_with_what_is_compiled`, `count_alloc_the_charge_covers_a_cache`,
+  `count_alloc_reading_a_pattern_has_a_bound` and
   `count_alloc_a_scan_and_the_live_queries_keep_their_bounds` (the last three by hand, with the feature
   `count-alloc`),
   `a_client_pattern_means_what_it_means_to_regex` (`agreement_tests.rs`),

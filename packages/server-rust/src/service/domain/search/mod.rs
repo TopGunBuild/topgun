@@ -2364,9 +2364,9 @@ const MAX_SCAN_TIME: Duration = Duration::from_secs(1);
 
 /// What the compiled patterns of a shared scan may take before it is given no more
 /// predicates. The live searches of a map that need more are served by several scans,
-/// because a client may hold any number of them. With one predicate more and with what
-/// matching keeps, a scan stays below 32 MiB.
-pub(super) const MAX_SCAN_PATTERN_BYTES: usize = 6 * 1024 * 1024;
+/// because a client may hold any number of them. With one predicate more, of 8 MiB at the
+/// most, and 20 for what matching keeps, a scan stays below 32 MiB.
+pub(super) const MAX_SCAN_PATTERN_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long the evaluation of one live hybrid search may take in a pass, as long as
 /// a search that is asked once. Its `fullText` part does not give way, but the
@@ -5922,7 +5922,7 @@ mod tests {
         }
 
         /// TG-SRCH-003 (c): the patterns of the live searches of a map are compiled for
-        /// one scan at a time, some 6 MiB of them, so their number does not fill the
+        /// one scan at a time, some 4 MiB of them, so their number does not fill the
         /// memory.
         #[tokio::test]
         async fn live_searches_with_large_patterns_share_several_scans() {
@@ -5947,11 +5947,7 @@ mod tests {
                 h.store.put_row(M, name, doc(name));
             }
             pass(&h).await;
-            assert_eq!(
-                h.store.scans(M),
-                2,
-                "three patterns of 2 MiB, then the others"
-            );
+            assert_eq!(h.store.scans(M), 3, "two patterns of some 2.8 MiB for each");
             for sub in h.svc.hybrid_registry.get_subscriptions_for_map(M) {
                 let rows: Vec<_> = sub
                     .current_results
