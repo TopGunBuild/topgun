@@ -561,6 +561,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (adapters): `IDBAdapter` answers no read before its database is open.** A read made before
   `initialize()` answered that nothing is stored. Now it waits, and rejects if the open fails. If you use
   the adapter without a client, call `initialize()`, or its reads never end.
+- **Changed (client): `queryOnce` and `queryOncePaged` with `allowLocal: true` wait for the device's
+  storage.** Offline, `localData` was empty although rows were stored, because the call did not wait for
+  IndexedDB. It now waits, at most `timeoutMs`, and an empty `localData` means that nothing stored
+  matches. **If the storage cannot answer** (it is not open, fails, is too slow, or only the server can
+  evaluate the filter), the call rejects with `QueryOnceUnsettledError`, whose new field `cause` says why.
+  Before, it was always `QueryOnceLocalError` with an empty list: code that catches only that one must
+  catch both.
+- **Changed (client): a client without a server says so.** Its connection state is `INITIAL`, where it
+  was `CONNECTING` for ever. `queryOnce` and `confirmWrite` answer that the client is offline at once, not
+  after 5 s, and `useSearch` and `useHybridSearchSubscribe` no longer show `loading: true` for ever.
+- **Changed (client): a login no longer looks like a lost connection.** `setAuthToken` and
+  `setAuthTokenProvider` on an open connection to a single server take the state to `CONNECTING` at once;
+  it was `DISCONNECTED` for about a second first. In that second `queryOnce` failed as offline, a search
+  field said "nothing found", and an offline sign showed. `DISCONNECTED` now follows only if the new
+  connection cannot be made.
+- **Fixed (client): a login the server never answers is given up after 15 s.** On a connection that had
+  died without a sign the client waited, and synced nothing, until the system closed it. This holds for a
+  connection to a single server over a WebSocket.
 - **Added (client): the optional `IStorageAdapter.setMetaIfAbsent(key, value)`.** It stores the value if
   the key has none and returns the one that is stored, in one atomic step. An adapter without it works
   as before, but two tabs that open a new encrypted store at once can still lose one tab's data.
