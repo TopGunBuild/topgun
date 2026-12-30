@@ -15,8 +15,8 @@ import { logger } from '../../../client/src/utils/logger';
 import { IDBAdapter } from '../IDBAdapter';
 import { followWork } from './helpers/work';
 
-jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../../../client/src/connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('../../../client/src/__tests__/helpers/orMapHarness').Wire;
   },
 }));
@@ -77,7 +77,11 @@ const wrap = (adapter: IDBAdapter, kind: Kind): IStorageAdapter =>
 function start(storage: IStorageAdapter) {
   const wire = new Wire();
   Wire.next = wire;
-  const client = new TopGunClient({ nodeId: `device-${clients.length}`, storage });
+  const client = new TopGunClient({
+    serverUrl: 'ws://wire',
+    nodeId: `device-${clients.length}`,
+    storage,
+  });
   clients.push(client);
   return { client, wire, map: client.getMap<string, string>(MAP) };
 }
@@ -216,7 +220,7 @@ describe('the database does not open', () => {
     const warnings = jest.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
     const wire = new Wire();
     Wire.next = wire;
-    const client = new TopGunClient({ storage: newAdapter() });
+    const client = new TopGunClient({ serverUrl: 'ws://wire', storage: newAdapter() });
     clients.push(client);
     await settle();
     expect(jest.getTimerCount()).toBe(0);

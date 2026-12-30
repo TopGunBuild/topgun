@@ -3,9 +3,8 @@
  * calls a test can hold, fail or cut, a transport it scripts, and a server that
  * answers a map's sync from a snapshot it takes when it handles the sync init.
  *
- * The test file replaces the client's connection provider with `Wire`, so that the real
- * `TopGunClient` and the real engine run on it. A client without a `serverUrl` has no
- * limit of pending writes.
+ * The test file replaces `SingleServerProvider` with `Wire`, so that the real
+ * `TopGunClient` and the real engine run on it.
  */
 import { HLC, ORMap, deserialize, serialize } from '@topgunbuild/core';
 import type { ORMapRecord, Timestamp } from '@topgunbuild/core';

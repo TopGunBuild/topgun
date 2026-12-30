@@ -11,8 +11,8 @@ import { Wire } from '../../../client/src/__tests__/helpers/orMapHarness';
 import { IDBAdapter } from '../IDBAdapter';
 import { followWork } from './helpers/work';
 
-jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../../../client/src/connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('../../../client/src/__tests__/helpers/orMapHarness').Wire;
   },
 }));
@@ -49,7 +49,7 @@ function start(nodeId: string) {
   const wire = new Wire();
   Wire.next = wire;
   const storage = new IDBAdapter();
-  const client = new TopGunClient({ nodeId, storage });
+  const client = new TopGunClient({ serverUrl: 'ws://wire', nodeId, storage });
   closing.push(async () => {
     await client.close();
     await storage.close();

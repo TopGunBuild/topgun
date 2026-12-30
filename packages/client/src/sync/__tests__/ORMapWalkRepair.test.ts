@@ -12,8 +12,8 @@ import { TopGunClient } from '../../TopGunClient';
 import { Disk, ServerModel, Storage, Wire, settle } from '../../__tests__/helpers/orMapHarness';
 import type { Frame } from '../../__tests__/helpers/orMapHarness';
 
-jest.mock('../../connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../../connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('../../__tests__/helpers/orMapHarness').Wire;
   },
 }));
@@ -338,7 +338,7 @@ describe('a full resync of a server that holds nothing of one map', () => {
     const storage = new Storage(disk);
     const wire = new Wire();
     Wire.next = wire;
-    client = new TopGunClient({ nodeId: 'device', storage });
+    client = new TopGunClient({ serverUrl: 'ws://wire', nodeId: 'device', storage });
     let taken = 0;
     let cursor = 0;
     const gated: Record<string, boolean> = {};

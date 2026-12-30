@@ -11,8 +11,8 @@ import type { QueryFilter } from '../QueryHandle';
 import { TopGunClient } from '../TopGunClient';
 import { Wire, settle } from './helpers/orMapHarness';
 
-jest.mock('../connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('./helpers/orMapHarness').Wire;
   },
 }));
@@ -65,7 +65,7 @@ async function start() {
   const wire = new Wire();
   Wire.next = wire;
   const storage = new ReferenceStorage();
-  const client = new TopGunClient({ nodeId: 'device', storage });
+  const client = new TopGunClient({ serverUrl: 'ws://wire', nodeId: 'device', storage });
   clients.push(client);
   await settle();
   return { client, wire, storage };
