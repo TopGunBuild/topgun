@@ -587,7 +587,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an open connection. With a single server it now has at most one connection or one planned retry.
 - **Fixed (client): an app that logs in each time it sees `DISCONNECTED` no longer hangs without a
   network.** Without a network, `setAuthToken` on a disconnected client now only stores the token, and the
-  state stays `DISCONNECTED`. The client logs in with it once the network is back.
+  state stays `DISCONNECTED`. With a single server, the client logs in with it once the network is back.
 - **Fixed (client): a login the server never answers is given up after 15 s.** On a connection that had
   died without a sign the client waited, and synced nothing, until the system closed it. This holds for a
   connection to a single server over a WebSocket.
