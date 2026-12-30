@@ -25,18 +25,13 @@ class ScriptedSocket {
   static all: ScriptedSocket[] = [];
   static delay = 1;
   static isUp = true;
-  /** Nodes that accept a connection and never say a word. */
-  static silent = new Set<string>();
-  /** Nodes that are down. */
-  static dead = new Set<string>();
-  static map: Frame = null;
+  /** While set, a new connection waits for ever. */
+  static isHung = false;
   /** Timers of the server, which are not the client's to end. */
   static timers = 0;
 
   static reset(): void {
-    Object.assign(ScriptedSocket, { all: [], delay: 1, isUp: true, map: null, timers: 0 });
-    ScriptedSocket.silent.clear();
-    ScriptedSocket.dead.clear();
+    Object.assign(ScriptedSocket, { all: [], delay: 1, isUp: true, isHung: false, timers: 0 });
   }
   static live(): ScriptedSocket[] {
     return ScriptedSocket.all.filter((socket) => socket.readyState <= ScriptedSocket.OPEN);
@@ -45,7 +40,6 @@ class ScriptedSocket {
     return ScriptedSocket.all[ScriptedSocket.all.length - 1];
   }
 
-  readonly url: string;
   readyState = ScriptedSocket.CONNECTING;
   binaryType = 'blob';
   onopen: (() => void) | null = null;
@@ -56,23 +50,20 @@ class ScriptedSocket {
   /** The token the server admitted this socket with. */
   token: string | null = null;
 
-  constructor(url: string) {
-    this.url = url.split('?')[0];
+  constructor(readonly url: string) {
     ScriptedSocket.all.push(this);
+    if (ScriptedSocket.isHung) return;
     this.later(ScriptedSocket.delay, () => {
       if (this.readyState !== ScriptedSocket.CONNECTING) return;
-      if (!ScriptedSocket.isUp || ScriptedSocket.dead.has(this.url)) return this.end();
+      if (!ScriptedSocket.isUp) return this.end();
       this.readyState = ScriptedSocket.OPEN;
       this.later(HANDSHAKE_MS, () => {
-        if (this.token === null && !this.isSilent) this.end();
+        if (this.token === null) this.end();
       });
       this.onopen?.();
     });
   }
 
-  get isSilent(): boolean {
-    return ScriptedSocket.silent.has(this.url);
-  }
   private later(ms: number, act: () => void): void {
     ScriptedSocket.timers += 1;
     setTimeout(() => {
@@ -103,7 +94,6 @@ class ScriptedSocket {
     if (this.readyState !== ScriptedSocket.OPEN) throw new Error('not open');
     const frame = deserialize<Frame>(data);
     this.sent.push(frame);
-    if (this.isSilent) return;
     if (frame.type === 'AUTH') {
       this.token = frame.token;
       this.say({ type: 'AUTH_ACK' });
@@ -117,8 +107,6 @@ class ScriptedSocket {
         type: 'OP_ACK',
         payload: { lastId: ops[ops.length - 1].id, achievedLevel: 'APPLIED' },
       });
-    } else if (frame.type === 'PARTITION_MAP_REQUEST' && ScriptedSocket.map) {
-      this.say({ type: 'PARTITION_MAP', payload: ScriptedSocket.map });
     }
   }
   of = (type: string): Frame[] => this.sent.filter((frame) => frame.type === type);
@@ -184,11 +172,11 @@ async function until(what: string, done: () => boolean, limitMs = 60_000): Promi
   }
 }
 
-function build(server: { serverUrl: string }) {
+function build() {
   const client = new TopGunClient({
     nodeId: 'device',
     storage: new Storage(new Disk()),
-    ...server,
+    serverUrl: 'ws://one',
   });
   closing.push(() => client.close());
   const states: string[] = [];
@@ -227,7 +215,7 @@ describe('a login while the client has no connection', () => {
   it.each(cases)('a socket that takes %i ms, %s', async (delay, _name, reach) => {
     // The attempts and their waits fall at the same moments in every run.
     jest.spyOn(Math, 'random').mockReturnValue(0.5);
-    const { client } = build({ serverUrl: 'ws://one' });
+    const { client } = build();
     client.setAuthToken('guest');
     await until('the first connection', () => isConnected(client));
     ScriptedSocket.delay = delay;
@@ -257,8 +245,36 @@ describe('a login while the client has no connection', () => {
     expect(provider.isConnected()).toBe(true);
   });
 
+  it('ends the wait for the next attempt: nothing of it is left once connected', async () => {
+    const provider = new SingleServerProvider({ url: 'ws://one' });
+    closing.push(() => provider.close());
+    const reconnected = jest.fn();
+    provider.on('reconnected', reconnected);
+    await Promise.all([provider.connect(), pass(1)]);
+    // The wait would run out while the new attempt is still opening.
+    ScriptedSocket.delay = 3_000;
+    ScriptedSocket.last.end();
+    await Promise.all([provider.connect(), pass(3_000)]);
+    expect(provider.isConnected()).toBe(true);
+    expect(reconnected).not.toHaveBeenCalled();
+    expect(provider.getReconnectAttempts()).toBe(0);
+  });
+
+  it('an attempt made in the step that tells of the loss keeps its time limit', async () => {
+    const provider = new SingleServerProvider({ url: 'ws://one' });
+    closing.push(() => provider.close());
+    await Promise.all([provider.connect(), pass(1)]);
+    provider.on('disconnected', () => void provider.connect().catch(() => undefined));
+    ScriptedSocket.isHung = true;
+    ScriptedSocket.last.end();
+    ScriptedSocket.isHung = false;
+    await pass(5_010);
+    expect(provider.isConnected()).toBe(true);
+    expect(ScriptedSocket.live()).toHaveLength(1);
+  });
+
   it('a login in the step that tells of the loss is the only attempt', async () => {
-    const { client } = build({ serverUrl: 'ws://one' });
+    const { client } = build();
     client.setAuthToken('guest');
     await until('the first connection', () => isConnected(client));
     ScriptedSocket.delay = 3_000;
@@ -301,7 +317,7 @@ describe('a login, then no network before the first attempt', () => {
   it.each([true, false])(
     'is DISCONNECTED, told once, and comes back (events: %s)',
     async (told) => {
-      const { client, states } = build({ serverUrl: 'ws://one' });
+      const { client, states } = build();
       client.setAuthToken('guest');
       await until('the first connection', () => isConnected(client));
       states.length = 0;
@@ -332,10 +348,103 @@ describe('a login, then no network before the first attempt', () => {
     const provider = new SingleServerProvider({ url: 'ws://one', listenNetworkEvents: false });
     closing.push(() => provider.close());
     isOnline = false;
-    await expect(provider.connect()).rejects.toThrow('offline');
+    const refused = expect(provider.connect()).rejects.toThrow('offline');
+    await pass(1);
+    await refused;
     isOnline = true;
     await pass(5_000);
     expect(provider.isConnected()).toBe(true);
+  });
+});
+
+/** Logs in with a new token on every loss; at most 2,000 times, so that a loop ends. */
+function loginOnLoss(client: TopGunClient, run: (login: () => void) => unknown) {
+  const seen = { logins: 0, depth: 0, deepest: 0 };
+  client.onConnectionStateChange((event) => {
+    if (event.to !== 'DISCONNECTED' || seen.logins >= 2_000) return;
+    run(() => {
+      seen.logins += 1;
+      seen.depth += 1;
+      seen.deepest = Math.max(seen.deepest, seen.depth);
+      client.setAuthToken(`user-${seen.logins}`);
+      seen.depth -= 1;
+    });
+  });
+  return seen;
+}
+
+describe('an application that logs in on every DISCONNECTED', () => {
+  const ways: Array<[string, (login: () => void) => unknown]> = [
+    ['in the same step', (login) => login()],
+    ['a microtask later', (login) => Promise.resolve().then(login)],
+    ['a timer later', (login) => setTimeout(login, 0)],
+  ];
+
+  it.each(ways)('without a network logs in once a loss, %s', async (_name, run) => {
+    const { client, states } = build();
+    client.setAuthToken('guest');
+    await until('the first connection', () => isConnected(client));
+    states.length = 0;
+    const seen = loginOnLoss(client, run);
+    network(false);
+    await pass(60_000);
+    expect(states).toEqual(['DISCONNECTED']);
+    expect(seen).toMatchObject({ logins: 1, deepest: 1 });
+    network(true);
+    await pass(5_000);
+    expectOneConnection(client, 'user-1');
+  });
+
+  it.each(ways)('the network goes right after a login, %s', async (_name, run) => {
+    const { client, states } = build();
+    client.setAuthToken('guest');
+    await until('the first connection', () => isConnected(client));
+    states.length = 0;
+    const seen = loginOnLoss(client, run);
+    client.setAuthToken('user');
+    isOnline = false;
+    await pass(60_000);
+    expect(states).toEqual(['CONNECTING', 'DISCONNECTED']);
+    expect(seen).toMatchObject({ logins: 1, deepest: 1 });
+  });
+
+  it.each(ways)('with no way to make a socket does not hang, %s', async (_name, run) => {
+    delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    const { client } = build();
+    const seen = loginOnLoss(client, run);
+    await pass(100);
+    // Each login makes one attempt, and each attempt ends in a later step.
+    expect(seen.deepest).toBe(1);
+    expect(seen.logins).toBeGreaterThan(0);
+    expect(seen.logins).toBeLessThanOrEqual(101);
+    define('WebSocket', ScriptedSocket);
+    await pass(5_000);
+    expectOneConnection(client, `user-${seen.logins}`);
+  });
+});
+
+describe('the global WebSocket', () => {
+  it('may be set after the client was made: the client tries until it is there', async () => {
+    delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    const { client, states } = build();
+    client.setAuthToken('user');
+    await pass(3_000);
+    expect(states[0]).toBe('DISCONNECTED');
+    define('WebSocket', ScriptedSocket);
+    await pass(30_000);
+    expectOneConnection(client, 'user');
+  });
+
+  it('may be a replacement without the constants', async () => {
+    define('WebSocket', function (url: string) {
+      return new ScriptedSocket(url);
+    });
+    const { client } = build();
+    client.setAuthToken('user');
+    client.getMap<string, number>('m').set('k', 1);
+    await pass(5_000);
+    expectOneConnection(client, 'user');
+    expect(client.getPendingOpsCount()).toBe(0);
   });
 });
 
@@ -352,6 +461,8 @@ function generator(seed: number): () => number {
 
 describe('any order of login, loss, open, network and close', () => {
   const ORDERS = 1_000;
+  /** More than any order has, so that a loop ends in a failure. */
+  const MOST_LOSSES = 40_000;
   const base = Number(process.env.LOGIN_ORDER_SEED ?? Date.now() % 1_000_000_000);
 
   it(`${ORDERS} orders from LOGIN_ORDER_SEED=${base}`, async () => {
@@ -371,12 +482,23 @@ describe('any order of login, loss, open, network and close', () => {
     jest.spyOn(Math, 'random').mockImplementation(random);
     ScriptedSocket.reset();
     network(true);
-    ScriptedSocket.delay = pick([1, 100, 900, 3_000]);
-    const { client } = build({ serverUrl: 'ws://one' });
+    ScriptedSocket.delay = pick([20, 100, 900, 3_000]);
+    const { client } = build();
     let token = 'user-0';
     let writes = 0;
     let isClosed = false;
     client.setAuthToken(token);
+    let losses = 0;
+    if (random() < 0.5) {
+      const isLater = random() < 0.5;
+      const login = () => client.setAuthToken((token = `loss-${losses++}`));
+      client.onConnectionStateChange((event) => {
+        if (event.to !== 'DISCONNECTED' || isClosed || losses > MOST_LOSSES) return;
+        if (isLater) void Promise.resolve().then(login);
+        else login();
+      });
+      steps.push(`logs in ${isLater ? 'after' : 'in the step of'} each loss`);
+    }
 
     const actions: Record<string, () => unknown> = {
       login: () => client.setAuthToken((token = `user-${steps.length}`)),
@@ -407,6 +529,7 @@ describe('any order of login, loss, open, network and close', () => {
       expect(ScriptedSocket.live().length).toBeLessThanOrEqual(1);
     }
 
+    expect(losses).toBeLessThan(MOST_LOSSES);
     if (!isClosed) {
       ScriptedSocket.isUp = true;
       network(true);

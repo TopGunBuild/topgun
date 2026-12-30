@@ -5,7 +5,7 @@ import type {
   ConnectionEventHandler,
   SingleServerProviderConfig,
 } from '../types';
-import { WebSocketConnection } from './WebSocketConnection';
+import { ConnectionReadyState, WebSocketConnection } from './WebSocketConnection';
 import { logger } from '../utils/logger';
 import { unrefTimer } from '../utils/unrefTimer';
 
@@ -156,7 +156,7 @@ export class SingleServerProvider implements IConnectionProvider {
     // Skip connection attempt when browser reports no network —
     // the 'online' event listener will trigger forceReconnect() when network returns
     if (this.isOffline()) {
-      this.lose('Browser is offline — skipping connection attempt');
+      this.failSoon('Browser is offline — skipping connection attempt');
       return promise;
     }
 
@@ -214,7 +214,7 @@ export class SingleServerProvider implements IConnectionProvider {
       };
     } catch (error) {
       // Synchronous construction failure (e.g. invalid URL). Schedule a retry too.
-      this.lose(error instanceof Error ? error : String(error));
+      this.failSoon(error instanceof Error ? error : String(error));
     }
     return promise;
   }
@@ -248,6 +248,14 @@ export class SingleServerProvider implements IConnectionProvider {
     attempt?.reject(reason instanceof Error ? reason : new Error(reason));
   }
 
+  /**
+   * Ends an attempt that has no socket in a later step, as one with a socket ends. Told
+   * within connect(), an application that connects again on each loss would call itself.
+   */
+  private failSoon(reason: string | Error): void {
+    this.connectionTimeoutId = setTimeout(() => this.lose(reason), 0);
+  }
+
   /** The connection was lost, or the attempt failed or was skipped: says so and tries again. */
   private lose(reason: string | Error): void {
     this.release(reason);
@@ -260,7 +268,7 @@ export class SingleServerProvider implements IConnectionProvider {
    * In single-server mode, key is ignored.
    */
   getConnection(_key: string): IConnection {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || !this.isConnected()) {
       throw new Error('Not connected');
     }
     return new WebSocketConnection(this.ws);
@@ -277,7 +285,9 @@ export class SingleServerProvider implements IConnectionProvider {
    * Check if connected.
    */
   isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    // Not `WebSocket.OPEN`: the global may be missing until a polyfill is loaded, and a
+    // replacement of it may lack the constants.
+    return this.ws?.readyState === ConnectionReadyState.OPEN;
   }
 
   /**
@@ -310,7 +320,7 @@ export class SingleServerProvider implements IConnectionProvider {
    * In single-server mode, key parameter is ignored.
    */
   send(data: ArrayBuffer | Uint8Array, _key?: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || !this.isConnected()) {
       throw new Error('Not connected');
     }
     this.ws.send(data);
@@ -349,7 +359,7 @@ export class SingleServerProvider implements IConnectionProvider {
    */
   private scheduleReconnect(): void {
     // Who was just told of the loss may have closed the provider or connected again.
-    if (this.isClosing || this.ws) return;
+    if (this.isClosing || this.attempt) return;
     this.clearTimers();
 
     // When browser reports offline, don't schedule reconnects —
