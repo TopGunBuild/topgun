@@ -12,7 +12,7 @@ import { join } from 'path';
 
 import { deserialize, Predicates, serialize } from '@topgunbuild/core';
 import type { PredicateNode } from '@topgunbuild/core';
-import { QueryError, SyncState, TopGunClient } from '@topgunbuild/client';
+import { QueryError, QueryOnceUnsettledError, SyncState, TopGunClient } from '@topgunbuild/client';
 import type { QueryFilter } from '@topgunbuild/client';
 
 import {
@@ -171,13 +171,17 @@ describe('Integration: a filter means the same on the client and the server', ()
         const failure = await client
           .queryOnce(`device-${i}`, query, { allowLocal: true, timeoutMs: 1_000 })
           .catch((error) => error);
-        // Without a server the rows come inside the error that says so.
+        // Without a server the rows come inside the error that says so. A query the device
+        // cannot evaluate has no rows to show, and its error says why.
+        if (failure instanceof QueryOnceUnsettledError && failure.cause) return 'refused';
         return failure.localData.length === 1;
       }),
     );
     expect(named(device)).toEqual(
-      // A query whose evaluation throws has no rows.
-      named([...cases.map((c) => c.expect), ...differences.map((c) => c.client === true)]),
+      named([
+        ...cases.map((c) => c.expect),
+        ...differences.map((c) => (c.client === 'throws' ? 'refused' : c.client)),
+      ]),
     );
   });
 
