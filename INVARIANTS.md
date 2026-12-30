@@ -6862,6 +6862,8 @@ weaker than a test.
     node one after the other: a map with many costly ones holds up those of the other maps for a second
     each;
   - the 5 s of an evaluation do not end its `fullText` part, which does not give way; (a) bounds it;
+  - a row whose read from the store fails is missing from that pass of a live hybrid search, and from the answer
+    that ends an error, until the next pass;
   - a live hybrid search that could not be brought up to date is tried again at the next write to its map and
     not before, so on a map that is not written it stays behind, with its error;
   - a pass that runs between the first evaluation of a live hybrid search and its answer can overtake the
@@ -7120,7 +7122,7 @@ weaker than a test.
   pattern written in a policy may need 10 MiB compiled; its cache is never smaller than the limit it was
   compiled under, 2 MiB, or 10 where that is too little.
   *Caches.* A cache without room goes with its match, and the next one makes those that wait go too. One scan has 20 MiB for its
-  caches and stays below 32 with its compiled patterns, also one that several live hybrid searches share: it
+  caches and stays below 32 with its compiled patterns, not counting the records it holds, also one that several live hybrid searches share: it
   takes no further search once its patterns pass 4 MiB. The live queries have 56 MiB for theirs and stay below
   128 with their compiled patterns and the matches under way. That is room for the caches of some 600 ordinary
   patterns or some 150 with `\w+`; where more are in use, a match often has to build its cache again, which takes
@@ -7207,6 +7209,7 @@ weaker than a test.
   `the_costliest_patterns_take_less_than_a_second_for_a_record` (`predicate.rs`, the last in a release build,
   by name), `a_query_compiles_its_patterns_a_fixed_number_of_times`,
   `a_query_with_a_refused_pattern_is_answered_with_an_error`,
+  `a_query_whose_patterns_take_too_much_together_is_refused_on_an_empty_map`,
   `a_vector_search_compiles_the_patterns_of_its_filter_once` (`query.rs`),
   `an_exact_search_compiles_its_patterns_once_for_each_scan`,
   `a_hybrid_search_with_a_refused_pattern_is_an_error` (`search/mod.rs`); for (h) `policy_conditions_keep_their_answers`

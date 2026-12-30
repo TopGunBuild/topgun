@@ -63,7 +63,7 @@ use crate::service::domain::index::query_optimizer::index_aware_evaluate;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{
     execute_query as predicate_execute_query, matches_query, patterns_of, value_to_rmpv,
-    QueryPatterns, TURN,
+    QueryPatterns, MAX_PREDICATE_COMPILED, TURN,
 };
 use crate::service::operation::{
     service_names, Operation, OperationError, OperationResponse, SubscribeSlot, ALL_ERROR_KINDS,
@@ -2606,10 +2606,18 @@ impl QueryService {
             let Some((patterns, share)) = patterns_of(predicate) else {
                 return false;
             };
+            // The sum is judged here too: a map without records compiles none for a
+            // scan, and the live query would be registered with any number of large ones.
+            let mut bytes = 0;
             for pattern in patterns {
-                if pattern.compile(share, &Arc::default()).is_none() {
+                let Some(compiled) = pattern.compile(share, &Arc::default()) else {
+                    return false;
+                };
+                bytes += compiled.bytes();
+                if bytes > MAX_PREDICATE_COMPILED {
                     return false;
                 }
+                drop(compiled);
                 #[cfg(test)]
                 self.pattern_hold.pass(&query_id).await;
                 tokio::task::yield_now().await;
@@ -12432,6 +12440,58 @@ mod tests {
                         assert_eq!(resp.payload.results.len(), found, "{id}");
                         assert_eq!(registered.is_some(), !snapshot_only, "{id}");
                     }
+                }
+            }
+        }
+    }
+
+    /// TG-PRED-001: what the patterns of a query take together is judged when it
+    /// subscribes, with the same answer whether the map has records or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_whose_patterns_take_too_much_together_is_refused_on_an_empty_map() {
+        let words = crate::service::domain::predicate::standing_for_words(75);
+        let or = |n: usize| PredicateNode {
+            op: PredicateOp::Or,
+            children: Some(
+                (0..n)
+                    .map(|n| on_t(PredicateOp::Regex, &format!("{words}{n}")))
+                    .collect(),
+            ),
+            ..PredicateNode::default()
+        };
+        let mut fx = live();
+        for filled in [false, true] {
+            if filled {
+                fx.client(fx.w, put("k", worded("a"))).await;
+            }
+            // Two of some 2.8 MiB fit into the 8 of a predicate, three do not.
+            for (n, refused) in [(2, false), (3, true)] {
+                for snapshot_only in [true, false] {
+                    let id = format!("{filled} {n} {snapshot_only}");
+                    let mut op = fx.subscribe_from(fx.s, &id, LIVE_MAP, filtered_by(or(n)));
+                    if let Operation::QuerySubscribe { payload, .. } = &mut op {
+                        payload.payload.snapshot_only = snapshot_only;
+                    }
+                    let end = fx.svc.test_tail_end(fx.s, &id);
+                    fx.prefix(op).await.expect("admitted");
+                    end.ended().await;
+                    let frames = query_frames(&mut fx.s_rx, &id);
+                    let [Message::QueryResp(resp)] = frames.as_slice() else {
+                        panic!("{id}: {frames:?}");
+                    };
+                    let text = "a regular expression of the query is invalid, or its patterns are too many or too large";
+                    assert_eq!(
+                        resp.payload.error.as_deref(),
+                        refused.then_some(text),
+                        "{id}"
+                    );
+                    assert_eq!(
+                        resp.payload.code.as_deref(),
+                        refused.then_some(QUERY_FAILED),
+                        "{id}"
+                    );
+                    let registered = fx.registry.get_subscription(LIVE_MAP, fx.s, &id);
+                    assert_eq!(registered.is_some(), !refused && !snapshot_only, "{id}");
                 }
             }
         }

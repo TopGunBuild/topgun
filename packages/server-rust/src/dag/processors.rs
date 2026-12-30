@@ -519,9 +519,10 @@ impl Processor for ScanProcessor {
             return Ok(true);
         }
         let end = (self.cursor + BATCH_SIZE).min(self.buffer.len());
-        for i in self.cursor..end {
-            let item = self.buffer[i].clone();
-            outbox.offer(0, item);
+        // Moved out: what comes after may take the rows slower than they are handed on,
+        // and a copy of each would wait there while the buffer still holds it.
+        for row in &mut self.buffer[self.cursor..end] {
+            outbox.offer(0, std::mem::replace(row, rmpv::Value::Nil));
         }
         self.cursor = end;
         if self.cursor >= self.buffer.len() {
@@ -2540,6 +2541,33 @@ mod tests {
                     .unwrap_or_default()
             })
             .collect()
+    }
+
+    /// The filter ends its turn after one costly record, so what the scan hands on waits.
+    #[test]
+    fn a_scan_does_not_keep_the_rows_that_wait_for_the_filter() {
+        const ROWS: usize = 2 * BATCH_SIZE + 100;
+        let store = Arc::new(crate::storage::datastores::NullDataStore);
+        let config = crate::storage::impls::StorageConfig::default();
+        let factory = RecordStoreFactory::new(config, store, Vec::new());
+        let mut scan = ScanProcessor::new("m".to_string(), Arc::new(factory), Vec::new(), None);
+        scan.buffer = (0..ROWS)
+            .map(|n| make_map_item(&[("_key", format!("k{n}").into())]))
+            .collect();
+        let (mut none, mut out) = (VecDequeInbox::new(0), VecDequeOutbox::new(1, 0));
+        let mut inbox = VecDequeInbox::new(0);
+        let mut done = false;
+        while !done {
+            done = scan.process(0, &mut none, &mut out).unwrap();
+            for row in out.drain_bucket(0) {
+                inbox.push(row);
+            }
+            let kept = scan.buffer.iter().filter(|row| !row.is_nil()).count();
+            assert_eq!(kept + inbox.len(), ROWS, "each row is in one place");
+        }
+        let handed: Vec<_> = std::iter::from_fn(|| inbox.poll()).collect();
+        let keys: Vec<_> = (0..ROWS).map(|n| format!("k{n}")).collect();
+        assert_eq!(keys_of(&handed), keys);
     }
 
     #[tokio::test(flavor = "multi_thread")]

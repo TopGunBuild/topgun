@@ -669,7 +669,7 @@ const MAX_COMPILED: usize = 4 * 1024 * 1024;
 
 /// The most the patterns of one predicate may take compiled together, so that one scan
 /// stays below 32 MiB with its caches ([`MAX_SCAN_CACHES`]).
-const MAX_PREDICATE_COMPILED: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_PREDICATE_COMPILED: usize = 8 * 1024 * 1024;
 
 /// What the caches of the patterns of one scan may take.
 const MAX_SCAN_CACHES: usize = 20 * 1024 * 1024;
@@ -904,7 +904,7 @@ impl ClientPattern {
 
     /// The most it takes compiled, on the heap: the matcher's own figure leaves out what
     /// it does not fill.
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         compiled_bytes(&self.regex)
     }
 }
@@ -1884,6 +1884,19 @@ pub(crate) fn costly_match() -> (PredicateNode, String) {
         char::from(b'0' + u8::from(state >> 31 == 1))
     });
     (not, text.take(16 * 1024).collect())
+}
+
+/// Some hundred bytes that stand for `words` long words: the classes at the start are
+/// multiplied out, and the matcher builds an automaton for all of them, outside the
+/// limit it is given.
+#[cfg(test)]
+pub(crate) fn standing_for_words(words: usize) -> String {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+    assert_eq!(words % 25, 0);
+    format!(
+        "[a-{}][0-4][0-4]{letters}",
+        char::from(b'a' + u8::try_from(words / 25).unwrap() - 1)
+    )
 }
 
 /// How often another task of the thread runs while `work` does.
@@ -4801,18 +4814,6 @@ mod tests {
     /// gives up at a `\b` beside a letter that is not ASCII.
     fn with_groups(times: usize) -> String {
         format!(r"\b\w{}[0-9]", "()".repeat(times))
-    }
-
-    /// Some hundred bytes that stand for `words` long words: the classes at the start are
-    /// multiplied out, and the matcher builds an automaton for all of them, outside the
-    /// limit it is given.
-    fn standing_for_words(words: usize) -> String {
-        let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
-        assert_eq!(words % 25, 0);
-        format!(
-            "[a-{}][0-4][0-4]{letters}",
-            char::from(b'a' + u8::try_from(words / 25).unwrap() - 1)
-        )
     }
 
     /// The groups of a pattern are not asked for, so a cache holds nothing for them. The
