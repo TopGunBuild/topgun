@@ -3585,12 +3585,14 @@ weaker than a test.
   size and those whose op the client would refuse, and no message above 2 MiB is handed to a
   connection. Over HTTP a 413 is a verdict on an op only when it was the whole request: with floors or
   queries beside it, it is sent once more without them. `IDBAdapter` for itself answers a
-  read of the stored ops made before `initialize()` once the database is open, and rejects it when
-  the open failed or the adapter was closed. *Store:* within one client, writes reach the storage in
+  read made before `initialize()` once the database is open, and rejects it when
+  the open failed or the adapter was closed; it never says "nothing" for a database it did not ask. *Store:* within one client, writes reach the storage in
   the order they were made. `IDBAdapter` issues the writes queued while the database opened, in
   order, in the synchronous step that makes it ready; `EncryptedStorageAdapter` hands `put`,
   `remove`, `setMeta`, `batchPut`, `appendOpLog` and `commitWrite` to the wrapped adapter in call
-  order, each waiting for the encryption of the calls before it and never for their storage; writes to
+  order, each waiting for the encryption of the calls before it and never for their storage, and closes that
+  adapter in the same line, so the writes made before `close()` are stored; a `commitWrite`, `batchPut`
+  or `deleteOps` of `IDBAdapter` that fails changes nothing; writes to
   a storage that did not open reject, are in no op log and are not sent; and writes paused by back-pressure form one line, in which the next may go only once the one before
   has issued its commit or ended without one, and which a new write joins while anyone is in it. The
   line keeps the order, not the bound: a write leaves it when its commit is issued and counts as
@@ -3732,7 +3734,10 @@ weaker than a test.
   fails (shown red with engine reads that do not wait for the open (M2) and with background writes
   that reject after a failed one (M3b)) and `packages/adapters/src/__tests__/clientOpen.test.ts` over
   the real `IDBAdapter` (shown red with queued writes that stay pending after a failed open (M3c), and
-  with an error of a missing IndexedDB that has no name (M4)), and end to end by
+  with an error of a missing IndexedDB that has no name (M4)), by
+  `packages/adapters/src/__tests__/adapterAlone.test.ts` over the adapters without a client (shown red
+  with a failed write that is not aborted, with a `getMeta` that does not wait for the open and with a
+  salt stored by `setMeta`), and end to end by
   `tests/integration-rust/stored-writes.test.ts`, which without
   the clause ends on the older value on the server; its order and size by
   `packages/client/src/__tests__/backlog.test.ts` over a server that ends a connection on a message

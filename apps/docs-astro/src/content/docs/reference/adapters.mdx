@@ -36,6 +36,7 @@ interface IStorageAdapter {
   // Metadata (internal system state)
   getMeta(key: string): Promise<any>;
   setMeta(key: string, value: any): Promise<void>;
+  setMetaIfAbsent?(key: string, value: any): Promise<any>; // optional; one atomic step
 
   // Operation log (for sync)
   appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number>;
@@ -113,13 +114,13 @@ const client = new TopGunClient({ storage: adapter });
 client.getMap('todos').set('task-1', { text: 'Hello' });
 ```
 
-Read operations (`get`, `getMeta`, `getPendingOps`, `getAllKeys`) wait until the database is open — they always see the latest state including queued writes. To find out whether it is open, use [`client.start()`](/docs/reference/client#start).
+Every read waits until the database is open, also one made before `initialize()`, and then sees the queued writes too. If you use the adapter without a client, call `initialize()` yourself: until somebody does, reads and writes wait. To find out whether it is open, use [`client.start()`](/docs/reference/client#start).
 
 If the database cannot be opened, the queued writes and every later read and write reject with the error of the open. After `close()` every read and write rejects too. In both cases `initialize()` opens the database again for the adapter. A client that was built on it does not try again: reload the page, or create a new client. `close()` stores the queued writes first, so it ends only after the database has opened or failed to open; another tab that holds an older version of the database can delay that. Where there is no IndexedDB (Node, a server-side render) the open fails with an error named `NotSupportedError`.
 
 ### Methods
 
-The `IDBAdapter` implements the full `IStorageAdapter` interface (see above). All methods are async. Write methods (`put`, `remove`, `setMeta`, `batchPut`, `appendOpLog`, `markOpsSynced`) queue before initialization completes. Reads (`get`, `getMeta`, `getPendingOps`, `getAllKeys`) await readiness internally.
+The `IDBAdapter` implements the full `IStorageAdapter` interface (see above). All methods are async. Writes queue until the database is open, and reads wait for it. `batchPut`, `commitWrite` and `deleteOps` take effect as a whole or not at all: if one entry cannot be stored (a function, for example), nothing of the call is.
 
 ### Object stores
 
@@ -159,6 +160,8 @@ If you already hold a derived key, pass it straight to the constructor instead:
 `new EncryptedStorageAdapter(new IDBAdapter(), cryptoKey)`.
 
 Values are AES-GCM-encrypted before they hit the underlying adapter. Keys and metadata stay plaintext so the sync engine and Merkle tree can still iterate without unsealing every record.
+
+Two tabs may open a new encrypted store at the same moment: they end up with one salt. With a custom adapter this needs its `setMetaIfAbsent`. `close()` waits for the writes made before it, which may still be encrypting, and then closes the wrapped adapter.
 
 Use this for sensitive client-side caches (PII, draft messages, auth state) where IndexedDB on a shared device is a threat model.
 
@@ -207,6 +210,12 @@ class MyAdapter implements IStorageAdapter {
   }
 
   async setMeta(key: string, value: any) {}
+
+  async setMetaIfAbsent(key: string, value: any) {
+    // In one transaction: if the key has no value, store this one. Return the value that
+    // is stored now. Leave the method out if the store has no transactions.
+    return value;
+  }
 
   async appendOpLog(entry: Omit<OpLogEntry, 'id'>): Promise<number> {
     // Append, return an auto-increment id that is never issued again
