@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { TopGunClient } from '@topgunbuild/client';
 import { useClient } from '../useClient';
+import { isAnswerDue } from './useLiveSearch';
 
 interface Answer<R> {
   /** Who was asked, and for which map: nobody else may see it. */
@@ -12,7 +13,9 @@ interface Answer<R> {
 }
 
 /**
- * One search for each (client, map, `requestKey`), sent in an effect.
+ * One search for each (client, map, `requestKey`), sent in an effect: once there is a connection,
+ * and again on every new one, which may be the session of another user. `loading` ends with the
+ * first answer or error and does not come back; what is shown stays until the next answer.
  *
  * What a render shows is decided in that render: rows of another client, which may be the session
  * of another user, or of another map never show, and neither do any while `skip` is set. While
@@ -38,20 +41,30 @@ export function useOneShotSearch<R>(
       setAnswer(null);
       return;
     }
-    let cancelled = false;
-    const show = (results: R[], error: Error | null) =>
-      setAnswer({ client, mapName, request, results, error });
-    send(client).then(
-      (results) => {
-        if (!cancelled) show(results, null);
-      },
-      (err: unknown) => {
-        if (cancelled) return;
-        show(request.noRows, err instanceof Error ? err : new Error(String(err)));
-      },
-    );
+    let turn = 0;
+    let ended = false;
+    const ask = () => {
+      // No new connection answers what the one before was asked.
+      const mine = ++turn;
+      const connected = client.getConnectionState?.() === 'CONNECTED';
+      // While a connection is being made, it is asked once it is there. Without one the client
+      // says so, and that is the end, unless there is something to show already.
+      if (!connected && (ended || isAnswerDue(client))) return;
+      const show = (results: R[], error: Error | null) => {
+        if (mine !== turn) return;
+        ended = true;
+        setAnswer({ client, mapName, request, results, error });
+      };
+      send(client).then(
+        (results) => show(results, null),
+        (err: unknown) => show(request.noRows, err instanceof Error ? err : new Error(String(err))),
+      );
+    };
+    const stop = client.onConnectionStateChange?.(ask);
+    ask();
     return () => {
-      cancelled = true;
+      stop?.();
+      turn++;
     };
     // `send` is new in every render; `request` changes with what it sends.
   }, [request]);
