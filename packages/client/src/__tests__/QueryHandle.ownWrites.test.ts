@@ -71,6 +71,7 @@ class Scene {
   /** The part of the engine a handle calls. */
   get engine(): SyncEngine {
     return {
+      storage: { opened: Promise.resolve() },
       subscribeToQuery: (q: QueryHandle<Row>) => this.manager.subscribeToQuery(q),
       unsubscribeFromQuery: (id: string) => this.manager.unsubscribeFromQuery(id),
       runLocalQuery: (map: string, filter: QueryFilter) => this.manager.runLocalQuery(map, filter),

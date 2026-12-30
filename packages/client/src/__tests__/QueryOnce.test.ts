@@ -7,6 +7,9 @@ import { QueryManager } from '../sync/QueryManager';
 import type { QueryOncePagedResult } from '../TopGunClient';
 import type { QueryFilter } from '../QueryHandle';
 import type { IStorageAdapter, OpLogEntry } from '../IStorageAdapter';
+import type { SyncEngine } from '../SyncEngine';
+import { logger } from '../utils/logger';
+import { Disk, Storage } from './helpers/orMapHarness';
 
 // crypto.randomUUID is needed by the TopGunClient constructor in Node test envs.
 if (!(global as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID) {
@@ -108,6 +111,7 @@ interface SyncEngineDouble {
   unsubscribeFromQuery: jest.Mock;
   runLocalQuery: jest.Mock;
   getConnectionState: jest.Mock;
+  storage: { opened: Promise<void> };
 }
 
 function makeSyncEngineDouble(initialState: SyncState): SyncEngineDouble {
@@ -130,6 +134,7 @@ function makeSyncEngineDouble(initialState: SyncState): SyncEngineDouble {
     // Local snapshot the QueryHandle pre-loads (loadInitialLocalData).
     runLocalQuery: jest.fn().mockResolvedValue([]),
     getConnectionState: jest.fn(() => state),
+    storage: { opened: Promise.resolve() },
   };
 }
 
@@ -626,5 +631,168 @@ describe('one-shot reads on a server error QUERY_RESP', () => {
     expect(sentOfType(sent, 'QUERY_UNSUB')).toEqual([{ queryId: pageId }]);
     expect((live as unknown as { _loadMoreInFlight: string | null })._loadMoreInFlight).toBeNull();
     unsubscribe();
+  });
+});
+
+/** What the device can say itself: the real engine over a storage that takes its time. */
+describe.each(['queryOnce', 'queryOncePaged'] as const)('%s reads the storage', (method) => {
+  const TIMEOUT = 5_000;
+  const FILTER: QueryFilter = { sort: { n: 'asc' }, limit: 2 };
+  let client: TopGunClient;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
+  });
+  afterEach(() => {
+    client.close();
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  /** A storage of three rows, whose calls take a timer turn, as those of a database do. */
+  function stored(): Storage {
+    const disk = new Disk();
+    const timestamp = { millis: 1, counter: 0, nodeId: 'n' };
+    for (const n of [3, 1, 2]) disk.kv.set(`m:k${n}`, { value: { n }, timestamp });
+    const storage = new Storage(disk);
+    storage.gate = () => new Promise((resolve) => setTimeout(resolve, 1));
+    return storage;
+  }
+
+  /** `state` stands for the connection; without it the client says itself that it has none. */
+  function ask(storage: IStorageAdapter, state?: SyncState, filter = FILTER, allowLocal = true) {
+    client = new TopGunClient({ nodeId: 'device', storage });
+    const { syncEngine: engine } = client as unknown as { syncEngine: SyncEngine };
+    if (state) jest.spyOn(engine, 'getConnectionState').mockReturnValue(state);
+    let handle!: QueryHandle<unknown>;
+    const subscribe = engine.subscribeToQuery.bind(engine);
+    jest.spyOn(engine, 'subscribeToQuery').mockImplementation((asked) => {
+      handle = asked as QueryHandle<unknown>;
+      subscribe(asked);
+    });
+    const unsubscribe = jest.spyOn(engine, 'unsubscribeFromQuery');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a list, a page or an error
+    const seen: { value?: any } = {};
+    const opts = { allowLocal, timeoutMs: TIMEOUT };
+    const promise: Promise<unknown> =
+      method === 'queryOnce'
+        ? client.queryOnce('m', filter, opts)
+        : client.queryOncePaged('m', filter, opts);
+    promise.then(
+      (value) => (seen.value = value),
+      (err) => (seen.value = err),
+    );
+    return {
+      seen,
+      answer: (rows: { key: string; value: unknown }[]) => handle.onResult(rows, 'server'),
+      /** The outcome after `ms`, with the check that the query left nothing behind. */
+      async after(ms: number) {
+        await jest.advanceTimersByTimeAsync(ms);
+        if (seen.value) expect(unsubscribe).toHaveBeenCalledTimes(1);
+        return seen.value;
+      },
+    };
+  }
+
+  it.each<[string, SyncState | undefined]>([
+    ['disconnected', SyncState.DISCONNECTED],
+    ['without a server', undefined],
+  ])(
+    '%s: gives the stored rows, sorted and limited, and [] when nothing is stored',
+    async (_name, state) => {
+      const err = await ask(stored(), state).after(100);
+      expect(err).toBeInstanceOf(QueryOnceLocalError);
+      expect(err.reason).toBe('offline');
+      expect(err.localData).toEqual([
+        { _key: 'k1', n: 1 },
+        { _key: 'k2', n: 2 },
+      ]);
+      client.close();
+
+      const none = await ask(new Storage(new Disk()), state).after(100);
+      expect(none).toBeInstanceOf(QueryOnceLocalError);
+      expect(none.localData).toEqual([]);
+    },
+  );
+
+  const disk = new Error('disk');
+  const failures: Array<[string, (storage: Storage) => QueryFilter | void, unknown]> = [
+    [
+      'a read that fails',
+      (storage) => {
+        storage.getAllKeys = () => Promise.reject(disk);
+      },
+      disk,
+    ],
+    [
+      'an open that failed',
+      (storage) => {
+        storage.initialize = () => Promise.reject(disk);
+      },
+      disk,
+    ],
+    [
+      'a filter it cannot evaluate',
+      () => ({ groupBy: ['n'] }),
+      expect.objectContaining({ message: expect.stringContaining('groupBy') }),
+    ],
+  ];
+  it.each(failures)('offline, %s: says so at once, and why', async (_name, breakIt, cause) => {
+    const storage = stored();
+    const filter = breakIt(storage) ?? FILTER;
+    const err = await ask(storage, SyncState.DISCONNECTED, filter).after(100);
+    expect(err).toBeInstanceOf(QueryOnceUnsettledError);
+    expect(err.reason).toBe('offline');
+    expect(err.cause).toEqual(cause);
+    expect(err.message).not.toContain('allowLocal');
+  });
+
+  const held: Array<[string, (storage: Storage) => void]> = [
+    ['a read', (storage) => void storage.hold((call) => call.op === 'getAllKeys')],
+    ['an open', (storage) => (storage.initialize = () => new Promise(() => undefined))],
+  ];
+  it.each(
+    held.flatMap(([name, hold]) => [
+      [name, 'offline', SyncState.DISCONNECTED, hold] as const,
+      [name, 'timeout', SyncState.CONNECTED, hold] as const,
+    ]),
+  )('%s that does not end, %s: gives up at `timeoutMs`', async (_name, reason, state, hold) => {
+    const storage = stored();
+    hold(storage);
+    const call = ask(storage, state);
+    expect(await call.after(TIMEOUT - 1)).toBeUndefined();
+    const err = await call.after(1);
+    expect(err).toBeInstanceOf(QueryOnceUnsettledError);
+    expect(err.reason).toBe(reason);
+    expect(err.cause).toBeInstanceOf(Error);
+  });
+
+  it('connected, no answer: the stored rows at `timeoutMs`, not before', async () => {
+    const call = ask(stored(), SyncState.CONNECTED);
+    expect(await call.after(TIMEOUT - 1)).toBeUndefined();
+    const err = await call.after(1);
+    expect(err).toBeInstanceOf(QueryOnceLocalError);
+    expect(err.reason).toBe('timeout');
+    expect(err.localData.map((row: { _key: string }) => row._key)).toEqual(['k1', 'k2']);
+  });
+
+  it('resolves with the rows of a server that answers while the storage is read', async () => {
+    const storage = stored();
+    const { open } = storage.hold((call) => call.op === 'getAllKeys');
+    const call = ask(storage, SyncState.DISCONNECTED);
+    expect(await call.after(10)).toBeUndefined();
+    call.answer([{ key: 'k9', value: { n: 9 } }]);
+    // In the same step: the answer counts, whichever is heard first.
+    open();
+    const result = await call.after(10);
+    expect(method === 'queryOnce' ? result : result.items).toEqual([{ _key: 'k9', n: 9 }]);
+  });
+
+  it('offline without `allowLocal`: rejects at once and does not wait for the storage', async () => {
+    const err = await ask(stored(), SyncState.DISCONNECTED, FILTER, false).after(0);
+    expect(err).toBeInstanceOf(QueryOnceUnsettledError);
+    expect(err.cause).toBeUndefined();
+    expect(err.message).toContain('allowLocal');
   });
 });

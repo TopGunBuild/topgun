@@ -143,7 +143,8 @@ export interface QueryOnceOptions {
    * When true, on offline/timeout queryOnce instead throws a typed
    * QueryOnceLocalError carrying the non-settled local snapshot on `.localData`,
    * so the caller can ALWAYS distinguish settled server data (normal resolve)
-   * from non-settled local data (typed-error catch).
+   * from non-settled local data (typed-error catch). When the storage cannot say
+   * what it holds, it is a QueryOnceUnsettledError with the reason in `cause`.
    */
   allowLocal?: boolean;
 }
@@ -406,7 +407,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    *   offline OR the settle wait times out, REJECTS with {@link QueryOnceUnsettledError}.
    * - `{ allowLocal: true }`: on offline/timeout, throws a typed
    *   {@link QueryOnceLocalError} carrying the non-settled local snapshot on
-   *   `.localData`. We chose a typed-error fallback (not a `{ settled, data }`
+   *   `.localData`, or {@link QueryOnceUnsettledError} with a `cause` when the storage
+   *   cannot say what it holds. Offline it waits for the storage at most `timeoutMs`.
+   *   We chose a typed-error fallback (not a `{ settled, data }`
    *   wrapper return) so the happy path stays a plain `Promise<items[]>` and a
    *   normal resolve is ALWAYS settled server data while a caught QueryOnceLocalError
    *   is ALWAYS non-settled local data — there is no in-band ambiguity to inspect.
@@ -428,51 +431,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     opts?: QueryOnceOptions,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- implementation signature uses any to satisfy both overloads; return type is narrowed by the overload the caller selects
   ): Promise<QueryResultItem<any>[]> {
-    // Before the handle exists and before the first await: a refused name rejects
-    // the promise whatever the connection state, and nothing is subscribed for it.
-    assertStorableMapName(mapName);
-    const timeoutMs = opts?.timeoutMs ?? DEFAULT_QUERY_ONCE_TIMEOUT_MS;
-    const allowLocal = opts?.allowLocal ?? false;
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- handle storage is untyped internally; result type flows from the selected overload
-    const handle = new QueryHandle<any>(this.syncEngine, mapName, filter, { snapshotOnly: true });
-
-    // subscribe() both activates the server subscription (first listener triggers
-    // subscribeToQuery) and feeds us the latest sorted results; we keep the most
-    // recent snapshot so we can read it after settlement without a private accessor.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- latest sorted snapshot for the active query; element type narrowed by the selected overload
-    let latest: QueryResultItem<any>[] = [];
-    const unsubscribe = handle.subscribe((results) => {
-      latest = results;
-    });
-
-    const cleanup = (): void => {
-      // Auto-unsubscribe so queryOnce never leaks a live subscription.
-      unsubscribe();
-    };
-
-    try {
-      // Reject up front when offline (unless allowing local) — no point waiting for
-      // a server response that cannot arrive. Use the PUBLIC connection state.
-      if (!this.isClientOnline()) {
-        // When allowing local, let the handle's async local pre-load settle into
-        // `latest` first so the returned snapshot is populated, not empty.
-        if (allowLocal) {
-          await this.flushLocalPreload();
-        }
-        return this.handleUnsettled('offline', mapName, latest, allowLocal);
-      }
-
-      const settled = await this.raceSettle(handle, timeoutMs);
-      if (!settled) {
-        return this.handleUnsettled('timeout', mapName, latest, allowLocal);
-      }
-
-      // Settled: `latest` reflects the authoritative server result (even if empty).
-      return latest;
-    } finally {
-      cleanup();
-    }
+    return (await this.queryOncePaged(mapName, filter, opts)).items;
   }
 
   /**
@@ -484,7 +443,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * The offline policy is identical to {@link queryOnce}:
    * - Default: rejects with {@link QueryOnceUnsettledError} when offline or timed-out.
    * - `{ allowLocal: true }`: throws {@link QueryOnceLocalError} carrying a local
-   *   snapshot on `.localData`.
+   *   snapshot on `.localData`, or {@link QueryOnceUnsettledError} with a `cause`.
    *
    * `queryOnce` is left unchanged — this is a separate method so that the plain
    * `Promise<items[]>` return type of `queryOnce` is not disturbed.
@@ -509,116 +468,51 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     // Before the handle exists and before the first await: a refused name rejects
     // the promise whatever the connection state, and nothing is subscribed for it.
     assertStorableMapName(mapName);
-    const timeoutMs = opts?.timeoutMs ?? DEFAULT_QUERY_ONCE_TIMEOUT_MS;
     const allowLocal = opts?.allowLocal ?? false;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- handle storage is untyped internally; result type flows from the selected overload
     const handle = new QueryHandle<any>(this.syncEngine, mapName, filter, { snapshotOnly: true });
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- latest sorted snapshot for the active query; element type narrowed by the selected overload
-    let latest: QueryResultItem<any>[] = [];
-    const unsubscribe = handle.subscribe((results) => {
-      latest = results;
-    });
-
-    const cleanup = (): void => {
-      unsubscribe();
-    };
-
-    try {
-      if (!this.isClientOnline()) {
-        if (allowLocal) {
-          await this.flushLocalPreload();
-        }
-        return this.handleUnsettledPaged('offline', mapName, latest, allowLocal, {
-          hasMore: false,
-        });
-      }
-
-      const settled = await this.raceSettle(handle, timeoutMs);
-      if (!settled) {
-        return this.handleUnsettledPaged('timeout', mapName, latest, allowLocal, {
-          hasMore: false,
-        });
-      }
-
-      const paginationInfo = handle.getPaginationInfo();
-      return {
-        items: latest,
-        cursor: paginationInfo.nextCursor,
-        hasMore: paginationInfo.hasMore,
-      };
-    } finally {
-      cleanup();
-    }
-  }
-
-  /**
-   * Resolves true when the query settles (first server QUERY_RESP), false when the
-   * timeout fires first. Clears the timer on settlement so it never dangles.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- handle is the untyped internal QueryHandle; settlement is value-agnostic
-  private raceSettle(handle: QueryHandle<any>, timeoutMs: number): Promise<boolean> {
+    const unsubscribe = handle.subscribe(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    });
-    const settled = handle.whenSettled().then(() => true);
-    return Promise.race([settled, timeout]).finally(() => {
-      if (timer !== undefined) clearTimeout(timer);
-    });
-  }
+    try {
+      const reason: QueryOnceUnsettledReason = this.isClientOnline() ? 'timeout' : 'offline';
 
-  /**
-   * Build the offline/timeout outcome: throw the hard-reject error by default, or
-   * throw the typed local-fallback error carrying the snapshot when allowLocal.
-   */
-  private handleUnsettled(
-    reason: QueryOnceUnsettledReason,
-    mapName: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- local snapshot element type flows from the selected overload at the call site
-    localData: QueryResultItem<any>[],
-    allowLocal: boolean,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- never actually returns; typed to satisfy the queryOnce return contract
-  ): Promise<QueryResultItem<any>[]> {
-    if (allowLocal) {
-      throw new QueryOnceLocalError(reason, mapName, localData);
+      // Why the storage cannot say what it holds, until it has. The end of the open comes
+      // first: a storage that never opened reads as an empty one.
+      let noRows: unknown = new Error('it did not answer in time');
+      const localRead = this.syncEngine.storage.opened
+        .then(() => handle.whenLocalRead())
+        .then(
+          () => (noRows = undefined),
+          (err) => (noRows = err ?? new Error('unknown error')),
+        );
+
+      // Offline, no answer can arrive; there is only the local read to wait for.
+      if (reason === 'timeout' || allowLocal) {
+        const ends: Promise<unknown>[] = [
+          handle.whenSettled(),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, opts?.timeoutMs ?? DEFAULT_QUERY_ONCE_TIMEOUT_MS);
+          }),
+        ];
+        if (reason === 'offline') ends.push(localRead);
+        await Promise.race(ends);
+      }
+
+      // Asked of the handle, not of the race: an answer counts whatever ended the wait.
+      if (handle.isSettled) {
+        const { nextCursor, hasMore } = handle.getPaginationInfo();
+        return { items: handle.getSnapshot().slice(), cursor: nextCursor, hasMore };
+      }
+      if (allowLocal && !noRows) {
+        throw new QueryOnceLocalError(reason, mapName, handle.getSnapshot().slice());
+      }
+      throw new QueryOnceUnsettledError(reason, mapName, allowLocal ? noRows : undefined);
+    } finally {
+      clearTimeout(timer);
+      // A one-shot read never leaves a live subscription behind.
+      unsubscribe();
     }
-    throw new QueryOnceUnsettledError(reason, mapName);
-  }
-
-  /**
-   * Build the offline/timeout outcome for queryOncePaged.
-   * Mirrors handleUnsettled but returns QueryOncePagedResult on allowLocal.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- never actually returns; typed to satisfy the queryOncePaged return contract
-  private handleUnsettledPaged(
-    reason: QueryOnceUnsettledReason,
-    mapName: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- local snapshot element type flows from the selected overload at the call site
-    localData: QueryResultItem<any>[],
-    allowLocal: boolean,
-    paginationFallback: { hasMore: boolean; cursor?: string },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- never actually returns; typed to satisfy the queryOncePaged return contract
-  ): Promise<QueryOncePagedResult<any>> {
-    if (allowLocal) {
-      throw new QueryOnceLocalError(reason, mapName, localData);
-    }
-    throw new QueryOnceUnsettledError(reason, mapName);
-    // paginationFallback would only be used in a non-throwing path; included for
-    // future extensibility.
-    void paginationFallback;
-  }
-
-  /**
-   * Yield the microtask queue so the QueryHandle's async local pre-load
-   * (loadInitialLocalData → onResult('local')) lands in our captured snapshot
-   * before we build an allowLocal fallback. Two yields cover the promise + its
-   * .then continuation. Bounded and deterministic — no timers.
-   */
-  private async flushLocalPreload(): Promise<void> {
-    await Promise.resolve();
-    await Promise.resolve();
   }
 
   /**
