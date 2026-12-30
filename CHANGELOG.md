@@ -17,10 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **The memory that a pattern in a query takes is bounded** — a client
-  that may read one map could send a query with a `regex` whose matching took
-  far more memory than its size suggests. What matching a record takes no longer
-  grows that way, and a pattern is held to limits. _Affected:_ every server, 2.0.0
+- **A pattern in a query can no longer end the server or fill its memory** — a
+  client that may read one map could send a query with a `regex` that ended the
+  server process, or whose matching took far more memory than its size suggests.
+  A pattern is now held to limits that rule out both. _Affected:_ every server, 2.0.0
   to 2.2.2, that clients you do not trust can send queries to.
   _To do:_ upgrade; there is no setting that helps instead. What an app may
   notice, in the `regex` and `like` of queries:
