@@ -15,6 +15,7 @@ import type {
   ConnectionProviderEvent,
   ConnectionEventHandler,
 } from '../types';
+import { NullConnectionProvider } from '../connection/NullConnectionProvider';
 import { SyncState } from '../SyncState';
 import { logger } from '../utils/logger';
 import { unrefTimer } from '../utils/unrefTimer';
@@ -137,6 +138,8 @@ export class WebSocketManager implements IWebSocketManager {
 
   /** Raised by connect() and close(): the end of an earlier attempt says nothing of this one. */
   private connectAttempt = 0;
+  /** While `replaceConnection` runs: the state a loss reported meanwhile leads to. */
+  private replacingTo: SyncState | null = null;
   private lastRoundTripTime: number | null = null;
 
   // One CHUNK sequence per node: a cluster provider multiplexes several sockets.
@@ -162,8 +165,9 @@ export class WebSocketManager implements IWebSocketManager {
       // be an invalid DISCONNECTED→AUTHENTICATING transition; the AUTH_ACK would then
       // land in the wrong state and strand the client in CONNECTING (the TODO-414
       // "connects but never finishes" symptom). No-op on the initial connect, where
-      // WebSocketManager.connect() already transitioned to CONNECTING.
-      this.config.stateMachine.transition(SyncState.CONNECTING);
+      // WebSocketManager.connect() already transitioned to CONNECTING. A cluster can
+      // report another open connection while the client is connected: that is no new start.
+      if (!this.isOnline()) this.config.stateMachine.transition(SyncState.CONNECTING);
       this.config.onConnected?.();
     });
 
@@ -171,7 +175,7 @@ export class WebSocketManager implements IWebSocketManager {
       logger.info('ConnectionProvider disconnected.');
       this.reassemblers.delete(nodeId);
       this.stopHeartbeat();
-      this.config.stateMachine.transition(SyncState.DISCONNECTED);
+      this.config.stateMachine.transition(this.replacingTo ?? SyncState.DISCONNECTED);
       this.config.onDisconnected?.();
       // Don't schedule reconnect - provider handles it
     });
@@ -214,14 +218,22 @@ export class WebSocketManager implements IWebSocketManager {
       // leave the state machine in DISCONNECTED/backoff.
       if (isReconnectExhaustedError(error)) {
         this.config.stateMachine.transition(SyncState.ERROR);
+      } else if (
+        this.connectionProvider.transport === 'http' &&
+        this.config.stateMachine.getState() === SyncState.CONNECTING
+      ) {
+        // An HTTP attempt that fails reports nothing but this error.
+        this.config.stateMachine.transition(SyncState.DISCONNECTED);
       }
     });
   }
 
   /**
-   * Start the connection process. Listeners are attached in the constructor.
+   * Start the connection process. Listeners are attached in the constructor. Without a
+   * server there is nothing to connect to, and the state stays INITIAL.
    */
   connect(): void {
+    if (this.connectionProvider instanceof NullConnectionProvider) return;
     const attempt = ++this.connectAttempt;
     this.config.stateMachine.transition(SyncState.CONNECTING);
     this.connectionProvider.connect().catch((err) => {
@@ -229,6 +241,18 @@ export class WebSocketManager implements IWebSocketManager {
       logger.error({ err }, 'Failed to connect via ConnectionProvider');
       this.config.stateMachine.transition(SyncState.DISCONNECTED);
     });
+  }
+
+  /**
+   * Replaces the open connection by a new one. The client is CONNECTING from this step
+   * on: who asks in it, or listens to the state, must not take the change for a loss.
+   * A browser without a network makes no attempt until it is back, so there it is one.
+   */
+  replaceConnection(): void {
+    const isOffline = globalThis.navigator?.onLine === false;
+    this.replacingTo = isOffline ? null : SyncState.CONNECTING;
+    this.connectionProvider.forceReconnect();
+    this.replacingTo = null;
   }
 
   /**

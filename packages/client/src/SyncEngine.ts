@@ -248,6 +248,8 @@ const ORMAP_BACKFILL_DONE_KEY = '__sys__:ormapBackfillDone';
 
 /** The least time between two floors frames sent because a floor rose. */
 const FLOORS_INTERVAL_MS = 1_000;
+/** How long the server may take to answer an AUTH: as long as the heartbeat waits for it. */
+const AUTH_ANSWER_TIMEOUT_MS = 15_000;
 /** The longest delay setTimeout honours; a longer one runs at once. */
 export const MAX_TIMER_MS = 2 ** 31 - 1;
 /** `AUTH_FAIL.code` of a token the server refused as expired (TG-AUTH-001). */
@@ -545,6 +547,8 @@ export class SyncEngine {
    * nothing, the completion is owed.
    */
   private authOptionalOwed = false;
+  /** Runs from the handshake AUTH to its answer or the end of the connection. */
+  private authAnswerTimer?: ReturnType<typeof setTimeout>;
   /** The token of the handshake AUTH sent on the current socket. */
   private handshakeToken: string | null = null;
   /**
@@ -918,6 +922,7 @@ export class SyncEngine {
    * Called when connection is lost.
    */
   private handleConnectionLost(): void {
+    clearTimeout(this.authAnswerTimer);
     // Cancel any pending grace timer to prevent it firing during reconnection
     // and driving state transitions on a stale connection.
     if (this.authRequiredGraceTimer) {
@@ -2231,7 +2236,7 @@ export class SyncEngine {
       (state === SyncState.AUTHENTICATING && this.handshakeAuth === 'sent')
     ) {
       logger.info('Credentials changed on an open connection. Reconnecting.');
-      this.webSocketManager.getConnectionProvider().forceReconnect();
+      this.webSocketManager.replaceConnection();
     } else if (state === SyncState.AUTHENTICATING) {
       // Already connected and waiting for a token — send it now.
       this.sendAuth();
@@ -2330,6 +2335,24 @@ export class SyncEngine {
       this.authRequiredGraceTimer = null;
     }
     this.sendMessage(authMessage);
+    this.watchAuthAnswer();
+  }
+
+  /**
+   * Gives a connection up whose server does not answer the AUTH. The heartbeat starts only
+   * after that answer, so on a dead link nothing else would. Over HTTP each request has a
+   * limit of its own, and in a cluster the pool looks after its connections.
+   */
+  private watchAuthAnswer(): void {
+    clearTimeout(this.authAnswerTimer);
+    const provider = this.webSocketManager.getConnectionProvider();
+    if (provider.transport === 'http' || provider.sendBatch) return;
+    this.authAnswerTimer = unrefTimer(
+      setTimeout(() => {
+        logger.warn('The server did not answer the login. Reconnecting.');
+        provider.forceReconnect();
+      }, AUTH_ANSWER_TIMEOUT_MS),
+    );
   }
 
   /**
@@ -2718,6 +2741,7 @@ export class SyncEngine {
   }
 
   private handleAuthAck(message?: AuthAckMessage): void {
+    clearTimeout(this.authAnswerTimer);
     if (message && this.isAuthenticated() && this.handshakeAuth === 'sent') {
       // The socket is already admitted by its handshake AUTH, so this answers an
       // in-band refresh, or a refresh whose answer came after its timeout: the
@@ -2802,6 +2826,7 @@ export class SyncEngine {
   }
 
   private handleAuthFail(message: AuthFailMessage): void {
+    clearTimeout(this.authAnswerTimer);
     logger.error({ error: message.error, code: message.code }, 'Authentication failed');
     if (message.code === AUTH_FAIL_PRINCIPAL_CHANGED) {
       // The token verified, but for another principal than the socket's: the
@@ -3693,6 +3718,7 @@ export class SyncEngine {
    */
   private closeConnection(): void {
     this.closed = true;
+    clearTimeout(this.authAnswerTimer);
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;

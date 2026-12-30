@@ -7,7 +7,7 @@ import React from 'react';
 import ts from 'typescript';
 import { TextEncoder as NodeTextEncoder } from 'util';
 import { deserialize, Predicates, serialize } from '@topgunbuild/core';
-import type { SyncState, TopGunClient } from '@topgunbuild/client';
+import type { TopGunClient } from '@topgunbuild/client';
 
 /**
  * The live search hooks over the real client and its real handles; only the socket is a
@@ -88,7 +88,7 @@ const kinds: { name: string; hook: Hook; type: string }[] = [
 let client: TopGunClient;
 let mapName: string;
 
-function connect(): void {
+function connect(to: { serverUrl?: string } = { serverUrl: 'ws://fake/ws' }): void {
   const none = async () => undefined;
   const empty = async () => [];
   const storage = {
@@ -97,7 +97,7 @@ function connect(): void {
     ...{ appendOpLog: async () => 1, commitWrite: async () => 1 },
     ...{ getPendingOps: empty, getAllKeys: empty, getAllMetaKeys: empty },
   };
-  client = new Client({ serverUrl: 'ws://fake/ws', storage: storage as any });
+  client = new Client({ ...to, storage: storage as any });
 }
 
 const pass = (ms: number) =>
@@ -339,12 +339,36 @@ describe.each(kinds)('$name', ({ hook, type }) => {
     for (const shown of view.type('ab')) expect(shown).toEqual(IDLE);
   });
 
-  it('is not loading in the connection state INITIAL, where nobody is asked', () => {
-    jest.spyOn(client, 'getConnectionState').mockReturnValue('INITIAL' as SyncState);
+  it('is not loading in a client without a server, where nobody is asked', async () => {
+    await client.close();
+    connect({});
     const view = mount(hook, 'a');
     view.type('ab');
+    await pass(60_000);
     for (const shown of view.renders) expect(shown).toEqual(IDLE);
   });
+
+  it.each(['after', 'just before'])(
+    'is loading until the answer for a page mounted %s a login',
+    async (when) => {
+      let view!: ReturnType<typeof mount>;
+      const login = () => client.setAuthToken('user');
+      const page = () => {
+        view = mount(hook, 'a');
+      };
+      act(() => {
+        for (const step of when === 'after' ? [login, page] : [page, login]) step();
+      });
+      FakeSocket.frames = [];
+      await pass(2_000);
+      say({ type: 'AUTH_ACK' });
+      expect(client.getConnectionState()).toBe('CONNECTED');
+      for (const shown of view.renders) expect(shown).toEqual(WAITING);
+      answer(type, idOf('a'), [row('x')]);
+      expect(keys(view.last)).toEqual(['x']);
+      expect(view.last.loading).toBe(false);
+    },
+  );
 
   it('works under StrictMode, which mounts twice', () => {
     const view = mount(hook, 'a', undefined, true);

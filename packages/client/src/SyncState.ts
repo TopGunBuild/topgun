@@ -2,7 +2,7 @@
  * Defines the possible states for the SyncEngine connection state machine.
  */
 export enum SyncState {
-  /** Initial state before any connection attempt */
+  /** Before any connection attempt. A client without a server stays here. */
   INITIAL = 'INITIAL',
   /** WebSocket connection is being established */
   CONNECTING = 'CONNECTING',
@@ -23,9 +23,13 @@ export enum SyncState {
 /**
  * Defines valid state transitions for the SyncEngine FSM.
  * Each key is a current state, and the value is an array of valid target states.
+ *
+ * AUTHENTICATING, SYNCING and CONNECTED → CONNECTING: new credentials replace the
+ * connection. Nobody went offline, so no DISCONNECTED is between the two.
  */
 export const VALID_TRANSITIONS: Record<SyncState, SyncState[]> = {
-  [SyncState.INITIAL]: [SyncState.CONNECTING],
+  // To DISCONNECTED: a client without a server, which never connects, is closed.
+  [SyncState.INITIAL]: [SyncState.CONNECTING, SyncState.DISCONNECTED],
   [SyncState.CONNECTING]: [
     SyncState.AUTHENTICATING,
     SyncState.BACKOFF,
@@ -33,18 +37,25 @@ export const VALID_TRANSITIONS: Record<SyncState, SyncState[]> = {
     SyncState.DISCONNECTED,
   ],
   [SyncState.AUTHENTICATING]: [
+    SyncState.CONNECTING,
     SyncState.SYNCING,
     SyncState.BACKOFF,
     SyncState.ERROR,
     SyncState.DISCONNECTED,
   ],
   [SyncState.SYNCING]: [
+    SyncState.CONNECTING,
     SyncState.CONNECTED,
     SyncState.BACKOFF,
     SyncState.ERROR,
     SyncState.DISCONNECTED,
   ],
-  [SyncState.CONNECTED]: [SyncState.SYNCING, SyncState.DISCONNECTED, SyncState.BACKOFF],
+  [SyncState.CONNECTED]: [
+    SyncState.SYNCING,
+    SyncState.CONNECTING,
+    SyncState.DISCONNECTED,
+    SyncState.BACKOFF,
+  ],
   // DISCONNECTED/BACKOFF → ERROR: the reconnect loop runs while DISCONNECTED, so a
   // terminal give-up (a finite reconnect cap is exhausted) must be able to surface
   // ERROR from there. Without this the "gave up" signal would be silently dropped.
