@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grows that way, and a pattern is held to limits. _Affected:_ every server, 2.0.0
   to 2.2.2, that clients you do not trust can send queries to.
   _To do:_ upgrade; there is no setting that helps instead. What an app may
-  notice, in `regex` and `like`, in queries and in the conditions of policies:
+  notice, in the `regex` and `like` of queries:
   - A pattern longer than 8 KiB matches nothing. The server turns a `like` into a
     `regex` first, so each `%` in it counts double, as does each sign that has a
     meaning in a `regex`, and six bytes are added.
@@ -33,8 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - As with a pattern that is not valid, the client gets no error, only no
     records. Every other pattern finds what it found.
 
-  _To do_ where an app or a policy uses longer patterns: split them into several
-  joined by `or`, or use `in` for a list of values.
+  _To do_ where an app uses longer patterns: split them into several joined by
+  `or`, or use `in` for a list of values.
+
+  A pattern written in the condition of a policy keeps the limit it had, 10 MiB
+  compiled, so your policies decide as before. Only a pattern that a condition
+  takes from a record or from the login (`valueRef`) is held to the new limits.
 
 ### Known, not repaired in 2.2.x
 
