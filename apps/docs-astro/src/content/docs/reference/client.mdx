@@ -43,7 +43,7 @@ new TopGunClient<TSchema>(config: TopGunClientConfig)
 | Field | Type | Description |
 |---|---|---|
 | `storage` | `IStorageAdapter` | Required. Local persistence (typically `new IDBAdapter()`). |
-| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `cluster`. |
+| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `cluster`. An empty text throws, see [Single-server mode](#single-server-mode). |
 | `cluster` | `TopGunClusterConfig` | Optional. Cluster configuration. Mutually exclusive with `serverUrl`. |
 | `nodeId` | `string` | Optional. Auto-generated UUID if omitted — the generated id is always valid. If you set your own, it must not contain `:`, `\|` or `#`: the constructor throws an `Error` if it does. It must also be unique per live client instance — not shared by two tabs or two devices at once — because OR-Map entries are identified by tags built from it: two clients with one `nodeId` can make one tag for two different adds. |
 | `backoff` | `Partial<BackoffConfig>` | Optional. Reconnect backoff tuning (see [Reconnection & offline recovery](#reconnection--offline-recovery)). |
@@ -74,6 +74,18 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
+```
+
+If the address comes from a setting, there are two cases to know:
+
+- **It is set but empty** (`VITE_TOPGUN_URL=` in a file, an empty secret in CI): the constructor throws an `Error`. Set the address, or leave `serverUrl` out for a client without a server.
+- **It is not set at all:** the variable is `undefined`, and that means a client without a server. Nothing throws, and the app never syncs. If your app needs a server, check the variable yourself:
+
+```typescript
+const serverUrl = import.meta.env.VITE_TOPGUN_URL;
+if (!serverUrl) throw new Error('VITE_TOPGUN_URL is not set');
+
+const client = new TopGunClient({ serverUrl, storage: new IDBAdapter() });
 ```
 
 ### Cluster mode

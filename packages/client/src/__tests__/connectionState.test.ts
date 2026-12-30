@@ -143,6 +143,21 @@ describe('a client without a server', () => {
     expect(FakeSocket.all).toEqual([]);
   });
 
+  it.each([
+    ['an empty', { serverUrl: '' }],
+    ['a blank', { serverUrl: ' \t' }],
+    ['an empty', { serverUrl: '', cluster: { seeds: ['ws://node'] } }],
+  ])('is not what %s `serverUrl` makes: %j throws before anything is begun', (_name, config) => {
+    const storage = new Storage(new Disk());
+    const initialize = jest.spyOn(storage, 'initialize');
+    expect(() => new TopGunClient({ storage, ...config })).toThrow(
+      '`serverUrl` is empty: set it, or leave it out for a client without a server',
+    );
+    expect(initialize).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toEqual([]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('is INITIAL again after resetConnection()', () => {
     const { client } = build();
     (client as unknown as { syncEngine: SyncEngine }).syncEngine.resetConnection();

@@ -156,7 +156,10 @@ export interface TopGunClientConfig {
   /** Unique node identifier (auto-generated if not provided) */
   nodeId?: string;
 
-  /** Single-server mode: WebSocket URL to connect to */
+  /**
+   * Single-server mode: WebSocket URL to connect to. An empty text throws; left out or
+   * `undefined`, it makes a client without a server.
+   */
   serverUrl?: string;
 
   /** Cluster mode: Configuration for multi-node routing */
@@ -223,6 +226,13 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
   private readonly inFlightWrites: Map<string, Promise<string>> = new Map();
 
   constructor(config: TopGunClientConfig) {
+    // Set but empty is a setting that got lost: taken for "no server", the app would work
+    // and never sync, without a word.
+    if (typeof config.serverUrl === 'string' && !config.serverUrl.trim()) {
+      throw new Error(
+        '`serverUrl` is empty: set it, or leave it out for a client without a server',
+      );
+    }
     // Supplying both serverUrl and cluster is ambiguous — fail early
     if (config.serverUrl && config.cluster) {
       throw new Error('Cannot specify both serverUrl and cluster config');

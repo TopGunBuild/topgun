@@ -561,6 +561,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (adapters): `IDBAdapter` answers no read before its database is open.** A read made before
   `initialize()` answered that nothing is stored. Now it waits, and rejects if the open fails. If you use
   the adapter without a client, call `initialize()`, or its reads never end.
+- **Changed (breaking, client): an empty `serverUrl` throws.** `new TopGunClient({ serverUrl: '' })`, for
+  example from `VITE_TOPGUN_URL=` in a file or an empty secret, made a client without a server: the app
+  worked and never synced. Set the address, or leave `serverUrl` out if you want no server. A variable
+  that is not set at all gives `undefined`, which still means "no server": check it yourself if your app
+  needs one. `TopGunMCPServer` with an empty `topgunUrl` throws too.
 - **Changed (client): `queryOnce` and `queryOncePaged` with `allowLocal: true` wait for the device's
   storage.** Offline, `localData` was empty although rows were stored, because the call did not wait for
   IndexedDB. It now waits, at most `timeoutMs`, and an empty `localData` means that nothing stored
