@@ -104,6 +104,9 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   private keyReady?: Promise<CryptoKey>;
   /** Settles once the latest write was handed to the wrapped adapter, or its encryption failed. */
   private turn: Promise<unknown> = Promise.resolve();
+  private isInitialized = false;
+  /** Runs until a `close()` that waits for writes has closed the wrapped adapter. */
+  private closing?: Promise<unknown>;
   /**
    * Present only when the wrapped adapter has it: one call here that became several there
    * would report a failed row as the failure of all.
@@ -277,6 +280,9 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
   }
 
   async initialize(dbName: string): Promise<void> {
+    this.isInitialized = true;
+    // The close would close again what this call opens.
+    if (this.closing) await this.closing;
     return this.wrapped.initialize(dbName);
   }
 
@@ -284,8 +290,18 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
     await this.wrapped.waitForReady?.();
   }
 
+  /** Closes the wrapped adapter once it has every write made before this call. */
   async close(): Promise<void> {
-    return this.wrapped.close();
+    // A passphrase becomes a key once the salt is read, which waits for the open. If
+    // nobody asked for that, the writes would wait for ever, and this call with them.
+    if (!this.key && !this.isInitialized) return this.wrapped.close();
+    const closed = this.inTurn(Promise.resolve(), () => this.wrapped.close());
+    const closing = this.turn;
+    this.closing = closing;
+    void closing.then(() => {
+      if (this.closing === closing) this.closing = undefined;
+    });
+    return closed;
   }
 
   // --- KV Operations ---
