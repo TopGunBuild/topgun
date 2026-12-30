@@ -580,7 +580,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `setAuthTokenProvider` on an open connection to a single server take the state to `CONNECTING` at once;
   it was `DISCONNECTED` for about a second first. In that second `queryOnce` failed as offline, a search
   field said "nothing found", and an offline sign showed. `DISCONNECTED` now follows only if the new
-  connection cannot be made.
+  connection cannot be made. If the network is lost right after a login, the state may stay
+  `CONNECTING` until the network is back.
 - **Fixed (client): a login the server never answers is given up after 15 s.** On a connection that had
   died without a sign the client waited, and synced nothing, until the system closed it. This holds for a
   connection to a single server over a WebSocket.

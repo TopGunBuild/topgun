@@ -2334,14 +2334,17 @@ export class SyncEngine {
       clearTimeout(this.authRequiredGraceTimer);
       this.authRequiredGraceTimer = null;
     }
-    this.sendMessage(authMessage);
+    // Before the send: a provider may answer or close the client within it.
     this.watchAuthAnswer();
+    this.sendMessage(authMessage);
   }
 
   /**
    * Gives a connection up whose server does not answer the AUTH. The heartbeat starts only
-   * after that answer, so on a dead link nothing else would. Over HTTP each request has a
-   * limit of its own, and in a cluster the pool looks after its connections.
+   * after that answer, so on a dead link nothing else would. Two cases are not covered.
+   * Over HTTP nothing answers an AUTH, so the limit would reconnect again and again. The
+   * pool of a cluster does not connect again after a forced reconnect, so the limit would
+   * end its connections for good.
    */
   private watchAuthAnswer(): void {
     clearTimeout(this.authAnswerTimer);

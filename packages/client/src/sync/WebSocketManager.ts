@@ -251,8 +251,11 @@ export class WebSocketManager implements IWebSocketManager {
   replaceConnection(): void {
     const isOffline = globalThis.navigator?.onLine === false;
     this.replacingTo = isOffline ? null : SyncState.CONNECTING;
-    this.connectionProvider.forceReconnect();
-    this.replacingTo = null;
+    try {
+      this.connectionProvider.forceReconnect();
+    } finally {
+      this.replacingTo = null;
+    }
   }
 
   /**

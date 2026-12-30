@@ -38,7 +38,7 @@ export class QueryOnceUnsettledError extends Error {
       reason === 'offline' ? 'or retry once connected' : 'increase { timeoutMs }, or retry';
     super(
       `queryOnce("${mapName}") ${what}. ` +
-        (cause
+        (cause !== undefined
           ? `The local storage gave no rows either: ${cause instanceof Error ? cause.message : cause}`
           : `No authoritative result is available. ` +
             `Pass { allowLocal: true } to accept the local snapshot, ${next}.`),

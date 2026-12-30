@@ -228,7 +228,9 @@ describe('new credentials on an open connection', () => {
     engine.setAuthToken('guest');
     await pass(0);
     const states = record(engine);
-    // No request is answered with an AUTH_ACK, and each has a limit of its own.
+    // An engine with a token of its own hangs in AUTHENTICATING over HTTP, where nothing
+    // answers the AUTH. That is a defect. Held here is only that no limit of the login
+    // makes it reconnect again and again.
     await pass(60_000);
     expect(states).toEqual([]);
     isUp = false;
@@ -255,6 +257,22 @@ describe('new credentials on an open connection', () => {
       else delete (globalThis as { navigator?: unknown }).navigator;
     }
   });
+});
+
+it('a provider that throws at a login does not turn a later loss into CONNECTING', async () => {
+  const wire = new Wire();
+  Object.assign(wire, {
+    forceReconnect: () => {
+      throw new Error('provider');
+    },
+  });
+  const engine = engineOver(wire);
+  wire.admit();
+  await pass(0);
+  expect(() => engine.setAuthToken('user')).toThrow('provider');
+  const states = record(engine);
+  wire.lose();
+  expect(states).toEqual(['DISCONNECTED']);
 });
 
 function engineOver(connectionProvider: unknown): SyncEngine {
@@ -338,7 +356,26 @@ describe('a login the server never answers', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('a cluster keeps its connections, whose pool looks after them', async () => {
+  it.each<[string, (engine: SyncEngine, wire: Wire) => void]>([
+    ['closed', (engine) => engine.close()],
+    ['answered', (_engine, wire) => wire.say({ type: 'AUTH_ACK' })],
+  ])('does nothing to a client that is %s while the AUTH is handed over', async (_name, act) => {
+    const wire = new Wire();
+    const forceReconnect = jest.fn();
+    Object.assign(wire, { forceReconnect });
+    const engine = engineOver(wire);
+    engine.setAuthToken('user');
+    wire.onSend = (frame) => {
+      if (frame.type === 'AUTH') act(engine, wire);
+    };
+    wire.openSocket();
+    await pass(60_000);
+    expect(wire.of('AUTH')).toHaveLength(1);
+    expect(forceReconnect).not.toHaveBeenCalled();
+  });
+
+  // Its pool does not connect again after a forced reconnect.
+  it('does not end the connections of a cluster', async () => {
     const wire = new Wire();
     const forceReconnect = jest.fn();
     Object.assign(wire, { forceReconnect, sendBatch: () => new Map() });

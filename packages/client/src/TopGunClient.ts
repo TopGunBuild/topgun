@@ -487,14 +487,15 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     try {
       const reason: QueryOnceUnsettledReason = this.isClientOnline() ? 'timeout' : 'offline';
 
-      // Why the storage cannot say what it holds, until it has. The end of the open comes
+      // Whether the storage has said what it holds, and why not. The end of the open comes
       // first: a storage that never opened reads as an empty one.
-      let noRows: unknown = new Error('it did not answer in time');
+      let isRead = false;
+      let whyNot: unknown = new Error('it did not answer in time');
       const localRead = this.syncEngine.storage.opened
         .then(() => handle.whenLocalRead())
         .then(
-          () => (noRows = undefined),
-          (err) => (noRows = err ?? new Error('unknown error')),
+          () => (isRead = true),
+          (err) => (whyNot = err ?? new Error('unknown error')),
         );
 
       // Offline, no answer can arrive; there is only the local read to wait for.
@@ -514,10 +515,10 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
         const { nextCursor, hasMore } = handle.getPaginationInfo();
         return { items: handle.getSnapshot().slice(), cursor: nextCursor, hasMore };
       }
-      if (allowLocal && !noRows) {
+      if (allowLocal && isRead) {
         throw new QueryOnceLocalError(reason, mapName, handle.getSnapshot().slice());
       }
-      throw new QueryOnceUnsettledError(reason, mapName, allowLocal ? noRows : undefined);
+      throw new QueryOnceUnsettledError(reason, mapName, allowLocal ? whyNot : undefined);
     } finally {
       clearTimeout(timer);
       // A one-shot read never leaves a live subscription behind.

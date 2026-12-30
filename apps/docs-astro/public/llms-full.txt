@@ -2368,7 +2368,8 @@ caller opted into a finite reconnect budget (`backoff.maxRetries`) and it was ex
 On a connection to a single server, a login (`setAuthToken`, `setAuthTokenProvider`) replaces the
 connection. The state goes to `CONNECTING` in the same step, without `DISCONNECTED` before it: a `queryOnce` right after
 the login waits for the new session, and an offline sign does not flash. `DISCONNECTED` follows only if
-the new connection cannot be made. If the server does not answer the login within 15 s, the client
+the new connection cannot be made. If the network is lost right after the login, the state may stay
+`CONNECTING` until the network is back. If the server does not answer the login within 15 s, the client
 gives the connection up and tries again.
 
 ### `onConnectionStateChange(listener)`

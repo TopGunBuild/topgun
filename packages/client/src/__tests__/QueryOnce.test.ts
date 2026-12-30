@@ -725,6 +725,15 @@ describe.each(['queryOnce', 'queryOncePaged'] as const)('%s reads the storage', 
       },
       disk,
     ],
+    ...[false, 0, '', null, undefined].map(
+      (value): [string, (storage: Storage) => void, unknown] => [
+        `a read that rejects with ${JSON.stringify(value)}`,
+        (storage) => {
+          storage.getAllKeys = () => Promise.reject(value);
+        },
+        value ?? expect.any(Error),
+      ],
+    ),
     [
       'an open that failed',
       (storage) => {
