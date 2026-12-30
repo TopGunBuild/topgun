@@ -4,6 +4,7 @@
  */
 import { HLC, deserialize, serialize } from '@topgunbuild/core';
 import { HttpSyncProvider } from '../connection/HttpSyncProvider';
+import { SingleServerProvider } from '../connection/SingleServerProvider';
 import { SyncEngine } from '../SyncEngine';
 import type { SyncState } from '../SyncState';
 import { TopGunClient } from '../TopGunClient';
@@ -226,8 +227,10 @@ describe('new credentials on an open connection', () => {
     const engine = engineOver(provider);
     engine.setAuthToken('guest');
     await pass(0);
-    expect(engine.getConnectionState()).not.toBe('DISCONNECTED');
     const states = record(engine);
+    // No request is answered with an AUTH_ACK, and each has a limit of its own.
+    await pass(60_000);
+    expect(states).toEqual([]);
     isUp = false;
     engine.setAuthToken('user');
     expect(states).toEqual(['CONNECTING']);
@@ -315,6 +318,17 @@ describe('a login the server never answers', () => {
     await pass(13_000);
     expect(client.getConnectionState()).toBe('AUTHENTICATING');
     expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it('a connection that is lost ends it: the attempts after it are not disturbed', async () => {
+    await waiting();
+    await pass(10_000);
+    const forceReconnect = jest.spyOn(SingleServerProvider.prototype, 'forceReconnect');
+    FakeSocket.down = true;
+    FakeSocket.last.close();
+    await pass(20_000);
+    expect(FakeSocket.all.length).toBeGreaterThan(2);
+    expect(forceReconnect).not.toHaveBeenCalled();
   });
 
   it('no timer of it is left after close()', async () => {
