@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Versions below 0.12 are pre-release internal milestones — TopGun's public
 > history begins at v2.0.0.
 
-## [2.2.3] - unreleased
+## [2.2.3] - 2026-12-30
 
 > A patch of the server, `@topgunbuild/server` 2.2.x, with one security repair.
 > Upgrade every server that clients you do not trust can reach. The store format
@@ -30,8 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A pattern that takes more than 2 MiB once compiled matches nothing; before,
     this was so above 10 MiB. Few patterns come near: `\w{40}` and a `like` with
     2,000 `_` stay below, `\w{150}` and 4,000 `_` do not.
-  - As with a pattern that is not valid, the client gets no error, only no
-    records. Every other pattern finds what it found.
+  - As with a pattern that is not valid, the client gets no error: the comparison
+    is false. A query then finds no records by it, and under a `not` it finds all
+    of them. Every other pattern finds what it found.
 
   _To do_ where an app uses longer patterns: split them into several joined by
   `or`, or use `in` for a list of values.
@@ -39,14 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A pattern written in the condition of a policy keeps the limit it had, 10 MiB
   compiled, so your policies decide as before. Only a pattern that a condition
   takes from a record or from the login (`valueRef`) is held to the new limits.
+  Above them the comparison is false, as it already was for a pattern that is not
+  valid, so **a deny policy with such a condition does not deny**. Write the
+  patterns of a deny policy in the policy itself.
 
 ### Known, not repaired in 2.2.x
 
 - **A costly query can still delay other clients** — a pattern is still compiled
   for each record it is compared with, so a query with a large pattern over many
   records holds up the queries and searches of others while it runs, as in 2.2.2.
-  Reading a pattern near 8 KiB can take about 100 MB for a moment, once for each
-  thread that does so, so leave the server that room.
+  Reading a large pattern also takes a good deal of memory for a moment, once for
+  each thread that does so, so do not run the server at its memory limit.
 - Removing one entry of an OR-Map key removes its other entries on the server,
   as described under 2.2.2.
 
