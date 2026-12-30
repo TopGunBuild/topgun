@@ -19,23 +19,31 @@ export type QueryOnceUnsettledReason = 'offline' | 'timeout';
  * A successful resolve always means settled server data; this rejection always
  * means "no authoritative answer was available". Callers that prefer a local
  * snapshot in this situation opt in with `{ allowLocal: true }`, which surfaces
- * the snapshot via {@link QueryOnceLocalError} instead.
+ * the snapshot via {@link QueryOnceLocalError} instead. With `allowLocal` this error
+ * means that the device could not say either what it holds, and `cause` says why.
  */
 export class QueryOnceUnsettledError extends Error {
   public readonly name = 'QueryOnceUnsettledError';
   public readonly code = 'QUERY_ONCE_UNSETTLED';
   public readonly reason: QueryOnceUnsettledReason;
+  /** With `allowLocal`: why there are no local rows. */
+  public readonly cause?: unknown;
 
-  constructor(reason: QueryOnceUnsettledReason, mapName: string) {
-    super(
+  constructor(reason: QueryOnceUnsettledReason, mapName: string, cause?: unknown) {
+    const what =
       reason === 'offline'
-        ? `queryOnce("${mapName}") could not reach the server (offline). No authoritative ` +
-            `result is available. Pass { allowLocal: true } to accept the local snapshot, ` +
-            `or retry once connected.`
-        : `queryOnce("${mapName}") timed out waiting for an authoritative server response. ` +
-            `Increase { timeoutMs }, pass { allowLocal: true } to accept the local snapshot, ` +
-            `or retry.`,
+        ? 'could not reach the server (offline)'
+        : 'timed out waiting for an authoritative server response';
+    const next =
+      reason === 'offline' ? 'or retry once connected' : 'increase { timeoutMs }, or retry';
+    super(
+      `queryOnce("${mapName}") ${what}. ` +
+        (cause !== undefined
+          ? `The local storage gave no rows either: ${cause instanceof Error ? cause.message : cause}`
+          : `No authoritative result is available. ` +
+            `Pass { allowLocal: true } to accept the local snapshot, ${next}.`),
     );
+    this.cause = cause;
     this.reason = reason;
 
     if (Error.captureStackTrace) {

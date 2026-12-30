@@ -1767,7 +1767,7 @@ new TopGunClient<TSchema>(config: TopGunClientConfig)
 | Field | Type | Description |
 |---|---|---|
 | `storage` | `IStorageAdapter` | Required. Local persistence (typically `new IDBAdapter()`). |
-| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `cluster`. |
+| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `cluster`. An empty text throws, see [Single-server mode](#single-server-mode). |
 | `cluster` | `TopGunClusterConfig` | Optional. Cluster configuration. Mutually exclusive with `serverUrl`. |
 | `nodeId` | `string` | Optional. Auto-generated UUID if omitted — the generated id is always valid. If you set your own, it must not contain `:`, `\|` or `#`: the constructor throws an `Error` if it does. It must also be unique per live client instance — not shared by two tabs or two devices at once — because OR-Map entries are identified by tags built from it: two clients with one `nodeId` can make one tag for two different adds. |
 | `backoff` | `Partial<BackoffConfig>` | Optional. Reconnect backoff tuning (see [Reconnection & offline recovery](#reconnection--offline-recovery)). |
@@ -1778,7 +1778,7 @@ The constructor branches on three mutually exclusive modes:
 
 ### Local-only mode (default)
 
-When neither `serverUrl` nor `cluster` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. This is the default for offline demos, tests, and prototype apps. There is no limit of pending writes; what that costs, and what happens when you add a `serverUrl` later, is under [Backpressure](#backpressure).
+When neither `serverUrl` nor `cluster` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. The [connection state](#connection-state) stays `INITIAL`, and what needs a server, such as `queryOnce` and `confirmWrite`, says at once that the client is offline. This is the default for offline demos, tests, and prototype apps. There is no limit of pending writes; what that costs, and what happens when you add a `serverUrl` later, is under [Backpressure](#backpressure).
 
 ```typescript
 
@@ -1796,6 +1796,19 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
+```
+
+If the address comes from a setting, there are two cases to know:
+
+- **It is set but empty** (`TOPGUN_URL=` in a file, an empty secret in CI): the constructor throws an `Error`. Set the address, or leave `serverUrl` out for a client without a server.
+- **It is not set at all:** the variable is `undefined`, and that means a client without a server. Nothing throws, and the app never syncs. If your app needs a server, check the variable yourself:
+
+```typescript
+// With Vite: import.meta.env.VITE_TOPGUN_URL
+const serverUrl = process.env.TOPGUN_URL;
+if (!serverUrl) throw new Error('TOPGUN_URL is not set');
+
+const client = new TopGunClient({ serverUrl, storage: new IDBAdapter() });
 ```
 
 ### Cluster mode
@@ -2109,8 +2122,10 @@ const todos = await client.queryOnce<Todo>('todos', {
 
 - **`{ allowLocal: true }`:** still does not resolve with local data on the happy path — instead it throws a typed `QueryOnceLocalError` carrying the non-settled local snapshot on `.localData`. This keeps the distinction explicit: a normal resolve is **always** settled server data, while a caught `QueryOnceLocalError` is **always** non-settled local data. You opt in by catching it.
 
+  Offline the call waits until the device's storage has been read, at most `timeoutMs`. An empty `localData` then means that nothing stored matches. When the device cannot say what it holds, you get a `QueryOnceUnsettledError` here too, with the reason in `err.cause`: the storage could not be opened or read, it did not answer in time, or only the server can evaluate the filter (`groupBy`, `aggregations`, `cursor`). So catch both errors.
+
   ```typescript
-  import { QueryOnceLocalError } from '@topgunbuild/client';
+  import { QueryOnceLocalError, QueryOnceUnsettledError } from '@topgunbuild/client';
 
   try {
     const rows = await client.queryOnce<Todo>(
@@ -2124,6 +2139,8 @@ const todos = await client.queryOnce<Todo>('todos', {
       // err.code === 'QUERY_ONCE_LOCAL_FALLBACK'
       // err.reason is 'offline' or 'timeout'
       // err.localData: QueryResultItem<Todo>[] — the non-settled local snapshot
+    } else if (err instanceof QueryOnceUnsettledError) {
+      // neither the server nor the device could answer; err.cause says why the device could not
     }
   }
   ```
@@ -2343,10 +2360,17 @@ public getConnectionState(): SyncState
 
 Returns the current state from the connection state machine. `SyncState` is one of
 `INITIAL`, `CONNECTING`, `AUTHENTICATING`, `SYNCING`, `CONNECTED`, `DISCONNECTED`, `BACKOFF`, or
-`ERROR`. During a network outage the client cycles through `DISCONNECTED` (and reconnect backoff),
+`ERROR`. A client without a server stays `INITIAL` until it is closed. During a network outage the client cycles through `DISCONNECTED` (and reconnect backoff),
 returning to `CONNECTED` when the server is reachable again — see
 [Reconnection & offline recovery](#reconnection--offline-recovery). `ERROR` is reached only when a
 caller opted into a finite reconnect budget (`backoff.maxRetries`) and it was exhausted.
+
+On a connection to a single server, a login (`setAuthToken`, `setAuthTokenProvider`) replaces the
+connection. The state goes to `CONNECTING` in the same step, without `DISCONNECTED` before it: a `queryOnce` right after
+the login waits for the new session, and an offline sign does not flash. `DISCONNECTED` follows only if
+the new connection cannot be made. If the network is lost right after the login, the state may stay
+`CONNECTING` until the network is back. If the server does not answer the login within 15 s, the client
+gives the connection up and tries again.
 
 ### `onConnectionStateChange(listener)`
 
@@ -2975,7 +2999,7 @@ function useSearch<T = unknown>(
 ): { results: SearchResult<T>[]; loading: boolean; error: Error | null }
 ```
 
-- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. Without a connection it is `false`, also for a text typed then, and stays so until the answer: no rows and `loading: false` do not always mean that nothing matches. A client made without a `serverUrl` shows `loading: true` for any text that is not empty.
+- **`loading`** is `true` from the first render of a text until the server answers it, also when nothing matches. It ends too when the connection is lost, and does not come back on a reconnect. Without a connection it is `false`, also for a text typed then, and stays so until the answer: no rows and `loading: false` do not always mean that nothing matches. A login is not such a gap: after `setAuthToken` it is `true` until the answer, also for a text typed before the login that had no answer yet.
 - **`error`** holds the server's refusal, for example when a policy does not let the user read the map.
 - An empty text gives no rows and asks nobody. With `debounceMs` the old text and its rows stay until the delay is over.
 - Options are compared by content, so you can write them in the call.

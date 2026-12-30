@@ -6735,14 +6735,14 @@ weaker than a test.
   answer to this text and these options is due: until an answer, also an empty one or an error, and only
   in the connection states `CONNECTING`, `AUTHENTICATING`, `SYNCING` and `CONNECTED`. Once `false` it
   stays `false` until the text or the options change, also over a reconnect; so it is `false`
-  throughout for a text that came while there was no connection. No render shows the rows of another
+  throughout for a text that came while there was no connection. New credentials on an open
+  connection to a single server take the state to `CONNECTING` in the same step, so a login does not
+  end `loading`. A client without a server is `INITIAL`: nobody is asked, and it is `false`. No render shows the rows of another
   text, and an empty text gives no rows and no error.
 - **Stated limits:**
   - a frame that is malformed or too deep gets no answer, and one over the op budget gets a 429 that
     names no request: its caller waits until its own timeout or the end of the connection, and a live
     hook is `loading` until then;
-  - a client made without a server address reports `CONNECTING` for ever, so a live hook is `loading`
-    there for any text that is not empty;
   - the `limit` holds for the first answer: later matches enter without a window, also with `limit: 0`;
   - the outbound queue counts frames, not bytes: a client that does not read can hold a full queue of
     updates with their records, as with `HYBRID_SEARCH_UPDATE`;
@@ -6770,7 +6770,8 @@ weaker than a test.
   `a_search_the_server_cannot_read_is_answered_once_and_charged_once` (`websocket.rs`); at the wire,
   `tests/integration-rust/search-values.test.ts` and case C of
   `tests/integration-rust/large-response.test.ts`; the example of the search guide, which
-  `pnpm test:docs` runs; for (d), `packages/react/src/hooks/__tests__/useLiveSearch.test.tsx`.
+  `pnpm test:docs` runs; for (d), `packages/react/src/hooks/__tests__/useLiveSearch.test.tsx`, and for
+  the states it names `packages/client/src/__tests__/connectionState.test.ts`.
 - **Violation consequence:** an app reads `result.value.title` and throws; a list shows an old
   record; a refused search leaves its caller waiting for 30 s, a live one for ever; a search field
   shows a spinner that never ends, or "nothing found" before the answer.

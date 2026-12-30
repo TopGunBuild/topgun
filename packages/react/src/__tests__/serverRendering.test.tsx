@@ -19,6 +19,13 @@ const { TopGunClient } = require('@topgunbuild/client') as typeof import('@topgu
 const hooks = require('../index') as typeof import('../index');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
+/** A connection that is being made and never opens. */
+Object.assign(globalThis, {
+  WebSocket: class {
+    close() {}
+  },
+});
+
 /** A storage that holds nothing. */
 const storage = new Proxy(
   {},
@@ -61,7 +68,7 @@ const of = (read: { results: unknown[]; loading: boolean; error: Error | null })
 describe('rendering on a server', () => {
   const clients: Client[] = [];
   const newClient = () => {
-    const client = new TopGunClient({ storage, nodeId: 'page' });
+    const client = new TopGunClient({ serverUrl: 'ws://fake', storage, nodeId: 'page' });
     clients.push(client);
     return client;
   };

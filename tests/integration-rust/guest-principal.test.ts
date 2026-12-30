@@ -339,14 +339,14 @@ describe('Integration: a client switching from guest to user (TG-AUTH-001)', () 
       );
       const after = s.changes.slice(from);
       expect(after.map((ch) => ch.to)).toEqual([
-        'DISCONNECTED',
         'CONNECTING',
         'AUTHENTICATING',
         'SYNCING',
         'CONNECTED',
       ]);
+      // The new socket is open.
       expect(after[1].at - switchedAt).toBeLessThanOrEqual(2_000);
-      expect(after[4].at - switchedAt).toBeLessThanOrEqual(3_000);
+      expect(after[3].at - switchedAt).toBeLessThanOrEqual(3_000);
       expect(s.sockets).toBe(2);
 
       // Only a user may write here, so the acknowledgement names the new principal.

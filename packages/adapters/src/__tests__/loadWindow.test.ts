@@ -15,8 +15,8 @@ import {
 import { IDBAdapter } from '../IDBAdapter';
 import { followWork } from './helpers/work';
 
-jest.mock('../../../client/src/connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../../../client/src/connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('../../../client/src/__tests__/helpers/orMapHarness').Wire;
   },
 }));
@@ -88,7 +88,11 @@ describe.each(['plain', 'encrypted'])('over IndexedDB, %s', (kind) => {
     const { gate, release, cut } = gated(await open(), held);
     const wire = new Wire();
     Wire.next = wire;
-    const client = new TopGunClient({ nodeId: `device-${closing.length}`, storage: gate });
+    const client = new TopGunClient({
+      serverUrl: 'ws://wire',
+      nodeId: `device-${closing.length}`,
+      storage: gate,
+    });
     closing.push(() => client.close());
     const map = client.getORMap<string, string>(MAP);
     const seen: string[] = [];

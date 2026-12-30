@@ -108,6 +108,12 @@ let uuidCounter = 0;
   randomUUID: () => `test-uuid-${++uuidCounter}`,
 };
 
+/**
+ * Runs what is due while a login has no answer yet. Not every timer there is: a client
+ * that is not answered makes a new connection every 15 s, for ever.
+ */
+const runTimers = () => jest.advanceTimersByTimeAsync(10_000);
+
 describe('SyncEngine', () => {
   let syncEngine: SyncEngine | undefined;
   let mockStorage: jest.Mocked<IStorageAdapter>;
@@ -202,7 +208,7 @@ describe('SyncEngine', () => {
     test('should send AUTH when token is available on connect', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance();
       const authMessage = ws?.sentMessages.find((m) => m.type === 'AUTH');
@@ -242,7 +248,7 @@ describe('SyncEngine', () => {
 
     test('should reconnect immediately when token is set during backoff', async () => {
       syncEngine = new SyncEngine(config);
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance();
       ws?.close();
@@ -250,7 +256,7 @@ describe('SyncEngine', () => {
       // Before reconnect timer fires, set token
       jest.advanceTimersByTime(500); // Half of reconnect interval
       syncEngine.setAuthToken('new-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Should reconnect immediately
       expect(MockWebSocket.instances).toHaveLength(2);
@@ -261,13 +267,13 @@ describe('SyncEngine', () => {
     test('AUTH_REQUIRED after the handshake AUTH sends no second AUTH', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('my-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.sentMessages = []; // Clear initial auth
 
       ws.simulateMessage({ type: 'AUTH_REQUIRED' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // The server announces AUTH_REQUIRED before it reads anything and would read
       // a second AUTH on the socket as an in-band refresh.
@@ -277,11 +283,11 @@ describe('SyncEngine', () => {
     test('should set isAuthenticated=true on AUTH_ACK', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('my-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Verify by checking that pending operations are synced
       // (this happens after AUTH_ACK)
@@ -290,16 +296,16 @@ describe('SyncEngine', () => {
     test('should clear token on AUTH_FAIL', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('invalid-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_FAIL', error: 'Invalid token' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Token should be cleared, won't send on next AUTH_REQUIRED
       ws.sentMessages = [];
       ws.simulateMessage({ type: 'AUTH_REQUIRED' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const authMessage = ws.sentMessages.find((m) => m.type === 'AUTH');
       expect(authMessage).toBeUndefined();
@@ -310,7 +316,7 @@ describe('SyncEngine', () => {
 
       syncEngine = new SyncEngine(config);
       syncEngine.setTokenProvider(tokenProvider);
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       const authMessage = ws.sentMessages.find((m) => m.type === 'AUTH');
@@ -405,10 +411,10 @@ describe('SyncEngine', () => {
     async function authenticatedSocket(): Promise<MockWebSocket> {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       return ws;
     }
 
@@ -436,7 +442,7 @@ describe('SyncEngine', () => {
     test('should send QUERY_SUB after AUTH_ACK', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const mockQuery = {
         id: 'query-1',
@@ -452,7 +458,7 @@ describe('SyncEngine', () => {
       const ws = MockWebSocket.getLastInstance()!;
       ws.sentMessages = [];
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const querySub = ws.sentMessages.find((m) => m.type === 'QUERY_SUB');
       expect(querySub).toBeDefined();
@@ -477,7 +483,7 @@ describe('SyncEngine', () => {
           cursorStatus: 'none',
         },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Verify onResult is called with 'server' source parameter, the optional
       // merkleRootHash and the snapshot's stamps (none here)
@@ -513,7 +519,7 @@ describe('SyncEngine', () => {
           type: 'UPDATE',
         },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       expect(query.onUpdate).toHaveBeenCalledWith('user1', { name: 'Bob' }, undefined);
     });
@@ -535,7 +541,7 @@ describe('SyncEngine', () => {
           changeType: 'LEAVE',
         },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       expect(query.onUpdate).toHaveBeenCalledWith('user1', null, undefined);
     });
@@ -560,15 +566,15 @@ describe('SyncEngine', () => {
     async function handleShowingRows() {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const handle = new QueryHandle<any>(syncEngine, 'users', {});
       const results: unknown[] = [];
       handle.subscribe((rows) => results.push(rows));
-      await jest.runAllTimersAsync();
+      await runTimers();
       // The server knows the subscription only by the id its QUERY_SUB carried.
       const sub = ws.sentMessages.filter((m) => m.type === 'QUERY_SUB').pop();
       const wireId: string = sub.payload.queryId;
@@ -577,7 +583,7 @@ describe('SyncEngine', () => {
         type: 'QUERY_RESP',
         payload: { queryId: wireId, results: [{ key: 'user1', value: { name: 'Alice' } }] },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
       expect(handle.getSnapshot().map((row) => row._key)).toEqual(['user1']);
       return { ws, handle, results, wireId };
     }
@@ -595,7 +601,7 @@ describe('SyncEngine', () => {
           code: 'QUERY_LIVE_AGGREGATE_UNSUPPORTED',
         },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       expect(handle.getSnapshot().map((row) => row._key)).toEqual(['user1']);
       expect(results).toEqual([]);
@@ -630,11 +636,11 @@ describe('SyncEngine', () => {
     test('should send TOPIC_SUB when subscribing to topic', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       ws.sentMessages = [];
 
       const mockHandle = { onMessage: jest.fn() };
@@ -673,11 +679,11 @@ describe('SyncEngine', () => {
     test('should send TOPIC_PUB when publishing', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       ws.sentMessages = [];
 
       syncEngine.publishTopic('chat-room', { text: 'Hi!' });
@@ -704,11 +710,11 @@ describe('SyncEngine', () => {
     test('should send TOPIC_UNSUB when unsubscribing', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       ws.sentMessages = [];
 
       syncEngine.unsubscribeFromTopic('chat-room');
@@ -723,11 +729,11 @@ describe('SyncEngine', () => {
     test('should send LOCK_REQUEST', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       ws.sentMessages = [];
 
       const lockPromise = syncEngine.requestLock('my-lock', 'req-1', 10000);
@@ -742,7 +748,7 @@ describe('SyncEngine', () => {
         type: 'LOCK_GRANTED',
         payload: { requestId: 'req-1', fencingToken: 42 },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const result = await lockPromise;
       expect(result.fencingToken).toBe(42);
@@ -751,11 +757,11 @@ describe('SyncEngine', () => {
     test('should handle lock request timeout', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // ttl=5000 → response timeout = max(5000 + 5000, 5000) = 10000ms
       const lockPromise = syncEngine.requestLock('my-lock', 'req-1', 5000);
@@ -769,11 +775,11 @@ describe('SyncEngine', () => {
     test('should use TTL-coordinated response timeout for long-TTL lock request', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // ttl=60000 → response timeout = max(60000 + 5000, 5000) = 65000ms
       const lockPromise = syncEngine.requestLock('my-lock', 'req-long', 60000);
@@ -794,11 +800,11 @@ describe('SyncEngine', () => {
     test('should send LOCK_RELEASE', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
       ws.sentMessages = [];
 
       const releasePromise = syncEngine.releaseLock('my-lock', 'req-2', 42);
@@ -813,7 +819,7 @@ describe('SyncEngine', () => {
         type: 'LOCK_RELEASED',
         payload: { requestId: 'req-2', success: true },
       });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const result = await releasePromise;
       expect(result).toBe(true);
@@ -1164,7 +1170,7 @@ describe('SyncEngine', () => {
 
       // Simulate AUTH_ACK → drives to CONNECTED and flushes queue.
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Queue should be flushed
       expect(syncEngine.getTopicQueueStatus().size).toBe(0);
@@ -1366,18 +1372,18 @@ describe('SyncEngine', () => {
     test('PONG message with raw numeric timestamp must not poison the HLC', async () => {
       syncEngine = new SyncEngine(config);
       syncEngine.setAuthToken('test-token');
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       const ws = MockWebSocket.getLastInstance()!;
 
       // Authenticate
       ws.simulateMessage({ type: 'AUTH_ACK' });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Simulate PONG — has a flat numeric `timestamp` field, not an HLC Timestamp struct.
       // Before the fix, this poisoned the HLC with NaN via Number(undefined).
       ws.simulateMessage({ type: 'PONG', timestamp: 1709712000000, serverTime: 1709712000001 });
-      await jest.runAllTimersAsync();
+      await runTimers();
 
       // Record an operation — its timestamp comes from the HLC.
       // If HLC were poisoned, millis would be NaN.

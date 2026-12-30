@@ -28,8 +28,8 @@ import { logger } from '../utils/logger';
 import { Disk, ServerModel, Storage, Wire, settle } from './helpers/orMapHarness';
 import type { Frame, StorageCall } from './helpers/orMapHarness';
 
-jest.mock('../connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('./helpers/orMapHarness').Wire;
   },
 }));
@@ -199,7 +199,11 @@ class Schedule {
       }
     };
     Wire.next = this.wire;
-    this.client = new TopGunClient({ nodeId: `device-${this.sessions}`, storage: this.storage });
+    this.client = new TopGunClient({
+      serverUrl: 'ws://wire',
+      nodeId: `device-${this.sessions}`,
+      storage: this.storage,
+    });
     if (this.chance(0.6)) this.openMap();
     await settle(1);
   }

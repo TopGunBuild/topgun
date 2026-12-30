@@ -12,8 +12,8 @@ import { logger } from '../utils/logger';
 import { Disk, ServerModel, Storage, Wire, settle } from './helpers/orMapHarness';
 import type { Frame } from './helpers/orMapHarness';
 
-jest.mock('../connection/NullConnectionProvider', () => ({
-  get NullConnectionProvider() {
+jest.mock('../connection/SingleServerProvider', () => ({
+  get SingleServerProvider() {
     return jest.requireActual('./helpers/orMapHarness').Wire;
   },
 }));
@@ -86,7 +86,11 @@ const clients: TopGunClient[] = [];
 function start(storage: IStorageAdapter) {
   const wire = new Wire();
   Wire.next = wire;
-  const client = new TopGunClient({ nodeId: `device-${clients.length}`, storage });
+  const client = new TopGunClient({
+    serverUrl: 'ws://wire',
+    nodeId: `device-${clients.length}`,
+    storage,
+  });
   clients.push(client);
   return { client, wire };
 }

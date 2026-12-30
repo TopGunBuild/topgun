@@ -244,7 +244,6 @@ describe('switching principal on an open socket', () => {
     expect(next.auths()).toEqual([jwt('u1', 900)]);
     expect(ws.auths()).toEqual([jwt('g1', 900)]);
     expect(states).toEqual([
-      SyncState.DISCONNECTED,
       SyncState.CONNECTING,
       SyncState.AUTHENTICATING,
       SyncState.SYNCING,
@@ -265,7 +264,6 @@ describe('switching principal on an open socket', () => {
     expect(userProvider).toHaveBeenCalledTimes(1);
     expect(next.auths()).toEqual([jwt('u1', 900)]);
     expect(states).toEqual([
-      SyncState.DISCONNECTED,
       SyncState.CONNECTING,
       SyncState.AUTHENTICATING,
       SyncState.SYNCING,
