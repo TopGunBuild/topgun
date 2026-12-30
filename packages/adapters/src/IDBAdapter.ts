@@ -272,6 +272,23 @@ export class IDBAdapter implements IStorageAdapter {
     await db.put('meta_store', { key, value });
   }
 
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as setMeta
+  async setMetaIfAbsent(key: string, value: any): Promise<any> {
+    return this.queueOrExecute(async (db) => {
+      const [stored] = await this.atomically(db, ['meta_store'], (tx) => {
+        const store = tx.objectStore('meta_store');
+        const look = async () => {
+          const present = (await store.get(key))?.value;
+          if (present != null) return present;
+          await store.put({ key, value });
+          return value;
+        };
+        return [look()];
+      });
+      return stored;
+    });
+  }
+
   /**
    * Issues requests in one write transaction. All of them take effect or, when one cannot
    * be issued or fails, none, and the promise rejects with the first error.

@@ -12,6 +12,7 @@ const STORAGE_CALLS = [
   'put',
   'remove',
   'setMeta',
+  'setMetaIfAbsent',
   'batchPut',
   'appendOpLog',
   'commitWrite',

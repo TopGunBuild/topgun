@@ -225,10 +225,9 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
 
   /**
    * Resolve the KDF salt + iteration count. An existing record must validate or
-   * we fail closed (never regenerate over it). On genuine first use we create and
-   * persist a random salt, then re-read it: if a concurrent instance won the
-   * write (last-write-wins adapters), we adopt the persisted params so both
-   * instances converge on the same key instead of orphaning each other's data.
+   * we fail closed (never regenerate over it). On genuine first use we create a
+   * random salt and store it in one step that keeps the salt another instance (a
+   * second tab) stored meanwhile: what that one sealed can be read only with it.
    */
   private async loadOrCreateKdfParams(
     webcrypto: Crypto,
@@ -240,9 +239,12 @@ export class EncryptedStorageAdapter implements IStorageAdapter {
       return parsePersistedKdf(persisted);
     }
 
-    // Genuine first use: create, persist, then re-read to settle any race.
     const salt = webcrypto.getRandomValues(new Uint8Array(SALT_BYTES));
     const params: PersistedKdfParams = { v: 1, salt, iterations: defaultIterations };
+    if (this.wrapped.setMetaIfAbsent) {
+      return parsePersistedKdf(await this.wrapped.setMetaIfAbsent(SALT_META_KEY, params));
+    }
+    // An adapter without that step can still lose the race; reading back makes it rarer.
     await this.wrapped.setMeta(SALT_META_KEY, params);
     const confirmed = await this.wrapped.getMeta(SALT_META_KEY);
     return parsePersistedKdf(confirmed ?? params);
