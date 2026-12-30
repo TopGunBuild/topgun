@@ -70,15 +70,30 @@ impl<'a> EvalContext<'a> {
 /// predicate contains a `value_ref` pointing to the `auth` namespace.
 #[must_use]
 pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
+    evaluate_node(predicate, ctx, &CLIENT_PATTERNS)
+}
+
+/// Evaluates the condition of a policy. The patterns written in it are the
+/// administrator's; one it refers to by `value_ref` is a client's.
+pub(crate) fn evaluate_policy_condition(condition: &PredicateNode, ctx: &EvalContext) -> bool {
+    evaluate_node(condition, ctx, &POLICY_PATTERNS)
+}
+
+/// `written` holds for the patterns that stand in the predicate itself.
+fn evaluate_node(predicate: &PredicateNode, ctx: &EvalContext, written: &PatternLimits) -> bool {
     match predicate.op {
         // L2 combinators
         PredicateOp::And => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
-            children.iter().all(|child| evaluate_predicate(child, ctx))
+            children
+                .iter()
+                .all(|child| evaluate_node(child, ctx, written))
         }
         PredicateOp::Or => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
-            children.iter().any(|child| evaluate_predicate(child, ctx))
+            children
+                .iter()
+                .any(|child| evaluate_node(child, ctx, written))
         }
         PredicateOp::Not => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
@@ -86,13 +101,13 @@ pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool 
                 // Vacuously true if no children
                 true
             } else {
-                !evaluate_predicate(&children[0], ctx)
+                !evaluate_node(&children[0], ctx, written)
             }
         }
         // Null-check operators (don't require a value field)
         PredicateOp::IsNull | PredicateOp::IsNotNull => evaluate_null_check(predicate, ctx),
         // L1 leaf operators (require attribute + value)
-        _ => evaluate_leaf(predicate, ctx),
+        _ => evaluate_leaf(predicate, ctx, written),
     }
 }
 
@@ -188,7 +203,7 @@ pub fn execute_query(entries: Vec<(String, rmpv::Value)>, query: &Query) -> Vec<
 /// Attribute lookup uses dot-path traversal to support nested fields (e.g., `"address.city"`).
 /// Comparison value is resolved from `value_ref` (if set) or `value` field. If `value_ref`
 /// cannot be resolved (unknown namespace or missing field), the predicate returns `false`.
-fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
+fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext, written: &PatternLimits) -> bool {
     let Some(attribute) = &predicate.attribute else {
         return false;
     };
@@ -200,10 +215,12 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
     };
 
     // Resolve comparison value: value_ref takes precedence over value
+    let mut limits = written;
     let expected = if let Some(ref_str) = &predicate.value_ref {
         let Some(resolved) = resolve_value_ref(ref_str, ctx) else {
             return false;
         };
+        limits = &CLIENT_PATTERNS;
         resolved
     } else if let Some(val) = &predicate.value {
         val.clone()
@@ -224,8 +241,8 @@ fn evaluate_leaf(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
             compare_ordered(&actual, &expected),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
-        PredicateOp::Like => evaluate_like(&actual, &expected),
-        PredicateOp::Regex => evaluate_regex(&actual, &expected),
+        PredicateOp::Like => evaluate_like(&actual, &expected, limits),
+        PredicateOp::Regex => evaluate_regex(&actual, &expected, limits),
         PredicateOp::In => evaluate_in(&actual, &expected),
         PredicateOp::Between => evaluate_between(&actual, &expected),
         PredicateOp::ContainsAll => evaluate_contains_all(&actual, &expected),
@@ -284,22 +301,36 @@ fn evaluate_null_check(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
     }
 }
 
-/// How long the text of a pattern may be. Its size is only known once it is read, and
-/// reading takes up to some 13 KiB for each byte of it.
-const MAX_PATTERN_TEXT: usize = 8 * 1024;
+/// What a pattern may take; above it, it matches nothing.
+struct PatternLimits {
+    /// Bytes of its text. Its size is only known once it is read, and reading takes up
+    /// to some 13 KiB for each byte.
+    text: usize,
+    /// Bytes compiled.
+    compiled: usize,
+}
 
-/// How many bytes a pattern may take compiled.
-const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
+const CLIENT_PATTERNS: PatternLimits = PatternLimits {
+    text: 8 * 1024,
+    compiled: 2 * 1024 * 1024,
+};
 
-/// Compiles a pattern of a client; `None` when it does not compile or is above a limit.
-/// It means what it means to `regex::Regex`, which is a cover of the same matcher but
-/// does not bound what matching takes.
-fn pattern_matcher(pattern: &str) -> Option<meta::Regex> {
-    if pattern.len() > MAX_PATTERN_TEXT {
+/// Those of `regex::Regex`. A deny policy whose pattern matches nothing denies nothing, so
+/// a pattern an administrator wrote is not held to less.
+const POLICY_PATTERNS: PatternLimits = PatternLimits {
+    text: usize::MAX,
+    compiled: 10 * 1024 * 1024,
+};
+
+/// Compiles a pattern; `None` when it does not compile or is above a limit. It means what
+/// it means to `regex::Regex`, which is a cover of the same matcher but does not bound
+/// what matching takes.
+fn pattern_matcher(pattern: &str, limits: &PatternLimits) -> Option<meta::Regex> {
+    if pattern.len() > limits.text {
         return None;
     }
     let config = meta::Config::new()
-        .nfa_size_limit(Some(MAX_PATTERN_BYTES))
+        .nfa_size_limit(Some(limits.compiled))
         // Nobody asks for the groups, and the slowest matcher would keep them for each
         // state.
         .which_captures(WhichCaptures::Implicit)
@@ -312,7 +343,7 @@ fn pattern_matcher(pattern: &str) -> Option<meta::Regex> {
 ///
 /// `%` matches any sequence of characters; `_` matches exactly one character.
 /// Matching is case-insensitive to align with TS client behaviour.
-fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
+fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value, limits: &PatternLimits) -> bool {
     let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
         return false;
     };
@@ -323,19 +354,19 @@ fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
     let regex_str = escaped.replace('%', ".*").replace('_', ".");
     let full_pattern = format!("^(?i){regex_str}$");
 
-    pattern_matcher(&full_pattern).is_some_and(|matcher| matcher.is_match(text))
+    pattern_matcher(&full_pattern, limits).is_some_and(|matcher| matcher.is_match(text))
 }
 
 /// Evaluates REGEX pattern matching (case-sensitive by default).
 ///
 /// Users may embed `(?i)` in the pattern for case-insensitive matching.
 /// A pattern that does not compile or is above a limit matches nothing.
-fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
+fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value, limits: &PatternLimits) -> bool {
     let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
         return false;
     };
 
-    pattern_matcher(pattern).is_some_and(|matcher| matcher.is_match(text))
+    pattern_matcher(pattern, limits).is_some_and(|matcher| matcher.is_match(text))
 }
 
 /// Evaluates IN operator with bidirectional array membership.
@@ -1073,7 +1104,7 @@ mod tests {
     #[test]
     fn matching_a_pattern_takes_little_memory() {
         let pattern = format!(r"\b\w{}[0-9]", "()".repeat(1_000));
-        let matcher = pattern_matcher(&pattern).expect("compiles");
+        let matcher = pattern_matcher(&pattern, &CLIENT_PATTERNS).expect("compiles");
         for text in ["é ".repeat(600), "é ".repeat(30)] {
             let mut cache = matcher.create_cache();
             let input = Input::new(&text).earliest(true);

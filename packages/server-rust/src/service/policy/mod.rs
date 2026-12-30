@@ -224,7 +224,7 @@ impl PolicyEvaluator {
         map_name: &str,
         data: &rmpv::Value,
     ) -> PolicyDecision {
-        use crate::service::domain::predicate::{evaluate_predicate, EvalContext};
+        use crate::service::domain::predicate::{evaluate_policy_condition, EvalContext};
 
         // Admin principals bypass all policy checks.
         if let Some(p) = principal {
@@ -270,7 +270,7 @@ impl PolicyEvaluator {
                     auth: auth_value.as_ref(),
                     data,
                 };
-                if !evaluate_predicate(condition, &ctx) {
+                if !evaluate_policy_condition(condition, &ctx) {
                     continue;
                 }
             }
@@ -543,5 +543,112 @@ mod tests {
             .await;
         // No effective policies -> default deny
         assert_eq!(decision, PolicyDecision::Deny);
+    }
+
+    // -- Patterns in conditions --
+
+    use topgun_core::messages::base::PredicateOp;
+
+    fn pattern_condition(op: PredicateOp, pattern: &str) -> PredicateNode {
+        PredicateNode {
+            op,
+            attribute: Some("t".to_string()),
+            value: Some(pattern.into()),
+            ..Default::default()
+        }
+    }
+
+    /// What a server decides whose only policy with `effect` has `condition`. Beside a
+    /// deny stands an allow without one.
+    async fn decide(
+        effect: PolicyEffect,
+        condition: PredicateNode,
+        principal: Option<&topgun_core::Principal>,
+        data: &rmpv::Value,
+    ) -> PolicyDecision {
+        let policy = |id: &str, effect, condition| PermissionPolicy {
+            id: id.to_string(),
+            map_pattern: "*".to_string(),
+            action: PermissionAction::Read,
+            effect,
+            condition,
+        };
+        let mut policies = vec![policy("conditional", effect, Some(condition))];
+        if effect == PolicyEffect::Deny {
+            policies.push(policy("rest", PolicyEffect::Allow, None));
+        }
+        PolicyEvaluator::new(make_store_with(policies))
+            .evaluate(principal, PermissionAction::Read, "m", data)
+            .await
+    }
+
+    /// The administrator wrote it, so it is not held to the limits of a client's pattern.
+    #[tokio::test]
+    async fn a_pattern_written_in_a_policy_has_limits_of_its_own() {
+        let letters = "a".repeat(8 * 1024 + 1);
+        let commented = format!("{:c<8193}", "(?x)^a.#");
+        for (op, pattern, text) in [
+            (PredicateOp::Regex, commented.as_str(), "ab"),
+            (PredicateOp::Like, &letters, &letters),
+            (PredicateOp::Regex, r"^\w{150}$", &letters[..150]),
+            (PredicateOp::Like, &"_".repeat(4_000), &letters[..4_000]),
+        ] {
+            let what = &pattern[..8];
+            let record = |t: &str| rmpv::Value::Map(vec![("t".into(), t.into())]);
+            for principal in [None, Some(&user_principal())] {
+                for (text, matches) in [(text, true), ("-", false)] {
+                    let condition = pattern_condition(op.clone(), pattern);
+                    let data = record(text);
+                    let allow =
+                        decide(PolicyEffect::Allow, condition.clone(), principal, &data).await;
+                    let deny = decide(PolicyEffect::Deny, condition, principal, &data).await;
+                    assert_eq!(allow == PolicyDecision::Allow, matches, "allow {what}");
+                    assert_eq!(deny == PolicyDecision::Deny, matches, "deny {what}");
+                }
+            }
+        }
+        // Above 10 MiB compiled it matches nothing.
+        let data = rmpv::Value::Map(vec![("t".into(), letters[..400].into())]);
+        let condition = pattern_condition(PredicateOp::Regex, r"^\w{400}$");
+        let allow = decide(PolicyEffect::Allow, condition, None, &data).await;
+        assert_eq!(allow, PolicyDecision::Deny);
+    }
+
+    /// A record or a token holds it, and a client writes those.
+    #[tokio::test]
+    async fn a_pattern_a_policy_refers_to_is_held_to_the_limits_of_a_client() {
+        let letters = "a".repeat(8 * 1024 + 1);
+        let commented = format!("{:c<8193}", "(?x)^a.#");
+        for (op, pattern, text, matches) in [
+            (PredicateOp::Regex, "^a.$", "ab", true),
+            (PredicateOp::Regex, &commented, "ab", false),
+            (PredicateOp::Like, &letters, &letters, false),
+            (PredicateOp::Regex, r"^\w{150}$", &letters[..150], false),
+            (
+                PredicateOp::Like,
+                &"_".repeat(4_000),
+                &letters[..4_000],
+                false,
+            ),
+        ] {
+            let principal = topgun_core::Principal {
+                id: pattern.to_string(),
+                ..user_principal()
+            };
+            let data = rmpv::Value::Map(vec![
+                ("t".into(), text.into()),
+                ("pattern".into(), pattern.into()),
+            ]);
+            for from in ["data.pattern", "auth.id"] {
+                let condition = PredicateNode {
+                    value_ref: Some(from.to_string()),
+                    // The reference wins over it.
+                    ..pattern_condition(op.clone(), pattern)
+                };
+                let allow = decide(PolicyEffect::Allow, condition, Some(&principal), &data).await;
+                let what = &pattern[..4];
+                assert_eq!(allow == PolicyDecision::Allow, matches, "{what} by {from}");
+            }
+        }
     }
 }
