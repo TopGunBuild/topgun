@@ -2,7 +2,7 @@ import { toStorable } from '@topgunbuild/core';
 import type { LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import { IStorageAdapter, OpLogEntry, StorageMutation } from '@topgunbuild/client';
 import { openDB } from 'idb';
-import type { IDBPDatabase } from 'idb';
+import type { IDBPDatabase, IDBPTransaction } from 'idb';
 
 /** The name the client opens its storage with. */
 const CLIENT_DB_NAME = 'topgun_offline_db';
@@ -125,14 +125,21 @@ export class IDBAdapter implements IStorageAdapter {
     }
   }
 
-  /** The open database, once it is; `undefined` while `initialize()` was not called. */
-  private async ready(): Promise<IDBPDatabase | undefined> {
+  /**
+   * The database, once it is open: that of the open which runs now, not the one a close()
+   * and a new initialize() put in its place. An application may open the storage any time
+   * later. An answer until then would say that nothing is stored: the client would send new
+   * writes before the stored ones, and an encrypted store would get a new salt over the one
+   * its data was sealed with (TG-SYNC-004 (f)).
+   */
+  private async ready(): Promise<IDBPDatabase> {
     if (this.unavailable) throw this.unavailable.error;
-    return this.opening;
+    return this.opening ?? this.firstOpen;
   }
 
   /**
-   * Waits for the database to be open. Rejects if it could not be opened, or was closed.
+   * Waits for the database to be open, for ever if nobody calls `initialize()`. Rejects if
+   * it could not be opened, or was closed.
    */
   async waitForReady(): Promise<void> {
     await this.ready();
@@ -185,24 +192,19 @@ export class IDBAdapter implements IStorageAdapter {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- return type includes `any` to cover metadata keys that are not LWWRecord or ORMapRecord (e.g. raw meta values)
   async get<V>(key: string): Promise<LWWRecord<V> | ORMapRecord<V>[] | any | undefined> {
     const db = await this.ready();
-    const value = (await db?.get('kv_store', key))?.value;
+    const value = (await db.get('kv_store', key))?.value;
     return Array.isArray(value) ? value.map(readable) : readable(value);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- meta values have no fixed schema; callers store arbitrary primitives (strings, numbers, booleans) under meta keys
   async getMeta(key: string): Promise<any> {
     const db = await this.ready();
-    const result = await db?.get('meta_store', key);
+    const result = await db.get('meta_store', key);
     return result?.value;
   }
 
   async getPendingOps(): Promise<OpLogEntry[]> {
-    // An application may open the storage any time after it built the client. An empty
-    // answer until then would say that no op is stored, and the client would send new
-    // writes before the stored ones (TG-SYNC-004 (f)).
-    if (this.unavailable) throw this.unavailable.error;
-    // The open that runs now, not the one a close() and a new initialize() put in its place.
-    const db = await (this.opening ?? this.firstOpen);
+    const db = await this.ready();
     const all = await db.getAll('op_log');
     // The published 2.0.0 kept acknowledged rows and marked them `synced: 1`. No load
     // returns such a row, so nothing else would ever delete it. This version writes only
@@ -230,20 +232,11 @@ export class IDBAdapter implements IStorageAdapter {
 
   async getAllKeys(): Promise<string[]> {
     const db = await this.ready();
-    return ((await db?.getAllKeys('kv_store')) as string[]) || [];
+    return (await db.getAllKeys('kv_store')) as string[];
   }
 
   async getAllMetaKeys(): Promise<string[]> {
     const db = await this.ready();
-    if (!db) {
-      // Throw rather than silently return [] — the caller (SyncEngine's held-map
-      // snapshot) treats the result as the COMPLETE universe of persisted OR-Map
-      // stores for its covering-epoch ACK barrier. An empty answer from an
-      // unavailable database would look like "no persisted stores" and let the
-      // ACK advance past stores this device actually holds; the throw routes
-      // into the engine's fail-closed path (ACKs suppressed for the connection).
-      throw new Error('IDBAdapter.getAllMetaKeys called before database is ready');
-    }
     return (await db.getAllKeys('meta_store')) as string[];
   }
 
@@ -279,19 +272,41 @@ export class IDBAdapter implements IStorageAdapter {
     await db.put('meta_store', { key, value });
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- batch put accepts a mixed-value map; values are serialised by IDB structured clone regardless of shape
-  async batchPut(entries: Map<string, any>): Promise<void> {
-    return this.queueOrExecute((db) => this.batchPutInternal(db, entries));
+  /**
+   * Issues requests in one write transaction. All of them take effect or, when one cannot
+   * be issued or fails, none, and the promise rejects with the first error.
+   */
+  private async atomically<T>(
+    db: IDBPDatabase,
+    stores: string[],
+    issue: (tx: IDBPTransaction<unknown, string[], 'readwrite'>) => Array<Promise<T>>,
+  ): Promise<T[]> {
+    const tx = db.transaction(stores, 'readwrite');
+    // It rejects beside the request that failed, and nobody else would handle that.
+    tx.done.catch(() => undefined);
+    try {
+      const results = await Promise.all(issue(tx));
+      await tx.done;
+      return results;
+    } catch (err) {
+      try {
+        // A value that cannot be stored throws and leaves the transaction to commit the rest.
+        tx.abort();
+      } catch {
+        // It has ended by itself.
+      }
+      throw err;
+    }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- internal batchPut mirrors the public signature; values are stored as-is by IDB structured clone
-  private async batchPutInternal(db: IDBPDatabase, entries: Map<string, any>): Promise<void> {
-    const tx = db.transaction('kv_store', 'readwrite');
-
-    await Promise.all(
-      Array.from(entries.entries()).map(([key, value]) => tx.store.put({ key, value })),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- batch put accepts a mixed-value map; values are serialised by IDB structured clone regardless of shape
+  async batchPut(entries: Map<string, any>): Promise<void> {
+    await this.queueOrExecute((db) =>
+      this.atomically(db, ['kv_store'], (tx) => {
+        const store = tx.objectStore('kv_store');
+        return Array.from(entries, ([key, value]) => store.put({ key, value }));
+      }),
     );
-    await tx.done;
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- op log entries arrive as OpLogEntry but IStorageAdapter.appendOpLog signature uses any to stay storage-backend agnostic
@@ -334,15 +349,10 @@ export class IDBAdapter implements IStorageAdapter {
   // One transaction for all ids: every row goes, or none does and the promise rejects.
   private async deleteOpsInternal(db: IDBPDatabase, ids: number[]): Promise<void> {
     if (ids.length === 0) return;
-    const tx = db.transaction('op_log', 'readwrite');
-    try {
-      for (const id of ids) void tx.store.delete(id);
-    } catch (err) {
-      tx.abort();
-      await tx.done.catch(() => undefined);
-      throw err;
-    }
-    await tx.done;
+    await this.atomically(db, ['op_log'], (tx) => {
+      const store = tx.objectStore('op_log');
+      return ids.map((id) => store.delete(id));
+    });
   }
 
   async commitWrite(mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number> {
@@ -357,21 +367,20 @@ export class IDBAdapter implements IStorageAdapter {
     mutations: StorageMutation[],
     op: Omit<OpLogEntry, 'id'>,
   ): Promise<number> {
-    const storeNames = new Set<'kv_store' | 'meta_store'>(['kv_store']);
-    for (const m of mutations) {
-      storeNames.add(m.store === 'meta' ? 'meta_store' : 'kv_store');
-    }
-    const tx = db.transaction([...storeNames, 'op_log'], 'readwrite');
-    for (const m of mutations) {
-      const store = tx.objectStore(m.store === 'meta' ? 'meta_store' : 'kv_store');
-      if (m.type === 'remove') {
-        await store.delete(m.key);
-      } else {
-        await store.put({ key: m.key, value: m.value });
-      }
-    }
-    const id = (await tx.objectStore('op_log').add({ ...op, synced: 0 })) as number;
-    await tx.done;
-    return id;
+    const storeOf = (m: StorageMutation) => (m.store === 'meta' ? 'meta_store' : 'kv_store');
+    const results = await this.atomically<IDBValidKey | void>(
+      db,
+      [...new Set(['kv_store', ...mutations.map(storeOf), 'op_log'])],
+      (tx) => [
+        ...mutations.map((m) => {
+          const store = tx.objectStore(storeOf(m));
+          return m.type === 'remove'
+            ? store.delete(m.key)
+            : store.put({ key: m.key, value: m.value });
+        }),
+        tx.objectStore('op_log').add({ ...op, synced: 0 }),
+      ],
+    );
+    return results[mutations.length] as number;
   }
 }
