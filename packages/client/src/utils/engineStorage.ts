@@ -4,7 +4,7 @@ import { logger } from './logger';
 /** The calls the client makes of its storage once somebody has opened it. */
 export type StorageCalls = Omit<
   IStorageAdapter,
-  'initialize' | 'close' | 'waitForReady' | 'markOpsSynced'
+  'initialize' | 'close' | 'waitForReady' | 'markOpsSynced' | 'setMetaIfAbsent'
 >;
 
 /**

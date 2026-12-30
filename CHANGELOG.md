@@ -548,6 +548,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens again on a second `initialize` now ends in `topgun_offline_db` also in an app that opened it
   itself under another name and never called `client.start()`: that app's data then looks gone, until
   the adapter ignores the second call.
+- **Fixed (client, adapters): an encrypted store keeps its key.** A store made with
+  `EncryptedStorageAdapter.fromPassphrase` could get a new salt over the one it had, and everything
+  stored before was then unreadable. It happened when the adapter was used before `initialize()`, and
+  when two tabs opened a new store at the same moment. Now the salt is stored only if there is none. A
+  salt that was replaced before this release cannot be brought back.
+- **Fixed (client): `EncryptedStorageAdapter.close()` waits for the writes made before it.** One that
+  was still being encrypted was refused by the closed database.
+- **Fixed (adapters): `commitWrite` and `batchPut` of `IDBAdapter` store everything or nothing.** If
+  one entry could not be stored, the entries before it stayed, a record without its pending operation
+  among them, so it was never sent. A failed call also left an unhandled rejection.
+- **Changed (adapters): `IDBAdapter` answers no read before its database is open.** A read made before
+  `initialize()` answered that nothing is stored. Now it waits, and rejects if the open fails. If you use
+  the adapter without a client, call `initialize()`, or its reads never end.
+- **Added (client): the optional `IStorageAdapter.setMetaIfAbsent(key, value)`.** It stores the value if
+  the key has none and returns the one that is stored, in one atomic step. An adapter without it works
+  as before, but two tabs that open a new encrypted store at once can still lose one tab's data.
 - **Fixed (client): stored writes are kept, ordered and sent in the order they were made
   (`TG-SYNC-004` (f)).** While the client read the writes an earlier session had stored, it already
   sent new ones. A newer write of a key could reach the server before the stored older one, and the

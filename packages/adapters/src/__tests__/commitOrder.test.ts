@@ -481,6 +481,31 @@ describe('writes behind a slow encryption', () => {
     expect(handed.mock.calls[0][0]).toEqual([{ type: 'remove', key: 'k', store: 'kv' }]);
   });
 
+  it('close() waits for the writes made before it, and they are stored', async () => {
+    const calls = [sealed.put('k', 'a'), commit('c', 'x')];
+    let isClosed = false;
+    const closed = sealed.close().then(() => (isClosed = true));
+    const late = expect(sealed.put('late', 1)).rejects.toThrow('closed');
+    await settle(5);
+    expect(isClosed).toBe(false);
+    await endInReverse();
+    await Promise.all([...calls, closed, late]);
+    // Not awaited: what is asked from here on is asked of the database opened again.
+    void sealed.initialize(dbName);
+    expect(await sealed.get('k')).toBe('a');
+    expect(await storedOps(sealed)).toEqual([['c', 'x']]);
+    expect(await sealed.getAllKeys()).toEqual(['k', `${MAP}:c`]);
+  });
+
+  it('opened again while close() waits for a write: it is open afterwards', async () => {
+    const write = sealed.put('k', 'a');
+    const closed = sealed.close();
+    const reopened = sealed.initialize(dbName);
+    await endInReverse();
+    await Promise.all([write, closed, reopened]);
+    expect(await sealed.get('k')).toBe('a');
+  });
+
   it('a write is handed over while the one before it is still being stored', async () => {
     let stored!: () => void;
     const storing = new Promise<void>((resolve) => (stored = resolve));

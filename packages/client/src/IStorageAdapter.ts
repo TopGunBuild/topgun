@@ -78,6 +78,14 @@ export interface IStorageAdapter {
   getMeta(key: string): Promise<any>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- meta values have no fixed schema; callers store arbitrary primitives under meta keys
   setMeta(key: string, value: any): Promise<void>;
+  /**
+   * Stores the value if the key has none, and returns the one that is stored then. It is one
+   * atomic step over all connections to the store, another tab's included; a stored `null`
+   * or `undefined` counts as none. Optional: without it, two first uses of one encrypted
+   * store at the same moment can each make a key, and what one of them stored is lost.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as setMeta
+  setMetaIfAbsent?(key: string, value: any): Promise<any>;
 
   // Batch
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- batch put accepts a mixed-value map; values are stored by IDB structured clone regardless of shape

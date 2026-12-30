@@ -348,6 +348,25 @@ describe('EncryptedStorageAdapter', () => {
     expect(await adapter.get('k1')).toEqual({ v: 1 });
   });
 
+  it('has the salt stored by setMetaIfAbsent, and does not offer it itself', async () => {
+    const setMeta = jest.spyOn(mockAdapter, 'setMeta');
+    const stored = { v: 1, salt: new Uint8Array(16).fill(7), iterations: 600000 };
+    const setMetaIfAbsent = jest.fn(async (key: string) => {
+      // Another tab was first.
+      mockAdapter.meta.set(key, stored);
+      return stored;
+    });
+    const wrapped = Object.assign(mockAdapter, { setMetaIfAbsent });
+    const adapter = await EncryptedStorageAdapter.fromPassphrase(wrapped, 'pw');
+    await adapter.put('k1', 1);
+    expect(setMetaIfAbsent).toHaveBeenCalledTimes(1);
+    expect(setMeta).not.toHaveBeenCalled();
+    const other = await EncryptedStorageAdapter.fromPassphrase(wrapped, 'pw');
+    expect(await other.get('k1')).toBe(1);
+    // It would seal the salt of an adapter wrapped around this one.
+    expect('setMetaIfAbsent' in adapter).toBe(false);
+  });
+
   it('should reject an empty passphrase', async () => {
     await expect(EncryptedStorageAdapter.fromPassphrase(mockAdapter, '')).rejects.toThrow(
       'non-empty string',
