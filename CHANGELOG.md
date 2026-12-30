@@ -562,7 +562,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `initialize()` answered that nothing is stored. Now it waits, and rejects if the open fails. If you use
   the adapter without a client, call `initialize()`, or its reads never end.
 - **Changed (breaking, client): an empty `serverUrl` throws.** `new TopGunClient({ serverUrl: '' })`, for
-  example from `VITE_TOPGUN_URL=` in a file or an empty secret, made a client without a server: the app
+  example from `TOPGUN_URL=` in a file or an empty secret, made a client without a server: the app
   worked and never synced. Set the address, or leave `serverUrl` out if you want no server. A variable
   that is not set at all gives `undefined`, which still means "no server": check it yourself if your app
   needs one. `TopGunMCPServer` with an empty `topgunUrl` throws too.

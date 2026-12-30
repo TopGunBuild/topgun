@@ -78,12 +78,13 @@ const client = new TopGunClient({
 
 If the address comes from a setting, there are two cases to know:
 
-- **It is set but empty** (`VITE_TOPGUN_URL=` in a file, an empty secret in CI): the constructor throws an `Error`. Set the address, or leave `serverUrl` out for a client without a server.
+- **It is set but empty** (`TOPGUN_URL=` in a file, an empty secret in CI): the constructor throws an `Error`. Set the address, or leave `serverUrl` out for a client without a server.
 - **It is not set at all:** the variable is `undefined`, and that means a client without a server. Nothing throws, and the app never syncs. If your app needs a server, check the variable yourself:
 
 ```typescript
-const serverUrl = import.meta.env.VITE_TOPGUN_URL;
-if (!serverUrl) throw new Error('VITE_TOPGUN_URL is not set');
+// With Vite: import.meta.env.VITE_TOPGUN_URL
+const serverUrl = process.env.TOPGUN_URL;
+if (!serverUrl) throw new Error('TOPGUN_URL is not set');
 
 const client = new TopGunClient({ serverUrl, storage: new IDBAdapter() });
 ```
