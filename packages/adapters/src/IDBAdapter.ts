@@ -398,6 +398,8 @@ export class IDBAdapter implements IStorageAdapter {
         tx.objectStore('op_log').add({ ...op, synced: 0 }),
       ],
     );
-    return results[mutations.length] as number;
+    // The op-log add is always the last request, so its id is the last result: do not
+    // read `mutations.length` again after the await, where a caller could have changed it.
+    return results[results.length - 1] as number;
   }
 }

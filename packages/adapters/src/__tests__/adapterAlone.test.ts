@@ -170,6 +170,15 @@ describe('a write of several entries that fails', () => {
     expect(await content()).toEqual({ ...NOTHING, ops: ['first'] });
   });
 
+  it('commitWrite returns the op-log id even if the caller empties the array right after', async () => {
+    const adapter = await openAdapter();
+    const mutations = [kv('m:k', 1)];
+    const id = adapter.commitWrite(mutations, opOf('k'));
+    // A caller that reuses the array must not change which id comes back.
+    mutations.length = 0;
+    expect(await id).toBe((await adapter.getPendingOps())[0].id);
+  });
+
   it.each<[string, Write]>([
     ['commitWrite', (a) => a.commitWrite([kv('a', 1), kv('b', 2)], opOf('a'))],
     [
