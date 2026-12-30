@@ -197,6 +197,23 @@ describe('QueryManager', () => {
   });
 
   describe('runLocalQuery', () => {
+    it('gives a row for a stored 0, empty text and false, and none for a removed record', async () => {
+      const values = { zero: 0, empty: '', no: false, removed: null, unset: undefined };
+      mockStorage.getAllKeys.mockResolvedValue(Object.keys(values).map((key) => `m:${key}`));
+      mockStorage.get.mockImplementation(async (key: string) => ({
+        value: values[key.slice(2) as keyof typeof values],
+        timestamp: { millis: 1, counter: 0, nodeId: 'n' },
+      }));
+      const engine = {
+        subscribeToQuery: jest.fn(),
+        unsubscribeFromQuery: jest.fn(),
+        runLocalQuery: queryManager.runLocalQuery.bind(queryManager),
+      } as unknown as SyncEngine;
+      const handle = new QueryHandle<any>(engine, 'm', {});
+      const first = await new Promise((resolve) => handle.subscribe(resolve));
+      expect(first).toEqual([{ _key: 'empty' }, { _key: 'no' }, { _key: 'zero' }]);
+    });
+
     it('should return matching records from storage', async () => {
       mockStorage.getAllKeys.mockResolvedValue(['users:1', 'users:2', 'users:3']);
       mockStorage.get.mockImplementation(async (key: string) => {
