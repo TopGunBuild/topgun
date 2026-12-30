@@ -4,6 +4,7 @@ module.exports = {
   roots: ['<rootDir>/src'],
   setupFilesAfterEnv: [],
   testRegex: '(/__tests__/.*|(\\.|/)(test|spec))\\.tsx?$',
+  testPathIgnorePatterns: ['/node_modules/', '/__tests__/helpers/'],
   moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json', 'node'],
   moduleNameMapper: {
     '^@topgunbuild/client$': '<rootDir>/../client/src/index.ts',
