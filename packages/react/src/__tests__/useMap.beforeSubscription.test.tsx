@@ -147,6 +147,15 @@ describe.each(hooks)('$hook', ({ use, write, receive, remove }) => {
     cleanup();
   });
 
+  it('hears the map of the new name, and the old one no more', () => {
+    const { show } = mount(use);
+    show('two');
+    act(() => receive('one', 'old'));
+    expect(renders).toEqual(['']);
+    act(() => receive('two', 'new'));
+    expect(renders).toEqual(['', 'k,new']);
+  });
+
   it('renders once more for all that came before the subscription', () => {
     mount(use, (name) => {
       write(name, 'a');
