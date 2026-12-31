@@ -2795,7 +2795,7 @@ function useQuery<T = any>(
 
 It does not come back until the client, the map or the filter changes, also not after a lost connection. So without a connection an empty list with `loading: false` means only that this device has nothing to show for the query. While the client is connected there is no time limit: `loading` waits for a slow server. A login does not end it: after `setAuthToken` on an open connection it stays `true` until the answer, or until the new connection cannot be made.
 
-Once `loading` has ended, an empty list can be shown before the server has answered. The usual case: the query was opened without a connection, and the connection has just come back. To know whether the server has answered, subscribe with the client: `client.query('todos').subscribe((rows, meta) => …)` gives `meta.settled`, which is `true` once the server has answered. See [`{ settled }`](/docs/reference/client#knowing-when-a-result-is-authoritative--subscribe--settled-).
+Once `loading` has ended, an empty list can be shown before the server has answered. The usual case: the query was opened without a connection, and the connection has just come back. To know whether the server has answered, subscribe with the client: `client.query('todos').subscribe((rows, meta) => …)` gives `meta.settled`, which is `true` once the server has answered. See [`{ settled }`](/docs/reference/client#knowing-when-a-result-is-authoritative--subscribe--settled).
 
 Pagination example:
 
