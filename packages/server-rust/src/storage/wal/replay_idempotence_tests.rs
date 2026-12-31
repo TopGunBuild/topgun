@@ -434,10 +434,18 @@ async fn stale_stamped_remove_over_a_newer_value_is_discarded() {
             removed: false,
         },
     };
-    replay_stale(&root, &case, "stale stamped Remove")
+    let node = replay_stale(&root, &case, "stale stamped Remove").await;
+
+    // Alone too, through the one-frame path: there the store's own refusal of
+    // a lower version does not stand behind the gate.
+    let before = records_and_versions(&node);
+    let store = node.dyn_store();
+    WalRecovery::replay_entry(&store, &case.frames[1], 0, true)
         .await
-        .close()
-        .await;
+        .expect("a replay of one frame");
+    assert_eq!(records_and_versions(&node), before);
+    drop(store);
+    node.close().await;
 }
 
 /// A removed key's version row is its tombstone: a stale Store below it is
