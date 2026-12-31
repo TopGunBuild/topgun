@@ -1,8 +1,9 @@
 /**
  * Hybrid search does what its page says (TG-SRCH-002), against the release
- * binary: it works on a map without any index, a search that could never find
- * anything is an error in fixed words, and a live search asks the embedding
- * provider once. The provider is a local HTTP server.
+ * binary: a predicate restricts every result and `k` counts them, once and live,
+ * it works on a map without any index, a search that could never find anything is
+ * an error in fixed words, and a live search asks the embedding provider once.
+ * The provider is a local HTTP server.
  */
 
 import * as fs from 'fs';
@@ -143,38 +144,219 @@ async function seed(client: TopGunClient, mapName: string) {
 
 const keysOf = (rows: { key: string }[]) => rows.map((row) => row.key).sort();
 
+/** Every combination of the three methods. */
+const COMBINATIONS: HybridSearchMethod[][] = [
+  ['fullText'],
+  ['exact'],
+  ['semantic'],
+  ['exact', 'fullText'],
+  ['fullText', 'semantic'],
+  ['exact', 'semantic'],
+  ['exact', 'fullText', 'semantic'],
+];
+
+/** A server that embeds the titles of `docs` itself. */
+const EMBEDDING = {
+  TOPGUN_EMBEDDING_PROVIDER: 'deterministic',
+  TOPGUN_EMBEDDING_DIMENSION: String(DIMENSION),
+  TOPGUN_VECTOR_MAPS: JSON.stringify({ docs: { fields: ['title'], dimension: DIMENSION } }),
+};
+
+/** Waits until `count` records have their vector, which comes after their write. */
+async function embedded(client: TopGunClient, count: number) {
+  await waitUntil(
+    async () => {
+      const options = { methods: ['semantic' as const], k: 100 };
+      return (await client.hybridSearch('docs', TEXT, options)).length === count;
+    },
+    20_000,
+    50,
+  );
+}
+
+describe('Integration: the predicate restricts every result (Rust Server)', () => {
+  /** The rows of a live search end as those of a fresh one. */
+  async function endsAsAFreshSearch(
+    client: TopGunClient,
+    handle: { getResults: () => unknown[] },
+    options: { methods: HybridSearchMethod[]; k: number; predicate: typeof TECH },
+  ) {
+    const fresh = async () => JSON.stringify(await client.hybridSearch('docs', TEXT, options));
+    const live = () => JSON.stringify(handle.getResults());
+    await waitUntil(async () => (await fresh()) === live(), 5_000, 50).catch(() => {});
+    expect(handle.getResults()).toEqual(await client.hybridSearch('docs', TEXT, options));
+  }
+
+  test('each combination of methods, once and in the first live answer', async () => {
+    const { port } = await startServer(EMBEDDING);
+    const client = await connect(port);
+    const { tech } = await seed(client, 'docs');
+    await embedded(client, 70);
+    const withText = tech.filter((key) => key.startsWith('d'));
+    const wrong: unknown[] = [];
+    for (const methods of COMBINATIONS) {
+      const all = methods.join() === 'fullText' ? withText : tech;
+      for (const k of [50, 5]) {
+        const options = { methods, k, predicate: TECH };
+        const handle = client.hybridSearchSubscribe<Doc>('docs', TEXT, options);
+        const once = await client.hybridSearch('docs', TEXT, options);
+        await waitUntil(() => handle.getSnapshotMeta().answered, ANSWER_WITHIN_MS, 5);
+        const answers = { once, live: handle.getResults() };
+        for (const [kind, rows] of Object.entries(answers)) {
+          const keys = keysOf(rows);
+          const right =
+            k === 50
+              ? keys.join() === all.join()
+              : keys.length === 5 && keys.every((key) => all.includes(key));
+          const held = rows.every(({ value }) => (value as Doc)?.category === 'tech');
+          if (!right || !held) wrong.push({ methods, k, kind, keys });
+        }
+        handle.dispose();
+      }
+    }
+    expect(wrong).toEqual([]);
+
+    // Ranks are counted among the records that match, although others rank before them.
+    const five = await client.hybridSearch('docs', TEXT, { k: 5, predicate: TECH });
+    expect(five.map((row) => row.score)).toEqual([61, 62, 63, 64, 65].map((n) => 1 / n));
+
+    const text = await client.hybridSearch('docs', TEXT, { methods: ['fullText'], k: 50 });
+    const search = await client.search('docs', TEXT, { limit: 50 });
+    expect(text).toHaveLength(50);
+    expect(text.map((row) => row.key)).toEqual(search.map((row) => row.key));
+  }, 60_000);
+
+  test('live: a record enters, changes, leaves with the predicate and enters again', async () => {
+    const { port } = await startServer(EMBEDDING);
+    const client = await connect(port);
+    const { map } = await seed(client, 'docs');
+    await embedded(client, 70);
+    const live = COMBINATIONS.map((methods) => {
+      const options = { methods, k: 100, predicate: TECH };
+      const handle = client.hybridSearchSubscribe<Doc>('docs', TEXT, options);
+      const seen = new Set<string>();
+      handle.subscribe((rows) => rows.forEach((row) => seen.add(row.key)));
+      return { name: methods.join('+'), handle, seen };
+    });
+    for (const { handle } of live) {
+      await waitUntil(() => handle.getSnapshotMeta().answered, ANSWER_WITHIN_MS, 5);
+    }
+    /** The names of the searches for which `holds` does not come true in time. */
+    const failing = async (holds: (one: (typeof live)[number]) => boolean) => {
+      await waitUntil(() => live.every(holds), 5_000, 5).catch(() => {});
+      return live.filter((one) => !holds(one)).map((one) => one.name);
+    };
+    const row = (one: (typeof live)[number]) =>
+      one.handle.getResults().find(({ key }) => key === 'z1')?.value;
+
+    // Written first, so whatever it would do has happened when `z1` is there.
+    map.set('z2', { title: `${TEXT} z`, category: 'food' });
+    map.set('z1', { title: `${TEXT} one`, category: 'tech' });
+    expect(await failing((one) => row(one)?.title === `${TEXT} one`)).toEqual([]);
+    map.set('z1', { title: `${TEXT} two`, category: 'tech' });
+    expect(await failing((one) => row(one)?.title === `${TEXT} two`)).toEqual([]);
+    map.set('z1', { title: `${TEXT} two`, category: 'food' });
+    expect(await failing((one) => row(one) === undefined)).toEqual([]);
+    map.set('z1', { title: `${TEXT} three`, category: 'tech' });
+    expect(await failing((one) => row(one)?.title === `${TEXT} three`)).toEqual([]);
+    expect(live.filter((one) => one.seen.has('z2')).map((one) => one.name)).toEqual([]);
+  }, 60_000);
+
+  test('live: a better match takes the place of the last one', async () => {
+    const { port } = await startServer();
+    const client = await connect(port);
+    const { map } = await seed(client, 'docs');
+    const options = { methods: ['fullText' as const], k: 3, predicate: TECH };
+    const handle = client.hybridSearchSubscribe<Doc>('docs', TEXT, options);
+    await waitUntil(() => handle.getSnapshotMeta().answered, ANSWER_WITHIN_MS, 5);
+    const before = handle.getResults().map((row) => row.key);
+    expect(handle.getResults().map((row) => row.value?.category)).toEqual(Array(3).fill('tech'));
+    map.set('best', { title: TEXT, category: 'tech' });
+    const keys = () => handle.getResults().map((row) => row.key);
+    await waitUntil(() => keys().includes('best'), ANSWER_WITHIN_MS, 5);
+    expect(keys()).toEqual(['best', ...before.slice(0, 2)]);
+    await endsAsAFreshSearch(client, handle, options);
+  });
+
+  test('live, 200 of 300 matches: many writes at the top keep the connection', async () => {
+    const { port } = await startServer();
+    const client = await connect(port);
+    const map = client.getMap<string, Doc>('docs');
+    const body = 'pad '.repeat(250);
+    for (let i = 0; i < 300; i++) {
+      map.set(`k${i}`, { title: `${TEXT} ${body}${i}`, category: 'tech' });
+    }
+    await client.confirmWrite('docs', 'k299');
+
+    const states: string[] = [];
+    client.onConnectionStateChange((event) => states.push(event.to));
+    const options = { methods: ['fullText' as const], k: 200, predicate: TECH };
+    const handle = client.hybridSearchSubscribe<Doc>('docs', TEXT, options);
+    await waitUntil(() => handle.getSnapshotMeta().answered, ANSWER_WITHIN_MS, 5);
+    expect(handle.getResults()).toHaveLength(200);
+    for (let i = 0; i < 20; i++) {
+      map.set(`top${i}`, { title: `${TEXT} ${'a '.repeat(20 - i)}`, category: 'tech' });
+      const entered = () => handle.getResults().some((row) => row.key === `top${i}`);
+      await waitUntil(entered, 5_000, 5);
+    }
+    // All rows change places at once: 200 leave and 200 enter.
+    for (let i = 0; i < 200; i++) map.set(`best${i}`, { title: TEXT, category: 'tech' });
+    const best = () => handle.getResults().filter((row) => row.key.startsWith('best'));
+    await waitUntil(() => best().length === 200, 10_000, 10).catch(() => {});
+    expect(keysOf(handle.getResults())).toEqual(keysOf(best()));
+    expect(best()).toHaveLength(200);
+    await endsAsAFreshSearch(client, handle, options);
+    expect(states).toEqual([]);
+  }, 60_000);
+
+  test('live: a write that changes no row sends no frame', async () => {
+    const { port } = await startServer();
+    const client = await connect(port);
+    const { map } = await seed(client, 'docs');
+    const watcher = await connectRaw(port);
+    const payload = { mapName: 'docs', queryText: '', methods: ['exact'], predicate: TECH, k: 200 };
+    watcher.send({ type: 'HYBRID_SEARCH_SUB', payload: { subscriptionId: 'quiet', ...payload } });
+    const answer = await watcher.waitForMessage('HYBRID_SEARCH_RESP', ANSWER_WITHIN_MS);
+    expect(answer.payload.results).toHaveLength(30);
+    const updates = () =>
+      watcher.messages
+        .filter((m) => m.type === 'HYBRID_SEARCH_UPDATE')
+        .map(({ payload: { key, changeType } }) => `${changeType} ${key}`);
+    for (let i = 0; i < 5; i++) {
+      map.set(`food${i}`, { title: `${TEXT} ${i}`, category: 'food' });
+      await client.confirmWrite('docs', `food${i}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    map.set('last', { title: 'gardening', category: 'tech' });
+    await waitUntil(() => updates().includes('ENTER last'), 5_000, 5);
+    expect(updates()).toEqual(['ENTER last']);
+  }, 30_000);
+});
+
 describe('Integration: hybrid search needs no index on the server (Rust Server)', () => {
   test('exact, fullText and both, once and live, on a default server', async () => {
     const { port } = await startServer();
     const client = await connect(port);
     const { map, tech } = await seed(client, 'docs');
 
-    const cases: [HybridSearchMethod[], (keys: string[]) => void][] = [
-      [
-        ['fullText'],
-        (keys) => {
-          expect(keys).toHaveLength(10);
-          expect(keys.filter((key) => !key.startsWith('d'))).toEqual([]);
-        },
-      ],
-      [['exact'], (keys) => expect(keys).toEqual(tech)],
-      [['exact', 'fullText'], (keys) => expect(keys).toEqual(expect.arrayContaining(tech))],
+    const withText = tech.filter((key) => key.startsWith('d'));
+    const cases: [HybridSearchMethod[], string[]][] = [
+      [['fullText'], withText],
+      [['exact'], tech],
+      [['exact', 'fullText'], tech],
     ];
-    const live = cases.map(([methods, holds]) => {
-      // The text part alone, because `tech` is a condition of `exact`.
-      const options = methods.includes('exact')
-        ? { methods, k: 50, predicate: TECH }
-        : { methods, k: 10 };
-      return { holds, options, handle: client.hybridSearchSubscribe<Doc>('docs', TEXT, options) };
+    const live = cases.map(([methods, wanted]) => {
+      const options = { methods, k: 50, predicate: TECH };
+      return { wanted, options, handle: client.hybridSearchSubscribe<Doc>('docs', TEXT, options) };
     });
-    for (const { holds, options, handle } of live) {
-      holds(keysOf(await client.hybridSearch('docs', TEXT, options)));
+    for (const { wanted, options, handle } of live) {
+      const once = await client.hybridSearch('docs', TEXT, options);
+      expect([options.methods, keysOf(once)]).toEqual([options.methods, wanted]);
       await waitUntil(() => handle.getSnapshotMeta().answered, ANSWER_WITHIN_MS, 5);
       expect(handle.getSnapshotMeta().error).toBeNull();
-      holds(keysOf(handle.getResults()));
+      expect([options.methods, keysOf(handle.getResults())]).toEqual([options.methods, wanted]);
     }
 
-    // The shortest record that holds the text ranks first.
     map.set('new', { title: TEXT, category: 'tech' });
     for (const { handle, options } of live) {
       const row = () => handle.getResults().find(({ key }) => key === 'new');
