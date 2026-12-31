@@ -188,8 +188,10 @@ pub struct SyncService {
 /// (live connections × maps synced per connection) and drains fully as
 /// connections close — not by live-connection count alone. No TTL/LRU: an
 /// eviction-based bound could drop an in-progress session under load and re-open
-/// a narrowed TODO-544. The outer key is the connection, so a disconnect visits
-/// nothing of any other connection.
+/// a narrowed TODO-544.
+///
+/// The outer key is the connection, so a disconnect visits nothing of any other
+/// connection.
 ///
 /// Besides the sessions the registry keeps, per `(map_name, ConnectionId)`, the
 /// epoch the connection's current OR sync round was fixed at (TG-MRK-002). It is
