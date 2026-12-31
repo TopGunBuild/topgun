@@ -186,6 +186,38 @@ describe('one sync init per open map and connection', () => {
     },
   );
 
+  test.each(KINDS)(
+    '%s: an init whose connection is lost while it is handed over goes on the next connection',
+    async (kind) => {
+      const session = start();
+      const { wire, engine } = session;
+      const map = open(session, kind, 'early');
+      await settle(8);
+      const beginNote = jest.spyOn(engine.orMapStorage, 'beginNote');
+      let left = 1;
+      wire.onSend = (frame) => {
+        // The transport takes the frame and reports the loss before it returns.
+        if (frame.type === INIT[kind] && left-- > 0) wire.lose();
+      };
+      wire.admit();
+      await settle(8);
+      expect(inits(session, kind, 'early')).toBe(1);
+      expect(engine.askedMaps.has(map)).toBe(false);
+      expect(beginNote).not.toHaveBeenCalled();
+      wire.admit();
+      await settle(8);
+      expect(inits(session, kind, 'early')).toBe(2);
+
+      left = 1;
+      open(session, kind, 'late');
+      await settle(8);
+      expect(inits(session, kind, 'late')).toBe(1);
+      wire.admit();
+      await settle(8);
+      expect(inits(session, kind, 'late')).toBe(2);
+    },
+  );
+
   test('an OR-Map opened after the read of the held maps failed is asked for, on the next connection only after its read', async () => {
     jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
     const session = start();

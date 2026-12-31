@@ -2164,9 +2164,11 @@ export class SyncEngine {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as in the registry of the maps
   private syncLwwMap(mapName: string, map: LWWMap<any, any>): void {
     if (this.askedMaps.has(map)) return;
-    if (this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp)) {
-      this.askedMaps.add(map);
-    }
+    const connection = this.connectionGeneration;
+    const sent = this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
+    // A transport may report the loss of the connection before it returns: the mark would
+    // then belong to the next one, which has not asked.
+    if (sent && this.connectionGeneration === connection) this.askedMaps.add(map);
   }
 
   /**
@@ -2184,6 +2186,8 @@ export class SyncEngine {
     const map = this.maps.get(mapName);
     if (this.connectionGeneration !== connection || !map || this.askedMaps.has(map)) return;
     if (!this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp)) return;
+    // Lost while the init was handed over, as in syncLwwMap.
+    if (this.connectionGeneration !== connection) return;
     this.askedMaps.add(map);
     if (this.webSocketManager.getConnectionProvider().transport !== 'http') {
       this.orMapStorage.beginNote(mapName);
