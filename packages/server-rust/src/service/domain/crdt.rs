@@ -18228,7 +18228,7 @@ mod tests {
         }
 
         /// A delivery that panics is contained: its ticket and counts are given
-        /// back, the map's query holders lose an owed event (`fanout_failed`),
+        /// back, the map's receivers lose an owed event (`fanout_failed`),
         /// and the lane delivers its next entry.
         #[tokio::test]
         async fn a_panicking_entry_is_contained_and_the_lane_goes_on() {

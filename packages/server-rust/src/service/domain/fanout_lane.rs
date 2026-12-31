@@ -667,7 +667,7 @@ fn describe_metrics() {
     );
     metrics::describe_counter!(
         LANE_PANICS_COUNTER,
-        "Fan-out entries whose delivery panicked; the map's query holders were disconnected"
+        "Fan-out entries whose delivery panicked; the map's receivers were disconnected"
     );
     metrics::describe_histogram!(
         LANE_FENCE_WAIT_HISTOGRAM,
@@ -763,7 +763,7 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
         tracing::error!(
             map = %payload.map_name,
             key = %payload.key,
-            "a fan-out entry's delivery panicked; disconnecting the map's query holders"
+            "a fan-out entry's delivery panicked; disconnecting the map's receivers"
         );
         for id in &registry.subscribers(&payload.map_name).connection_ids {
             if let Some(handle) = entry.connections.get(*id) {
