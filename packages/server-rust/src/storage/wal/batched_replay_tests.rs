@@ -345,6 +345,10 @@ impl MapDataStore for FaultStore {
     fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
         self.inner.reclaim_record_versions(watermarks)
     }
+
+    async fn load_removed(&self, map: &str, key: &str) -> anyhow::Result<Option<Timestamp>> {
+        self.inner.load_removed(map, key).await
+    }
 }
 
 /// A store-mode node whose WAL replays into a [`FaultStore`].
@@ -2346,4 +2350,110 @@ async fn c90_crash_loop() {
 #[ignore = "50 kills per policy; run on its own with --ignored"]
 async fn c90_crash_loop_long() {
     run_crash_loops("c90_crash_loop_long", 50).await;
+}
+
+// ---------------------------------------------------------------------------
+// A stamped remove survives SIGKILL
+// ---------------------------------------------------------------------------
+
+/// The store and the WAL of `root` over RocksDB, opened as the server does.
+#[cfg(feature = "rocksdb")]
+fn open_rocks_node(root: &Path) -> (Arc<dyn MapDataStore>, Arc<WalWriter>) {
+    use crate::storage::datastores::rocks_engine::{OpenMode, RocksConfig, RocksKvEngine};
+    let engine = RocksKvEngine::open(
+        &root.join("engine.rocksdb"),
+        OpenMode::CreateNew,
+        &RocksConfig::production(64 * 1024 * 1024, -1),
+    )
+    .expect("the engine opens");
+    let store: Arc<dyn MapDataStore> =
+        Arc::new(EngineMapDataStore::open(Arc::new(engine)).expect("the store opens"));
+    let wal =
+        WalWriter::open_over_store(root.join("wal"), WalFsyncPolicy::PerOp, Arc::clone(&store))
+            .expect("the store-mode WAL opens");
+    wal.test_hold_collection_task(true);
+    (store, wal)
+}
+
+/// A process killed with SIGKILL after it acknowledged a stamped remove —
+/// before the remove was flushed, and after it was stored but before its
+/// frame was collected — comes back with the key gone and the same stamp.
+#[cfg(feature = "rocksdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stamped_remove_survives_sigkill_before_the_flush_and_before_the_collection() {
+    const TEST: &str =
+        "a_stamped_remove_survives_sigkill_before_the_flush_and_before_the_collection";
+    let at = Timestamp {
+        millis: 1_700_000_000_123,
+        counter: 7,
+        node_id: "server-1".to_string(),
+    };
+    if let Some((scenario, path)) = child_spec() {
+        let (store, wal) = open_rocks_node(&path);
+        let wb = crate::storage::datastores::WriteBehindDataStore::new_with_wal(
+            store,
+            crate::storage::datastores::WriteBehindConfig {
+                flush_interval_ms: 600_000,
+                ..crate::storage::datastores::WriteBehindConfig::default()
+            },
+            Some(crate::storage::datastores::WalBootstrap {
+                wal: wal as Arc<dyn Wal>,
+                sequence_start: 1,
+            }),
+        );
+        for key in ["k", "other"] {
+            wb.add(MAP, key, &lww("v", 1), 0).await.expect("put");
+        }
+        super::store_mode_tests::flush_idle(&wb).await;
+        wb.remove_marked(MAP, "k", 0, Some(&at), None)
+            .await
+            .expect("remove");
+        if scenario == "stored" {
+            super::store_mode_tests::flush_idle(&wb).await;
+        }
+        std::fs::write(path.join("ready"), b"").expect("ready marker");
+        // The parent kills this process; the end of the sleep is a failure.
+        tokio::time::sleep(CHILD_DEADLINE).await;
+        panic!("the parent did not kill the child");
+    }
+
+    for (scenario, frames) in [("buffered", 1), ("stored", 0)] {
+        let root = Root::new();
+        let mut child = spawn_child(TEST, scenario, &root.path);
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        while !root.path.join("ready").exists() {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                panic!("{scenario}: the child ended by itself with {status:?}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{scenario}: the child never got ready");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill().expect("SIGKILL the child");
+        child.wait().expect("reap the child");
+
+        let (store, wal) = open_rocks_node(&root.path);
+        let partition = crate::storage::map_data_store::wal_partition(MAP, "k");
+        assert_eq!(
+            wal.unapplied(partition).await.expect("unapplied").len(),
+            frames,
+            "{scenario}: the frames a start replays"
+        );
+        for _ in 0..2 {
+            WalRecovery::new(Arc::clone(&wal), Vec::new())
+                .run(Arc::clone(&store))
+                .await
+                .expect("recovery");
+            assert_eq!(store.load(MAP, "k").await.expect("load"), None);
+            assert_eq!(
+                store.load_removed(MAP, "k").await.expect("load_removed"),
+                Some(at.clone()),
+                "{scenario}"
+            );
+        }
+        assert!(store.load(MAP, "other").await.expect("load").is_some());
+    }
 }

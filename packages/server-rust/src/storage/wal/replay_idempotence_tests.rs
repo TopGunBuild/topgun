@@ -4,7 +4,7 @@
 //!
 //! Every test runs over a real store-mode [`EngineMapDataStore`] and judges a
 //! replay by the engine's own bytes: the primary records (`0x10`) and the
-//! record versions (`0x12`). The watermark is pinned by an earlier write the
+//! record versions (`0x12`) and the removed keys (`0x13`). The watermark is pinned by an earlier write the
 //! store refuses (a poisoned value of another key of the same partition), so
 //! the frames above it stay in the replay window after recovery and can be
 //! replayed again.
@@ -25,7 +25,9 @@ use super::store_mode_tests::{keys_in, lww, store_frame, wal_partition, Root, MA
 use super::tests::delta_frame;
 use super::{OrDelta, WalEntry, WalOp, WalRecovery, WalStorePayload};
 use crate::service::domain::crdt::{apply_or_delta, normalize_to_or_map};
-use crate::storage::datastores::engine_store::{KS_MAP_BY_NAME, KS_PRIMARY, KS_RECORD_VERSION};
+use crate::storage::datastores::engine_store::{
+    KS_MAP_BY_NAME, KS_PRIMARY, KS_RECORD_VERSION, KS_REMOVED,
+};
 use crate::storage::map_data_store::{FlushCommit, KeyVersion, MapDataStore, PutValue, StoreWrite};
 use crate::storage::record::RecordValue;
 
@@ -34,13 +36,18 @@ use crate::storage::record::RecordValue;
 /// engine compares their version rows with.
 const P: u32 = 7;
 
-/// The primary records and the record versions of the node's engine: what an
-/// idempotent replay must leave byte for byte.
+/// The primary records, the record versions and the removed keys of the node's
+/// engine: what an idempotent replay must leave byte for byte.
 fn records_and_versions(node: &FaultNode) -> BTreeMap<Vec<u8>, Vec<u8>> {
     node.engine
         .dump()
         .into_iter()
-        .filter(|(k, _)| matches!(k.first(), Some(&KS_PRIMARY | &KS_RECORD_VERSION)))
+        .filter(|(k, _)| {
+            matches!(
+                k.first(),
+                Some(&KS_PRIMARY | &KS_RECORD_VERSION | &KS_REMOVED)
+            )
+        })
         .collect()
 }
 
@@ -65,6 +72,14 @@ fn legacy_frame(key: &str, text: &str, millis: u64, sequence: u64) -> WalEntry {
         Some(ts(millis)),
         sequence,
     )
+}
+
+/// The frame of a remove the server stamped at `millis`.
+fn stamped_remove_frame(key: &str, millis: u64, sequence: u64) -> WalEntry {
+    WalEntry {
+        timestamp: Some(ts(millis)),
+        ..remove_frame(key, sequence)
+    }
 }
 
 fn add(key: &str, tag: &str, sequence: u64) -> WalEntry {
@@ -185,6 +200,18 @@ fn kinds(k: &str) -> Vec<Kind> {
         Kind {
             name: "Remove",
             frames: vec![store_frame(k, &lww("a", 10), 3), remove_frame(k, 4)],
+            value: None,
+            version: KeyVersion {
+                seq: 4,
+                removed: true,
+            },
+        },
+        Kind {
+            name: "Remove with a stamp",
+            frames: vec![
+                store_frame(k, &lww("a", 10), 3),
+                stamped_remove_frame(k, 20, 4),
+            ],
             value: None,
             version: KeyVersion {
                 seq: 4,
@@ -358,6 +385,56 @@ async fn stale_remove_over_a_newer_value_is_discarded() {
         },
     };
     replay_stale(&root, &case, "stale Remove")
+        .await
+        .close()
+        .await;
+}
+
+/// The replay of a Remove frame leaves the stamp the frame carries and
+/// removes the record; one without a stamp removes and leaves none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_remove_leaves_the_stamp_of_its_frame() {
+    let (h, pin, k) = three_keys();
+    for (frame, stamp) in [
+        (stamped_remove_frame(&k, 20, 4), Some(ts(20))),
+        (remove_frame(&k, 4), None),
+    ] {
+        let root = Root::new();
+        let node = FaultNode::open(&root);
+        node.append(P, &store_frame(&h, &lww("h", 1), 1)).await;
+        node.append(P, &pin_frame(&pin, 2)).await;
+        node.append(P, &store_frame(&k, &lww("a", 10), 3)).await;
+        node.append(P, &frame).await;
+        let node = restart(node, &root).await;
+        node.recover().await.expect("recovery");
+        let removed = node.store.inner.load_removed(MAP, &k).await;
+        assert_eq!(
+            (node.load(&k).await, removed.expect("load_removed")),
+            (None, stamp)
+        );
+        node.close().await;
+    }
+}
+
+/// A stale stamped Remove over a newer value the store holds is discarded
+/// like one without a stamp: the version gate knows no exception.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_stamped_remove_over_a_newer_value_is_discarded() {
+    let (_, _, k) = three_keys();
+    let root = Root::new();
+    let case = Stale {
+        flushed: vec![(Some(lww("a", 9)), 3), (None, 4), (Some(lww("b", 30)), 5)],
+        frames: vec![
+            store_frame(&k, &lww("a", 9), 3),
+            stamped_remove_frame(&k, 20, 4),
+        ],
+        value: Some(lww("b", 30)),
+        version: KeyVersion {
+            seq: 5,
+            removed: false,
+        },
+    };
+    replay_stale(&root, &case, "stale stamped Remove")
         .await
         .close()
         .await;
