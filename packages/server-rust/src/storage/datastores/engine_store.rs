@@ -195,8 +195,8 @@ const LEAF_BATCH_SIZE: usize = 1024;
 /// as the redb store's.
 const DEFAULT_SCAN_BATCH_COST: u64 = 8 * 1024 * 1024;
 
-/// The most version or removed-key rows a reclaim deletes per hold of the commit lock, so
-/// a large reclaim never stalls a commit for long.
+/// The most version or removed-key rows a reclaim deletes per hold of the
+/// commit lock, so a large reclaim never stalls a commit for long.
 const RECLAIM_CHUNK: usize = 1_000;
 
 /// How long a removed key is remembered, by the stamp of its remove.
@@ -214,6 +214,9 @@ pub(crate) struct RemovedLimits {
     pub(crate) rows_per_map: u64,
     /// The most rows one call walks over.
     pub(crate) rows_per_call: usize,
+    /// The bytes of keys and values after which one call stops: the keys it
+    /// is to delete are held in memory, and a key can be long.
+    pub(crate) bytes_per_call: usize,
     /// The least time between the beginnings of two walks.
     pub(crate) walk_every_ms: u64,
 }
@@ -223,6 +226,7 @@ impl RemovedLimits {
     pub(crate) const PRODUCTION: Self = Self {
         rows_per_map: 1_000_000,
         rows_per_call: 50_000,
+        bytes_per_call: 8 * 1024 * 1024,
         walk_every_ms: 60 * 60 * 1_000,
     };
 }
@@ -2111,35 +2115,32 @@ impl<E: KvEngine> EngineMapDataStore<E> {
         Ok(())
     }
 
-    /// Deletes those rows of `candidates` that `dead` still holds for, in
-    /// chunks of at most [`RECLAIM_CHUNK`] per hold of the commit lock. Each
-    /// row is read again under the lock, so a commit that rewrote one since
-    /// the caller read it keeps it. Not synced: a row a crash brings back is
-    /// dead, and a later reclaim drops it again.
-    fn delete_dead_rows(
+    /// Deletes those rows of `candidates`, at most [`RECLAIM_CHUNK`] of them,
+    /// that `dead` still holds for, in one hold of the commit lock, and
+    /// returns how many. Each row is read again under the lock, so a commit
+    /// that rewrote one since the caller read it keeps it. Not synced: a row a
+    /// crash brings back is dead, and a later reclaim drops it again. `C` is
+    /// what the caller knows of a row beside its key.
+    fn delete_dead_rows<C>(
         &self,
-        candidates: &[Vec<u8>],
-        dead: impl Fn(&[u8], &[u8]) -> anyhow::Result<bool>,
+        candidates: &[(Vec<u8>, C)],
+        dead: impl Fn(&C, &[u8]) -> anyhow::Result<bool>,
     ) -> anyhow::Result<u64> {
-        let mut dropped = 0;
-        for chunk in candidates.chunks(RECLAIM_CHUNK) {
-            let _held = self.applied.lock();
-            let mut batch = WriteBatch::new();
-            for key in chunk {
-                let Some(value) = self.engine.get(key)? else {
-                    continue;
-                };
-                if dead(key, &value)? {
-                    batch.delete(key.clone());
-                }
+        let _held = self.applied.lock();
+        let mut batch = WriteBatch::new();
+        for (key, known) in candidates {
+            let Some(value) = self.engine.get(key)? else {
+                continue;
+            };
+            if dead(known, &value)? {
+                batch.delete(key.clone());
             }
-            let rows = len_u64(batch.len());
-            if !batch.is_empty() {
-                self.engine.write(batch, WriteOptions { sync: false })?;
-            }
-            dropped += rows;
         }
-        Ok(dropped)
+        let rows = len_u64(batch.len());
+        if !batch.is_empty() {
+            self.engine.write(batch, WriteOptions { sync: false })?;
+        }
+        Ok(rows)
     }
 
     /// [`MapDataStore::reclaim_removed`] with the limits given.
@@ -2173,7 +2174,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
             // The least key above it.
             start.push(0x00);
         }
-        let mut met = 0;
+        let (mut met, mut bytes) = (0, 0);
         let mut ended = false;
         let mut forgotten = Vec::new();
         let mut undecodable = None;
@@ -2183,17 +2184,18 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 start: Some(start),
                 end: Some(vec![KS_REMOVED + 1]),
             })?;
-            while met < limits.rows_per_call {
+            while met < limits.rows_per_call && bytes < limits.bytes_per_call {
                 let Some(row) = rows.next() else {
                     ended = true;
                     break;
                 };
                 let (key, value) = row?;
                 met += 1;
+                bytes += key.len() + value.len();
                 walk.rows += 1;
                 match decode_removed_row(&key, &value) {
                     Ok((map_id, at)) if walk.forgets(map_id, &at, now_ms) => {
-                        forgotten.push(key.clone());
+                        forgotten.push((key.clone(), map_id));
                     }
                     Ok((map_id, at)) => walk.count(map_id, &at),
                     Err(err) => undecodable = undecodable.or(Some(err)),
@@ -2201,11 +2203,15 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 walk.after = Some(key);
             }
         }
-        let dropped = self.delete_dead_rows(&forgotten, |key, value| {
-            let (map_id, at) = decode_removed_row(key, value)?;
-            Ok(walk.forgets(map_id, &at, now_ms))
-        })?;
-        metrics::counter!(REMOVED_KEYS_DROPPED_COUNTER).increment(dropped);
+        let mut dropped = 0;
+        for chunk in forgotten.chunks(RECLAIM_CHUNK) {
+            let rows = self.delete_dead_rows(chunk, |&map_id, value| {
+                Ok(walk.forgets(map_id, &decode_removed_value(value)?, now_ms))
+            })?;
+            // Per batch: these rows are gone even if the next batch fails.
+            metrics::counter!(REMOVED_KEYS_DROPPED_COUNTER).increment(rows);
+            dropped += rows;
+        }
         // After the deletes, which are decided by what the walk began with.
         if ended {
             walk.end(limits.rows_per_map);
@@ -2815,7 +2821,7 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
     fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
         let started = std::time::Instant::now();
         let mut rows_seen: u64 = 0;
-        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        let mut candidates: Vec<(Vec<u8>, u64)> = Vec::new();
         {
             let snapshot = self.engine.snapshot()?;
             for (partition, &watermark) in (0..PARTITION_COUNT).zip(watermarks) {
@@ -2831,15 +2837,17 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
                     let (key, value) = entry?;
                     rows_seen += 1;
                     if decode_version_value(&value)?.seq <= watermark {
-                        candidates.push(key);
+                        candidates.push((key, watermark));
                     }
                 }
             }
         }
-        let rows_dropped = self.delete_dead_rows(&candidates, |key, value| {
-            let watermark = watermarks[be_u32(&key[1..5]) as usize];
-            Ok(decode_version_value(value)?.seq <= watermark)
-        })?;
+        let mut rows_dropped: u64 = 0;
+        for chunk in candidates.chunks(RECLAIM_CHUNK) {
+            rows_dropped += self.delete_dead_rows(chunk, |watermark, value| {
+                Ok(decode_version_value(value)?.seq <= *watermark)
+            })?;
+        }
         tracing::debug!(
             rows_seen,
             rows_dropped,

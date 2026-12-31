@@ -3426,6 +3426,27 @@ mod record_versions {
         );
     }
 
+    /// A row whose key is too short to name a partition is reclaimed like any
+    /// other, and holds up none.
+    fn v13<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let value = lww("v", 1);
+        commit(&store, vec![put_at("m", "a", &value, 4)], vec![]).expect("commit");
+        // Between the heads of the partitions 255 and 256.
+        raw_put(
+            &*engine,
+            &[(vec![0x12, 0x00, 0x00, 0x01], expected_row_value(4, 0))],
+        );
+        let watermarks = vec![9; PARTITION_COUNT as usize];
+        assert_eq!(
+            store.reclaim_record_versions(&watermarks).expect("reclaim"),
+            2
+        );
+        assert!(version_rows(&*engine).is_empty());
+    }
+
     macro_rules! record_versions_suite {
         ($arm:ident, $kind:ty) => {
             mod $arm {
@@ -3484,6 +3505,11 @@ mod record_versions {
                 #[test]
                 fn v12_reclaim_drops_rows_at_or_below_the_watermark_only() {
                     super::v12::<K>();
+                }
+
+                #[test]
+                fn v13_a_malformed_version_key_does_not_stop_the_reclaim() {
+                    super::v13::<K>();
                 }
             }
         };
@@ -4441,6 +4467,66 @@ mod removed_keys {
         });
     }
 
+    /// A call stops after the row that reaches its limit of bytes, and the
+    /// next one goes on after it, until every expired row is gone.
+    fn r12<K: EngineKind>() {
+        let fresh = K::fresh();
+        let rows = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RowCount(Arc::clone(&fresh.engine), Arc::clone(&rows)));
+        let store = open(&engine);
+        // 1000 bytes of user key, 9 before it, a stamp of 18.
+        let long: Vec<String> = (0..20).map(|i| format!("{i:01000}")).collect();
+        remove_all_at(&store, "m", &long, &days_ago(31));
+        let limits = RemovedLimits {
+            bytes_per_call: 6 * 1027 + 1,
+            ..RemovedLimits::PRODUCTION
+        };
+        let calls = [0; 3].map(|_| {
+            rows.store(0, Ordering::SeqCst);
+            let dropped = store.reclaim_removed_within(NOW, &limits).expect("reclaim");
+            (rows.load(Ordering::SeqCst), dropped)
+        });
+        assert_eq!(calls, [(7, 7), (7, 7), (6, 6)]);
+        assert!(removed_rows(&*fresh.engine).is_empty());
+    }
+
+    /// The rows of a batch that was written are counted, also when a later
+    /// batch of the call fails.
+    #[test]
+    fn r13_a_failed_batch_leaves_the_batches_before_it_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let counted = |n: u64| {
+            let line = format!("topgun_removed_keys_dropped_total {n}");
+            let rendered = recorder.handle().render();
+            assert!(rendered.lines().any(|l| l == line), "{line}: {rendered}");
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let engine = Arc::new(FailingWrites::new(Arc::new(MemKvEngine::new())));
+            let store = open(&engine);
+            remove_all_at(&store, "m", &numbered("k", 2_500), &days_ago(31));
+            engine.arm(2);
+            assert!(store.reclaim_removed(NOW).is_err());
+            assert_eq!(removed_rows(&*engine).len(), 1_500);
+            counted(1_000);
+            store.reclaim_removed(NOW).expect("the end of the walk");
+            assert_eq!(store.reclaim_removed(NOW + HOUR_MS).expect("again"), 1_500);
+            counted(2_500);
+        });
+    }
+
+    #[test]
+    fn r14_the_limits_the_server_runs_with() {
+        let limits = RemovedLimits::PRODUCTION;
+        assert_eq!(
+            (
+                limits.rows_per_map,
+                limits.rows_per_call,
+                limits.bytes_per_call
+            ),
+            (1_000_000, 50_000, 8 * 1024 * 1024)
+        );
+    }
+
     macro_rules! removed_keys_suite {
         ($arm:ident, $kind:ty) => {
             mod $arm {
@@ -4489,6 +4575,11 @@ mod removed_keys {
                 #[test]
                 fn r10_a_tenant_drop_removes_the_removed_keys_of_its_maps() {
                     super::r10::<K>();
+                }
+
+                #[test]
+                fn r12_a_call_is_bounded_in_bytes_and_the_next_goes_on() {
+                    super::r12::<K>();
                 }
             }
         };

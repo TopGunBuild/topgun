@@ -816,7 +816,9 @@ pub trait MapDataStore: Send + Sync {
     /// The stamp of the last remove of `key` this store remembers, or `None`.
     /// `None` says nothing about the key: the remove may be unknown, stamped
     /// by nobody, or forgotten by [`reclaim_removed()`](MapDataStore::reclaim_removed).
-    /// The key may hold a record again, written after the remove.
+    /// The key may hold a record again, written after the remove. While a put of
+    /// the key is buffered, the answer may leave out a remove that is being
+    /// flushed.
     ///
     /// The default is `None`, for a store that keeps no stamp.
     ///
