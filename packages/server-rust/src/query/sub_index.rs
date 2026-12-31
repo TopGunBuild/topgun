@@ -1,6 +1,9 @@
-//! Which subscriptions of a map a write can concern (TG-LIVE-005).
+//! Which subscriptions of a map a write can concern (TG-LIVE-005), and which
+//! connections receive the map's `SERVER_EVENT`s.
 //!
-//! A [`MapIndex`] holds one map's query subscriptions. A subscription whose
+//! A [`MapIndex`] holds one map's query subscriptions, and beside them its
+//! followers: the connections that asked for the map's content (TG-SYNC-006).
+//! A follower has no filter, window or buffer. A subscription whose
 //! filter has an indexable conjunct is placed under that conjunct's constant;
 //! any other is in the `always` list. [`MapIndex::candidates`] takes the lists a
 //! write hits, the subscriptions whose snapshot is still being built, and the
@@ -41,8 +44,8 @@ fn ptr(sub: &Arc<QuerySubscription>) -> SubPtr {
     Arc::as_ptr(sub).addr()
 }
 
-/// The connections that own a subscription of one map: the targets of its
-/// `SERVER_EVENT`s.
+/// The receivers of one map, each once: the connections that own a subscription
+/// of it or follow it. They are the targets of its `SERVER_EVENT`s.
 #[derive(Default)]
 pub(crate) struct Subscribers {
     pub(crate) connection_ids: HashSet<ConnectionId>,
@@ -323,6 +326,8 @@ struct Structure {
     capturing: List,
     /// Each connection's subscriptions; a connection with none has no entry.
     by_conn: AHashMap<ConnectionId, List>,
+    /// The connections that follow the map.
+    followers: AHashSet<ConnectionId>,
 }
 
 impl Structure {
@@ -450,15 +455,17 @@ impl TrackedBy {
 // MapIndex
 // ---------------------------------------------------------------------------
 
-/// The query subscriptions of one map.
+/// The query subscriptions and the followers of one map.
 #[derive(Default)]
 pub(crate) struct MapIndex {
     /// How many subscriptions the map holds, stored under the structure's write
     /// lock: admission reads it under its lane's lock and takes no other.
     len: AtomicUsize,
+    /// How many followers the map has, stored and read as `len` is.
+    followed: AtomicUsize,
     structure: RwLock<Structure>,
-    /// The connections of `by_conn`, forgotten when a connection's list
-    /// leaves or reaches empty.
+    /// The connections of `by_conn` and `followers`, forgotten when a connection
+    /// comes to the two or leaves both.
     conns: RwLock<Option<Arc<Subscribers>>>,
     /// Created with the map's first placed subscription.
     tracking: OnceLock<Arc<Tracking>>,
@@ -529,6 +536,28 @@ impl MapIndex {
         self.len.load(Ordering::Acquire)
     }
 
+    /// Whether the map has a receiver, a subscription or a follower. Takes no
+    /// lock.
+    pub(crate) fn has_receiver(&self) -> bool {
+        self.len() > 0 || self.followed.load(Ordering::Acquire) > 0
+    }
+
+    /// Makes `conn_id` a follower of the map until
+    /// [`remove_connection`](Self::remove_connection). Returns the connection set
+    /// this outdated, to be dropped once no registry guard is held.
+    #[must_use]
+    pub(crate) fn follow(&self, conn_id: ConnectionId) -> Option<Arc<Subscribers>> {
+        let mut s = self.structure.write();
+        if !s.followers.insert(conn_id) {
+            return None;
+        }
+        self.followed.store(s.followers.len(), Ordering::Release);
+        if s.by_conn.contains_key(&conn_id) {
+            return None;
+        }
+        self.conns.write().take()
+    }
+
     /// How many subscriptions the conjunct's lists hold.
     fn listed(&self, conjunct: &Conjunct) -> usize {
         let s = self.structure.read();
@@ -566,7 +595,8 @@ impl MapIndex {
             remove_from(list, old);
         }
         Arc::make_mut(list).push(Arc::clone(sub));
-        if replaced.is_none() && list.len() == 1 {
+        let first = replaced.is_none() && list.len() == 1;
+        if first && !s.followers.contains(&sub.connection_id) {
             conns = self.conns.write().take();
         }
         s.place(sub, &placement);
@@ -601,7 +631,9 @@ impl MapIndex {
                 remove_from(list, sub);
                 if list.is_empty() {
                     s.by_conn.remove(&id.0);
-                    conns = self.conns.write().take();
+                    if !s.followers.contains(&id.0) {
+                        conns = self.conns.write().take();
+                    }
                 }
             }
             self.len.store(s.by_id.len(), Ordering::Release);
@@ -612,13 +644,16 @@ impl MapIndex {
         }
     }
 
-    /// Removes every registration of `conn_id`, each list in one pass.
+    /// Removes `conn_id` from the followers and every registration of it, each
+    /// list in one pass.
     pub(crate) fn remove_connection(&self, conn_id: ConnectionId) -> Removed {
         let mut s = self.structure.write();
+        let followed = s.followers.remove(&conn_id);
+        self.followed.store(s.followers.len(), Ordering::Release);
         if s.by_conn.remove(&conn_id).is_none() {
             return Removed {
                 subs: Vec::new(),
-                conns: None,
+                conns: followed.then(|| self.conns.write().take()).flatten(),
             };
         }
         let (mut subs, mut placements, mut capturing) = (Vec::new(), Vec::new(), false);
@@ -668,12 +703,13 @@ impl MapIndex {
         self.structure.read().by_id.contains_key(id)
     }
 
-    /// Whether `conn_id` holds a subscription of the map.
+    /// Whether `conn_id` holds a subscription of the map or follows it.
     pub(crate) fn holds_connection(&self, conn_id: ConnectionId) -> bool {
-        self.structure.read().by_conn.contains_key(&conn_id)
+        let s = self.structure.read();
+        s.by_conn.contains_key(&conn_id) || s.followers.contains(&conn_id)
     }
 
-    /// The connections that hold a subscription, as one shared handle.
+    /// The map's receivers, as one shared handle.
     pub(crate) fn subscribers(&self) -> Arc<Subscribers> {
         if let Some(subscribers) = &*self.conns.read() {
             return Arc::clone(subscribers);
@@ -682,7 +718,7 @@ impl MapIndex {
         // the lists and the store: a set that misses one would stay behind it.
         let s = self.structure.read();
         let subscribers = Arc::new(Subscribers {
-            connection_ids: s.by_conn.keys().copied().collect(),
+            connection_ids: s.by_conn.keys().chain(&s.followers).copied().collect(),
         });
         *self.conns.write() = Some(Arc::clone(&subscribers));
         subscribers
@@ -858,6 +894,8 @@ mod probe {
         pub(crate) fn assert_consistent(&self) {
             let s = self.structure.read();
             assert_eq!(self.len(), s.by_id.len(), "len");
+            let followed = self.followed.load(Ordering::Acquire);
+            assert_eq!(followed, s.followers.len(), "followed");
 
             let mut by_conn: AHashMap<ConnectionId, AHashSet<SubPtr>> = AHashMap::new();
             let (mut always, mut capturing) = (AHashSet::new(), AHashSet::new());
@@ -913,7 +951,7 @@ mod probe {
                 .collect();
             assert_eq!(reverse, tracked, "reverse index");
             if let Some(subscribers) = &*self.conns.read() {
-                let ids: HashSet<_> = by_conn.into_keys().collect();
+                let ids: HashSet<_> = by_conn.into_keys().chain(s.followers.clone()).collect();
                 assert_eq!(subscribers.connection_ids, ids, "cached connections");
             }
         }
