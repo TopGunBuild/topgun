@@ -395,9 +395,10 @@ pub struct WalEntry {
     /// HLC timestamp from the originating write; a legacy `WalOp::Store`
     /// frame's bare value is stamped with it on replay. A `WalOp::Remove`
     /// frame carries the server's stamp of the remove, which replay hands to
-    /// the store with the delete, or `None` when the remove had none. Recovery orders and gates frames by `sequence`, never by
-    /// this stamp (`TG-WAL-015`): a caller's or a client's stamp need not
-    /// follow the key's arrival order.
+    /// the store with the delete, or `None` when the remove had none. Recovery
+    /// orders and gates frames by `sequence`, never by this stamp
+    /// (`TG-WAL-015`): a caller's or a client's stamp need not follow the
+    /// key's arrival order.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub timestamp: Option<Timestamp>,
     /// Monotonically increasing counter assigned at append time. Establishes
