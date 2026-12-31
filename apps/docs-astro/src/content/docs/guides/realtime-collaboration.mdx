@@ -212,8 +212,6 @@ const client = new TopGunClient({
   storage: new IDBAdapter(),
 });
 
-await client.start();
-
 // Shared map — persistent, CRDT-merged
 const docMap = client.getMap('doc-room-1');
 

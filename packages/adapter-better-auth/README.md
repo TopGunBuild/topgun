@@ -20,8 +20,6 @@ const client = new TopGunClient({
   // ... options
 });
 
-await client.start();
-
 export const auth = betterAuth({
   database: topGunAdapter({
     client,

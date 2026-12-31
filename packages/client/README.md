@@ -18,9 +18,8 @@ import { IDBAdapter } from '@topgunbuild/adapters';
 
 const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',   // optional — omit for local-only
-  storage: new IDBAdapter('my-app'),
+  storage: new IDBAdapter(),
 });
-client.start();
 
 // Reactive map — fires on every change
 const todos = client.getMap('todos');
@@ -36,13 +35,12 @@ todos.set('todo-1', { text: 'Buy milk', done: false });
 
 ```typescript
 new TopGunClient({
-  storage: new IDBAdapter('my-app'),  // required
+  storage: new IDBAdapter(),          // required
   serverUrl: 'ws://...',              // optional — single-server mode
   // or
   cluster: { seeds: ['ws://node1', 'ws://node2'] },  // optional — cluster mode
 });
 
-client.start();      // initialize storage (non-blocking)
 await client.close(); // graceful shutdown
 ```
 

@@ -36,8 +36,6 @@ const client = new TopGunClient({
   storage: new IDBAdapter(),
 });
 
-await client.start();
-
 // Get a counter instance — namespaced by entity type and ID
 const votes = client.getPNCounter('votes:retro-42');
 
@@ -177,8 +175,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-
-await client.start();
 
 async function processJob() {
   const lock = client.getLock('process-queue-1');

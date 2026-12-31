@@ -10,15 +10,11 @@ import { ChevronRight } from 'lucide-react';
 export const coreInitCode = `import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
-// 1. Create the client — local-first by default, no server required.
-//    Add \`serverUrl\` later when you want background sync.
+// Local-first by default, no server required. The storage opens by itself.
+// Add \`serverUrl\` later when you want background sync.
 const client = new TopGunClient({
   storage: new IDBAdapter(),
 });
-
-// 2. Start the client so IndexedDB initializes and queued writes can persist.
-//    Non-blocking — UI renders immediately, persistence drains in the background.
-client.start();
 
 export default client;`;
 
@@ -66,7 +62,7 @@ export default client;`;
 <div className="mb-10 not-prose">
   <h3 className="text-lg font-semibold text-foreground mb-2">Server Development</h3>
   <p className="text-neutral-600 dark:text-neutral-300 mb-4">
-    To run a prebuilt server without cloning anything, use <code>npx @topgunbuild/server</code> (no Rust toolchain needed). To boot it from the repository root instead: the default backend is embedded redb (durable, on-disk, no separate database to run), and the only prerequisite is a Rust toolchain to compile the binary.
+    To run a prebuilt server without cloning anything, use <code>npx @topgunbuild/server</code> (no Rust toolchain needed). To boot it from the repository root instead: the default backend is embedded RocksDB (durable, on-disk, no separate database to run), and the only prerequisite is a Rust toolchain to compile the binary.
   </p>
   <CodeBlock
     title="terminal"

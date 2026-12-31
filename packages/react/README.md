@@ -22,10 +22,9 @@ import { IDBAdapter } from '@topgunbuild/adapters';
 import { TopGunProvider, useQuery, useMutation } from '@topgunbuild/react';
 
 const client = new TopGunClient({
-  storage: new IDBAdapter('my-app'),
+  storage: new IDBAdapter(),
   // serverUrl: 'ws://localhost:8080',   // optional
 });
-client.start();
 
 function TodoList() {
   const { data: todos, loading } = useQuery<Todo>('todos');
@@ -70,7 +69,7 @@ const { data, loading, error, changes, hasMore } = useQuery<Todo>('todos', {
 });
 ```
 
-`data` is `Array<T & { _key: string }>`. The `_key` is the map key, useful as a React `key` and for mutations.
+`data` is `Array<T & { _key: string }>`. The `_key` is the map key, useful as a React `key` and for mutations. `loading` is `true` while an answer is on its way and there is nothing to show; it also ends when nobody is left to ask, as without a server.
 
 ### `useMutation<T>(mapName)`
 

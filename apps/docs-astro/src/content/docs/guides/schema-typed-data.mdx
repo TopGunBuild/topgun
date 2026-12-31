@@ -78,8 +78,6 @@ const client = new TopGunClient<MyAppSchema>({
   storage: new IDBAdapter(),
 });
 
-await client.start();
-
 // getMap('todos') returns LWWMap<string, Todo>
 const todos = client.getMap('todos');
 

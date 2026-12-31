@@ -7,7 +7,6 @@ import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
 const client = new TopGunClient({ serverUrl: 'ws://localhost:8080', storage: new IDBAdapter() });
-await client.start();
 
 function TodoApp() {
   const { data: todos = [] } = useQuery('todos');

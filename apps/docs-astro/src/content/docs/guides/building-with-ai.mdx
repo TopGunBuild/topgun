@@ -27,7 +27,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-await client.start();
 
 function TodoApp() {
   const { data: todos = [] } = useQuery<Todo>('todos');
@@ -87,7 +86,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-await client.start();
 
 function TaskList() {
   const { data: tasks = [] } = useQuery<Task>('tasks');
@@ -278,17 +276,17 @@ The agent reads `llms-full.txt`, sees the canonical hook-first snippet, and prod
 
 **User (one correction):**
 
-> The checkbox isn't persisting after reload. The `update` call looks right — make sure `await client.start()` runs before the component mounts, not inside it.
+> While the tasks are still loading, the list looks empty. Show "Loading…" until they are there.
 
 **Agent (correction):**
 
-The agent moves `await client.start()` to module scope (before the component function), which is already correct in the example above. With `await client.start()` at module level, the client is connected before the first render, and `update` calls go through immediately.
+The agent takes `loading` from `useQuery` as well and adds `if (loading) return <p>Loading…</p>;` before the list. `loading` ends with the first tasks or with the server's answer, also when there are none, and without a connection once the device has been read.
 
 **Result:** Working app in under five minutes. Data persists across reloads via IndexedDB and syncs across browser tabs in real time.
 
 ---
 
-**Why this works reliably:** The `llms-full.txt` bundle gives the agent ~120 KB of accurate TopGun API documentation in its context window. Agents don't need to be pre-trained on TopGun — they just need accurate docs at the start of the session.
+**Why this works reliably:** The `llms-full.txt` bundle gives the agent about 200 KB of accurate TopGun API documentation in its context window. Agents don't need to be pre-trained on TopGun — they just need accurate docs at the start of the session.
 
 <div className="flex justify-between pt-10 mt-10 border-t border-card-border not-prose">
   <a href="/docs/guides/mcp-server" className="group flex flex-col gap-1 px-6 py-4 rounded-lg border border-card-border hover:border-neutral-400 dark:hover:border-neutral-700 transition-colors">
