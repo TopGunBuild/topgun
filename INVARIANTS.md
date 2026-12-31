@@ -5518,7 +5518,9 @@ weaker than a test.
     unseeded. A notifier pass skips an unseeded subscription and marks it as missed (one
     compare-and-swap). After the snapshot the handler seeds the cache and swaps the state to
     seeded; it starts one more pass only when a pass was skipped, so a subscribe on a quiet map
-    adds none. Nothing of the registration is sent before the seeding.
+    adds none. Before that swap the handler queues the first answer itself, so nothing of the
+    registration is in the queue before it, and nothing passes it on the way
+    (`TG-SRCH-002` (g)).
   - **Coverage: the index covers the registration.** Each registry keeps per map a count of its
     subscriptions, raised before an insert and lowered after every removal (a token in the
     registry entry), and the write generation from which the map has been covered without a gap
@@ -5553,8 +5555,6 @@ weaker than a test.
     channel), as when an index cannot be written for long (`TG-SRCH-003` (f)). A dropped event also leaves the older record in the view.
     A one-shot search finds the write: the drop marks the map as needing a population.
   - A panic while the live searches of a map are told of a batch (`TG-SRCH-003`, stated limits).
-  - A live hybrid search whose first answer reaches its client after a whole answer of a pass: the
-    older one replaces the rows (`TG-SRCH-003`, stated limits).
   - Clients without the pre-response hold of a resubscribe.
   - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
     opened again under its id.
@@ -6819,7 +6819,8 @@ weaker than a test.
   search that is answered, in the one `ERROR` line of `TG-SRCH-003` (c) for a pass. No frame holds it.
   (c) **One embedding for one live search.** The text of a `HYBRID_SEARCH_SUB` with `semantic` and
   without a `queryVector` is embedded once, before the subscription is registered. The vector
-  belongs to that subscription and ends with it, and is never looked up by its text. No pass asks the
+  belongs to that subscription and ends with it, and is never looked up by its text. The index is taken
+  again after the registration, so one that was made again meanwhile is the one that is read. No pass asks the
   provider, so writes cost nothing there and a provider that fails later takes no row away.
   (d) **A failed subscribe leaves nothing.** Every way out of a `HYBRID_SEARCH_SUB` with an error, also
   by the limit of its operation, leaves no live search with its id on that connection, neither its own
@@ -6831,7 +6832,8 @@ weaker than a test.
   that matches, also one without the text, and they rank equal. The key of an OR-Map holds several
   values and no record: with a predicate it is no result, without one it is, without a `value`. `_key`
   in the predicate is a field like any other. A record on which a pattern is not matched
-  (`TG-PRED-001` (e)) is no result, also under `not`.
+  (`TG-PRED-001` (e)) is no result, also under `not`. With `includeValue: false` a record is let go
+  once it was judged.
   (f) **`k` counts results.** `fullText` and `semantic` each give the fusion their best `k` hits that are
   results, and ranks are counted among those; the fused list is walked until `k` are found. So a hit
   that is expired, deleted, unreadable or does not match takes no place, and there are `min(k, matches)`
@@ -6844,24 +6846,36 @@ weaker than a test.
   (g) **A pass sends what changed.** A row is sent only if its score, its `methodScores` or its value is
   another than was sent before. Up to 50 changes of a live search in one pass, `LEAVE`s included, go one
   by one; of more, the `LEAVE`s and then one `HYBRID_SEARCH_RESP` with all rows. With at most 200 rows
-  that is at most 201 frames, and the queue of a connection has room for 256. The answer that ends an
-  error (`TG-SRCH-003` (c)) is the same one and is sent once if both cases meet. No later message
-  overtakes it, because its type is encoded so that the writer keeps it in order (`TG-WS-004` (a)): a
-  client holds the updates that overtake the first answer, but not those that overtake this one. The
-  live searches of a map share within a pass one time for "now" and the records of up to 10,000 keys,
-  which each judges by its own predicate; what does not fit is read again. Those with the same text and
-  number asked for share one ranking. The pass lets others run between two of them.
+  that is at most 201 frames for one pass, and the queue of a connection has room for 256. The answer
+  that ends an error (`TG-SRCH-003` (c)) is the same one and is sent once if both cases meet. No later
+  message overtakes such an answer, nor the first one, because their type is encoded so that the writer
+  keeps them in order (`TG-WS-004` (a)): a client would undo the updates that came before an older
+  answer. The answers to live searches that wait for one connection, the first ones that their handler
+  queued included, take at most 16 MiB together, or are one alone of any size; one more is an owed loss, which ends the
+  connection (`TG-LIVE-003`). They count until they are written. A pass that finds its search left or
+  replaced under its id sends it nothing. If a pass serves more than one live search they share one time
+  for "now" and the records of up to 10,000 keys and 64 MiB, which each judges by its own predicate; what
+  does not fit is read again. Those with the same text and number asked for share one ranking. The pass
+  lets others run between two of them.
 - **Stated limits:**
-  - at most 10,000 hits of each part are looked at, so a condition that almost no hit meets can give
-    fewer than `k`, without a sign; a `k` above 10,000 counts as 10,000;
+  - at most 10,000 hits of each part are looked at in a round, so a condition that almost no hit meets
+    can give fewer than `k`, without a sign; a `k` above 10,000 counts as 10,000. A map that is written
+    between two rounds can have other hits in the second, so a search can read more than 10,000 records;
   - `semantic` finds what the recall of its index gives;
   - the depth of the fusion is `k`: a record that a part ranks behind its best `k` gets nothing from it;
   - the score of a text moves with every write to the map, so a live search with `fullText` often sends all
     its rows, or the one answer;
-  - several live searches with many rows on one connection share its queue, and a slow reader can still
-    lose the connection (`TG-LIVE-003`);
-  - the records shared in a pass are counted and not measured: 10,000 large ones take their size, also
-    beyond the limit of the cache, until the pass ends;
+  - several live searches with many rows, or one over several passes, can fill the queue of a connection or
+    its 16 MiB, and a slow reader then loses the connection (`TG-LIVE-003`). One that is slower than the
+    writes to its map may be disconnected again after each reconnect;
+  - on a connection that lets small messages pass (`TG-WS-004`), acknowledgements and updates wait behind
+    a large answer to a live hybrid search;
+  - whether a search was left or replaced is checked right before a pass sends to it, without a lock, so a
+    subscribe that ends in the time of that sending can still get rows of the older search. It needs a
+    client that uses an id again; ours take a new one for each subscribe;
+  - a round of the vector index that has started runs to its end, also after the 5 s of its operation or
+    evaluation, while the next search is served. It matters for an index so large that a round takes
+    seconds;
   - while a search waits for its provider, up to 4 s, the other searches of the node wait too
     (TODO-1029);
   - an operation has 5 s in all. If the provider answers after 3.9 s, the rest has 1 s, and such a search
@@ -6877,13 +6891,17 @@ weaker than a test.
   `HybridSearchEngine::prepare` / `check` / `embed` / `search_parts` / `rank` / `rank_text` / `nearest`,
   `Walk`, `Shared`, `fits`; `search/mod.rs` — `index_registry`, `hybrid_answer`, `for_log`,
   `RegistrationGuard`, `handle_hybrid_search_subscribe`, `notify_hybrid_subscriptions_for_map`,
-  `evaluate_hybrid_subscription`, `send_answer`, `TantivyMapIndex::rank`.
+  `evaluate_hybrid_subscription`, `answer`, `WaitingAnswer`, `is_replaced`, `TantivyMapIndex::rank`.
 - **Enforcing test:** `a_hit_that_is_no_result_takes_no_place`, `a_hybrid_search_reads_each_key_once`,
   `a_record_changed_after_the_ranking_is_judged_as_it_is_read`,
   `a_key_of_an_or_map_is_a_result_without_a_predicate_only`, `a_text_is_ranked_twice_at_the_most`,
   `a_search_looks_at_no_more_than_its_bound`, `a_semantic_search_goes_past_removed_keys`,
   `the_rounds_of_a_search_share_one_population`, `a_pass_reads_and_ranks_once_for_all_its_searches`,
   `a_pass_sends_the_changed_rows_or_one_whole_answer`, `no_update_passes_the_whole_answer_of_a_pass`,
+  `the_first_answer_is_in_the_queue_before_a_pass_sends_one`, `a_subscribe_with_a_full_queue_returns_its_answer`,
+  `the_whole_answers_that_wait_for_a_connection_are_bounded`, `what_the_searches_of_a_pass_share_is_bounded`,
+  `a_search_without_values_holds_no_record`, `a_pass_sends_a_replaced_live_search_nothing`,
+  `a_subscribe_reads_the_vector_index_that_is_there_after_its_embedding`,
   `a_map_without_an_index_registry_is_searched_as_any_other`,
   `a_search_that_cannot_be_served_is_refused_before_the_provider_is_asked` (`search/hybrid.rs`),
   `an_embedding_provider_that_fails_is_named_without_its_answer` (`search/hybrid.rs`),
@@ -6982,12 +7000,9 @@ weaker than a test.
     that ends an error, until the next pass;
   - a live hybrid search that could not be brought up to date is tried again at the next write to its map and
     not before, so on a map that is not written it stays behind, with its error;
-  - a pass that runs between the first evaluation of a live hybrid search and its answer can overtake the
-    answer. If it fails at once, the handle gets the error, then the older answer, which ends the error, and
-    is not told again; if one sends a whole answer in that time, the older answer replaces its rows. A row
-    is then corrected when it changes, all of them by the next whole answer or when the search is opened again. The window
-    is the time an answer takes to the queue of its connection, and for a small one behind a large first answer (`TG-WS-004`)
-    the time that one is sent;
+  - where the queue of a connection is full, the first answer of a live hybrid search is not queued by its
+    handler but returned, so that a subscribe neither waits nor ends the connection. An answer of a pass can
+    then come before it, and the older one replaces its rows until the next whole answer or subscribe;
   - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
     that was made stays until the restart;
   - a map that was written since the start keeps an empty index when it has no record, and each name
@@ -9151,7 +9166,7 @@ weaker than a test.
 - **Discovered by:** TODO-1033.
 - **Status:** decided, **enforced**.
 
-### TG-WS-004: On a chunk-capable connection, a message queued after another reaches the client first only when the earlier one is a passable answer (`QUERY_RESP`, `SEARCH_RESP`, `HYBRID_SEARCH_RESP`) longer than `C` and the later one is at most `C` bytes; the TS client applies a live query's updates and its overflow answer after that query's snapshot, and ignores every frame of a superseded send
+### TG-WS-004: On a chunk-capable connection, a message queued after another reaches the client first only when the earlier one is a passable answer (`QUERY_RESP`, `SEARCH_RESP`, `HYBRID_SEARCH_RESP` but not to a live hybrid search) longer than `C` and the later one is at most `C` bytes; the TS client applies a live query's updates and its overflow answer after that query's snapshot, and ignores every frame of a superseded send
 
 - **Scope:** `passable`, `PASSABLE_TYPES`, `outbound_task`, `interleaving_writer`,
   `MAX_WAITING_LARGE`, `CLIENT_NOTSENT_LOWAT`, `tune_client_socket`
