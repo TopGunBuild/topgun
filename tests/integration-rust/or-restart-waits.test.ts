@@ -123,8 +123,11 @@ const engineOf = (device: Device): any => (device.client as any).syncEngine;
 
 const connected = (client: TopGunClient) => client.getConnectionState() === SyncState.CONNECTED;
 
-/** `mapOpened: 'late'` opens the map once the connection stands, so it takes part in no sync there. */
-async function newDevice(user: string, mapOpened: 'first' | 'late' = 'first'): Promise<Device> {
+/**
+ * `mapOpened: 'unheard'` opens the map once the connection stands and the server's answers no
+ * longer arrive, so the device confirms no sync there.
+ */
+async function newDevice(user: string, mapOpened: 'first' | 'unheard' = 'first'): Promise<Device> {
   const link = new Link();
   await link.listen();
   link.target = server!.port;
@@ -138,6 +141,7 @@ async function newDevice(user: string, mapOpened: 'first' | 'late' = 'first'): P
   let map = mapOpened === 'first' ? client.getORMap<string, string>(MAP) : undefined;
   await client.start();
   await until(`${user} connects`, () => connected(client));
+  link.muted = mapOpened === 'unheard';
   map ??= client.getORMap<string, string>(MAP);
   const device: Device = { client, link, map };
   devices.push(device);
@@ -249,7 +253,7 @@ test.each([
     await acknowledged(alice);
     await closeAndConfirm(alice, 'first');
 
-    const carol = await newDevice('carol', carolHad === 'confirmed' ? 'first' : 'late');
+    const carol = await newDevice('carol', carolHad === 'confirmed' ? 'first' : 'unheard');
     if (carolHad === 'confirmed') {
       await until('Carol has confirmed an epoch', () => confirmedEpoch(carol) > 0);
     } else {
