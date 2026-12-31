@@ -396,7 +396,9 @@ describe('the listeners of a map', () => {
       storage.gate = (call) => {
         if (call.op === 'put' && /:k[13]$/.test(call.key)) throw new Error('the disk is full');
       };
-      await engine.handleServerMessage({
+      const last = storage.hold((call) => call.op === 'put' && call.key === `${MAP}:k4`);
+      let isHandled = false;
+      const handled = engine.handleServerMessage({
         type: 'SERVER_BATCH_EVENT',
         payload: {
           events: Object.entries(many(5)).map(([key, record], i) => ({
@@ -408,7 +410,11 @@ describe('the listeners of a map', () => {
           })),
         },
       });
-      // Nothing is left to be written when the message is handled.
+      void handled.then(() => (isHandled = true));
+      await settle(8);
+      expect(isHandled).toBe(false);
+      last.open();
+      await handled;
       expect([...disk.kv.keys()]).toEqual([`${MAP}:k0`, `${MAP}:k2`, `${MAP}:k4`]);
       await settle();
       process.off('unhandledRejection', unhandled);
