@@ -5484,7 +5484,8 @@ weaker than a test.
 - **Statement:** once writes stop and the batch tasks and the notifier are idle, the set of keys in
   the view equals the key set of a fresh search, whatever the interleaving of the subscribe with
   writes, removes, a clear, writes skipped for lack of a subscription, and a population of the
-  map's full-text index. In a full-text view each row also holds the record and the score of the
+  map's full-text index. In a hybrid search both hold only records that match its `predicate`
+  (`TG-SRCH-002` (e)), so one that stops matching leaves and one that begins to match enters. In a full-text view each row also holds the record and the score of the
   last write of its key since the snapshot, and the record the fresh search returns
   (`TG-SRCH-001`). Until then a record may be newer than the score beside it, and right after the
   subscribe an update may show, for the length of one batch, an older record than the snapshot did.
@@ -6788,7 +6789,7 @@ weaker than a test.
 - **Discovered by:** TODO-1217 (every result without its record); TODO-1220; TODO-1218.
 - **Status:** decided, **enforced**.
 
-### TG-SRCH-002: A hybrid search works on every map, says why it cannot be served, and embeds its text once
+### TG-SRCH-002: Every result of a hybrid search matches its predicate and `k` counts them; it works on every map, says why it cannot be served, and embeds its text once
 
 - **Scope:** `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB` with their answers and updates, on one node.
 - **Statement:**
@@ -6821,7 +6822,44 @@ weaker than a test.
   (d) **A failed subscribe leaves nothing.** Every way out of a `HYBRID_SEARCH_SUB` with an error, also
   by the limit of its operation, leaves no live search with its id on that connection, neither its own
   nor an older one.
+  (e) **The predicate restricts every result,** whatever the methods, once, in the first answer of a live
+  search and in every pass. A search reads the record of a key once. That one read decides whether a
+  reader may see it (`TG-TTL-001`) and whether it matches, and gives the `value`, so a write between the
+  ranking and the read cannot bring in a record that breaks the predicate. `exact` gives every record
+  that matches, also one without the text, and they rank equal. The key of an OR-Map holds several
+  values and no record: with a predicate it is no result, without one it is, without a `value`. `_key`
+  in the predicate is a field like any other. A record on which a pattern is not matched
+  (`TG-PRED-001` (e)) is no result, also under `not`.
+  (f) **`k` counts results.** `fullText` and `semantic` each give the fusion their best `k` hits that are
+  results, and ranks are counted among those; the fused list is walked until `k` are found. So a hit
+  that is expired, deleted, unreadable or does not match takes no place, and there are `min(k, matches)`
+  results if no part has more than 10,000 hits. An index is asked for `k` hits at first, `4k` with a
+  predicate. If too few of them are results it is asked again: the text index, which gives all it has,
+  for 10,000 at once, so a text is ranked twice at the most; a vector index, which leaves out removed
+  keys after it has cut its list, for four times as many each time, until 10,000 or all its entries,
+  those of removed keys included. The text index is made ready once for a search, and all rounds use
+  one vector index. The walk lets others run every 10 ms and every 256 reads.
+  (g) **A pass sends what changed.** A row is sent only if its score, its `methodScores` or its value is
+  another than was sent before. Up to 50 changes of a live search in one pass, `LEAVE`s included, go one
+  by one; of more, the `LEAVE`s and then one `HYBRID_SEARCH_RESP` with all rows. With at most 200 rows
+  that is at most 201 frames, and the queue of a connection has room for 256. The answer that ends an
+  error (`TG-SRCH-003` (c)) is the same one and is sent once if both cases meet. No later message
+  overtakes it, because its type is encoded so that the writer keeps it in order (`TG-WS-004` (a)): a
+  client holds the updates that overtake the first answer, but not those that overtake this one. The
+  live searches of a map share within a pass one time for "now" and the records of up to 10,000 keys,
+  which each judges by its own predicate; what does not fit is read again. Those with the same text and
+  number asked for share one ranking. The pass lets others run between two of them.
 - **Stated limits:**
+  - at most 10,000 hits of each part are looked at, so a condition that almost no hit meets can give
+    fewer than `k`, without a sign; a `k` above 10,000 counts as 10,000;
+  - `semantic` finds what the recall of its index gives;
+  - the depth of the fusion is `k`: a record that a part ranks behind its best `k` gets nothing from it;
+  - the score of a text moves with every write to the map, so a live search with `fullText` often sends all
+    its rows, or the one answer;
+  - several live searches with many rows on one connection share its queue, and a slow reader can still
+    lose the connection (`TG-LIVE-003`);
+  - the records shared in a pass are counted and not measured: 10,000 large ones take their size, also
+    beyond the limit of the cache, until the pass ends;
   - while a search waits for its provider, up to 4 s, the other searches of the node wait too
     (TODO-1029);
   - an operation has 5 s in all. If the provider answers after 3.9 s, the rest has 1 s, and such a search
@@ -6834,20 +6872,28 @@ weaker than a test.
   - a hit whose record cannot be read is left out, with a `WARN`: one bad record does not fail a search;
   - a map with several vector indexes is searched in any one of them.
 - **Maintaining code:** `service/domain/search/hybrid.rs` — `HybridSearchError`,
-  `HybridSearchEngine::prepare` / `check` / `embed` / `run_semantic`, `fits`; `search/mod.rs` —
-  `index_registry`, `hybrid_answer`, `for_log`, `RegistrationGuard`, `handle_hybrid_search_subscribe`,
-  `evaluate_hybrid_subscription`.
-- **Enforcing test:** `a_map_without_an_index_registry_is_searched_as_any_other`,
+  `HybridSearchEngine::prepare` / `check` / `embed` / `search_parts` / `rank` / `rank_text` / `nearest`,
+  `Walk`, `Shared`, `fits`; `search/mod.rs` — `index_registry`, `hybrid_answer`, `for_log`,
+  `RegistrationGuard`, `handle_hybrid_search_subscribe`, `notify_hybrid_subscriptions_for_map`,
+  `evaluate_hybrid_subscription`, `send_answer`, `TantivyMapIndex::rank`.
+- **Enforcing test:** `a_hit_that_is_no_result_takes_no_place`, `a_hybrid_search_reads_each_key_once`,
+  `a_record_changed_after_the_ranking_is_judged_as_it_is_read`,
+  `a_key_of_an_or_map_is_a_result_without_a_predicate_only`, `a_text_is_ranked_twice_at_the_most`,
+  `a_search_looks_at_no_more_than_its_bound`, `a_semantic_search_goes_past_removed_keys`,
+  `the_rounds_of_a_search_share_one_population`, `a_pass_reads_and_ranks_once_for_all_its_searches`,
+  `a_pass_sends_the_changed_rows_or_one_whole_answer`, `no_update_passes_the_whole_answer_of_a_pass`,
+  `a_map_without_an_index_registry_is_searched_as_any_other`,
   `a_search_that_cannot_be_served_is_refused_before_the_provider_is_asked` (`search/hybrid.rs`),
   `an_embedding_provider_that_fails_is_named_without_its_answer` (`search/hybrid.rs`),
   `a_failed_scan_in_a_pass_logs_its_cause_and_tells_no_client`,
   `a_panic_in_the_search_of_a_vector_index_is_an_error_of_that_search`,
   `a_failed_subscribe_ends_the_older_live_search_with_its_id` (`search/mod.rs`); at the wire,
   `tests/integration-rust/hybrid-search.test.ts` and `mcp-server.test.ts`.
-- **Violation consequence:** a search on an ordinary map fails or stays empty without a word; a client
+- **Violation consequence:** a search for what is in stock shows what is not; a live search with many
+  rows loses its connection at every write; a search on an ordinary map fails or stays empty without a word; a client
   reads an address or a key of the operator; every write to a map costs a paid call for each open
   live search.
-- **Discovered by:** TODO-1218, TODO-1219, TODO-1230, TODO-1232.
+- **Discovered by:** TODO-1218, TODO-1219, TODO-1230, TODO-1232, TODO-1053.
 - **Status:** decided, **enforced**.
 
 ### TG-SRCH-003: One search costs a bounded amount for the records it reads, and a search that fails ends its own turn only
@@ -6879,7 +6925,7 @@ weaker than a test.
   search could not be brought up to date`. The first evaluation that succeeds again sends its changes as
   always, each `LEAVE` included, and then a `HYBRID_SEARCH_RESP` with all rows, also when none changed:
   the handle of 3.0 takes it as a new answer, which ends the error, and that of 2.2, which removes no row
-  for an answer, has the `LEAVE`s before it. Both frames are owed (`TG-LIVE-003`): where the queue is full the
+  for an answer, has the `LEAVE`s before it. How many changes go one by one is in `TG-SRCH-002` (g). Both frames are owed (`TG-LIVE-003`): where the queue is full the
   connection ends. The searches of a map share one scan while their patterns
   take less than 4 MiB compiled; beyond that the others wait for the next one (`TG-PRED-001` (e)). A scan ends
   early once every predicate in it is out of time. A list of the shared
@@ -6936,9 +6982,10 @@ weaker than a test.
     not before, so on a map that is not written it stays behind, with its error;
   - a pass that runs between the first evaluation of a live hybrid search and its answer can overtake the
     answer. If it fails at once, the handle gets the error, then the older answer, which ends the error, and
-    is not told again; if a second one succeeds in that time, the older answer replaces its rows. The next
-    write to the map that is evaluated corrects the rows. The window is the time an answer takes to the
-    queue of its connection;
+    is not told again; if one sends a whole answer in that time, the older answer replaces its rows. A row
+    is then corrected when it changes, all of them by the next whole answer or when the search is opened again. The window
+    is the time an answer takes to the queue of its connection, and for a small one behind a large first answer (`TG-WS-004`)
+    the time that one is sent;
   - the memory of an index is that of its records, and nothing limits the sum over the maps. An index
     that was made stays until the restart;
   - a map that was written since the start keeps an empty index when it has no record, and each name
@@ -6978,11 +7025,12 @@ weaker than a test.
   - the list of signs is that of `tantivy-query-grammar` 0.25. A new version of `tantivy` needs a
     look at its grammar.
 - **Maintaining code:** `service/domain/search/mod.rs` — `TantivyMapIndex::text_query`,
-  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`, `exact_lists`, `send_answer`,
+  `holds_operator`, `hybrid_text_too_long`, `attempt`, `notify_hybrid_subscriptions_for_map`, `exact_lists`,
+  `evaluate_hybrid_subscription`, `send_answer`,
   `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `process_batch`,
   `SearchMutationObserver::mark_needs_population`, `Populations::refill` / `start` / `run`,
   `PopGuard::settle`;
-  `search/hybrid.rs` — `HybridSearchEngine::check`, `fits`, `exact_matches`; `service/domain/query.rs` — `handle_vector_search`;
+  `search/hybrid.rs` — `HybridSearchEngine::check`, `fits`, `exact_matches`, `Walk`; `service/domain/query.rs` — `handle_vector_search`;
   `dag/processors.rs` — `FilterProcessor`; `TURN` in `service/domain/predicate.rs`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
   `a_live_search_out_of_time_is_told_once_and_then_gets_all_rows`,
@@ -8440,8 +8488,6 @@ weaker than a test.
   - `hnsw_m` / `hnsw_ef_construction` are accepted and ignored;
   - a load that races a delete can leave one stale entry; the point read still keeps it out of
     results;
-  - hybrid `semantic` candidates that are not visible take a rank slot before fusion, so a page may
-    hold fewer than `k`;
   - index memory is outside `TOPGUN_MAX_RAM_MB`, and start-up time grows with the stored rows of
     vector maps;
   - vector indexes are node-local in cluster mode;

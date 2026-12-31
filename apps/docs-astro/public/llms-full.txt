@@ -2335,7 +2335,7 @@ public async hybridSearch(
 ): Promise<HybridSearchClientResult[]>
 ```
 
-Tri-hybrid search combining exact match, full-text, and semantic vector results via Reciprocal Rank Fusion.
+Tri-hybrid search combining exact match, full-text, and semantic vector results via Reciprocal Rank Fusion. With a `predicate`, every result matches it, whatever the methods. `k` is the number you get, if that many match; a condition that almost no hit of the text or the vectors meets can give fewer, because at most 10,000 hits of each are looked at.
 
 ### `hybridSearchSubscribe(mapName, queryText, options?)`
 
@@ -2347,7 +2347,7 @@ public hybridSearchSubscribe<T = unknown>(
 ): HybridSearchHandle<T>
 ```
 
-Live tri-hybrid search subscription. It holds at most 200 results: a larger `k` is an error.
+Live tri-hybrid search subscription. It holds at most 200 results: a larger `k` is an error. A record that stops matching the `predicate` leaves the results.
 On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
 
 ## Connection State
