@@ -8627,7 +8627,9 @@ weaker than a test.
   storage (`TopGunClient.getMap`) runs, the key is remembered for that restore only, and the
   restore does not merge it back; nor does the restore merge a key whose memory already holds a
   record with the `record.timestamp` of one of its pending local writes, PUT or REMOVE (any other
-  key, e.g. one whose pending write comes from an earlier session, is merged by stamp). A pending local PUT keeps
+  key, e.g. one whose pending write comes from an earlier session, is merged by stamp). The restore
+  puts a record into memory in the step in which its read ends, so whatever reaches the key next is
+  decided against it; only the listeners hear of many keys at once. A pending local PUT keeps
   the key: the server orders LWW writes by arrival (`TG-KEY-001`) and that PUT has not arrived.
 - **Not claimed:**
   1. The writer itself: it keeps the tombstone of its own remove (TODO-736 (1)).
@@ -8697,7 +8699,11 @@ weaker than a test.
   set is dropped when the restore ends", "the restore does not overwrite a local set whose PUT is
   pending", "the restore does not undo a local remove that is pending", "the restore merges a key
   whose only pending PUT came from an earlier session", "the
-  restore merges by stamp when memory holds a record other than the pending PUT"); and
+  restore merges by stamp when memory holds a record other than the pending PUT");
+  `packages/client/src/__tests__/mapNotifications.test.ts`, under "and a key changes after it was read
+  and before its step ends" ("a REMOVE of the server is not undone", "a server record with an earlier
+  stamp does not replace it, in memory or on the disk", "a write that is acknowledged already is not
+  replaced by a stored record with a later stamp"); and
   `packages/core/src/__tests__/LWWMap.forget.test.ts` (`LWWMap.forget`, `IndexedLWWMap.forget`).
 - **Integration tests:** `tests/integration-rust/lww-remove-event.test.ts` — "client delete
   reaches an online client", "expiry-sweep variant", "Merkle parity after the delete".
@@ -8801,7 +8807,7 @@ weaker than a test.
       stamp, while the server keeps no record of a removed key, so the writer's root differs from the
       server's as it did before this invariant (`TG-LWW-001` Not claimed 1, TODO-736 (1)).
 - **Maintaining code:** `packages/core/src/LWWMap.ts` `adopt`; `packages/core/src/IndexedLWWMap.ts`
-  `adopt`; `packages/client/src/SyncEngine.ts` (`applyServerLwwRecord`, `placeServerLwwRecord`,
+  `adopt`; `packages/client/src/SyncEngine.ts` (`applyServerLwwRecords`, `placeServerLwwRecord`,
   `applyOpAck`, `settleAckedLww`, `settleLwwKey`, `holdOwnLwwRecord`, the held / unconfirmed /
   remove-seen state, the unanswered-send counts and kept acknowledged records, the refusal,
   `recordOperation` and back-pressure drop release paths, the connection-generation reset);

@@ -917,16 +917,16 @@ export interface MerkleSyncHandlerConfig {
   sendMessage: (message: any, key?: string) => boolean;
 
   /**
-   * The engine's one path for a stamped server LWW record: a walk leaf goes
+   * The engine's one path for stamped server LWW records: a walk leaf goes
    * through it, never straight into the map, so leaves, server events and ack
-   * stamps are decided alike (TG-LWW-002). It updates memory and storage.
-   * @returns true if the key's record in memory changed
+   * stamps are decided alike (TG-LWW-002). It updates memory and storage, and
+   * tells the listeners of the map once.
+   * @returns how many of the records changed their key in memory
    */
-  applyServerLwwRecord: (
+  applyServerLwwRecords: (
     mapName: string,
-    key: string,
-    record: LWWRecord<unknown>,
-  ) => Promise<boolean>;
+    records: Array<{ key: string; record: LWWRecord<unknown> }>,
+  ) => Promise<number>;
 
   /**
    * HLC instance for timestamp updates.

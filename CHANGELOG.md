@@ -675,6 +675,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each acknowledgement. A listener of the sync state is called once for them, no longer once per write.
 - **Fixed (client): a write costs the same however many writes wait.** Each write went through the whole
   log of unsent writes, and rebuilt the sync state of every key of its map also when nobody listened.
+- **Fixed (client, core): opening a large stored map no longer freezes the page.** With `useMap`,
+  `useORMap` or `map.subscribe`, the listeners got a new copy of the whole map for every record that was
+  read from the device or came from the server: for 10,000 records that was seconds of work, for 20,000
+  over ten. A stored map is now shown in a few steps, after 1, 10, 100, 1,000 and then every 10,000 keys
+  and at the end, and each message of the server in one. Your own writes are shown at once, as before.
+  **If your code counts on a call for each record,** compare the entries with those of the last call.
+- **Fixed (client, core): a map listener that throws no longer keeps records or other listeners from
+  their turn.** It ended the reading of a stored LWW map, and a record of the server was shown but not
+  stored. The error is now logged. At a write of your own, that write still throws it, but only after
+  every listener was called; the value is then in the map, but, as before, neither stored nor sent, so
+  a listener should not throw. And when a listener writes to the map, the listeners after it no longer
+  get the older state last.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),
   `TG-MRK-002`).** A value added or removed right after `getORMap()`, before the map had been read
   from local storage, replaced the stored values of its key and the stored removes of the map with

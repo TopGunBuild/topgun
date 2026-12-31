@@ -1,5 +1,5 @@
 import { HLC, LWWMap, ORMap } from '@topgunbuild/core';
-import type { LWWRecord, SearchOptions } from '@topgunbuild/core';
+import type { SearchOptions } from '@topgunbuild/core';
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
 import { MAX_TIMER_MS, SyncEngine } from './SyncEngine';
 import type { BackoffConfig, SqlQueryResult } from './SyncEngine';
@@ -38,6 +38,7 @@ import { EventJournalReader } from './EventJournalReader';
 import { SearchHandle } from './SearchHandle';
 import { HybridSearchHandle } from './HybridSearchHandle';
 import type { HybridSearchSubscribeOptions } from './HybridSearchHandle';
+import { endsRestoreStep } from './utils/engineStorage';
 import { logger } from './utils/logger';
 import { assertStorableMapName, assertValidMapName } from './utils/mapName';
 import { SyncState } from './SyncState';
@@ -635,26 +636,30 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       .getAllKeys()
       .then(async (keys) => {
         const mapPrefix = `${name}:`;
-        for (const fullKey of keys) {
-          if (fullKey.startsWith(mapPrefix)) {
+        let keysRead = 0;
+        try {
+          for (const fullKey of keys) {
+            if (!fullKey.startsWith(mapPrefix)) continue;
             const record = await this.syncEngine.storage.get(fullKey);
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- record shape is unknown at restore time; timestamp check distinguishes LWWRecord from ORMapRecord without importing the schema
-            if (record && (record as LWWRecord<any>).timestamp && !(record as any).tag) {
-              // Strip prefix to get actual key
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any -- key is a string that needs to be cast back to the map's K type; the caller's overload constrains K at the public API
-              const key = fullKey.substring(mapPrefix.length) as unknown as any;
-              // A server REMOVE applied after the key list was read must not be
-              // undone, and a pending local write already in memory must not be
-              // overwritten by an older stored record with a larger stamp; a
-              // pending write of an earlier session is still merged, since only
-              // this restore brings it back (TG-LWW-001). No await between the
-              // check and the merge.
-              if (this.syncEngine.lwwRestoreSkips(name, key)) continue;
-              // Merge into in-memory map without triggering new ops
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWRecord<any> used for the merge; actual value type erased at restore time and re-typed by the public overload
-              lwwMap.merge(key, record as LWWRecord<any>);
-            }
+            // The timestamp tells an LWW record from the list of an OR-Map.
+            if (!record?.timestamp || record.tag) continue;
+            const key = fullKey.substring(mapPrefix.length);
+            // A server REMOVE applied after the key list was read must not be
+            // undone, and a pending local write already in memory must not be
+            // overwritten by an older stored record with a larger stamp; a
+            // pending write of an earlier session is still merged, since only
+            // this restore brings it back (TG-LWW-001). No await between the
+            // check and the merge.
+            if (this.syncEngine.lwwRestoreSkips(name, key)) continue;
+            // Merge into in-memory map without triggering new ops, and at once: whatever
+            // comes next for the key is decided against the stored record (TG-LWW-002).
+            // Only the listeners wait for the end of the step.
+            lwwMap.silently(() => void lwwMap.merge(key, record));
+            if (endsRestoreStep(++keysRead)) lwwMap.tell();
           }
+        } finally {
+          // Also of what was read before a read that failed.
+          lwwMap.tell();
         }
       })
       .catch((err) => logger.error({ err }, 'Failed to restore keys from storage'))

@@ -28,6 +28,7 @@ import { QueryHandle } from './QueryHandle';
 import type { QueryFilter } from './QueryHandle';
 import { TopicHandle } from './TopicHandle';
 import { logger } from './utils/logger';
+import { together } from './utils/together';
 import { deleteOpRows } from './utils/deleteOpRows';
 import { EngineStorage } from './utils/engineStorage';
 import { unrefTimer } from './utils/unrefTimer';
@@ -752,7 +753,7 @@ export class SyncEngine {
     this.merkleSyncHandler = new MerkleSyncHandler({
       getMap: (name) => this.maps.get(name),
       sendMessage: (msg, key) => this.webSocketManager.sendMessage(msg, key),
-      applyServerLwwRecord: (name, key, record) => this.applyServerLwwRecord(name, key, record),
+      applyServerLwwRecords: (name, records) => this.applyServerLwwRecords(name, records),
       hlc: this.hlc,
       onTimestampUpdate: async (ts) => {
         this.hlc.update(ts);
@@ -1328,9 +1329,11 @@ export class SyncEngine {
         !(this.maps.get(op.mapName) instanceof LWWMap),
     );
     this.openORMaps(new Set(ops.map((op) => op.mapName)));
-    for (const opType of ['OR_REMOVE', 'OR_ADD']) {
-      for (const op of ops) if (op.opType === opType) this.orMapStorage.opEntered(op, true);
-    }
+    this.together(ops, () => {
+      for (const opType of ['OR_REMOVE', 'OR_ADD']) {
+        for (const op of ops) if (op.opType === opType) this.orMapStorage.opEntered(op, true);
+      }
+    });
   }
 
   private async loadLastSyncTimestamp(): Promise<void> {
@@ -3136,11 +3139,13 @@ export class SyncEngine {
       }
       settling.set(inFlightPutSlot(op.mapName, op.key), op);
     }
-    for (const op of settling.values()) {
-      if (!this.isLwwPending(op.mapName, op.key)) {
-        this.settleLwwKey(op.mapName, op.key, adopted, true);
+    this.together(settling.values(), () => {
+      for (const op of settling.values()) {
+        if (!this.isLwwPending(op.mapName, op.key)) {
+          this.settleLwwKey(op.mapName, op.key, adopted, true);
+        }
       }
-    }
+    });
     this.persistAdopted(adopted);
   }
 
@@ -3269,38 +3274,49 @@ export class SyncEngine {
     this.queryManager.handleQueryUpdate(message.payload);
   }
 
-  private async handleServerEvent(message: ServerEventMessage): Promise<void> {
-    // Modified to support ORMap
-    const { mapName, eventType, key, record, orRecord, orTag } = message.payload;
-    await this.applyServerEvent(mapName, eventType, key, record, orRecord, orTag);
-    // Apply-not-receive: coverage is reported ONLY after applyServerEvent's durable
-    // IndexedDB commit above has resolved — never on receive. Routed through the
-    // cross-map min-barrier (NOT emitConfirmedApply directly): a live push proves
-    // delivery for THIS map only, so it may advance this map's coverage but must
-    // never license a device-wide ACK past another held map's coverage.
-    this.applyMapCoverage(mapName, epochOfServerEvent(message.payload));
+  private handleServerEvent(message: ServerEventMessage): Promise<void> {
+    return this.applyServerEvents([message.payload]);
   }
 
-  private async handleServerBatchEvent(message: ServerBatchEventMessage): Promise<void> {
-    // === OPTIMIZATION: Batch event processing ===
-    // Server sends multiple events in a single message for efficiency
-    const { events } = message.payload;
-    for (const event of events) {
-      await this.applyServerEvent(
-        event.mapName,
-        event.eventType,
-        event.key,
-        event.record,
-        event.orRecord,
-        event.orTag,
-      );
-      // Apply-not-receive + cross-map barrier: report each event's epoch as
-      // coverage for ITS OWN map, only after that event's awaits above have
-      // durably committed. A batch-wide "highest epoch" emitted directly would
-      // bypass the min-barrier — one map's event licensing an ACK past another
-      // held map's coverage, the exact cross-map inflation bug.
-      this.applyMapCoverage(event.mapName, epochOfServerEvent(event));
+  private handleServerBatchEvent(message: ServerBatchEventMessage): Promise<void> {
+    return this.applyServerEvents(message.payload.events);
+  }
+
+  /**
+   * Applies the events of one message in one step, in their order, and hands the storage what
+   * each of them writes in that step too. Then waits until it is stored.
+   */
+  private async applyServerEvents(events: ServerEventMessage['payload'][]): Promise<void> {
+    const stored = this.together(events, () =>
+      events.map(({ mapName, eventType, key, record, orRecord, orTag }) =>
+        this.applyServerEvent(mapName, eventType, key, record, orRecord, orTag).then(
+          () => true,
+          (err) => {
+            logger.error({ err, mapName, key, eventType }, 'Failed to store a server event');
+            return false;
+          },
+        ),
+      ),
+    );
+    let isAllStored = true;
+    for (const [i, event] of events.entries()) {
+      isAllStored = (await stored[i]) && isAllStored;
+      // Apply-not-receive: coverage is reported ONLY after the durable commit of the event,
+      // and of every event before it, has resolved — never on receive. Routed through the
+      // cross-map min-barrier (NOT emitConfirmedApply directly), event by event: an event
+      // proves delivery for ITS OWN map only, so it may advance this map's coverage but must
+      // never license a device-wide ACK past another held map's coverage.
+      if (isAllStored) this.applyMapCoverage(event.mapName, epochOfServerEvent(event));
     }
+  }
+
+  /** Runs `change`; the listeners of each of the maps are told once of what it did to it. */
+  private together<T>(of: Iterable<{ mapName: string }>, change: () => T): T {
+    const names = new Set(Array.from(of, ({ mapName }) => mapName));
+    return together(
+      Array.from(names).flatMap((name) => this.maps.get(name) ?? []),
+      change,
+    );
   }
 
   /**
@@ -3360,19 +3376,32 @@ export class SyncEngine {
   }
 
   /**
-   * The one path by which a stamped server LWW record (a server event or a
-   * Merkle walk leaf) reaches a map and storage (TG-LWW-002).
-   * @returns true if the key's record in memory changed
+   * The one path by which stamped server LWW records (a server event or a
+   * Merkle walk leaf) reach a map and storage (TG-LWW-002).
+   *
+   * The storage gets them in the step that puts them into memory: a later write of one of
+   * the keys is then the later one in storage too. A record that throws ends the step, but
+   * not the storing of those before it. Several are stored whole or, if that fails, not at
+   * all: memory then has them until a restart, and a sync brings them again after it.
+   * @returns how many of the records changed their key in memory
    */
-  private async applyServerLwwRecord(
+  private async applyServerLwwRecords(
     mapName: string,
-    key: string,
-    record: LWWRecord<unknown>,
-  ): Promise<boolean> {
+    records: Array<{ key: string; record: LWWRecord<unknown> }>,
+  ): Promise<number> {
     const writes = new Map<string, unknown>();
-    if (!this.placeServerLwwRecord(mapName, key, record, undefined, writes)) return false;
-    for (const [storageKey, value] of writes) await this.storage.put(storageKey, value);
-    return true;
+    let changed = 0;
+    try {
+      this.together([{ mapName }], () => {
+        for (const { key, record } of records) {
+          if (this.placeServerLwwRecord(mapName, key, record, undefined, writes)) changed++;
+        }
+      });
+    } finally {
+      if (writes.size > 1) await this.storage.batchPut(writes);
+      else for (const [storageKey, value] of writes) await this.storage.put(storageKey, value);
+    }
+    return changed;
   }
 
   /**
@@ -3425,7 +3454,7 @@ export class SyncEngine {
     const localMap = this.maps.get(mapName);
     if (localMap) {
       if (localMap instanceof LWWMap && record) {
-        await this.applyServerLwwRecord(mapName, key, record);
+        await this.applyServerLwwRecords(mapName, [{ key, record }]);
       } else if (localMap instanceof LWWMap && eventType === 'REMOVE') {
         // The server keeps no record for a removed LWW key, so the client drops
         // its record and leaf too rather than writing a tombstone (TG-LWW-001).

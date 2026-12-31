@@ -1,4 +1,5 @@
 import { HLC, Timestamp } from './HLC';
+import { MapListeners } from './MapListeners';
 import { ORMapMerkleTree } from './ORMapMerkleTree';
 import { compareTimestamps } from './ORMapMerkle';
 import { valuesEqual } from './LWWMap';
@@ -110,17 +111,7 @@ export class ORMap<K, V> {
     this.merkleTree = new ORMapMerkleTree();
   }
 
-  private listeners: Array<(entries: Array<[K, V[]]>) => void> = [];
-
-  public subscribe(callback: (entries: Array<[K, V[]]>) => void): () => void {
-    this.listeners.push(callback);
-    return () => {
-      this.listeners = this.listeners.filter((cb) => cb !== callback);
-    };
-  }
-
-  private notify(): void {
-    if (this.listeners.length === 0) return;
+  private readonly listeners = new MapListeners<Array<[K, V[]]>>(() => {
     const snapshot: Array<[K, V[]]> = [];
     for (const key of this.allKeys()) {
       const values = this.get(key);
@@ -128,7 +119,26 @@ export class ORMap<K, V> {
         snapshot.push([key, values]);
       }
     }
-    this.listeners.forEach((cb) => cb(snapshot));
+    return snapshot;
+  });
+
+  public subscribe(callback: (entries: Array<[K, V[]]>) => void): () => void {
+    return this.listeners.subscribe(callback);
+  }
+
+  /** See `LWWMap.hold`. @internal */
+  public hold(): () => void {
+    return this.listeners.hold();
+  }
+
+  /** See `LWWMap.silently`. @internal */
+  public silently(change: () => void): void {
+    this.listeners.silently(change);
+  }
+
+  /** See `LWWMap.tell`. @internal */
+  public tell(): void {
+    this.listeners.tell();
   }
 
   public get size(): number {
@@ -171,7 +181,7 @@ export class ORMap<K, V> {
 
     this.putRecord(key, this.keyMapFor(key), record);
     this.updateMerkleTree(key);
-    this.notify();
+    this.listeners.notify();
     return record;
   }
 
@@ -212,7 +222,7 @@ export class ORMap<K, V> {
     }
 
     this.updateMerkleTree(key);
-    this.notify();
+    this.listeners.notify();
     return tagsToRemove;
   }
 
@@ -226,7 +236,7 @@ export class ORMap<K, V> {
     this.tombstones.clear();
     this.keyTombstones.clear();
     this.merkleTree = new ORMapMerkleTree();
-    this.notify();
+    this.listeners.notify();
   }
 
   /**
@@ -258,7 +268,7 @@ export class ORMap<K, V> {
     for (const key of new Set([...this.items.keys(), ...this.keyTombstones.keys()])) {
       this.updateMerkleTree(key);
     }
-    this.notify();
+    this.listeners.notify();
   }
 
   /**
@@ -325,7 +335,7 @@ export class ORMap<K, V> {
     this.putRecord(key, this.keyMapFor(key), record);
     this.hlc.update(record.timestamp);
     this.updateMerkleTree(key);
-    this.notify();
+    this.listeners.notify();
     return true;
   }
 
@@ -389,7 +399,7 @@ export class ORMap<K, V> {
     }
 
     if (purged.length > 0) {
-      this.notify();
+      this.listeners.notify();
     }
   }
 
@@ -447,7 +457,7 @@ export class ORMap<K, V> {
     }
 
     if (purged.length > 0) {
-      this.notify();
+      this.listeners.notify();
     }
   }
 
@@ -510,7 +520,7 @@ export class ORMap<K, V> {
     for (const changedKey of changedKeys) {
       this.updateMerkleTree(changedKey);
     }
-    this.notify();
+    this.listeners.notify();
   }
 
   /** Adds `tag` to the tombstones attributed to `key`. The caller updates the tree. */
@@ -670,7 +680,7 @@ export class ORMap<K, V> {
       this.updateMerkleTree(key);
     }
 
-    this.notify();
+    this.listeners.notify();
   }
 
   /**
@@ -816,7 +826,7 @@ export class ORMap<K, V> {
     this.updateMerkleTree(key);
 
     if (added > 0 || updated > 0) {
-      this.notify();
+      this.listeners.notify();
     }
 
     return { added, updated };

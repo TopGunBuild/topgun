@@ -1,4 +1,5 @@
 import { HLC, Timestamp } from './HLC';
+import { MapListeners } from './MapListeners';
 import { MerkleTree } from './MerkleTree';
 import { MAX_VALUE_LEVELS, toStorable } from './storable';
 
@@ -67,7 +68,7 @@ function isExpired(record: LWWRecord<unknown>, now: number): boolean {
 export class LWWMap<K, V> {
   private data: Map<K, LWWRecord<V>>;
   private readonly hlc: HLC;
-  private listeners: Array<(entries: Array<[K, V]>) => void> = [];
+  private readonly listeners = new MapListeners<Array<[K, V]>>(() => Array.from(this.entries()));
   private merkleTree: MerkleTree;
 
   constructor(hlc: HLC) {
@@ -77,16 +78,38 @@ export class LWWMap<K, V> {
   }
 
   public subscribe(callback: (entries: Array<[K, V]>) => void): () => void {
-    this.listeners.push(callback);
-    return () => {
-      this.listeners = this.listeners.filter((cb) => cb !== callback);
-    };
+    return this.listeners.subscribe(callback);
   }
 
-  private notify(): void {
-    if (this.listeners.length === 0) return;
-    const snapshot = Array.from(this.entries()) as Array<[K, V]>;
-    this.listeners.forEach((cb) => cb(snapshot));
+  /**
+   * Holds the listeners back until the returned function is called, which tells them once of
+   * everything that changed meanwhile, or nothing if nothing did. Call it in the same step,
+   * also after an error: a write made while the listeners are held would be shown late. A
+   * listener that throws then is logged.
+   *
+   * @internal
+   */
+  public hold(): () => void {
+    return this.listeners.hold();
+  }
+
+  /**
+   * Runs `change` without telling the listeners. They hear of it with the next change that is
+   * told, or by `tell`. Unlike a hold, this delays no other change.
+   *
+   * @internal
+   */
+  public silently(change: () => void): void {
+    this.listeners.silently(change);
+  }
+
+  /**
+   * Tells the listeners if they have not heard of a silent change yet. One that throws is logged.
+   *
+   * @internal
+   */
+  public tell(): void {
+    this.listeners.tell();
   }
 
   public getMerkleTree(): MerkleTree {
@@ -127,7 +150,7 @@ export class LWWMap<K, V> {
     this.data.set(key, record);
     this.merkleTree.update(String(key), record);
 
-    this.notify();
+    this.listeners.notify();
     return record;
   }
 
@@ -166,7 +189,7 @@ export class LWWMap<K, V> {
     this.data.set(key, tombstone);
     this.merkleTree.update(String(key), tombstone);
 
-    this.notify();
+    this.listeners.notify();
     return tombstone;
   }
 
@@ -190,7 +213,7 @@ export class LWWMap<K, V> {
       this.data.set(key, remoteRecord);
       this.merkleTree.update(String(key), remoteRecord);
 
-      this.notify();
+      this.listeners.notify();
       return true;
     }
 
@@ -221,7 +244,7 @@ export class LWWMap<K, V> {
     this.data.set(key, record);
     this.merkleTree.update(String(key), record);
     if (!valuesEqual(before, this.get(key))) {
-      this.notify();
+      this.listeners.notify();
     }
   }
 
@@ -242,7 +265,7 @@ export class LWWMap<K, V> {
       return false;
     }
     this.merkleTree.remove(String(key));
-    this.notify();
+    this.listeners.notify();
     return true;
   }
 
@@ -270,7 +293,7 @@ export class LWWMap<K, V> {
     }
 
     if (removedKeys.length > 0) {
-      this.notify();
+      this.listeners.notify();
     }
 
     return removedKeys;
@@ -302,7 +325,7 @@ export class LWWMap<K, V> {
     }
 
     if (removedKeys.length > 0) {
-      this.notify();
+      this.listeners.notify();
     }
 
     return removedKeys;
@@ -315,7 +338,7 @@ export class LWWMap<K, V> {
   public clear(): void {
     this.data.clear();
     this.merkleTree = new MerkleTree();
-    this.notify();
+    this.listeners.notify();
   }
 
   /**
