@@ -1,5 +1,5 @@
 import { HLC, LWWMap, ORMap } from '@topgunbuild/core';
-import type { LWWRecord, SearchOptions } from '@topgunbuild/core';
+import type { SearchOptions } from '@topgunbuild/core';
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
 import { MAX_TIMER_MS, SyncEngine } from './SyncEngine';
 import type { BackoffConfig, SqlQueryResult } from './SyncEngine';
