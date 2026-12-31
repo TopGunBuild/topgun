@@ -297,7 +297,9 @@ async fn handle_socket(
 
     // Semaphore limits in-flight dispatch tasks to MAX_IN_FLIGHT. A task holds
     // its permit until its worker has answered, so all permits free means that
-    // no request of this connection can touch a registry any more.
+    // no request of this connection can touch a registry any more. A subscribe
+    // task outlives the permit of its request and is safe only through its
+    // reservation, without which it registers nothing (TG-LIVE-006).
     let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize));
 
     // The connection's subscribe slots, apart from the dispatch permits above:
@@ -696,9 +698,25 @@ async fn handle_socket(
                     continue;
                 }
 
-                // Acquire a permit before spawning. Nothing closes the semaphore
-                // while this loop runs, so the `else` is never taken.
-                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                // Acquire a permit before spawning. With every permit in use the
+                // wait lasts until one of the requests in flight ends, so it
+                // watches what ends the connection meanwhile; a frame read but
+                // not dispatched then is dropped like the ones not yet read.
+                let permit = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        debug!("connection {:?} reaped (idle/half-open)", conn_id);
+                        break;
+                    }
+                    () = &mut expiry, if deadline.is_some() => {
+                        close_expired(&handle, conn_id);
+                        break;
+                    }
+                    permit = semaphore.clone().acquire_owned() => permit,
+                };
+                // Nothing closes the semaphore while this loop runs, so the
+                // `else` is never taken.
+                let Ok(permit) = permit else {
                     break;
                 };
 
@@ -12633,7 +12651,7 @@ mod close_tests {
 
     use tokio::sync::watch;
     use topgun_core::messages::{
-        BatchMessage, CounterRequestPayload, JournalSubscribeData, LockRequestPayload,
+        AuthMessage, BatchMessage, CounterRequestPayload, JournalSubscribeData, LockRequestPayload,
         MerkleReqBucketMessage, MerkleReqBucketPayload, Query, QuerySubMessage, QuerySubPayload,
         SearchSubPayload, SyncInitMessage, TopicSubPayload,
     };
@@ -12644,6 +12662,8 @@ mod close_tests {
     use crate::cluster::state::ClusterState;
     use crate::cluster::types::ClusterConfig;
     use crate::network::connection::ConnectionRegistry;
+    use crate::network::rate_limit::SubjectBudgets;
+    use crate::network::NetworkConfig;
     use crate::service::config::ServerConfig;
     use crate::service::dispatch::DispatchConfig;
     use crate::service::domain::coordination_lock::{LockOutcome, LockRegistry};
@@ -12668,6 +12688,9 @@ mod close_tests {
     /// The bound of every wait. The teardown takes 2 s on its own, for the
     /// writer whose channel the registered handle keeps open.
     const BOUND: Duration = Duration::from_secs(10);
+
+    /// The op budget of each caller.
+    const BURST: u32 = 10_000;
 
     type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -12744,7 +12767,11 @@ mod close_tests {
         }
     }
 
+    /// The secret of a server that verifies tokens.
+    const SECRET: &str = "close-test-secret";
+
     struct Server {
+        budgets: Arc<SubjectBudgets>,
         addr: std::net::SocketAddr,
         gate: Arc<Gate>,
         dispatcher: Arc<PartitionDispatcher>,
@@ -12765,8 +12792,17 @@ mod close_tests {
     }
 
     impl Server {
-        #[allow(clippy::too_many_lines)]
         async fn start(config: ServerConfig) -> Self {
+            Self::start_with(config, NetworkConfig::default(), None).await
+        }
+
+        /// [`Self::start`]; with `jwt_secret` the server verifies tokens.
+        #[allow(clippy::too_many_lines)]
+        async fn start_with(
+            config: ServerConfig,
+            network: NetworkConfig,
+            jwt_secret: Option<String>,
+        ) -> Self {
             let config = Arc::new(config);
             let gate = Arc::new(Gate {
                 open: watch::channel(true).0,
@@ -12858,7 +12894,13 @@ mod close_tests {
                 },
             ));
             let hlc = HLC::new("close-test".to_string(), Box::new(SystemClock));
+            // A token a second: what a test has spent is still spent when it
+            // looks.
+            let budgets = Arc::new(SubjectBudgets::new(1, BURST));
             let state = AppState {
+                config: Arc::new(network),
+                jwt_secret,
+                op_budgets: Arc::clone(&budgets),
                 registry: Arc::clone(&registry),
                 operation_service: Some(Arc::new(OperationService::new(
                     Arc::new(parking_lot::Mutex::new(hlc)),
@@ -12887,6 +12929,7 @@ mod close_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let idle_owners = Arc::strong_count(&locks);
             Self {
+                budgets,
                 addr,
                 gate,
                 dispatcher,
@@ -12924,6 +12967,43 @@ mod close_tests {
                 self.dispatcher.test_enqueue_log().len() == before + enqueued
             })
             .await;
+        }
+
+        /// Puts every dispatch permit of the only connection in use, sends one
+        /// more frame, and returns once the read loop has read it. Reading it
+        /// and waiting for a permit are one step on this runtime, because
+        /// nothing is awaited in between.
+        async fn wait_for_a_permit(&self, client: &mut Client) -> usize {
+            const COST: u32 = 500;
+            let requests: Vec<_> = (0..MAX_IN_FLIGHT)
+                .map(|i| lock(&format!("late{i}")))
+                .collect();
+            self.hold(client, &requests, requests.len()).await;
+            let item = rmp_serde::to_vec_named(&lock("dropped")).expect("encodes");
+            let mut data = Vec::new();
+            for _ in 0..COST {
+                data.extend_from_slice(&u32::try_from(item.len()).expect("fits").to_be_bytes());
+                data.extend_from_slice(&item);
+            }
+            send(
+                client,
+                &TopGunMessage::Batch(BatchMessage { count: COST, data }),
+            )
+            .await;
+
+            // A charge of the whole budget is refused and takes nothing; the
+            // wait it names is what has been spent.
+            let handle = self.registry.connections().remove(0);
+            let principal = handle.metadata.read().await.principal.clone();
+            let budget = self
+                .budgets
+                .handle(&CallerKeys::for_caller(principal.as_ref(), None));
+            until("the frame past the permits is read", || {
+                matches!(budget.charge(BURST), Charge::Refused { retry_after }
+                    if retry_after > Duration::from_secs(u64::from(COST) - 50))
+            })
+            .await;
+            requests.len()
         }
 
         /// Opens the gate and waits until `requests` more handlers have ended.
@@ -13219,12 +13299,123 @@ mod close_tests {
         assert_eq!(server.left(conn).await, Vec::<&str>::new());
     }
 
-    /// TG-WS-005: a request the operation timeout ended frees its permit, and
-    /// its handler is gone by then: it enters nothing afterwards.
+    /// TG-WS-005 (a): a read loop that waits for a permit sees the cancel.
+    #[tokio::test]
+    async fn a_connection_cancelled_while_it_waits_for_a_permit_releases_its_lock() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        let held = server.wait_for_a_permit(&mut client).await;
+
+        server.registry.connections()[0].cancel();
+        server.lock_is_free("held").await;
+        assert_eq!(server.gate.served.load(Ordering::SeqCst), 1, "all held");
+
+        server.let_run(held).await;
+        server.teardown_over().await;
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+        assert_eq!(
+            server.gate.served.load(Ordering::SeqCst),
+            1 + held,
+            "the frame that got no permit is dropped"
+        );
+    }
+
+    /// TG-AUTH-001: a read loop that waits for a permit sees the token expire.
+    #[tokio::test]
+    async fn a_token_that_expires_while_its_connection_waits_for_a_permit_closes_it() {
+        let network = NetworkConfig {
+            jwt_clock_skew_secs: 0,
+            ..NetworkConfig::default()
+        };
+        let server =
+            Server::start_with(ServerConfig::default(), network, Some(SECRET.to_string())).await;
+        let (mut client, conn) = server.connect().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch");
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({ "sub": "user", "exp": now.as_secs() + 10 }),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .expect("token");
+        let auth = TopGunMessage::Auth(AuthMessage {
+            token,
+            protocol_version: None,
+            device_token: None,
+        });
+        send(&mut client, &auth).await;
+        take_lock(&server, &mut client, conn).await;
+        let held = server.wait_for_a_permit(&mut client).await;
+
+        let refused = tokio::time::timeout(BOUND * 2, async {
+            let mut code = None;
+            while let Some(Ok(frame)) = client.next().await {
+                if let Message::Binary(bytes) = frame {
+                    if let Ok(TopGunMessage::AuthFail(fail)) = rmp_serde::from_slice(&bytes) {
+                        code = fail.code;
+                    }
+                }
+            }
+            code
+        })
+        .await
+        .expect("the client's socket ends while the requests are in flight");
+        assert_eq!(refused, Some(AUTH_FAIL_TOKEN_EXPIRED));
+        server.lock_is_free("held").await;
+        assert_eq!(server.gate.served.load(Ordering::SeqCst), 1, "all held");
+
+        server.let_run(held).await;
+        server.teardown_over().await;
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+    }
+
+    /// TG-WS-005: a lock that went to another client between the two releases
+    /// stays with it, although a request of the ended connection asked for it
+    /// too, and so do that client's subscriptions.
+    #[tokio::test]
+    async fn the_second_release_leaves_another_owner_alone() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        let other = ConnectionId(9_998);
+        server.topics.subscribe("t", other).expect("subscribes");
+        server.counters.subscribe("c", other);
+        let mut requests = one_of_each();
+        requests.extend([lock("held"), lock("late2"), lock("late3")]);
+        server.hold(&mut client, &requests, requests.len()).await;
+
+        client.send(Message::Close(None)).await.expect("close");
+        until("the other client gets the lock", || {
+            matches!(
+                server.locks.try_acquire("held", other, None),
+                Ok(LockOutcome::Granted { .. })
+            )
+        })
+        .await;
+        let token = server.locks.current_token("held");
+        server.let_run(requests.len()).await;
+        server.teardown_over().await;
+
+        assert_eq!(*server.disconnects.lock(), vec![conn, conn], "two releases");
+        assert_eq!(server.locks.holder("held"), Some(other));
+        assert_eq!(server.locks.current_token("held"), token);
+        assert_eq!(server.locks.lock_count(), 1, "the late ones are gone");
+        assert_eq!(server.topics.subscribers("t"), vec![other]);
+        assert_eq!(server.counters.subscribers("c"), vec![other]);
+        assert_eq!(server.left(conn).await, vec!["lock"], "only the other's");
+    }
+
+    /// TG-WS-005 (b): a request the operation timeout ended frees its permit,
+    /// which ends the wait, and its handler is gone by then: it enters nothing
+    /// afterwards.
     #[tokio::test]
     async fn a_timed_out_request_ends_the_wait_and_never_runs_on() {
+        // Longer than the 2 s the teardown waits for the writer, so that the
+        // first release finds the requests still in flight.
         let server = Server::start(ServerConfig {
-            default_operation_timeout_ms: 1_000,
+            default_operation_timeout_ms: 3_500,
             ..ServerConfig::default()
         })
         .await;
@@ -13236,6 +13427,7 @@ mod close_tests {
         client.send(Message::Close(None)).await.expect("close");
 
         server.teardown_over().await;
+        assert_eq!(*server.disconnects.lock(), vec![conn, conn], "two releases");
         assert_eq!(server.gate.ended.load(Ordering::SeqCst), 3, "all ended");
         server.gate.open.send_replace(true);
         assert_eq!(server.left(conn).await, Vec::<&str>::new());
