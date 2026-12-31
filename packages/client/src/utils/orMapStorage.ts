@@ -12,6 +12,7 @@ import {
   restoreOrMapKeyTombstones,
   serializeOrMapKeyTombstonesBucket,
 } from './orMapKeyTombstones';
+import { together } from './together';
 import { unrefTimer } from './unrefTimer';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the registry erases the key and value types of a map
@@ -506,7 +507,7 @@ export class OrMapStorage {
         return bucket;
       }),
     );
-    map.together(() => {
+    together([map], () => {
       if (Array.isArray(tombstones)) {
         for (const tag of tombstones) {
           if (typeof tag === 'string') this.quietly(s, () => map.applyTombstone(tag));
@@ -516,28 +517,23 @@ export class OrMapStorage {
     });
 
     const longerNames = storedOrMapNames(metaKeys);
-    let unshown: Array<[string, unknown[]]> = [];
     let listsRead = 0;
-    const show = () => {
-      map.together(() => {
-        for (const [key, list] of unshown) {
-          for (const record of list as ORMapRecord<unknown>[]) {
-            if (tagIn(record) !== undefined) this.quietly(s, () => map.apply(key, record));
-          }
-        }
-      });
-      unshown = [];
-    };
     for (const storageKey of (await read(ALL_LISTS, '(the keys)', () => listing.keys)) ?? []) {
       const key = keyOf(name, storageKey, longerNames);
       if (key === undefined) continue;
       const list = await read(listEntry(key), storageKey, () => storage.get(storageKey));
       if (!Array.isArray(list)) continue;
       stored.set(listEntry(key), list);
-      unshown.push([key, list]);
-      if (endsRestoreStep(++listsRead)) show();
+      // In the map at once, so that whatever changes it next finds the stored records there;
+      // only the listeners wait for the end of the step.
+      map.silently(() => {
+        for (const record of list) {
+          if (tagIn(record) !== undefined) this.quietly(s, () => map.apply(key, record));
+        }
+      });
+      if (endsRestoreStep(++listsRead)) map.tell();
     }
-    show();
+    map.tell();
     return stored;
   }
 

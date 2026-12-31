@@ -636,25 +636,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       .getAllKeys()
       .then(async (keys) => {
         const mapPrefix = `${name}:`;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWRecord<any> used for the merge; actual value type erased at restore time and re-typed by the public overload
-        type StoredRecord = LWWRecord<any>;
-        let unshown: Array<{ key: string; record: StoredRecord; inMemory?: StoredRecord }> = [];
         let keysRead = 0;
-        const show = () => {
-          const step = unshown;
-          unshown = [];
-          lwwMap.together(() => {
-            for (const { key, record, inMemory } of step) {
-              // A server REMOVE applied after the key was read must not be undone, and
-              // whatever else changed the key since then is newer than what was read
-              // (TG-LWW-001).
-              if (lwwMap.getRecord(key) !== inMemory) continue;
-              if (this.syncEngine.lwwRestoreSkips(name, key)) continue;
-              // Merge into in-memory map without triggering new ops
-              lwwMap.merge(key, record);
-            }
-          });
-        };
         try {
           for (const fullKey of keys) {
             if (!fullKey.startsWith(mapPrefix)) continue;
@@ -662,17 +644,22 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
             // The timestamp tells an LWW record from the list of an OR-Map.
             if (!record?.timestamp || record.tag) continue;
             const key = fullKey.substring(mapPrefix.length);
-            // A pending local write already in memory must not be overwritten by an
-            // older stored record with a larger stamp; a pending write of an earlier
-            // session is still merged, since only this restore brings it back
-            // (TG-LWW-001).
+            // A server REMOVE applied after the key list was read must not be
+            // undone, and a pending local write already in memory must not be
+            // overwritten by an older stored record with a larger stamp; a
+            // pending write of an earlier session is still merged, since only
+            // this restore brings it back (TG-LWW-001). No await between the
+            // check and the merge.
             if (this.syncEngine.lwwRestoreSkips(name, key)) continue;
-            unshown.push({ key, record, inMemory: lwwMap.getRecord(key) });
-            if (endsRestoreStep(++keysRead)) show();
+            // Merge into in-memory map without triggering new ops, and at once: whatever
+            // comes next for the key is decided against the stored record (TG-LWW-002).
+            // Only the listeners wait for the end of the step.
+            lwwMap.silently(() => void lwwMap.merge(key, record));
+            if (endsRestoreStep(++keysRead)) lwwMap.tell();
           }
         } finally {
-          // Also what was read before a read that failed.
-          show();
+          // Also of what was read before a read that failed.
+          lwwMap.tell();
         }
       })
       .catch((err) => logger.error({ err }, 'Failed to restore keys from storage'))

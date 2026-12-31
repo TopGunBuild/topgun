@@ -8,10 +8,10 @@ export type StorageCalls = Omit<
 >;
 
 /**
- * Whether a map that is loaded takes, and shows, what was read of it when that is `read` keys:
+ * Whether the listeners of a map that is loaded are told when `read` of its keys are read:
  * after the first, 10, 100 and 1,000 keys and then after every 10,000, besides at the end. Each
  * time costs a copy of the map, so once per key would freeze the page; only at the end, a slow
- * storage or a large map would show nothing for long and then hold up the page at once.
+ * storage or a large map would show nothing for long.
  */
 export const endsRestoreStep = (read: number): boolean =>
   read === 1 || read === 10 || read === 100 || read === 1_000 || read % 10_000 === 0;

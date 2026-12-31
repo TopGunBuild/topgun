@@ -2,6 +2,7 @@ import { ORMap, serialize } from '@topgunbuild/core';
 import type { ORMapMerkleTree, ORMapRecord } from '@topgunbuild/core';
 import type { IORMapSyncHandler, ORMapSyncHandlerConfig } from './types';
 import { logger } from '../utils/logger';
+import { together } from '../utils/together';
 import { MAX_FRAME_BYTES, MAX_OP_BYTES, orderSlot } from './opFrames';
 
 /**
@@ -485,7 +486,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     let updated = 0;
     const thrown: unknown[] = [];
     try {
-      map.together(() => {
+      together([map], () => {
         for (const { key, records, tombstones } of entries) {
           mergedKeys.add(key);
           if (this.mirrorKeyTombstones(map, key, tombstones, pendingFor, changedKeys, records)) {

@@ -155,14 +155,16 @@ describe('the listeners of a map', () => {
         const calls = listen(map);
         await last.reached;
         expect(calls).toEqual([1]);
+        // In the map as soon as they are read, before the step they are told in ends.
+        expect(Array.from(map.allKeys())).toEqual(names(4));
 
         if (map instanceof LWWMap) map.set('mine', 'v');
         else map.add('mine', 'v');
-        expect(calls).toEqual([1, 2]);
+        expect(calls).toEqual([1, 5]);
 
         last.open();
         await restored(kind);
-        expect(calls).toEqual([1, 2, 6]);
+        expect(calls).toEqual([1, 5, 6]);
       },
     );
 
@@ -180,15 +182,14 @@ describe('the listeners of a map', () => {
       expect([...map.allKeys()]).toEqual(names(4));
     });
 
-    describe('and a key changes after it was read and before it is shown', () => {
+    describe('and a key changes after it was read and before its step ends', () => {
       const openReadUpToLast = async () => {
-        // The first key is shown as soon as it is read.
+        // The step of the first key is over, that of the second is not.
         storedLww({ first: lwwRecord('v'), k: lwwRecord('stored', HOUR), last: lwwRecord('v') });
         await start();
         const last = storage.hold((call) => call.op === 'get' && call.key === `${MAP}:last`);
         const map = client.getMap<string, string>(MAP);
         await last.reached;
-        expect([...map.allKeys()]).toEqual(['first']);
         return { map, last };
       };
 
@@ -200,6 +201,35 @@ describe('the listeners of a map', () => {
 
         expect(map.getRecord('k')).toBeUndefined();
         expect(map.get('last')).toBe('v');
+      });
+
+      it('a server record with an earlier stamp does not replace it, in memory or on the disk', async () => {
+        const { map, last } = await openReadUpToLast();
+        const stored = disk.kv.get(`${MAP}:k`);
+        await leaf({ k: lwwRecord('server') });
+        last.open();
+        await restored('LWW');
+
+        expect(map.get('k')).toBe('stored');
+        expect(disk.kv.get(`${MAP}:k`)).toEqual(stored);
+      });
+
+      it('OR: a value added in that time comes after the stored ones', async () => {
+        disk.seedMap(MAP, {
+          first: [orRecord('v')],
+          k: [orRecord('stored')],
+          last: [orRecord('v')],
+        });
+        await start();
+        const last = storage.hold((call) => call.op === 'get' && call.key === `${MAP}:last`);
+        const map = client.getORMap<string, string>(MAP);
+        await last.reached;
+        await engine.applyServerEvent(MAP, 'OR_ADD', 'k', undefined, orRecord('server'));
+        map.add('k', 'mine');
+        last.open();
+        await restored('OR');
+
+        expect(map.get('k')).toEqual(['stored', 'server', 'mine']);
       });
 
       it('a write that is acknowledged already is not replaced by a stored record with a later stamp', async () => {
@@ -357,26 +387,64 @@ describe('the listeners of a map', () => {
       expect([...disk.kv.keys()].filter((key) => key.startsWith(OTHER))).toHaveLength(10);
     });
 
-    it('an event of a batch that cannot be stored: the rest is applied, and no later event counts', async () => {
+    it('events of a batch that cannot be stored: each is logged, the rest is applied, and no later one counts', async () => {
       const map = await opened();
+      const error = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
       const coverage = jest.spyOn(engine, 'applyMapCoverage');
+      const unhandled = jest.fn();
+      process.on('unhandledRejection', unhandled);
       storage.gate = (call) => {
-        if (call.op === 'put' && call.key === `${MAP}:k1`) throw new Error('the disk is full');
+        if (call.op === 'put' && /:k[13]$/.test(call.key)) throw new Error('the disk is full');
       };
       await engine.handleServerMessage({
         type: 'SERVER_BATCH_EVENT',
         payload: {
-          events: Object.entries(many(3)).map(([key, record]) => ({
+          events: Object.entries(many(5)).map(([key, record], i) => ({
             mapName: MAP,
             eventType: 'PUT',
             key,
             record,
+            epoch: i + 1,
+          })),
+        },
+      });
+      // Nothing is left to be written when the message is handled.
+      expect([...disk.kv.keys()]).toEqual([`${MAP}:k0`, `${MAP}:k2`, `${MAP}:k4`]);
+      await settle();
+      process.off('unhandledRejection', unhandled);
+
+      expect([...map.allKeys()]).toEqual(names(5));
+      expect(coverage.mock.calls).toEqual([[MAP, 1]]);
+      const failed = error.mock.calls.filter(
+        ([, text]) => text === 'Failed to store a server event',
+      );
+      expect(failed.map(([fields]) => (fields as unknown as { key: string }).key)).toEqual([
+        'k1',
+        'k3',
+      ]);
+      expect(unhandled).not.toHaveBeenCalled();
+    });
+
+    it('a batch of events for 20,000 maps is applied to each of them', async () => {
+      await start();
+      const maps = names(20_000).map((name) => {
+        const map = new LWWMap<string, string>(engine.getHLC());
+        engine.maps.set(name, map);
+        return { name, calls: listen(map) };
+      });
+      await engine.handleServerMessage({
+        type: 'SERVER_BATCH_EVENT',
+        payload: {
+          events: maps.map(({ name }) => ({
+            mapName: name,
+            eventType: 'PUT',
+            key: 'k',
+            record: lwwRecord('v'),
           })),
         },
       });
 
-      expect([...map.allKeys()]).toEqual(names(3));
-      expect(coverage).toHaveBeenCalledTimes(1);
+      expect(maps.filter(({ calls }) => calls.length !== 1)).toEqual([]);
     });
 
     it('are told once of an acknowledgement that settles many keys on other values', async () => {

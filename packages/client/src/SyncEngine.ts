@@ -28,6 +28,7 @@ import { QueryHandle } from './QueryHandle';
 import type { QueryFilter } from './QueryHandle';
 import { TopicHandle } from './TopicHandle';
 import { logger } from './utils/logger';
+import { together } from './utils/together';
 import { deleteOpRows } from './utils/deleteOpRows';
 import { EngineStorage } from './utils/engineStorage';
 import { unrefTimer } from './utils/unrefTimer';
@@ -3288,31 +3289,34 @@ export class SyncEngine {
   private async applyServerEvents(events: ServerEventMessage['payload'][]): Promise<void> {
     const stored = this.together(events, () =>
       events.map(({ mapName, eventType, key, record, orRecord, orTag }) =>
-        this.applyServerEvent(mapName, eventType, key, record, orRecord, orTag),
+        this.applyServerEvent(mapName, eventType, key, record, orRecord, orTag).then(
+          () => true,
+          (err) => {
+            logger.error({ err, mapName, key, eventType }, 'Failed to store a server event');
+            return false;
+          },
+        ),
       ),
     );
-    // The first that rejects ends the wait below, and nobody waits for the others.
-    for (const each of stored) each.catch(() => undefined);
+    let isAllStored = true;
     for (const [i, event] of events.entries()) {
-      await stored[i];
-      // Apply-not-receive: coverage is reported ONLY after the event's durable commit has
-      // resolved — never on receive. Routed through the cross-map min-barrier (NOT
-      // emitConfirmedApply directly), event by event: an event proves delivery for ITS OWN
-      // map only, so it may advance this map's coverage but must never license a
-      // device-wide ACK past another held map's coverage.
-      this.applyMapCoverage(event.mapName, epochOfServerEvent(event));
+      isAllStored = (await stored[i]) && isAllStored;
+      // Apply-not-receive: coverage is reported ONLY after the durable commit of the event,
+      // and of every event before it, has resolved — never on receive. Routed through the
+      // cross-map min-barrier (NOT emitConfirmedApply directly), event by event: an event
+      // proves delivery for ITS OWN map only, so it may advance this map's coverage but must
+      // never license a device-wide ACK past another held map's coverage.
+      if (isAllStored) this.applyMapCoverage(event.mapName, epochOfServerEvent(event));
     }
   }
 
   /** Runs `change`; the listeners of each of the maps are told once of what it did to it. */
   private together<T>(of: Iterable<{ mapName: string }>, change: () => T): T {
-    let run = change;
-    for (const name of new Set(Array.from(of, ({ mapName }) => mapName))) {
-      const map = this.maps.get(name);
-      const inner = run;
-      if (map) run = () => map.together(inner);
-    }
-    return run();
+    const names = new Set(Array.from(of, ({ mapName }) => mapName));
+    return together(
+      Array.from(names).flatMap((name) => this.maps.get(name) ?? []),
+      change,
+    );
   }
 
   /**
@@ -3377,7 +3381,8 @@ export class SyncEngine {
    *
    * The storage gets them in the step that puts them into memory: a later write of one of
    * the keys is then the later one in storage too. A record that throws ends the step, but
-   * not the storing of those before it.
+   * not the storing of those before it. Several are stored whole or, if that fails, not at
+   * all: memory then has them until a restart, and a sync brings them again after it.
    * @returns how many of the records changed their key in memory
    */
   private async applyServerLwwRecords(
