@@ -5,7 +5,7 @@ import { emptyStorage, FakeSocket } from './helpers/fakeServer';
 import type { IStorageAdapter, QueryFilter, TopGunClient } from '@topgunbuild/client';
 
 /**
- * `loading` of `useQuery` over the real client and its real handles; only the socket is a fake,
+ * What each render of `useQuery` returns, `loading` above all, over the real client and its real handles; only the socket is a fake,
  * whose other end the tests play. Every render is recorded.
  */
 
@@ -205,6 +205,85 @@ describe('connected', () => {
       expect(last()).toEqual(NOTHING);
     },
   );
+});
+
+describe('what a render returns belongs to its client and filter', () => {
+  type Returned = ReturnType<typeof useQuery>;
+  const EMPTY = {
+    ...{ data: [], loading: true, error: null, changes: [], lastChange: null },
+    ...{ hasMore: false, nextCursor: undefined, cursorStatus: 'none', syncState: new Map() },
+  };
+  let returned: Returned[];
+  let show: (n: number) => void;
+  const now = () => returned[returned.length - 1];
+  const pages = () => FakeSocket.frames.filter((f) => f.payload?.snapshotOnly).length;
+
+  /** Has something in every field: a row and a next page of the server, and an own write. */
+  const fill = async (n: number) => {
+    await pass(10);
+    const { queryId } = FakeSocket.frames.filter((f) => f.type === 'QUERY_SUB').pop().payload;
+    const page = { nextCursor: `after ${n}`, hasMore: true, cursorStatus: 'valid' };
+    const results = [{ key: `row of ${n}`, value: { n } }];
+    act(() => FakeSocket.last.say({ type: 'QUERY_RESP', payload: { queryId, results, ...page } }));
+    client.getMap('todos').set(`own of ${n}`, { n });
+    await pass(10);
+    expect(now().data).toHaveLength(2);
+    expect(now()).toMatchObject({ ...page, lastChange: { key: `own of ${n}` } });
+    expect(now().changes.map((change) => change.key)).toEqual([`row of ${n}`, `own of ${n}`]);
+    expect(now().syncState.get(`own of ${n}`)).toBe('pending');
+  };
+
+  beforeEach(async () => {
+    connect(ONLINE);
+    await pass(50);
+    returned = [];
+    const View = ({ n }: { n: number }) => {
+      returned.push(useQuery('todos', { where: { n }, sort: { n: 'asc' }, limit: 5 }));
+      return null;
+    };
+    const tree = (n: number) => (
+      <TopGunProvider client={client}>
+        <View n={n} />
+      </TopGunProvider>
+    );
+    const root = render(tree(1));
+    show = (n) => {
+      returned = [];
+      root.rerender(tree(n));
+    };
+    await fill(1);
+  });
+
+  it.each(['client', 'filter'])('in every render after another %s', async (changed) => {
+    const before = client;
+    if (changed === 'client') {
+      connect(ONLINE);
+      await pass(50);
+    }
+    show(changed === 'client' ? 1 : 2);
+    await pass(10);
+    expect(returned.length).toBeGreaterThan(0);
+    for (const seen of returned) expect(seen).toMatchObject(EMPTY);
+    if (before !== client) await before.close();
+  });
+
+  it('so its functions do nothing to the query that came after it', async () => {
+    const old = now();
+    show(2);
+    await fill(2);
+    const [shown, asked] = [now(), pages()];
+    act(() => {
+      old.clearChanges();
+      void old.loadMore();
+    });
+    expect(now()).toBe(shown);
+    expect(pages()).toBe(asked);
+
+    act(() => shown.clearChanges());
+    expect(now()).toMatchObject({ changes: [], lastChange: null });
+    act(() => void shown.loadMore());
+    expect(pages()).toBe(asked + 1);
+  });
 });
 
 describe('nobody to ask', () => {
