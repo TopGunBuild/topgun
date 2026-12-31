@@ -1706,6 +1706,7 @@ describe('SyncEngine', () => {
 
       // A later connection whose enumeration succeeds recovers normally.
       mockStorage.getAllMetaKeys.mockResolvedValue([]);
+      (syncEngine as any).handleConnectionLost();
       await (syncEngine as any).startMerkleSync();
       ws.sentMessages = [];
       expect((syncEngine as any).heldSetIncomplete).toBe(false);
@@ -1924,6 +1925,7 @@ describe('SyncEngine', () => {
 
       // A later connection whose scan succeeds recovers and stamps the marker.
       storage.getAllKeys.mockImplementation(async () => ['x:1']);
+      (syncEngine as any).handleConnectionLost();
       await (syncEngine as any).startMerkleSync();
       expect((syncEngine as any).heldSetIncomplete).toBe(false);
       expect(await storage.getMeta('__sys__:x:ormap')).toBe(1);
