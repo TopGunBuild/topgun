@@ -5553,6 +5553,8 @@ weaker than a test.
     channel), as when an index cannot be written for long (`TG-SRCH-003` (f)). A dropped event also leaves the older record in the view.
     A one-shot search finds the write: the drop marks the map as needing a population.
   - A panic while the live searches of a map are told of a batch (`TG-SRCH-003`, stated limits).
+  - A live hybrid search whose first answer reaches its client after a whole answer of a pass: the
+    older one replaces the rows (`TG-SRCH-003`, stated limits).
   - Clients without the pre-response hold of a resubscribe.
   - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
     opened again under its id.
