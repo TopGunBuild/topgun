@@ -691,7 +691,7 @@ describe('Integration: a converged client reconnects in sync', () => {
     });
     await observer.waitForMessage('QUERY_RESP', SIGNAL_TIMEOUT_MS);
 
-    // --- Seed: online, with no sync round on the connection. ---
+    // --- Seed: online, with no walk on the connection. ---
     const storage = new MemoryStorageAdapter();
     const first = makeClient('first', storage, deferredTokenReleased());
     await first.start();
@@ -710,11 +710,24 @@ describe('Integration: a converged client reconnects in sync', () => {
       if (record.tag) seededTags.push(record.tag);
       await expectAllWritesAcked(first);
     };
+    // Opening a map asks the server for it. Both sides are empty then, and no write is
+    // made before the answer, so nothing is walked: what the device holds comes from its
+    // own writes and their acknowledgements alone.
+    const answered = async (mapName: string): Promise<void> => {
+      const root = await roots.first(
+        (one) => one.owner === 'first' && one.mapName === mapName,
+        SIGNAL_TIMEOUT_MS,
+      );
+      need(root, `precondition: the server did not answer the opening of ${mapName}`);
+      await root.done;
+    };
     const firstLww = first.getMap<string, string>(LWW_MAP);
+    await answered(LWW_MAP);
     for (const key of LWW_KEYS) {
       await seed(() => firstLww.set(key, `value-${key}`));
     }
     const firstOr = first.getORMap<string, string>(OR_MAP);
+    await answered(OR_MAP);
     await seed(() => firstOr.add(K1, 'v'));
     await seed(() => firstOr.add(K2, 'v1'));
     await seed(() => firstOr.add(K2, 'v2'));
@@ -722,11 +735,8 @@ describe('Integration: a converged client reconnects in sync', () => {
       await seed(() => firstOr.add(key, 'v'));
     }
     need(
-      !sent.some(
-        (frame) =>
-          frame.owner === 'first' && ['SYNC_INIT', 'ORMAP_SYNC_INIT'].includes(frame.msg?.type),
-      ),
-      'precondition: the seeding connection ran a sync round',
+      !sent.some((frame) => frame.owner === 'first' && WALK_FRAME_TYPES.includes(frame.msg?.type)),
+      'precondition: the seeding connection walked a map',
     );
     // The server stored every seeded add under the tag the client holds.
     await reach(
