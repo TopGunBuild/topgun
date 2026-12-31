@@ -4142,6 +4142,8 @@ weaker than a test.
 - **Not claimed:**
   - An LWW key the device has stored that was removed while the client was not connected, or before (b)
     on this connection: it stays on the device (TODO-736; `TG-LWW-002`).
+  - A REMOVE of another client delivered after the device's own newer PUT of the key was acknowledged:
+    it takes the key off the device until the next connection (TODO-918; `TG-LWW-001`, Not claimed 5).
   - The time between the opening and the end of the first walk, and any sign for it.
   - The deletion of a tenant (`TG-TEN-002`) and the write-back of an embedding, which send no event: a
     connected client keeps the deleted rows, and sees the written-back record at its next walk.
@@ -8936,6 +8938,11 @@ weaker than a test.
      nothing heals it until the walk can remove keys (TODO-918). The window is not narrow:
      `OP_BATCH` is acked once, after every op in the batch is applied, and the client flushes all
      its pending ops in one batch, so it lasts as long as the server takes to apply B's batch.
+     The other order: A's REMOVE waits in its lane, B's later PUT of the key is applied and
+     acknowledged, and then the REMOVE reaches B. The PUT is no longer pending and the event carries
+     no stamp, so B forgets its newer value; B's own PUT is not sent to B. The server holds the
+     value, B does not until its next connection's walk. It concerns every map B follows or queries
+     (TODO-918).
   6. A pending PUT kept by this rule, or whose record the restore kept in memory instead of
      merging the stored record, and later permanently `OP_REJECTED` while no server record of the
      key was held during it: the rejection path keeps local values, so B holds a value the server
