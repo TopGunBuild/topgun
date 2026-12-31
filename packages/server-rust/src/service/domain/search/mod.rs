@@ -2424,8 +2424,8 @@ pub(super) const MAX_SCAN_PATTERN_BYTES: usize = 4 * 1024 * 1024;
 /// queue of its connection has room for 256 frames, and all its rows may change at once.
 const MAX_SINGLE_CHANGES: usize = 50;
 
-/// How many bytes of answers to live hybrid searches wait for one connection. The queue
-/// counts messages, and an answer can hold 200 large records.
+/// How many bytes of answers to live hybrid searches may wait for one connection when a
+/// pass adds another. The queue counts messages, and an answer can hold 200 large records.
 const MAX_WAITING_ANSWERS: usize = 16 * 1024 * 1024;
 
 /// How many bytes of these answers wait for each connection that has any.
@@ -2504,14 +2504,6 @@ fn exact_condition(sub: &HybridSearchSubscription) -> Option<&PredicateNode> {
     sub.predicate.as_ref().filter(|_| exact)
 }
 
-/// Whether the search a pass holds was left or replaced since the pass began. Its id may
-/// be that of another search by now, whose client would take the rows for its own. The
-/// registry holds each search it lists, and once its subscribe has ended nobody else does
-/// but the pass.
-fn is_replaced(sub: &Arc<HybridSearchSubscription>) -> bool {
-    Arc::strong_count(sub) == 1
-}
-
 /// Notes a row as its client has it, or will have it with the answer to its subscribe.
 fn note(sub: &HybridSearchSubscription, row: &HybridSearchResult) {
     let noted = CachedHybridResult {
@@ -2533,6 +2525,43 @@ fn wire_entries(results: Vec<HybridSearchResult>) -> Vec<HybridSearchResultEntry
             value: r.value,
         })
         .collect()
+}
+
+/// The frame of an answer to a live hybrid search, which nothing overtakes on its
+/// connection.
+fn encode_answer(
+    sub: &HybridSearchSubscription,
+    results: Vec<HybridSearchResultEntry>,
+    search_time_ms: u64,
+    error: Option<&str>,
+) -> Result<Vec<u8>, OwedLoss> {
+    // How a message begins whose type has 18 letters, as a short string and as a longer
+    // one, which every reader takes for the same.
+    const SHORT: &[u8] = b"\x82\xa4type\xb2";
+    const LONG: &[u8] = b"\x82\xa4type\xd9\x12";
+    let answer = Message::HybridSearchResp {
+        payload: HybridSearchRespPayload {
+            request_id: sub.subscription_id.clone(),
+            results,
+            search_time_ms,
+            error: error.map(str::to_string),
+        },
+    };
+    let mut frame = rmp_serde::to_vec_named(&answer).map_err(|error| {
+        tracing::error!(
+            map = %sub.map_name,
+            %error,
+            "the answer to a live hybrid search could not be encoded"
+        );
+        OwedLoss::EncodeFailed
+    })?;
+    // The writer of a connection lets small messages pass an answer whose type is written
+    // as a short string (`TG-WS-004` (a)). Here that would undo what they tell, or let the
+    // answer of a pass come before that of the subscribe.
+    if frame.starts_with(SHORT) {
+        frame.splice(..SHORT.len(), LONG.iter().copied());
+    }
+    Ok(frame)
 }
 
 fn wire_scores(scores: &HashMap<SearchMethod, f64>) -> HashMap<WireSearchMethod, f64> {
@@ -3129,8 +3158,10 @@ impl SearchService {
             .get(connection_id)
             .is_some_and(|handle| {
                 let results = wire_entries(results.clone());
-                let answer = self.answer(&sub, results, elapsed_ms(start), None);
-                answer.is_ok_and(|answer| handle.try_send(answer))
+                let frame = encode_answer(&sub, results, elapsed_ms(start), None);
+                // Counted, but queued however many bytes wait: it would wait there all the
+                // same if it were returned, and an answer of a pass could pass it.
+                frame.is_ok_and(|frame| handle.try_send(self.counted(connection_id, frame)))
             });
         // AcqRel: the seeding above happens-before a pass that reads SEEDED.
         if sub.seed.swap(SEEDED, Ordering::AcqRel) == MISSED {
@@ -3241,7 +3272,10 @@ impl SearchService {
                 Err(error) => Err(error),
             };
             if let Err(error) = outcome {
-                if !is_replaced(sub) && !sub.failing.swap(true, Ordering::Relaxed) {
+                // The id of one that was left or replaced may be that of another search.
+                if self.hybrid_registry.is_registered(sub)
+                    && !sub.failing.swap(true, Ordering::Relaxed)
+                {
                     self.send_answer(sub, vec![], elapsed_ms(start), Some(NOT_UP_TO_DATE));
                     tracing::error!(
                         map = ?map_name,
@@ -3314,74 +3348,51 @@ impl SearchService {
     }
 
     /// Sends a live hybrid search an answer outside its subscribe, owed as its
-    /// updates are (`TG-LIVE-003`).
+    /// updates are (`TG-LIVE-003`). It is lost, too, if too many bytes of answers wait for
+    /// the connection. One alone may have any size.
     fn send_answer(
         &self,
-        sub: &HybridSearchSubscription,
+        sub: &Arc<HybridSearchSubscription>,
         results: Vec<HybridSearchResultEntry>,
         search_time_ms: u64,
         error: Option<&str>,
     ) {
-        let Some(handle) = self.connection_registry.get(sub.connection_id) else {
+        let connection = sub.connection_id;
+        let Some(handle) = self.connection_registry.get(connection) else {
             return;
         };
         if handle.owed_closed() {
             return;
         }
-        match self.answer(sub, results, search_time_ms, error) {
-            Ok(answer) => handle.try_send_owed(answer),
-            Err(loss) => handle.owed_event_lost(loss),
-        };
+        let frame = encode_answer(sub, results, search_time_ms, error);
+        // Looked up after the encoding, which can take a while: a search that was left
+        // meanwhile is owed nothing, and its loss would end the others of the connection.
+        if !self.hybrid_registry.is_registered(sub) {
+            return;
+        }
+        let waiting = (self.waiting_answers.get(&connection)).map_or(0, |bytes| *bytes);
+        match frame {
+            Ok(frame) if waiting == 0 || waiting + frame.len() <= MAX_WAITING_ANSWERS => {
+                handle.try_send_owed(self.counted(connection, frame));
+            }
+            Ok(_) => {
+                handle.owed_event_lost(OwedLoss::ChannelFull);
+            }
+            Err(loss) => {
+                handle.owed_event_lost(loss);
+            }
+        }
     }
 
-    /// The answer to a live hybrid search, which nothing overtakes on its connection and
-    /// which counts among those that wait for it. One alone may have any size.
-    ///
-    /// # Errors
-    ///
-    /// Too many bytes wait for the connection already, or the answer cannot be encoded.
-    fn answer(
-        &self,
-        sub: &HybridSearchSubscription,
-        results: Vec<HybridSearchResultEntry>,
-        search_time_ms: u64,
-        error: Option<&str>,
-    ) -> Result<OutboundMessage, OwedLoss> {
-        // How a message begins whose type has 18 letters, as a short string and as a
-        // longer one, which every reader takes for the same.
-        const SHORT: &[u8] = b"\x82\xa4type\xb2";
-        const LONG: &[u8] = b"\x82\xa4type\xd9\x12";
-        let answer = Message::HybridSearchResp {
-            payload: HybridSearchRespPayload {
-                request_id: sub.subscription_id.clone(),
-                results,
-                search_time_ms,
-                error: error.map(str::to_string),
-            },
-        };
-        let mut frame = rmp_serde::to_vec_named(&answer).map_err(|error| {
-            tracing::error!(map = %sub.map_name, %error, "the answer to a live hybrid search could not be encoded");
-            OwedLoss::EncodeFailed
-        })?;
-        // The writer of a connection lets small messages pass an answer whose type is
-        // written as a short string (`TG-WS-004` (a)). Here that would undo what they
-        // tell, or let the answer of a pass come before that of the subscribe.
-        if frame.starts_with(SHORT) {
-            frame.splice(..SHORT.len(), LONG.iter().copied());
-        }
-        let mut bytes = self.waiting_answers.entry(sub.connection_id).or_default();
-        if *bytes > 0 && *bytes + frame.len() > MAX_WAITING_ANSWERS {
-            return Err(OwedLoss::ChannelFull);
-        }
-        *bytes += frame.len();
-        drop(bytes);
-        Ok(OutboundMessage::Shared(bytes::Bytes::from_owner(
-            WaitingAnswer {
-                frame,
-                connection: sub.connection_id,
-                waiting: Arc::clone(&self.waiting_answers),
-            },
-        )))
+    /// The message of an encoded answer to a live hybrid search, which counts among those
+    /// that wait for `connection`.
+    fn counted(&self, connection: ConnectionId, frame: Vec<u8>) -> OutboundMessage {
+        *self.waiting_answers.entry(connection).or_default() += frame.len();
+        OutboundMessage::Shared(bytes::Bytes::from_owner(WaitingAnswer {
+            frame,
+            connection,
+            waiting: Arc::clone(&self.waiting_answers),
+        }))
     }
 
     #[cfg(test)]
@@ -3436,7 +3447,9 @@ impl SearchService {
         if let Some(min_score) = sub.min_score {
             results.retain(|r| r.score >= min_score);
         }
-        if is_replaced(sub) {
+        if !self.hybrid_registry.is_registered(sub) {
+            // Its id may be that of another search by now, whose client would take these
+            // rows for its own.
             return Ok(());
         }
 
@@ -9602,6 +9615,9 @@ mod tests {
                 value: Some("closed".into()),
                 ..status_open()
             };
+            let log = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                tracing::Level::ERROR,
+            );
             for fails in [false, true] {
                 if fails {
                     let mut sub = make_hybrid_sub_op(M, "", "live");
@@ -9613,6 +9629,8 @@ mod tests {
                 } else {
                     live(&h, "live", SearchMethod::FullText, 100, closed.clone());
                 }
+                // Who else holds the search does not say whether it is registered.
+                let _elsewhere = h.svc.hybrid_registry.get_subscriptions_for_map(M);
                 let mut hold = h.svc.subscribe_hold.arm("live");
                 let replaced = async {
                     hold.wait_reached().await;
@@ -9625,7 +9643,83 @@ mod tests {
                 };
                 tokio::join!(pass(&h), replaced);
                 assert_eq!(told(&mut h, "live"), [""; 0], "fails: {fails}");
+                // Nor does the log name a failure of a search that nobody has.
+                tracing::error!("the line of the test");
+                assert!(log.one_line("no other").contains("the line of the test"));
             }
+        }
+
+        /// Stores 60 rows that hold the term, of about 6 MB together.
+        fn store_large(h: &Harness) {
+            let body = format!("{TERM} {}", "x".repeat(100_000));
+            for n in 0..60 {
+                let row = rec(&body, "open", 1_000, None);
+                h.store.put_row(M, &format!("k{n:02}"), row);
+            }
+        }
+
+        /// Opens `ids` as live searches of these rows and leaves their answers in the queue.
+        async fn open_large(h: &Harness, ids: &[&str]) {
+            for id in ids {
+                let answer = call(&h.svc, text_live(h, id, 100, None)).await;
+                let queued = matches!(answer, Message::HybridSearchUnsub { .. });
+                assert!(queued, "{id}: the handler returned its answer");
+            }
+        }
+
+        /// TG-LIVE-002: a first answer is queued by its handler however many bytes wait. One
+        /// that is returned could be passed by the answer of a pass.
+        #[tokio::test]
+        async fn a_first_answer_is_queued_whatever_waits_before_it() {
+            let h = harness();
+            store_large(&h);
+            open_large(&h, &["one", "two", "three", "late"]).await;
+            let waiting = *h.svc.waiting_answers.get(&h.conn).expect("answers wait");
+            assert!(waiting > 20 * 1024 * 1024, "the last one counts: {waiting}");
+
+            for id in ["one", "two", "three"] {
+                assert_eq!(h.rx.answer(id).results.len(), 60);
+                assert!(h.svc.hybrid_registry.unregister(h.conn, id).is_some());
+            }
+            write_batch(&h, "new", doc(TERM)).await;
+            pass(&h).await;
+            let mut rows = Vec::new();
+            while let Ok(frame) = h.rx.try_recv() {
+                let bytes = frame.payload().unwrap();
+                assert!(bytes.starts_with(b"\x82\xa4type\xd9\x12HYBRID_SEARCH_RESP"));
+                let answer = hybrid_resp(rmp_serde::from_slice(bytes).unwrap());
+                assert_eq!(answer.request_id, "late");
+                rows.push(answer.results.len());
+            }
+            assert_eq!(rows.first(), Some(&60), "the first answer comes first");
+            assert_eq!(rows.last(), Some(&61));
+        }
+
+        /// TG-LIVE-003: a search that was left while its answer was encoded is owed nothing,
+        /// so an answer too large to wait does not end the connection for the others.
+        #[tokio::test]
+        async fn an_answer_to_a_search_that_was_left_ends_no_connection() {
+            let h = harness();
+            store_large(&h);
+            open_large(&h, &["one", "two", "left"]).await;
+            let conn = h.svc.connection_registry.get(h.conn).unwrap();
+            let subs = h.svc.hybrid_registry.get_subscriptions_for_map(M);
+            let sub = subs.iter().find(|sub| sub.subscription_id == "left");
+            let sub = sub.expect("it is registered");
+            let waiting = || *h.svc.waiting_answers.get(&h.conn).expect("answers wait");
+            let before = waiting();
+
+            assert!(h.svc.hybrid_registry.unregister(h.conn, "left").is_some());
+            h.svc.send_answer(sub, vec![], 0, None);
+            assert!(!conn.owed_closed(), "the connection ended");
+            assert_eq!(waiting(), before, "nothing was queued");
+            // One that is registered has lost an answer it was owed.
+            let one = subs
+                .iter()
+                .find(|sub| sub.subscription_id == "one")
+                .unwrap();
+            h.svc.send_answer(one, vec![], 0, None);
+            assert!(conn.owed_closed());
         }
 
         /// An embedding provider that answers once it is let go.
