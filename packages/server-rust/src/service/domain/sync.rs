@@ -125,7 +125,7 @@ pub(crate) fn value_to_rmpv(v: &Value) -> rmpv::Value {
 /// and returns a point-in-time snapshot. To keep the per-round cost to one
 /// enumeration pass (not one per handler call), each `SYNC_INIT` builds a
 /// fresh session and stores it in [`SyncSessionRegistry`], keyed by
-/// `(map_name, connection_id)`. Every subsequent `MerkleReqBucket` /
+/// connection, then map. Every subsequent `MerkleReqBucket` /
 /// `ORMapMerkleReqBucket` call from the SAME connection reuses that snapshot
 /// without touching storage again. Keying per connection means a peer's
 /// `SYNC_INIT` can only replace its OWN entry — it can never swap a slow
@@ -173,7 +173,7 @@ pub struct SyncService {
     refused_log: &'static RefusedPushLog,
 }
 
-/// Per-`(map_name, connection_id)` cache of materialised Merkle sync sessions.
+/// Cache of materialised Merkle sync sessions, keyed by connection, then map.
 ///
 /// SPEC-325b cached one `MerkleSession` per map so a sync round materialises the
 /// durable trie once. Keying by map name ALONE had two coupled defects: a second
@@ -182,7 +182,7 @@ pub struct SyncService {
 /// entries, so each synced map's full key set stayed resident forever, outside
 /// the eviction-cost accounting (TODO-545).
 ///
-/// Keying by `(map_name, ConnectionId)` isolates each connection's round (a peer
+/// Keying by connection and map isolates each connection's round (a peer
 /// can only replace its OWN entry), and [`Self::release_on_disconnect`] drops a
 /// connection's sessions when it disconnects. The cache is therefore bounded by
 /// (live connections × maps synced per connection) and drains fully as
@@ -193,7 +193,7 @@ pub struct SyncService {
 /// The outer key is the connection, so a disconnect visits nothing of any other
 /// connection.
 ///
-/// Besides the sessions the registry keeps, per `(map_name, ConnectionId)`, the
+/// Besides the sessions the registry keeps, per connection and map, the
 /// epoch the connection's current OR sync round was fixed at (TG-MRK-002). It is
 /// a SEPARATE map on purpose: the session entry is shared with the LWW kind, so
 /// an LWW `SYNC_INIT` that replaces the session mid-round must not be able to
@@ -9595,15 +9595,17 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_disconnect_touches_no_other_connections_sessions() {
         let registry = Arc::new(SyncSessionRegistry::default());
-        let [ended, other] = [ConnectionId(1), ConnectionId(2)];
-        for conn in [ended, other] {
+        let other = ConnectionId(0);
+        for conn in (0..1_000).map(ConnectionId) {
             registry.set_round_epoch("m", conn, Some(1));
         }
         let held = registry.connections.get_mut(&other).expect("entered");
-        assert!(
-            !registry.connections.try_get(&ended).is_locked(),
-            "fixture: the two connections are in different shards"
-        );
+        // The map hashes with a seed of its own, so which ids share the held shard
+        // differs from run to run.
+        let ended = (1..1_000)
+            .map(ConnectionId)
+            .find(|conn| !registry.connections.try_get(conn).is_locked())
+            .expect("fixture: a connection in another shard than the held one");
         let (done, ends) = std::sync::mpsc::channel();
         let releasing = Arc::clone(&registry);
         std::thread::spawn(move || {
