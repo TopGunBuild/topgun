@@ -767,9 +767,8 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
   // SEPARATE client over the wire, then search from a COLD MCP client and assert the
   // real server body text appears — the only configuration that exposes the bug.
   //
-  // hybrid search additionally gates on the map having a registered index registry
-  // (the real "index registry not found" path); we register it via the admin
-  // index endpoint so the fullText (tantivy) leg actually returns ranked hits.
+  // The map gets no index: the server of an ordinary user has none, and the tool has
+  // to find a record there (TG-SRCH-002).
   test('search hydrates hit bodies from the server, not the cold local replica (F6)', async () => {
     const server = await spawnRustServer();
     const seeder = await createRustTestClient(server.port, {
@@ -817,20 +816,6 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
         });
         await seeder.waitForMessage('OP_ACK', 10_000);
       }
-
-      // Register the map's index registry so hybrid search clears its
-      // "index registry not found" gate and the tantivy fullText leg runs. Requires
-      // an admin-plane ('admin') JWT — distinct from the data-plane 'ADMIN' role.
-      const adminToken = createTestToken('mcp-index-admin', ['admin']);
-      const createIndexResp = await fetch(`http://localhost:${server.port}/api/admin/indexes`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({ mapName, attribute: 'title', indexType: 'inverted' }),
-      });
-      expect(createIndexResp.status).toBe(201);
 
       // Poll the search until the full-text index has caught up (lazy/batched
       // indexing). A genuine server-blind read is NOT a "no results" case, so this
