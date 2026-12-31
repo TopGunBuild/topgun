@@ -6761,8 +6761,8 @@ weaker than a test.
     may then no longer hold the searched text. A live search corrects itself with the next batch
     (`TG-LIVE-002`); a one-shot answer does not;
   - the fixed text of (c) is that of the answers the transport gives. An error the search service
-    itself answers keeps its own text (`store scan failed`), and a hybrid search sends the text of
-    its error, also what an embedding provider reported;
+    itself answers keeps its own text (`store scan failed`); those of a hybrid search are in
+    `TG-SRCH-002`;
   - an envelope with too many messages gets a 413 that names no request: its searches get no answer.
 - **Maintaining code:** `service/domain/search/mod.rs` — `SearchService::visible_entries`,
   `WrittenValue`, `encode_search_update`, `notify_key`, `TantivyMapIndex::search` (`MAX_SEARCH_RESULTS`);
@@ -6786,6 +6786,68 @@ weaker than a test.
   record; a refused search leaves its caller waiting for 30 s, a live one for ever; a search field
   shows a spinner that never ends, or "nothing found" before the answer.
 - **Discovered by:** TODO-1217 (every result without its record); TODO-1220; TODO-1218.
+- **Status:** decided, **enforced**.
+
+### TG-SRCH-002: A hybrid search works on every map, says why it cannot be served, and embeds its text once
+
+- **Scope:** `HYBRID_SEARCH` and `HYBRID_SEARCH_SUB` with their answers and updates, on one node.
+- **Statement:**
+  (a) **No index is needed.** A map that was given no index is searched as any other by `exact` and
+  `fullText`, once, in the first answer of a live search and in every notifier pass. Only `semantic`
+  needs one, a vector index.
+  (b) **An error in fixed words.** A search that cannot be served is answered with one of these
+  texts and no results, and an error of one method is that of the search, also beside others:
+  - `the search text is too long` and the errors of a predicate's patterns (`TG-SRCH-003` (a),
+    `TG-PRED-001` (e)), the latter whatever the methods;
+  - `no search method given`;
+  - `exact search needs a predicate`: `exact` is the only method and there is none;
+  - `a live hybrid search returns at most 200 results`: a live one with a larger `k`;
+  - `semantic search needs a vector index on this map`;
+  - `no embedding provider configured for semantic search`: neither a provider nor a `queryVector`;
+  - the two errors of a vector (`TG-SRCH-003` (b)), the caller's or the provider's;
+  - `the embedding provider failed`: it answered with an error, or not within 4 s;
+  - `store scan failed`;
+  - `the search could not be served: internal`: the search of the vector index panicked;
+  - `query_vector length is not a multiple of 4` and `hybrid search engine not configured`, which no
+    client of ours can cause.
+  They are checked in this order but for the last line, and all that can be known without the
+  provider before it is asked, so it is not asked in vain. What caused an error, such as the answer
+  of a provider, stays in the error and goes to the log with the name of the map: at `WARN` for a
+  search that is answered, in the one `ERROR` line of `TG-SRCH-003` (c) for a pass. No frame holds it.
+  (c) **One embedding for one live search.** The text of a `HYBRID_SEARCH_SUB` with `semantic` and
+  without a `queryVector` is embedded once, before the subscription is registered. The vector
+  belongs to that subscription and ends with it, and is never looked up by its text. No pass asks the
+  provider, so writes cost nothing there and a provider that fails later takes no row away.
+  (d) **A failed subscribe leaves nothing.** Every way out of a `HYBRID_SEARCH_SUB` with an error, also
+  by the limit of its operation, leaves no live search with its id on that connection, neither its own
+  nor an older one.
+- **Stated limits:**
+  - while a search waits for its provider, up to 4 s, the other searches of the node wait too
+    (TODO-1029);
+  - an operation has 5 s in all. If the provider answers after 3.9 s, the rest has 1 s, and such a search
+    can still end with the text of the timeout;
+  - `exact` beside other methods and without a predicate adds nothing, without an error;
+  - a `HYBRID_SEARCH_SUB` that is refused before it reaches the search service, or that cannot be read,
+    leaves an older one with its id as it is;
+  - the cause in the log is cut at 1,000 characters. It does not name the searched text, but a provider
+    may repeat it in its answer;
+  - a hit whose record cannot be read is left out, with a `WARN`: one bad record does not fail a search;
+  - a map with several vector indexes is searched in any one of them.
+- **Maintaining code:** `service/domain/search/hybrid.rs` — `HybridSearchError`,
+  `HybridSearchEngine::prepare` / `check` / `embed` / `run_semantic`, `fits`; `search/mod.rs` —
+  `index_registry`, `hybrid_answer`, `for_log`, `RegistrationGuard`, `handle_hybrid_search_subscribe`,
+  `evaluate_hybrid_subscription`.
+- **Enforcing test:** `a_map_without_an_index_registry_is_searched_as_any_other`,
+  `a_search_that_cannot_be_served_is_refused_before_the_provider_is_asked` (`search/hybrid.rs`),
+  `an_embedding_provider_that_fails_is_named_without_its_answer` (`search/hybrid.rs`),
+  `a_failed_scan_in_a_pass_logs_its_cause_and_tells_no_client`,
+  `a_panic_in_the_search_of_a_vector_index_is_an_error_of_that_search`,
+  `a_failed_subscribe_ends_the_older_live_search_with_its_id` (`search/mod.rs`); at the wire,
+  `tests/integration-rust/hybrid-search.test.ts` and `mcp-server.test.ts`.
+- **Violation consequence:** a search on an ordinary map fails or stays empty without a word; a client
+  reads an address or a key of the operator; every write to a map costs a paid call for each open
+  live search.
+- **Discovered by:** TODO-1218, TODO-1219, TODO-1230, TODO-1232.
 - **Status:** decided, **enforced**.
 
 ### TG-SRCH-003: One search costs a bounded amount for the records it reads, and a search that fails ends its own turn only
@@ -6920,7 +6982,7 @@ weaker than a test.
   `TantivyMapIndex::write`, `write_to_index`, `run_batch_processor`, `process_batch`,
   `SearchMutationObserver::mark_needs_population`, `Populations::refill` / `start` / `run`,
   `PopGuard::settle`;
-  `search/hybrid.rs` — `run_semantic`, `exact_matches`; `service/domain/query.rs` — `handle_vector_search`;
+  `search/hybrid.rs` — `HybridSearchEngine::check`, `fits`, `exact_matches`; `service/domain/query.rs` — `handle_vector_search`;
   `dag/processors.rs` — `FilterProcessor`; `TURN` in `service/domain/predicate.rs`.
 - **Enforcing test:** `a_search_text_is_read_as_documented_or_as_its_words`,
   `a_live_search_out_of_time_is_told_once_and_then_gets_all_rows`,

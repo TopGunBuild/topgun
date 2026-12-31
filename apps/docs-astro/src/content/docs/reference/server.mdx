@@ -120,10 +120,13 @@ The default files are in `TOPGUN_DATA_DIR` and are backed up with it (with `STOR
 
 ### Embeddings and semantic search
 
-Semantic / vector / hybrid search requires a configured embedding provider. When
-`TOPGUN_EMBEDDING_PROVIDER` is unset, the `'semantic'` method is **disabled** and
-returns an explicit error instead of empty or meaningless results — `'exact'` and
-`'fullText'` are unaffected. The server logs the active provider, dimension, and
+Only the `'semantic'` method of a hybrid search needs anything here: a vector index on
+the map, and an embedding provider or a `queryVector` of your own. Without them it
+returns an explicit error, also beside other methods. `'exact'` and `'fullText'` work
+on every map of a default server. A map gets a vector index in `TOPGUN_VECTOR_MAPS` or
+with `POST /api/admin/indexes/vector`. A provider that fails, or does not answer
+within 4 seconds, is the error `the embedding provider failed`; what it answered is in
+the server's log only. The server logs the active provider, dimension, and
 auto-embedded maps in a single config line at startup.
 
 | Variable | Type | Default | Notes |

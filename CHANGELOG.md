@@ -126,6 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it can. It is tried again at the next write to the map.
 - **Fixed (server): a query whose store cannot be read is answered with `QUERY_FAILED`
   (`TG-READ-001`).** Before, it got only the records in memory, without an error.
+- **Fixed (server): hybrid search works on every map of a default server (`TG-SRCH-002`).** It failed with
+  `index registry not found for map`, and the MCP tool `topgun_search` with it; a live one stayed empty
+  until the next write, and with `exact` for ever. Only `semantic` needs an index, a vector index.
+- **Changed (server): hybrid searches that could never find anything are errors:** `semantic` on a map
+  without a vector index, also beside other methods, `exact` alone without a `predicate`, no method, and a
+  live one with `k` above 200. An embedding provider's own error text is in the server log only, and a
+  search waits 4 seconds for a provider.
+- **Fixed (server): a live semantic search embeds its text once,** not again after every write to the map.
+  A live search whose new options are refused no longer goes on with the old ones.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**

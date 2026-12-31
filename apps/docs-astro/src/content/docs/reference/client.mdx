@@ -535,7 +535,7 @@ public searchSubscribe<T>(
 ): SearchHandle<T>
 ```
 
-Live BM25 subscription. The handle receives ENTER/UPDATE/LEAVE deltas as documents change: a write of a matching record sends its new record, also when neither its score nor its terms changed. Quick writes of one key may arrive as one update with the last record. `limit` holds for the first answer only; later matches are added to it, also with `limit: 0`.
+Live BM25 subscription. The handle receives ENTER/UPDATE/LEAVE deltas as documents change: a write of a matching record sends its new record, also when neither its score nor its terms changed. Quick writes of one key may arrive as one update with the last record. `limit` holds for the first answer only; later matches are added to it, also with `limit: 0`. With `minScore` a record can be on the other side than in a fresh search, because scores move when other records are written.
 On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
 
 ```typescript
@@ -632,7 +632,7 @@ public hybridSearchSubscribe<T = unknown>(
 ): HybridSearchHandle<T>
 ```
 
-Live tri-hybrid search subscription.
+Live tri-hybrid search subscription. It holds at most 200 results: a larger `k` is an error.
 On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
 
 ## Connection State
