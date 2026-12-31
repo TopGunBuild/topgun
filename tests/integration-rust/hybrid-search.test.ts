@@ -25,6 +25,7 @@ import {
   SpawnedServer,
   TestClient,
 } from './helpers';
+import { createTestClient } from './helpers/test-client';
 
 interface Doc {
   title: string;
@@ -320,8 +321,8 @@ describe('Integration: the predicate restricts every result (Rust Server)', () =
     expect(answer.payload.results).toHaveLength(30);
     const updates = () =>
       watcher.messages
-        .filter((m) => m.type === 'HYBRID_SEARCH_UPDATE')
-        .map(({ payload: { key, changeType } }) => `${changeType} ${key}`);
+        .filter((m) => m !== answer && m.type.startsWith('HYBRID_SEARCH_'))
+        .map(({ type, payload: { key, changeType } }) => (key ? `${changeType} ${key}` : type));
     for (let i = 0; i < 5; i++) {
       map.set(`food${i}`, { title: `${TEXT} ${i}`, category: 'food' });
       await client.confirmWrite('docs', `food${i}`);
@@ -331,6 +332,74 @@ describe('Integration: the predicate restricts every result (Rust Server)', () =
     await waitUntil(() => updates().includes('ENTER last'), 5_000, 5);
     expect(updates()).toEqual(['ENTER last']);
   }, 30_000);
+
+  test('live: a client that reads slowly gets its rows in the order they were sent', async () => {
+    const { port } = await startServer();
+    const client = await connect(port);
+    const map = client.getMap<string, Doc>('docs');
+    // About 12 MB: more than what the sockets between the two take in.
+    const large = 'x'.repeat(120_000);
+    for (let i = 0; i < 100; i++) map.set(`k${i}`, { title: large, category: 'tech' });
+    await client.confirmWrite('docs', 'k99', 30_000);
+
+    // The writer of this connection lets small messages pass an answer (TG-WS-004).
+    const reader = await createTestClient(`ws://127.0.0.1:${port}/ws?tg_chunks=1`);
+    raw.push(reader);
+    await reader.waitForMessage('AUTH_ACK', 10_000);
+    const writer = await connectRaw(port);
+    const put = (docs: Record<string, Doc>) => {
+      const ops = Object.entries(docs).map(([key, value]) => ({
+        id: `slow-${++ids}`,
+        mapName: 'docs',
+        opType: 'PUT',
+        key,
+        record: createLWWRecord(value),
+      }));
+      writer.send({ type: 'OP_BATCH', payload: { ops } });
+    };
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** What `reader` is sent while it does not read, as it arrives, until `key` enters. */
+    const sent = async (key: string, during: () => Promise<void>) => {
+      const from = reader.messages.length;
+      reader.ws.pause();
+      await during();
+      put({ [key]: { title: 'small', category: 'tech' } });
+      await pause(1_000);
+      reader.ws.resume();
+      const names = () =>
+        reader.messages
+          .slice(from)
+          .filter((m) => m.type === 'CHUNK' || m.type.startsWith('HYBRID_SEARCH_'))
+          .map((m) => (m.payload?.key ? `${m.payload.changeType} ${m.payload.key}` : m.type));
+      await waitUntil(() => names().includes(`ENTER ${key}`), 20_000, 10);
+      await pause(500);
+      return names();
+    };
+    const inOrder = (names: string[], key: string) => {
+      const chunks = names.filter((name) => name === 'CHUNK');
+      expect(chunks.length).toBeGreaterThan(150);
+      expect(names).toEqual([...chunks, `ENTER ${key}`]);
+    };
+
+    // An update after the first answer.
+    const search = { mapName: 'docs', queryText: '', methods: ['exact'], predicate: TECH, k: 200 };
+    const first = await sent('small1', async () => {
+      const payload = { subscriptionId: 'slow', ...search };
+      reader.send({ type: 'HYBRID_SEARCH_SUB', payload });
+      await pause(1_500);
+    });
+    inOrder(first, 'small1');
+
+    // And one after a whole answer of a pass, in which more than 50 rows changed.
+    const second = await sent('small2', async () => {
+      const row = (i: number) => [`k${i}`, { title: 'y'.repeat(20_000), category: 'tech' }];
+      put(Object.fromEntries(Array.from({ length: 60 }, (_, i) => row(i))));
+      await pause(1_500);
+    });
+    const chunks = second.filter((name) => name === 'CHUNK');
+    expect(second).toEqual([...chunks, 'ENTER small2']);
+    expect(chunks.length).toBeGreaterThan(50);
+  }, 60_000);
 });
 
 describe('Integration: hybrid search needs no index on the server (Rust Server)', () => {
@@ -447,6 +516,7 @@ describe('Integration: a hybrid search that cannot be served says why (Rust Serv
     const failed: string[] = [];
     for (const [at, [payload, error, onlyLive]] of cases.entries()) {
       const once = await ask(client, 'HYBRID_SEARCH', payload);
+      expect(once).toBeDefined();
       expect([error, once?.error]).toEqual([error, onlyLive ? undefined : error]);
       const id = `live-${at}`;
       failed.push(id);
