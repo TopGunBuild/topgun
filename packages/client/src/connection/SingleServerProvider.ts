@@ -5,7 +5,7 @@ import type {
   ConnectionEventHandler,
   SingleServerProviderConfig,
 } from '../types';
-import { WebSocketConnection } from './WebSocketConnection';
+import { ConnectionReadyState, WebSocketConnection } from './WebSocketConnection';
 import { logger } from '../utils/logger';
 import { unrefTimer } from '../utils/unrefTimer';
 
@@ -110,10 +110,8 @@ export class SingleServerProvider implements IConnectionProvider {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connectionTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private isClosing: boolean = false;
-  // When a connect() promise is in-flight, its reject handle is stored here so
-  // that close() can reject it immediately instead of leaving a pending Promise
-  // that would keep the Jest event loop alive after teardown.
-  private pendingConnectReject: ((err: Error) => void) | null = null;
+  /** The attempt that runs. Every connect() made meanwhile gets its promise. */
+  private attempt: { promise: Promise<void>; reject: (err: Error) => void } | null = null;
   private listeners: Map<ConnectionProviderEvent, Set<ConnectionEventHandler>> = new Map();
   private onlineHandler: (() => void) | null = null;
   private offlineHandler: (() => void) | null = null;
@@ -133,157 +131,136 @@ export class SingleServerProvider implements IConnectionProvider {
   }
 
   /**
-   * Connect to the WebSocket server.
+   * Connect to the WebSocket server. While an attempt runs, this joins it; a wait for the
+   * next attempt ends and the attempt is made now.
    */
   async connect(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      return; // Already connected
-    }
+    if (this.isConnected()) return;
+    if (this.attempt) return this.attempt.promise;
 
     // A connect after close() reopens the provider: its network listeners come
     // back, and so does reconnecting, before the offline check below, whose
     // 'online' event is what retries the attempt.
     this.isClosing = false;
     if (this.onlineHandler === null) this.setupNetworkListeners();
+    this.release('Replaced by a new attempt');
+
+    let resolve!: () => void;
+    let reject!: (err: Error) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.attempt = { promise, reject };
 
     // Skip connection attempt when browser reports no network —
     // the 'online' event listener will trigger forceReconnect() when network returns
-    if (typeof globalThis.navigator !== 'undefined' && globalThis.navigator.onLine === false) {
-      throw new Error('Browser is offline — skipping connection attempt');
+    if (this.isOffline()) {
+      this.failSoon('Browser is offline — skipping connection attempt');
+      return promise;
     }
 
-    return new Promise((resolve, reject) => {
-      // Store reject so close() can reject this Promise immediately if called
-      // while the connect attempt is in-flight — prevents a permanently-pending
-      // Promise from keeping the Jest event loop alive after test teardown.
-      this.pendingConnectReject = reject;
+    try {
+      // The opened URL carries the chunk opt-in; getUrl() keeps returning the
+      // configured one. A rewrite that throws (an exotic URL) falls back to the
+      // configured URL, i.e. to whole-message framing, rather than failing.
+      let openUrl = this.url;
+      try {
+        openUrl = chunkCapability.withChunkCapability(this.url);
+      } catch (err) {
+        logger.debug({ err, url: this.url }, 'Chunk opt-in not added to the URL');
+      }
+      const ws = new WebSocket(openUrl);
+      this.ws = ws;
+      ws.binaryType = 'arraybuffer';
 
-      // Per-attempt lifecycle flags. `opened` distinguishes a post-establishment
-      // drop (reconnect, don't reject the already-resolved promise) from a failed
-      // connect. `settled` makes succeed()/fail() run exactly once per attempt —
-      // necessary because a single failed connect can surface through onerror AND
-      // onclose AND the timeout, and the undici/WHATWG client does NOT reliably
-      // fire 'close' for a failed connect, so the retry must also be driven from
-      // onerror and the timeout (relying on onclose alone strands the client and
-      // breaks server-after-client recovery — TODO-414).
-      let opened = false;
-      let settled = false;
+      this.connectionTimeoutId = unrefTimer(
+        setTimeout(
+          () => this.lose(`Connection timeout to ${this.url}`),
+          this.config.reconnectDelayMs * 5, // 5x initial delay as connection timeout
+        ),
+      );
 
-      const clearConnectionTimeout = () => {
-        if (this.connectionTimeoutId !== null) {
-          clearTimeout(this.connectionTimeoutId);
-          this.connectionTimeoutId = null;
-        }
+      // Only the socket the provider holds may speak. One it has released can still
+      // deliver what was on its way, and that would be taken for the state, or for an
+      // answer, of the connection that took its place.
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.clearTimers();
+        this.attempt = null;
+        this.reconnectAttempts = 0;
+        logger.info({ url: this.url }, 'SingleServerProvider connected');
+        this.emit('connected', 'default');
+        resolve();
       };
 
-      try {
-        // The opened URL carries the chunk opt-in; getUrl() keeps returning the
-        // configured one. A rewrite that throws (an exotic URL) falls back to the
-        // configured URL, i.e. to whole-message framing, rather than failing.
-        let openUrl = this.url;
-        try {
-          openUrl = chunkCapability.withChunkCapability(this.url);
-        } catch (err) {
-          logger.debug({ err, url: this.url }, 'Chunk opt-in not added to the URL');
-        }
-        const ws = new WebSocket(openUrl);
-        this.ws = ws;
-        ws.binaryType = 'arraybuffer';
+      ws.onerror = (error) => {
+        if (this.ws !== ws) return;
+        logger.error({ err: error, url: this.url }, 'SingleServerProvider WebSocket error');
+        this.emit('error', error);
+        // An error before the socket opened is the end of the attempt: not every client
+        // fires 'close' after it. One on an open socket is left to onclose.
+        if (this.ws === ws && this.attempt) this.lose('WebSocket connection failed');
+      };
 
-        const succeed = () => {
-          // close() ran while this attempt was in flight and already rejected it.
-          // An "open" that still arrives must not announce a connection: the
-          // engine would authenticate and arm its heartbeat on a closed client,
-          // and the heartbeat timeout would then reconnect it for ever.
-          if (this.isClosing) return;
-          if (settled) return;
-          settled = true;
-          opened = true;
-          clearConnectionTimeout();
-          this.pendingConnectReject = null;
-          this.reconnectAttempts = 0;
-          logger.info({ url: this.url }, 'SingleServerProvider connected');
-          this.emit('connected', 'default');
-          resolve();
-        };
+      ws.onclose = (event) => {
+        if (this.ws !== ws) return;
+        logger.info({ url: this.url, code: event.code }, 'SingleServerProvider disconnected');
+        this.lose(`WebSocket closed before open (code ${event.code})`);
+      };
 
-        // An attempt failed to establish (refused / closed-before-open / timed out).
-        // De-duplicated via `settled`; schedules the next retry (the single retry
-        // driver for failed connects).
-        const fail = (reason: string) => {
-          if (settled) return;
-          settled = true;
-          clearConnectionTimeout();
-          this.pendingConnectReject = null;
-          this.emit('disconnected', 'default');
-          if (!this.isClosing) {
-            this.scheduleReconnect();
-          }
-          reject(new Error(reason));
-        };
+      ws.onmessage = (event) => {
+        if (this.ws === ws) this.emit('message', 'default', event.data);
+      };
+    } catch (error) {
+      // Synchronous construction failure (e.g. invalid URL). Schedule a retry too.
+      this.failSoon(error instanceof Error ? error : String(error));
+    }
+    return promise;
+  }
 
-        // Per-attempt connection timeout, bound to THIS socket (never `this.ws`),
-        // so a timeout from an earlier failed attempt can only ever close its OWN
-        // socket — it can no longer kill a later attempt's in-flight handshake.
-        this.connectionTimeoutId = setTimeout(() => {
-          this.connectionTimeoutId = null;
-          if (ws.readyState !== WebSocket.OPEN) {
-            try {
-              ws.close();
-            } catch {
-              // Closing a still-CONNECTING socket can throw; ignore.
-            }
-            fail(`Connection timeout to ${this.url}`);
-          }
-        }, this.config.reconnectDelayMs * 5); // 5x initial delay as connection timeout
-        unrefTimer(this.connectionTimeoutId);
+  private isOffline(): boolean {
+    return globalThis.navigator?.onLine === false;
+  }
 
-        ws.onopen = () => succeed();
+  private clearTimers(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.connectionTimeoutId) clearTimeout(this.connectionTimeoutId);
+    this.reconnectTimer = null;
+    this.connectionTimeoutId = null;
+  }
 
-        ws.onerror = (error) => {
-          logger.error({ err: error, url: this.url }, 'SingleServerProvider WebSocket error');
-          this.emit('error', error);
-          // A pre-open error means the connect failed. The client may not fire
-          // 'close', so drive the retry from here. An error on an already-OPEN
-          // socket is left to onclose.
-          if (!opened) {
-            fail('WebSocket connection failed');
-          }
-        };
+  /**
+   * Gives up the socket, the attempt and the timers there are, so that the next ones are
+   * the only ones. It does not wait for the closing handshake, which can take 20 s and
+   * more on a dead network.
+   */
+  private release(reason: string | Error): void {
+    this.clearTimers();
+    const { ws, attempt } = this;
+    this.ws = null;
+    this.attempt = null;
+    try {
+      ws?.close();
+    } catch {
+      // Closing a socket that is still connecting can throw.
+    }
+    attempt?.reject(reason instanceof Error ? reason : new Error(reason));
+  }
 
-        ws.onclose = (event) => {
-          logger.info({ url: this.url, code: event.code }, 'SingleServerProvider disconnected');
-          if (opened) {
-            // Drop AFTER the connection was established: not part of the connect()
-            // promise (already resolved). Emit + reconnect.
-            clearConnectionTimeout();
-            this.emit('disconnected', 'default');
-            if (!this.isClosing) {
-              this.scheduleReconnect();
-            }
-          } else {
-            // Closed before it ever opened — a failed attempt. `settled` makes this
-            // a no-op if onerror/timeout already handled it.
-            fail(`WebSocket closed before open (code ${event.code})`);
-          }
-        };
+  /**
+   * Ends an attempt that has no socket in a later step, as one with a socket ends. Told
+   * within connect(), an application that connects again on each loss would call itself.
+   */
+  private failSoon(reason: string | Error): void {
+    this.connectionTimeoutId = setTimeout(() => this.lose(reason), 0);
+  }
 
-        ws.onmessage = (event) => {
-          this.emit('message', 'default', event.data);
-        };
-      } catch (error) {
-        // Synchronous construction failure (e.g. invalid URL). Schedule a retry too.
-        clearConnectionTimeout();
-        this.pendingConnectReject = null;
-        if (!settled) {
-          settled = true;
-          if (!this.isClosing) {
-            this.scheduleReconnect();
-          }
-        }
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
+  /** The connection was lost, or the attempt failed or was skipped: says so and tries again. */
+  private lose(reason: string | Error): void {
+    this.release(reason);
+    this.emit('disconnected', 'default');
+    this.scheduleReconnect();
   }
 
   /**
@@ -291,7 +268,7 @@ export class SingleServerProvider implements IConnectionProvider {
    * In single-server mode, key is ignored.
    */
   getConnection(_key: string): IConnection {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || !this.isConnected()) {
       throw new Error('Not connected');
     }
     return new WebSocketConnection(this.ws);
@@ -308,7 +285,9 @@ export class SingleServerProvider implements IConnectionProvider {
    * Check if connected.
    */
   isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    // Not `WebSocket.OPEN`: the global may be missing until a polyfill is loaded, and a
+    // replacement of it may lack the constants.
+    return this.ws?.readyState === ConnectionReadyState.OPEN;
   }
 
   /**
@@ -341,7 +320,7 @@ export class SingleServerProvider implements IConnectionProvider {
    * In single-server mode, key parameter is ignored.
    */
   send(data: ArrayBuffer | Uint8Array, _key?: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || !this.isConnected()) {
       throw new Error('Not connected');
     }
     this.ws.send(data);
@@ -354,40 +333,7 @@ export class SingleServerProvider implements IConnectionProvider {
     this.isClosing = true;
     this.teardownNetworkListeners();
 
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
-    // Cancel the pending connection-timeout if close() is called mid-CONNECTING.
-    // Without this, the timer would outlive the test and keep Jest's event loop alive.
-    if (this.connectionTimeoutId) {
-      clearTimeout(this.connectionTimeoutId);
-      this.connectionTimeoutId = null;
-    }
-
-    // Reject any in-flight connect() Promise so it does not hang indefinitely.
-    // If we null ws.onclose before calling ws.close(), the Promise's close-triggered
-    // reject path never fires — the pending Promise would keep the event loop alive.
-    if (this.pendingConnectReject) {
-      this.pendingConnectReject(new Error('Provider closed'));
-      this.pendingConnectReject = null;
-    }
-
-    if (this.ws) {
-      // Detach every handler: onclose so the close below does not reconnect,
-      // onopen so a socket closed mid-CONNECTING cannot report "open" afterwards.
-      this.ws.onopen = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.onmessage = null;
-
-      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-        this.ws.close();
-      }
-      this.ws = null;
-    }
-
+    this.release('Provider closed');
     logger.info({ url: this.url }, 'SingleServerProvider closed');
   }
 
@@ -412,22 +358,13 @@ export class SingleServerProvider implements IConnectionProvider {
    * Schedule a reconnection attempt with exponential backoff.
    */
   private scheduleReconnect(): void {
-    // Do not schedule if close() has been called — prevents a stale timer from
-    // keeping the Jest event loop alive after test teardown.
-    if (this.isClosing) return;
-
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    // Who was just told of the loss may have closed the provider or connected again.
+    if (this.isClosing || this.attempt) return;
+    this.clearTimers();
 
     // When browser reports offline, don't schedule reconnects —
     // the 'online' event listener will call forceReconnect() when network returns
-    if (
-      typeof globalThis.navigator !== 'undefined' &&
-      globalThis.navigator.onLine === false &&
-      this.config.listenNetworkEvents
-    ) {
+    if (this.isOffline() && this.config.listenNetworkEvents) {
       logger.info(
         { url: this.url },
         'Browser offline — waiting for online event instead of polling',
@@ -452,23 +389,15 @@ export class SingleServerProvider implements IConnectionProvider {
       `SingleServerProvider scheduling reconnect in ${delay}ms`,
     );
 
-    this.reconnectTimer = setTimeout(async () => {
-      this.reconnectTimer = null;
-      // Guard: close() may have been called while this timer was pending.
-      // Without this check, the reconnect would call connect() which resets
-      // isClosing = false and starts a new connection cycle after teardown.
-      if (this.isClosing) return;
-      this.reconnectAttempts++;
-
-      try {
-        await this.connect();
-        this.emit('reconnected', 'default');
-      } catch (error) {
-        logger.error({ err: error }, 'SingleServerProvider reconnection failed');
-        this.scheduleReconnect();
-      }
-    }, delay);
-    unrefTimer(this.reconnectTimer);
+    this.reconnectTimer = unrefTimer(
+      setTimeout(() => {
+        this.reconnectAttempts++;
+        this.connect().then(
+          () => this.emit('reconnected', 'default'),
+          (err) => logger.error({ err }, 'SingleServerProvider reconnection failed'),
+        );
+      }, delay),
+    );
   }
 
   /**
@@ -490,41 +419,12 @@ export class SingleServerProvider implements IConnectionProvider {
    * Unlike close(), this does NOT set isClosing and preserves reconnect behavior.
    * Resets the reconnect counter so the full backoff budget is available.
    *
-   * Critically, this does NOT wait for the TCP close handshake (which can
-   * hang 20+ seconds on a dead network). Instead it strips all handlers from
-   * the old WebSocket, fires a best-effort close(), nulls the reference, and
-   * schedules reconnect right away.
+   * The disconnect is told at once: it does not wait for the closing handshake.
    */
   forceReconnect(): void {
     this.reconnectAttempts = 0;
     this.isClosing = false;
-
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
-    if (this.ws) {
-      // Detach all handlers so the lingering socket cannot fire events
-      this.ws.onopen = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.onmessage = null;
-
-      // Best-effort close — don't await the TCP handshake
-      try {
-        this.ws.close();
-      } catch {
-        // Ignore errors on already-dead sockets
-      }
-      this.ws = null;
-    }
-
-    // Emit disconnected so SyncEngine knows connection is down NOW
-    this.emit('disconnected', 'default');
-
-    // Schedule reconnect immediately (delay 0 → first attempt uses jittered base delay)
-    this.scheduleReconnect();
+    this.lose('Reconnecting');
   }
 
   /**

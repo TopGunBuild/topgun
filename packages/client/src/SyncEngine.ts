@@ -2217,7 +2217,10 @@ export class SyncEngine {
    * when a refresh names another one, so it is replaced. So is a socket whose
    * handshake AUTH is already out: a second AUTH there would be read as a
    * refresh. A socket still waiting for its handshake sends it now. A static
-   * token also ends a wait for the next reconnect attempt.
+   * token also ends a wait for the next reconnect attempt. Not without a network: an
+   * attempt would only fail and tell the same loss again, and an application that logs in
+   * on each loss would never come to an end. The attempt made once it is back uses the
+   * new credentials.
    */
   private applyNewCredentials(reconnectWhenDown: boolean): void {
     // A closed engine stays closed: new credentials open no connection.
@@ -2242,6 +2245,7 @@ export class SyncEngine {
       this.sendAuth();
     } else if (
       reconnectWhenDown &&
+      globalThis.navigator?.onLine !== false &&
       (state === SyncState.BACKOFF || state === SyncState.DISCONNECTED)
     ) {
       // Force immediate reconnect if we were waiting for retry timer

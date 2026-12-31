@@ -144,7 +144,8 @@ export interface QueryOnceOptions {
    * QueryOnceLocalError carrying the non-settled local snapshot on `.localData`,
    * so the caller can ALWAYS distinguish settled server data (normal resolve)
    * from non-settled local data (typed-error catch). When the storage cannot say
-   * what it holds, it is a QueryOnceUnsettledError with the reason in `cause`.
+   * what it holds, or the device cannot evaluate the query, it is a
+   * QueryOnceUnsettledError with the reason in `cause`.
    */
   allowLocal?: boolean;
 }
@@ -418,7 +419,7 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * - `{ allowLocal: true }`: on offline/timeout, throws a typed
    *   {@link QueryOnceLocalError} carrying the non-settled local snapshot on
    *   `.localData`, or {@link QueryOnceUnsettledError} with a `cause` when the storage
-   *   cannot say what it holds. Offline it waits for the storage at most `timeoutMs`.
+   *   cannot say what it holds or the device cannot evaluate the query. Offline it waits for the storage at most `timeoutMs`.
    *   We chose a typed-error fallback (not a `{ settled, data }`
    *   wrapper return) so the happy path stays a plain `Promise<items[]>` and a
    *   normal resolve is ALWAYS settled server data while a caught QueryOnceLocalError

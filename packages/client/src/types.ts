@@ -45,6 +45,8 @@ export interface IConnectionProvider {
   /**
    * Connect to the server(s).
    * In cluster mode, connects to all seed nodes.
+   * Later attempts are the provider's own task: a login makes none while
+   * `navigator.onLine` is false.
    */
   connect(): Promise<void>;
 
