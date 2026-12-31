@@ -134,8 +134,9 @@ export function useMapVersion(map: LiveMap): void {
     [map],
   );
 
-  // A test's own map may have no tree. It is then heard from the subscription on.
-  const getSnapshot = () => `${notifications.current} ${map.getMerkleTree?.().getRootHash()}`;
+  // A test's own map may have no tree, or a mock that returns none. It is then heard from the
+  // subscription on.
+  const getSnapshot = () => `${notifications.current} ${map.getMerkleTree?.()?.getRootHash?.()}`;
 
   useExternalStore(subscribe, getSnapshot);
 }

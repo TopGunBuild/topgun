@@ -159,32 +159,40 @@ describe('the store of a render', () => {
   });
 });
 
-it('useLocalStore and useMapVersion render again on every change', () => {
-  // A map without a tree, as a test's own may be: only its notifications tell of a change.
-  const store = storeOf('a');
-  const map = { subscribe: store.subscribe } as Parameters<typeof useMapVersion>[0];
-  const local = { current: 'a' };
-  let notify!: () => void;
-  let seen: unknown[] = [];
-  const Reader = () => {
-    const [value, tell] = useLocalStore(React.useCallback(() => local.current, []));
-    notify = tell;
-    useMapVersion(map);
-    seen = [value, store.value];
-    return null;
-  };
-  render(<Reader />);
-  expect(seen).toEqual(['a', 'a']);
-  act(() => {
-    local.current = 'b';
-    notify();
-  });
-  expect(seen).toEqual(['b', 'a']);
-  for (const value of ['b', 'a']) {
-    act(() => store.set(value));
-    expect(seen).toEqual(['b', value]);
-  }
-});
+it.each([
+  ['has no tree', {}],
+  ['has a mock that returns none', { getMerkleTree: () => undefined }],
+])(
+  'useLocalStore and useMapVersion render again on every change of a map that %s',
+  (_name, own) => {
+    // As a test's own map may be: only its notifications tell of a change.
+    const store = storeOf('a');
+    const map = { ...own, subscribe: store.subscribe } as unknown as Parameters<
+      typeof useMapVersion
+    >[0];
+    const local = { current: 'a' };
+    let notify!: () => void;
+    let seen: unknown[] = [];
+    const Reader = () => {
+      const [value, tell] = useLocalStore(React.useCallback(() => local.current, []));
+      notify = tell;
+      useMapVersion(map);
+      seen = [value, store.value];
+      return null;
+    };
+    render(<Reader />);
+    expect(seen).toEqual(['a', 'a']);
+    act(() => {
+      local.current = 'b';
+      notify();
+    });
+    expect(seen).toEqual(['b', 'a']);
+    for (const value of ['b', 'a']) {
+      act(() => store.set(value));
+      expect(seen).toEqual(['b', value]);
+    }
+  },
+);
 
 it('useQuery shows no row of the client or of the filter before', async () => {
   const clients: TopGunClient[] = [];
