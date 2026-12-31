@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use topgun_core::messages::base::PredicateNode;
 use topgun_core::messages::search::SearchOptions;
 
-use crate::service::domain::embedding::{EmbeddingError, EmbeddingProvider};
-
+use crate::service::domain::embedding::EmbeddingProvider;
 use crate::service::domain::index::registry::IndexRegistry;
+use crate::service::domain::index::vector_index::VectorIndex;
 use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns, TURN};
 use crate::service::domain::search::rrf::{self, FusedEntry, RankedEntry};
 use crate::service::domain::search::{read_visible, SearchService};
@@ -63,20 +63,40 @@ pub struct HybridSearchResult {
 // HybridSearchError
 // ---------------------------------------------------------------------------
 
-/// Error type for hybrid search operations.
+/// Error type for hybrid search operations. Its text is what the client is told,
+/// so it is fixed; what caused it is its source and goes to the log only, because
+/// it may name an address or a key of the operator (`TG-SRCH-002`).
 #[derive(Debug, thiserror::Error)]
 pub enum HybridSearchError {
-    #[error("embedding failed: {0}")]
-    Embedding(#[from] EmbeddingError),
+    #[error("{}", super::SEARCH_TEXT_TOO_LONG)]
+    TextTooLong,
+    #[error("query_vector length is not a multiple of 4")]
+    VectorBytes,
+    #[error("hybrid search engine not configured")]
+    NoEngine,
+    #[error("no search method given")]
+    NoMethod,
+    /// `exact` finds what matches the predicate, so alone and without one it could
+    /// never find anything.
+    #[error("exact search needs a predicate")]
+    NoPredicate,
+    #[error("a live hybrid search returns at most 200 results")]
+    TooManyLiveResults,
+    #[error("semantic search needs a vector index on this map")]
+    NoVectorIndex,
     #[error("no embedding provider configured for semantic search")]
     NoEmbeddingProvider,
-    #[error("map not found: {0}")]
-    MapNotFound(String),
+    #[error("the embedding provider failed")]
+    Embedding(#[source] anyhow::Error),
     /// A read of the stored map failed: the store scan of `exact`, or the
     /// population the `fullText` leg waited for. Never answered as an empty
     /// result list (`TG-READ-001`).
-    #[error("store scan failed: {0}")]
-    Store(String),
+    #[error("{}", super::STORE_SCAN_FAILED)]
+    Store(#[source] anyhow::Error),
+    /// The search of the vector index panicked. The text is that of any search that
+    /// panics.
+    #[error("the search could not be served: internal")]
+    Internal(#[source] anyhow::Error),
     /// The query vector, the caller's or the provider's, cannot be compared
     /// with the vectors of the index (`TG-SRCH-003`).
     #[error("the query vector does not have the length of this map's vector index")]
@@ -91,6 +111,24 @@ pub enum HybridSearchError {
     /// A live search took longer than a notifier pass gives it (`TG-SRCH-003`).
     #[error("it took too long")]
     TooSlow,
+}
+
+/// The most results a live hybrid search holds: every one of them may leave in one
+/// notifier pass, and the queue of its connection has room for 256 frames.
+const MAX_LIVE_RESULTS: usize = 200;
+
+/// How long a search waits for the vector of its text. Less than the five seconds of
+/// an operation, so a provider that does not answer is named as the cause.
+const MAX_EMBEDDING_TIME: Duration = Duration::from_secs(4);
+
+/// What a search needs beside its parameters, from [`HybridSearchEngine::prepare`].
+pub(crate) struct Prepared {
+    /// The compiled patterns of the predicate, if it has one.
+    patterns: Option<QueryPatterns>,
+    /// The index `semantic` searches: the one its vector was checked against.
+    index: Option<Arc<VectorIndex>>,
+    /// The vector of the text, unless the caller gave one or none is needed.
+    pub(crate) embedded: Option<Vec<f32>>,
 }
 
 /// Whether the `fullText` leg may start or join a population of the map's
@@ -143,6 +181,9 @@ pub struct HybridSearchEngine {
     /// beside the time it takes.
     #[cfg(test)]
     pub(crate) slowed: Mutex<HashMap<String, Duration>>,
+    /// The search of the vector index panics.
+    #[cfg(test)]
+    pub(crate) vector_panic: std::sync::atomic::AtomicBool,
 }
 
 impl HybridSearchEngine {
@@ -159,6 +200,8 @@ impl HybridSearchEngine {
             rrf_k: 60,
             #[cfg(test)]
             slowed: Mutex::default(),
+            #[cfg(test)]
+            vector_panic: std::sync::atomic::AtomicBool::default(),
         }
     }
 
@@ -177,33 +220,154 @@ impl HybridSearchEngine {
     ///
     /// # Errors
     ///
-    /// Returns `HybridSearchError::Store` when the `exact` scan or the
-    /// population the `fullText` leg waited for failed. Returns
-    /// `HybridSearchError::Pattern`, before anything is read, when `exact` has a
-    /// pattern this server refuses. Returns
-    /// `HybridSearchError::NoEmbeddingProvider` when `Semantic` is in
-    /// `methods`, no `query_vector` is provided, and no `EmbeddingProvider` is
-    /// configured. Returns `HybridSearchError::Embedding` if the provider call
-    /// fails.
+    /// As [`prepare`](Self::prepare) and [`search_prepared`](Self::search_prepared).
     pub async fn hybrid_search(
         &self,
         params: HybridSearchParams<'_>,
     ) -> Result<Vec<HybridSearchResult>, HybridSearchError> {
-        self.hybrid_search_with_exact(params, None, FullTextMode::Populate)
+        let mut prepared = self.prepare(&params, false).await?;
+        let embedded = prepared.embedded.take();
+        let params = HybridSearchParams {
+            query_vector: params.query_vector.or(embedded.as_deref()),
+            ..params
+        };
+        self.search_prepared(params, prepared, FullTextMode::Populate)
             .await
     }
 
-    /// Like [`hybrid_search`](Self::hybrid_search), but the `exact` leg takes
-    /// `exact` when it is `Some` instead of scanning the map, and the
-    /// `fullText` leg runs in `mode`.
+    /// Refuses a search that cannot be served, `live` or asked once, and asks the
+    /// embedding provider for the vector of its text if it needs one. Nothing of the
+    /// map is read, and the provider is asked last, because its answers may cost
+    /// money.
     ///
     /// # Errors
     ///
-    /// As [`hybrid_search`](Self::hybrid_search).
-    pub(crate) async fn hybrid_search_with_exact(
+    /// `Pattern` for a pattern of the predicate this server refuses, whatever the
+    /// methods; those of [`check`](Self::check); `Embedding` when the provider failed
+    /// or did not answer in time; `VectorLength` or `VectorNotFinite` when its vector
+    /// does not fit the index.
+    pub(crate) async fn prepare(
+        &self,
+        params: &HybridSearchParams<'_>,
+        live: bool,
+    ) -> Result<Prepared, HybridSearchError> {
+        let patterns = match params.predicate {
+            Some(predicate) => Some(
+                QueryPatterns::compile(predicate)
+                    .await
+                    .ok_or(HybridSearchError::Pattern)?,
+            ),
+            None => None,
+        };
+        let index = self.check(params, live)?;
+        let embedded = match (&index, params.query_vector) {
+            (Some(index), None) => Some(self.embed(params.query_text, index).await?),
+            _ => None,
+        };
+        Ok(Prepared {
+            patterns,
+            index,
+            embedded,
+        })
+    }
+
+    /// Refuses what can be refused without waiting, and gives the index that
+    /// `semantic` searches. The caller's vector is held to that very index: one can
+    /// be made again with another length while a live search runs, and a distance
+    /// panics on unequal lengths (`TG-SRCH-003`).
+    ///
+    /// # Errors
+    ///
+    /// In this order: `NoMethod`, `NoPredicate`, `TooManyLiveResults`, and for
+    /// `semantic`, also beside other methods, `NoVectorIndex`,
+    /// `NoEmbeddingProvider`, `VectorLength`, `VectorNotFinite`.
+    pub(crate) fn check(
+        &self,
+        params: &HybridSearchParams<'_>,
+        live: bool,
+    ) -> Result<Option<Arc<VectorIndex>>, HybridSearchError> {
+        if params.methods.is_empty() {
+            return Err(HybridSearchError::NoMethod);
+        }
+        let only_exact = params.methods.iter().all(|m| *m == SearchMethod::Exact);
+        if only_exact && params.predicate.is_none() {
+            return Err(HybridSearchError::NoPredicate);
+        }
+        if live && params.k > MAX_LIVE_RESULTS {
+            return Err(HybridSearchError::TooManyLiveResults);
+        }
+        if !params.methods.contains(&SearchMethod::Semantic) {
+            return Ok(None);
+        }
+        let registry = params.index_registry;
+        let index = registry
+            .first_vector_index_attribute()
+            .and_then(|attribute| registry.get_vector_index(&attribute))
+            .ok_or(HybridSearchError::NoVectorIndex)?;
+        match params.query_vector {
+            Some(vector) => fits(&index, vector)?,
+            None if self.embedding_provider.is_none() => {
+                return Err(HybridSearchError::NoEmbeddingProvider);
+            }
+            None => {}
+        }
+        Ok(Some(index))
+    }
+
+    /// The vector of `text`, for a search of `index`.
+    async fn embed(&self, text: &str, index: &VectorIndex) -> Result<Vec<f32>, HybridSearchError> {
+        let provider = self
+            .embedding_provider
+            .as_ref()
+            .ok_or(HybridSearchError::NoEmbeddingProvider)?;
+        let vector = tokio::time::timeout(MAX_EMBEDDING_TIME, provider.embed(text))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|answer| answer.map_err(anyhow::Error::from))
+            .map_err(HybridSearchError::Embedding)?;
+        fits(index, &vector)?;
+        Ok(vector)
+    }
+
+    /// Runs a search that [`prepare`](Self::prepare) let through: scans the map for
+    /// `exact`, and the rest as [`search_parts`](Self::search_parts).
+    ///
+    /// # Errors
+    ///
+    /// `Store` when the scan failed, and those of
+    /// [`search_parts`](Self::search_parts).
+    pub(crate) async fn search_prepared(
+        &self,
+        params: HybridSearchParams<'_>,
+        prepared: Prepared,
+        mode: FullTextMode,
+    ) -> Result<Vec<HybridSearchResult>, HybridSearchError> {
+        let exact = match (params.predicate, prepared.patterns) {
+            (Some(predicate), Some(patterns)) if params.methods.contains(&SearchMethod::Exact) => {
+                self.exact_matches(params.map_name, &[(predicate, patterns)], Duration::MAX)
+                    .await?
+                    .pop()
+                    .flatten()
+            }
+            _ => None,
+        };
+        self.search_parts(params, exact, prepared.index.as_ref(), mode)
+            .await
+    }
+
+    /// Runs the `fullText` part in `mode` and the `semantic` part on `index`, and
+    /// fuses their hits with `exact`, the keys that match the predicate.
+    ///
+    /// # Errors
+    ///
+    /// `Store` when the population the `fullText` part waited for failed, `Internal`
+    /// when the search of the vector index panicked, `NoEmbeddingProvider` for a
+    /// `semantic` part without a vector.
+    pub(crate) async fn search_parts(
         &self,
         params: HybridSearchParams<'_>,
         exact: Option<Vec<String>>,
+        index: Option<&Arc<VectorIndex>>,
         mode: FullTextMode,
     ) -> Result<Vec<HybridSearchResult>, HybridSearchError> {
         let mut ranked_lists: Vec<Vec<RankedEntry>> = Vec::new();
@@ -212,24 +376,11 @@ impl HybridSearchEngine {
 
         // --- Exact-match ---
         if params.methods.contains(&SearchMethod::Exact) {
-            let keys = match (exact, params.predicate) {
-                (Some(keys), _) => keys,
-                (None, Some(predicate)) => {
-                    let patterns = QueryPatterns::compile(predicate)
-                        .await
-                        .ok_or(HybridSearchError::Pattern)?;
-                    self.exact_matches(params.map_name, &[(predicate, patterns)], Duration::MAX)
-                        .await?
-                        .pop()
-                        .flatten()
-                        .unwrap_or_default()
-                }
-                (None, None) => Vec::new(),
-            };
             // Binary relevance: all matches receive rank 1, original_score = 1.0.
             // RRF handles uniform rank correctly — contribution is 1/(rrf_k+1) each.
-            let exact_list: Vec<RankedEntry> = keys
+            let exact_list: Vec<RankedEntry> = exact
                 .into_iter()
+                .flatten()
                 .map(|key| RankedEntry {
                     key,
                     rank: 1,
@@ -253,16 +404,13 @@ impl HybridSearchEngine {
             }
         }
 
-        // --- Semantic ANN (async, uses await) ---
-        if params.methods.contains(&SearchMethod::Semantic) {
-            let sem_list = self
-                .run_semantic(
-                    params.index_registry,
-                    params.query_text,
-                    params.query_vector,
-                    params.k,
-                )
-                .await?;
+        // --- Semantic ANN ---
+        if let Some(index) = index {
+            // A pass never asks the provider: the subscription keeps its vector.
+            let vector = params
+                .query_vector
+                .ok_or(HybridSearchError::NoEmbeddingProvider)?;
+            let sem_list = self.run_semantic(index, vector, params.k).await?;
             if !sem_list.is_empty() {
                 ranked_lists.push(sem_list);
                 method_order.push(SearchMethod::Semantic);
@@ -379,7 +527,7 @@ impl HybridSearchEngine {
         let mut lists = lists.into_inner();
         if let Err(error) = scanned {
             if lists.iter().any(Option::is_some) {
-                return Err(HybridSearchError::Store(error.to_string()));
+                return Err(HybridSearchError::Store(error));
             }
         }
         // Every match ranks equally; a stable order makes the `k` cut-off of the
@@ -420,7 +568,7 @@ impl HybridSearchEngine {
             .search_service
             .search_map(map_name, query_text, &options, mode)
             .await
-            .map_err(|error| HybridSearchError::Store(error.to_string()))?;
+            .map_err(HybridSearchError::Store)?;
 
         // Convert score-ordered `ScoredDoc` list to 1-based `RankedEntry` list.
         // Result counts from tantivy are always far below u32::MAX in practice.
@@ -435,61 +583,27 @@ impl HybridSearchEngine {
             .collect())
     }
 
-    /// Run ANN semantic search via `VectorIndex` (async due to optional embedding).
-    ///
-    /// # Errors
-    ///
-    /// Returns `HybridSearchError::NoEmbeddingProvider` when no `query_vector`
-    /// is provided and no `EmbeddingProvider` is configured.
-    /// Returns `HybridSearchError::Embedding` if the provider `embed()` call fails.
-    /// Returns `HybridSearchError::VectorLength` or `VectorNotFinite` when the
-    /// vector does not fit the map's vector index.
+    /// Searches `index` for the `k` nearest to `vector`, on a blocking thread: it
+    /// computes for as long as the index is large. A panic there is the error of
+    /// this search (`TG-SRCH-002`).
     async fn run_semantic(
         &self,
-        index_registry: &IndexRegistry,
-        query_text: &str,
-        query_vector: Option<&[f32]>,
+        index: &Arc<VectorIndex>,
+        vector: &[f32],
         k: usize,
     ) -> Result<Vec<RankedEntry>, HybridSearchError> {
-        // Resolve query vector: use provided vector, auto-embed, or error.
-        let owned_vec: Vec<f32>;
-        let vec_slice: &[f32] = if let Some(v) = query_vector {
-            v
-        } else if let Some(provider) = &self.embedding_provider {
-            owned_vec = provider.embed(query_text).await?;
-            &owned_vec
-        } else {
-            // No pre-computed vector and no embedding provider — caller error,
-            // not a silent skip, so the caller knows to fix the configuration.
-            return Err(HybridSearchError::NoEmbeddingProvider);
-        };
-
-        // Discover the vector index attribute. `IndexRegistry` is per-map, so
-        // `first_vector_index_attribute()` takes no `map_name` parameter.
-        let Some(attribute) = index_registry.first_vector_index_attribute() else {
-            // No vector index configured for this map — valid configuration, skip.
-            return Ok(Vec::new());
-        };
-
-        let Some(vector_index) = index_registry.get_vector_index(&attribute) else {
-            // Attribute discovered but index not yet built — skip gracefully.
-            return Ok(Vec::new());
-        };
-
-        // Checked on the handle that is searched, in every search and every
-        // notifier pass: an index can be made again with another length while a
-        // subscription lives, and a distance panics on unequal lengths.
-        if vec_slice.len() != usize::from(vector_index.dimension()) {
-            return Err(HybridSearchError::VectorLength);
-        }
-        if !vec_slice.iter().all(|value| value.is_finite()) {
-            return Err(HybridSearchError::VectorNotFinite);
-        }
-
-        // ef_search = k * 2 follows the existing `handle_vector_search` convention
-        // for balancing recall against search latency.
-        let ef_search = k * 2;
-        let raw_results = vector_index.search_nearest(vec_slice, k, ef_search);
+        let (index, vector) = (Arc::clone(index), vector.to_vec());
+        #[cfg(test)]
+        let panics = self.vector_panic.load(std::sync::atomic::Ordering::Relaxed);
+        let raw_results = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert!(!panics, "injected");
+            // ef_search = k * 2 follows the existing `handle_vector_search` convention
+            // for balancing recall against search latency.
+            index.search_nearest(&vector, k, k * 2)
+        })
+        .await
+        .map_err(|error| HybridSearchError::Internal(error.into()))?;
 
         // Results from `search_nearest` are sorted ascending by distance (nearest first).
         // k is bounded by the caller so the count is always below u32::MAX in practice.
@@ -506,6 +620,18 @@ impl HybridSearchEngine {
 
         Ok(ranked)
     }
+}
+
+/// Whether `vector`, the caller's or the provider's, can be compared with the vectors
+/// of `index` (`TG-SRCH-003`).
+fn fits(index: &VectorIndex, vector: &[f32]) -> Result<(), HybridSearchError> {
+    if vector.len() != usize::from(index.dimension()) {
+        return Err(HybridSearchError::VectorLength);
+    }
+    if !vector.iter().all(|value| value.is_finite()) {
+        return Err(HybridSearchError::VectorNotFinite);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -554,36 +680,225 @@ mod tests {
         ))
     }
 
-    // -----------------------------------------------------------------------
-    // Error case: NoEmbeddingProvider
-    // -----------------------------------------------------------------------
+    /// A provider that counts its calls and answers nothing but `answer`; without one
+    /// it does not answer at all.
+    struct TestProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        answer: Option<&'static str>,
+    }
 
-    /// Requesting Semantic search without a `query_vector` and without an
-    /// `EmbeddingProvider` returns `HybridSearchError::NoEmbeddingProvider`.
-    #[tokio::test]
-    async fn test_semantic_without_provider_returns_error() {
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for TestProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn dimension(&self) -> u16 {
+            3
+        }
+        async fn embed(
+            &self,
+            _text: &str,
+        ) -> Result<Vec<f32>, crate::service::domain::embedding::EmbeddingError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(answer) = self.answer else {
+                return std::future::pending().await;
+            };
+            Err(crate::service::domain::embedding::EmbeddingError::Http(
+                answer.to_string(),
+            ))
+        }
+    }
+
+    /// An engine whose provider answers `answer`, and that provider.
+    fn engine_with(answer: Option<&'static str>) -> (HybridSearchEngine, Arc<TestProvider>) {
+        let provider = Arc::new(TestProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            answer,
+        });
         let factory = make_empty_factory();
         let svc = make_search_service(Arc::clone(&factory));
-        let engine = HybridSearchEngine::new(svc, factory, None);
+        let engine = HybridSearchEngine::new(svc, factory, Some(Arc::clone(&provider) as _));
+        (engine, provider)
+    }
+
+    fn vector_registry() -> IndexRegistry {
         let registry = IndexRegistry::new();
+        registry.add_vector_index("v", 3, topgun_core::vector::DistanceMetric::Cosine);
+        registry
+    }
 
-        let result = engine
-            .hybrid_search(HybridSearchParams {
-                map_name: "test-map",
-                index_registry: &registry,
-                query_text: "hello",
-                query_vector: None,
-                predicate: None,
-                methods: &[SearchMethod::Semantic],
-                k: 10,
-                include_value: false,
-            })
-            .await;
+    /// TG-SRCH-002 (b): a search that could not find anything is an error, once and
+    /// live, in fixed words and in this order, and the provider is not asked for it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_search_that_cannot_be_served_is_refused_before_the_provider_is_asked() {
+        use SearchMethod::{Exact, FullText, Semantic};
 
-        assert!(matches!(
-            result,
-            Err(HybridSearchError::NoEmbeddingProvider)
-        ));
+        const NO_METHOD: &str = "no search method given";
+        const NO_PREDICATE: &str = "exact search needs a predicate";
+        const TOO_MANY: &str = "a live hybrid search returns at most 200 results";
+        const NO_INDEX: &str = "semantic search needs a vector index on this map";
+        const NO_PROVIDER: &str = "no embedding provider configured for semantic search";
+        const LENGTH: &str = "the query vector does not have the length of this map's vector index";
+
+        // engine, registry, methods, predicate, vector, k; the error once and live.
+        type Case<'a> = (
+            &'a HybridSearchEngine,
+            &'a IndexRegistry,
+            &'a [SearchMethod],
+            Option<&'a PredicateNode>,
+            Option<&'a [f32]>,
+            usize,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+
+        let (asked, provider) = engine_with(None);
+        let factory = make_empty_factory();
+        let alone =
+            HybridSearchEngine::new(make_search_service(Arc::clone(&factory)), factory, None);
+        let (plain, indexed) = (IndexRegistry::new(), vector_registry());
+        let predicate = PredicateNode::default();
+        let predicate = Some(&predicate);
+        let short: Option<&[f32]> = Some(&[1.0]);
+        let good: Option<&[f32]> = Some(&[1.0, 0.0, 0.0]);
+
+        let both = |error| (Some(error), Some(error));
+        let mut cases: Vec<Case<'_>> = Vec::new();
+        let mut case = |engine, registry, methods, predicate, vector, k, errors: (_, _)| {
+            cases.push((
+                engine, registry, methods, predicate, vector, k, errors.0, errors.1,
+            ));
+        };
+        case(&alone, &plain, &[], predicate, None, 201, both(NO_METHOD));
+        case(
+            &alone,
+            &plain,
+            &[Exact],
+            None,
+            None,
+            201,
+            both(NO_PREDICATE),
+        );
+        case(
+            &alone,
+            &plain,
+            &[Exact; 2],
+            None,
+            None,
+            5,
+            both(NO_PREDICATE),
+        );
+        case(&alone, &plain, &[Exact], predicate, None, 5, (None, None));
+        case(
+            &alone,
+            &plain,
+            &[Exact, FullText],
+            None,
+            None,
+            5,
+            (None, None),
+        );
+        case(&alone, &plain, &[FullText], None, None, 200, (None, None));
+        case(
+            &alone,
+            &plain,
+            &[FullText],
+            None,
+            None,
+            201,
+            (None, Some(TOO_MANY)),
+        );
+        case(
+            &asked,
+            &plain,
+            &[Semantic],
+            None,
+            None,
+            201,
+            (Some(NO_INDEX), Some(TOO_MANY)),
+        );
+        case(&asked, &plain, &[Semantic], None, good, 5, both(NO_INDEX));
+        case(
+            &alone,
+            &plain,
+            &[FullText, Semantic],
+            None,
+            None,
+            5,
+            both(NO_INDEX),
+        );
+        case(
+            &alone,
+            &indexed,
+            &[Semantic],
+            None,
+            None,
+            5,
+            both(NO_PROVIDER),
+        );
+        case(&asked, &indexed, &[Semantic], None, short, 5, both(LENGTH));
+        case(
+            &alone,
+            &indexed,
+            &[Exact, Semantic],
+            None,
+            good,
+            5,
+            (None, None),
+        );
+        for (engine, index_registry, methods, predicate, query_vector, k, once, live) in cases {
+            for (live, error) in [(false, once), (true, live)] {
+                let params = HybridSearchParams {
+                    map_name: "test-map",
+                    index_registry,
+                    query_text: "hello",
+                    query_vector,
+                    predicate,
+                    methods,
+                    k,
+                    include_value: false,
+                };
+                let answer = engine.prepare(&params, live).await.err();
+                let answer = answer.map(|error| error.to_string());
+                assert_eq!(answer.as_deref(), error, "{methods:?}, k {k}, live {live}");
+            }
+        }
+        let calls = provider.calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(calls, 0, "the provider was asked");
+    }
+
+    /// TG-SRCH-002 (b): what a provider answers stays in the error for the log, and
+    /// one that does not answer is given up after four seconds.
+    #[tokio::test(start_paused = true)]
+    async fn an_embedding_provider_that_fails_is_named_without_its_answer() {
+        for (answer, seconds) in [(Some("key sk-1 of 10.0.0.7"), 0), (None, 4)] {
+            let (engine, provider) = engine_with(answer);
+            let started = tokio::time::Instant::now();
+            let error = engine
+                .hybrid_search(HybridSearchParams {
+                    map_name: "test-map",
+                    index_registry: &vector_registry(),
+                    query_text: "hello",
+                    query_vector: None,
+                    predicate: None,
+                    methods: &[SearchMethod::FullText, SearchMethod::Semantic],
+                    k: 10,
+                    include_value: false,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(started.elapsed().as_secs(), seconds);
+            assert_eq!(error.to_string(), "the embedding provider failed");
+            let logged = super::super::for_log(error);
+            assert!(
+                logged.contains(answer.unwrap_or("deadline has elapsed")),
+                "{logged}"
+            );
+            let calls = provider.calls.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(calls, 1);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -606,70 +921,6 @@ mod tests {
                 query_vector: None,
                 predicate: None,
                 methods: &[SearchMethod::FullText],
-                k: 10,
-                include_value: false,
-            })
-            .await
-            .unwrap();
-
-        assert!(results.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // Semantic with pre-computed vector and no index: skip gracefully
-    // -----------------------------------------------------------------------
-
-    /// When Semantic is requested with a pre-computed vector but the map has
-    /// no vector index, the result is empty (valid configuration, not an error).
-    #[tokio::test]
-    async fn test_semantic_with_vector_no_index_returns_empty() {
-        let factory = make_empty_factory();
-        let svc = make_search_service(Arc::clone(&factory));
-        let engine = HybridSearchEngine::new(svc, factory, None);
-        let registry = IndexRegistry::new(); // no vector index registered
-
-        let query_vector = vec![0.1f32, 0.2, 0.3, 0.4];
-        let results = engine
-            .hybrid_search(HybridSearchParams {
-                map_name: "test-map",
-                index_registry: &registry,
-                query_text: "",
-                query_vector: Some(&query_vector),
-                predicate: None,
-                methods: &[SearchMethod::Semantic],
-                k: 10,
-                include_value: false,
-            })
-            .await
-            .unwrap();
-
-        assert!(results.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // Semantic with NoopEmbeddingProvider auto-embeds
-    // -----------------------------------------------------------------------
-
-    /// When Semantic is requested with no pre-computed vector but a configured
-    /// `EmbeddingProvider`, the engine calls `embed()` automatically.
-    /// With a Noop provider (zero vectors) and no vector index, result is empty.
-    #[tokio::test]
-    async fn test_semantic_with_noop_provider_embeds_and_skips_without_index() {
-        let factory = make_empty_factory();
-        let svc = make_search_service(Arc::clone(&factory));
-        let provider = Arc::new(NoopEmbeddingProvider::new(&NoopConfig { dimension: 4 }));
-        let engine = HybridSearchEngine::new(svc, factory, Some(provider));
-        let registry = IndexRegistry::new(); // no vector index
-
-        // No error — provider successfully embeds, but no index means empty result.
-        let results = engine
-            .hybrid_search(HybridSearchParams {
-                map_name: "test-map",
-                index_registry: &registry,
-                query_text: "hello",
-                query_vector: None,
-                predicate: None,
-                methods: &[SearchMethod::Semantic],
                 k: 10,
                 include_value: false,
             })
@@ -774,64 +1025,6 @@ mod tests {
             let text = answer.err().map(|error| error.to_string());
             assert_eq!(text.as_deref(), error, "{query_vector:?}");
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Exact method with no predicate returns empty
-    // -----------------------------------------------------------------------
-
-    /// When Exact is requested but no predicate is provided, the result is empty.
-    #[tokio::test]
-    async fn test_exact_without_predicate_returns_empty() {
-        let factory = make_empty_factory();
-        let svc = make_search_service(Arc::clone(&factory));
-        let engine = HybridSearchEngine::new(svc, factory, None);
-        let registry = IndexRegistry::new();
-
-        let results = engine
-            .hybrid_search(HybridSearchParams {
-                map_name: "test-map",
-                index_registry: &registry,
-                query_text: "",
-                query_vector: None,
-                predicate: None,
-                methods: &[SearchMethod::Exact],
-                k: 10,
-                include_value: false,
-            })
-            .await
-            .unwrap();
-
-        assert!(results.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // Empty methods list returns empty
-    // -----------------------------------------------------------------------
-
-    /// When methods is empty, results are empty.
-    #[tokio::test]
-    async fn test_empty_methods_returns_empty() {
-        let factory = make_empty_factory();
-        let svc = make_search_service(Arc::clone(&factory));
-        let engine = HybridSearchEngine::new(svc, factory, None);
-        let registry = IndexRegistry::new();
-
-        let results = engine
-            .hybrid_search(HybridSearchParams {
-                map_name: "test-map",
-                index_registry: &registry,
-                query_text: "hello",
-                query_vector: None,
-                predicate: None,
-                methods: &[],
-                k: 10,
-                include_value: false,
-            })
-            .await
-            .unwrap();
-
-        assert!(results.is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -1016,7 +1209,7 @@ mod tests {
         async fn run(engine: &HybridSearchEngine, include_value: bool) -> Vec<HybridSearchResult> {
             let registry = IndexRegistry::new();
             engine
-                .hybrid_search_with_exact(
+                .search_parts(
                     HybridSearchParams {
                         map_name: MAP,
                         index_registry: &registry,
@@ -1032,6 +1225,7 @@ mod tests {
                             .map(str::to_string)
                             .to_vec(),
                     ),
+                    None,
                     FullTextMode::CurrentIndex,
                 )
                 .await
