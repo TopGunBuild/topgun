@@ -466,3 +466,148 @@ describe('Integration: a query vector fits its index or is refused (Rust Server)
     expect(answer?.results.map((r: any) => r.key)).toEqual(['first']);
   });
 });
+
+describe('Integration: a costly pattern holds up nobody else (Rust Server)', () => {
+  /** Random bits: the text on which `costly` never repeats a state. */
+  const bits = (length: number) => {
+    let state = 1;
+    return Array.from({ length }, () => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return state >>> 31;
+    }).join('');
+  };
+  /** About a fifth of a second on a text of 16 KiB, and never found. */
+  const costly = { op: 'regex', attribute: 'title', value: '[01]*1[01]{3000}x' };
+  const LONG = bits(16 * 1024);
+
+  async function fill(
+    client: TestClient,
+    mapName: string,
+    count: number,
+    record: (i: number) => object,
+  ) {
+    for (let from = 0; from < count; from += 100) {
+      const id = `op-${++ids}`;
+      const ops = Array.from({ length: Math.min(100, count - from) }, (_, i) => ({
+        id: `${id}-${i}`,
+        mapName,
+        opType: 'PUT',
+        key: `k${from + i}`,
+        record: createLWWRecord(record(from + i)),
+      }));
+      client.send({ type: 'OP_BATCH', payload: { ops } });
+      const last = ops[ops.length - 1].id;
+      const acked = (m: any) => m.type === 'OP_ACK' && m.payload.lastId === last;
+      expect(await frame(client, acked, 10_000)).toBeDefined();
+    }
+  }
+
+  const query = (queryId: string, mapName: string, predicate: object) => ({
+    type: 'QUERY_SUB',
+    payload: { queryId, mapName, query: { predicate }, snapshotOnly: true },
+  });
+  const answerTo = (queryId: string) => (m: any) =>
+    m.type === 'QUERY_RESP' && m.payload.queryId === queryId;
+
+  test('32 costly queries leave the queries of others their turn', async () => {
+    const { port } = await startServer();
+    const other = await connect(port);
+    const busy = await Promise.all([1, 2, 3, 4].map(() => connect(port)));
+    await fill(busy[0], 'rows', 2_000, (i) => ({ title: `row${i}` }));
+    await put(other, 'other', 'first', { title: 'machine' });
+    // The largest pattern a predicate may hold; the last sign is the first that fails.
+    const largest = { op: 'regex', attribute: 'title', value: '\\w{40}' };
+    for (let i = 0; i < 32; i++) busy[i % 4].send(query(`busy-${i}`, 'rows', largest));
+
+    other.send(query('other', 'other', { op: 'eq', attribute: 'title', value: 'machine' }));
+    const started = Date.now();
+    const ready = await fetch(`http://127.0.0.1:${port}/health/ready`);
+    expect(ready.status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    const answer = await frame(other, answerTo('other'));
+    expect(answer?.payload.results).toHaveLength(1);
+    for (let i = 0; i < 32; i++) {
+      const busyAnswer = await frame(busy[i % 4], answerTo(`busy-${i}`), 30_000);
+      expect(busyAnswer?.payload).toMatchObject({ results: [] });
+      expect(busyAnswer.payload.error).toBeUndefined();
+    }
+  }, 60_000);
+
+  test.each(['HYBRID_SEARCH', 'VECTOR_SEARCH'] as const)(
+    'a costly %s ends after five seconds, and the next search is answered',
+    async (kind) => {
+      const { port } = await startServer(VECTOR_ENV);
+      const [a, b] = [await connect(port), await connect(port)];
+      await fill(a, 'docs', 100, () => ({ title: LONG }));
+      // `empty` has indexes too, so a hybrid search of it finds the record.
+      await put(b, 'empty', 'first', { title: 'machine learning' });
+      const queryVector = f32(1, 1, 1, 1, 1, 1, 1, 1);
+      const ann = { mapName: 'docs', queryVector, k: 100 };
+      // The vectors of the records are made after their writes are acknowledged.
+      const all = { ...ann, options: { includeValue: false } };
+      await waitUntil(
+        async () => (await ask(a, 'VECTOR_SEARCH', all)).answer?.results.length === 100,
+        20_000,
+        50,
+      );
+
+      const id = `costly-${++ids}`;
+      const payload =
+        kind === 'VECTOR_SEARCH'
+          ? { id, ...ann, options: { filter: costly } }
+          : { requestId: id, ...text(kind, 'docs', ''), methods: ['exact'], predicate: costly };
+      const started = Date.now();
+      a.send({ type: kind, payload });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      // One that waits for the same worker: a vector search shares its map's, every
+      // hybrid search that of the node.
+      b.send({
+        type: kind,
+        payload:
+          kind === 'VECTOR_SEARCH'
+            ? { id: 'after', ...all, k: 1 }
+            : { requestId: 'after', ...text(kind, 'empty', 'machine') },
+      });
+      const after = (m: any) => (m.payload?.requestId ?? m.payload?.id) === 'after';
+      expect((await frame(b, after, 30_000))?.payload).toMatchObject({ results: [{}] });
+      // The five seconds, and room for the one record that is being matched.
+      expect(Date.now() - started).toBeGreaterThan(4_000);
+      expect(Date.now() - started).toBeLessThan(8_000);
+    },
+    60_000,
+  );
+
+  test('a live search out of time says so, until it is up to date again', async () => {
+    const { port } = await startServer(VECTOR_ENV);
+    const client = new TopGunClient({
+      serverUrl: `ws://127.0.0.1:${port}/ws`,
+      storage: new MemoryStorageAdapter(),
+      auth: { getToken: async () => createTestToken('limits-live') },
+    });
+    clients.push(client);
+    const docs = client.getMap<string, { title: string }>('docs');
+    docs.set('first', { title: `${'0'.repeat(10)}1${'0'.repeat(3_000)}x` });
+    await client.confirmWrite('docs', 'first');
+    const live = client.hybridSearchSubscribe<{ title: string }>('docs', '', {
+      methods: ['exact'],
+      k: 100,
+      predicate: costly,
+    });
+    await waitUntil(() => live.getSnapshotMeta().answered, 10_000, 5);
+    expect(live.getSnapshotMeta().error).toBeNull();
+    expect(live.getResults().map((row) => row.key)).toEqual(['first']);
+
+    for (let i = 0; i < 20; i++) docs.set(`long-${i}`, { title: LONG });
+    await waitUntil(() => live.getSnapshotMeta().error !== null, 20_000, 5);
+    expect(live.getSnapshotMeta().error?.message).toBe(
+      'the live search could not be brought up to date',
+    );
+    expect(live.getResults().map((row) => row.key)).toEqual(['first']);
+
+    // No row changes, and the error ends all the same.
+    for (let i = 0; i < 20; i++) docs.remove(`long-${i}`);
+    await waitUntil(() => live.getSnapshotMeta().error === null, 30_000, 5);
+    expect(live.getResults().map((row) => row.key)).toEqual(['first']);
+    live.dispose();
+  }, 90_000);
+});

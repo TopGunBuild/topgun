@@ -7,14 +7,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use topgun_core::messages::base::PredicateNode;
 use topgun_core::messages::search::SearchOptions;
 
 use crate::service::domain::embedding::{EmbeddingError, EmbeddingProvider};
 
 use crate::service::domain::index::registry::IndexRegistry;
-use crate::service::domain::predicate::{evaluate_predicate, value_to_rmpv, EvalContext};
+use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns, TURN};
 use crate::service::domain::search::rrf::{self, FusedEntry, RankedEntry};
 use crate::service::domain::search::{read_visible, SearchService};
 use crate::storage::record::RecordValue;
@@ -82,6 +84,13 @@ pub enum HybridSearchError {
     /// With such a value every distance is meaningless (`TG-SRCH-003`).
     #[error("the query vector holds a value that is not a finite number")]
     VectorNotFinite,
+    /// A `regex` or `like` pattern of the predicate does not compile or is to be read
+    /// from the record, or its patterns are too many or too large (`TG-PRED-001`).
+    #[error("a regular expression of the predicate is invalid, or its patterns are too many or too large")]
+    Pattern,
+    /// A live search took longer than a notifier pass gives it (`TG-SRCH-003`).
+    #[error("it took too long")]
+    TooSlow,
 }
 
 /// Whether the `fullText` leg may start or join a population of the map's
@@ -130,6 +139,10 @@ pub struct HybridSearchEngine {
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     /// RRF smoothing constant k (default 60 per the standard RRF paper).
     rrf_k: u32,
+    /// What evaluating a predicate on this text for one record counts as in a pass,
+    /// beside the time it takes.
+    #[cfg(test)]
+    pub(crate) slowed: Mutex<HashMap<String, Duration>>,
 }
 
 impl HybridSearchEngine {
@@ -144,6 +157,8 @@ impl HybridSearchEngine {
             record_store_factory,
             embedding_provider,
             rrf_k: 60,
+            #[cfg(test)]
+            slowed: Mutex::default(),
         }
     }
 
@@ -164,6 +179,8 @@ impl HybridSearchEngine {
     ///
     /// Returns `HybridSearchError::Store` when the `exact` scan or the
     /// population the `fullText` leg waited for failed. Returns
+    /// `HybridSearchError::Pattern`, before anything is read, when `exact` has a
+    /// pattern this server refuses. Returns
     /// `HybridSearchError::NoEmbeddingProvider` when `Semantic` is in
     /// `methods`, no `query_vector` is provided, and no `EmbeddingProvider` is
     /// configured. Returns `HybridSearchError::Embedding` if the provider call
@@ -197,11 +214,16 @@ impl HybridSearchEngine {
         if params.methods.contains(&SearchMethod::Exact) {
             let keys = match (exact, params.predicate) {
                 (Some(keys), _) => keys,
-                (None, Some(predicate)) => self
-                    .exact_matches(params.map_name, &[predicate])
-                    .await?
-                    .pop()
-                    .unwrap_or_default(),
+                (None, Some(predicate)) => {
+                    let patterns = QueryPatterns::compile(predicate)
+                        .await
+                        .ok_or(HybridSearchError::Pattern)?;
+                    self.exact_matches(params.map_name, &[(predicate, patterns)], Duration::MAX)
+                        .await?
+                        .pop()
+                        .flatten()
+                        .unwrap_or_default()
+                }
                 (None, None) => Vec::new(),
             };
             // Binary relevance: all matches receive rank 1, original_score = 1.0.
@@ -287,9 +309,14 @@ impl HybridSearchEngine {
     }
 
     /// The keys of `map_name` whose stored or resident `Lww` value matches each
-    /// of `predicates`, one list per predicate, from one `scan_merged` of the
+    /// of `predicates`, each with its compiled patterns: one list per predicate, from
+    /// one `scan_merged` of the
     /// map (`TG-READ-001`). No scalar index is consulted, so an index that
     /// misses a key cannot drop a match.
+    ///
+    /// The scan lets other tasks run every [`TURN`]. A predicate that has used
+    /// `limit` of it is left out of the rest and has no list; without any left the
+    /// scan ends.
     ///
     /// # Errors
     ///
@@ -297,29 +324,80 @@ impl HybridSearchEngine {
     pub(crate) async fn exact_matches(
         &self,
         map_name: &str,
-        predicates: &[&PredicateNode],
-    ) -> Result<Vec<Vec<String>>, HybridSearchError> {
-        let mut lists: Vec<Vec<String>> = vec![Vec::new(); predicates.len()];
-        self.record_store_factory
-            .scan_merged(map_name, &mut |key, value| {
-                if let RecordValue::Lww { value, .. } = value {
-                    let row = value_to_rmpv(value);
-                    let ctx = EvalContext::data_only(&row);
-                    for (list, predicate) in lists.iter_mut().zip(predicates) {
-                        if evaluate_predicate(predicate, &ctx) {
-                            list.push(key.to_string());
+        predicates: &[(&PredicateNode, QueryPatterns)],
+        limit: Duration,
+    ) -> Result<Vec<Option<Vec<String>>>, HybridSearchError> {
+        // Behind locks only because a batch is judged in a future of its own; none is
+        // held across an await.
+        let lists = Mutex::new(vec![Some(Vec::new()); predicates.len()]);
+        let used = Mutex::new(vec![Duration::ZERO; predicates.len()]);
+        let turn = Mutex::new(Instant::now());
+        let scanned = self
+            .record_store_factory
+            .scan_merged_batches(map_name, |batch| {
+                let (lists, used, turn) = (&lists, &used, &turn);
+                async move {
+                    for (key, value) in batch {
+                        let RecordValue::Lww { value, .. } = &value else {
+                            continue;
+                        };
+                        let row = value_to_rmpv(value);
+                        for (at, (predicate, patterns)) in predicates.iter().enumerate() {
+                            if patterns.lack_room() {
+                                for (_, patterns) in predicates {
+                                    patterns.drop_caches();
+                                }
+                            }
+                            if let Some(list) = &mut lists.lock()[at] {
+                                let started = Instant::now();
+                                if patterns.matches(predicate, None, &row) {
+                                    list.push(key.clone());
+                                }
+                                used.lock()[at] += started.elapsed();
+                            }
+                            #[cfg(test)]
+                            {
+                                used.lock()[at] += self.slowed_by(predicate);
+                            }
+                            if used.lock()[at] >= limit {
+                                let mut lists = lists.lock();
+                                lists[at] = None;
+                                // Ends the scan: nobody waits for the rest of it.
+                                let left = lists.iter().any(Option::is_some);
+                                anyhow::ensure!(left, "every predicate is out of time");
+                            }
+                            if turn.lock().elapsed() >= TURN {
+                                tokio::task::yield_now().await;
+                                *turn.lock() = Instant::now();
+                            }
                         }
                     }
+                    Ok(())
                 }
             })
-            .await
-            .map_err(|error| HybridSearchError::Store(error.to_string()))?;
+            .await;
+        let mut lists = lists.into_inner();
+        if let Err(error) = scanned {
+            if lists.iter().any(Option::is_some) {
+                return Err(HybridSearchError::Store(error.to_string()));
+            }
+        }
         // Every match ranks equally; a stable order makes the `k` cut-off of the
         // fusion deterministic.
-        for list in &mut lists {
+        for list in lists.iter_mut().flatten() {
             list.sort_unstable();
         }
         Ok(lists)
+    }
+
+    #[cfg(test)]
+    fn slowed_by(&self, predicate: &PredicateNode) -> Duration {
+        let value = predicate.value.as_ref().and_then(rmpv::Value::as_str);
+        let slowed = self.slowed.lock();
+        value
+            .and_then(|value| slowed.get(value))
+            .copied()
+            .unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
@@ -599,6 +677,60 @@ mod tests {
             .unwrap();
 
         assert!(results.is_empty());
+    }
+
+    /// TG-SRCH-003 (c): the scan goes on for as long as a predicate has time left, and
+    /// ends once none has. Another failure of it stays one.
+    #[tokio::test]
+    async fn a_scan_ends_when_every_predicate_is_out_of_time() {
+        use crate::storage::factory::test_store::TestStore;
+        use crate::storage::factory::ttl_fixture::ts;
+        use topgun_core::types::Value;
+
+        let store = Arc::new(TestStore::new(1));
+        for n in 0..10 {
+            let row = RecordValue::Lww {
+                value: Value::String("x".to_string()),
+                timestamp: ts(1_000),
+                ttl_ms: None,
+            };
+            store.put_row("m", &format!("k{n}"), row);
+        }
+        let factory = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::clone(&store) as _,
+            Vec::new(),
+        ));
+        let engine =
+            HybridSearchEngine::new(make_search_service(Arc::clone(&factory)), factory, None);
+        let named = |name: &str| PredicateNode {
+            value: Some(name.into()),
+            ..PredicateNode::default()
+        };
+        let (slow, slower, quick) = (named("slow"), named("slower"), named("quick"));
+        let slowest = named("slowest");
+        *engine.slowed.lock() = HashMap::from([
+            ("slow".to_string(), Duration::from_millis(400)),
+            ("slower".to_string(), Duration::from_millis(600)),
+            ("slowest".to_string(), Duration::from_secs(1)),
+        ]);
+        let scan = async |predicates: &[&PredicateNode]| {
+            let before = store.calls();
+            let predicates: Vec<_> = (predicates.iter())
+                .map(|predicate| (*predicate, QueryPatterns::default()))
+                .collect();
+            let limit = Duration::from_secs(1);
+            let lists = engine.exact_matches("m", &predicates, limit).await;
+            (lists, store.calls() - before)
+        };
+        let (lists, all) = scan(&[&slow, &quick]).await;
+        assert_eq!(lists.unwrap(), [None, Some(Vec::new())]);
+        let (lists, some) = scan(&[&slow, &slower]).await;
+        assert_eq!(lists.unwrap(), [None, None]);
+        assert!(all >= 10 && some <= 4, "{all} reads, then {some}");
+        store.fail_resumed_scans("m");
+        // It fails after the first record, when one of the two is out already.
+        assert!(scan(&[&slowest, &quick]).await.0.is_err());
     }
 
     /// TG-SRCH-003 (b): the vector of the caller or of the provider is held to

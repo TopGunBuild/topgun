@@ -353,7 +353,7 @@ describe('Integration: a filter means the same on the client and the server', ()
     [
       'a pattern it cannot compile',
       Predicates.regex('name', 'a(?=b)'),
-      'QUERY_FAILED: a regular expression of the query does not compile on this server',
+      'QUERY_FAILED: a regular expression of the query is invalid, or its patterns are too many or too large',
     ],
   ])('a query with %s is answered with an error', async (_name, predicate, message) => {
     const client = await connect();

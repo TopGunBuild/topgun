@@ -6,12 +6,18 @@
 //! query re-evaluation.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use dashmap::DashMap;
-use regex::Regex;
+use parking_lot::Mutex;
+use regex::{Regex, RegexBuilder};
+use regex_automata::nfa::thompson::{self, WhichCaptures};
+use regex_automata::{meta, util::syntax, Input, MatchKind};
 use topgun_core::messages::base::{PredicateNode, PredicateOp, Query, SortDirection, SortField};
 use topgun_core::messages::query::QueryResultEntry;
 use topgun_core::types::Value;
@@ -77,19 +83,34 @@ impl<'a> EvalContext<'a> {
 /// are a query's alone, so that a stored policy keeps the ones it has
 /// (`TG-PRED-001`): a null value that matches nothing, and the search for a
 /// literal pattern as text.
+///
+/// Compiles the predicate's patterns at each call: whoever asks for many records
+/// compiles them once ([`QueryPatterns`]).
 #[must_use]
 pub fn evaluate_predicate(predicate: &PredicateNode, ctx: &EvalContext) -> bool {
-    evaluate_scoped(predicate, ctx, None, None)
+    let patterns = QueryPatterns::compile_now(predicate).unwrap_or_default();
+    evaluate_query(predicate, ctx, None, &|pattern| patterns.get(pattern))
 }
 
-/// [`evaluate_predicate`] on the record stored under `key`, which the attribute
-/// `_key` then names, whatever the record holds under that name (`TG-PRED-001`).
-pub(crate) fn evaluate_keyed(
+/// Evaluates a client's predicate, whose compiled patterns `find` gives, on one
+/// record. With its `key`, the attribute `_key` names that, whatever the record
+/// holds under the name (`TG-PRED-001`).
+fn evaluate_query(
     predicate: &PredicateNode,
+    ctx: &EvalContext,
     key: Option<&str>,
-    data: &rmpv::Value,
+    find: FindPattern,
 ) -> bool {
-    evaluate_scoped(predicate, &EvalContext::data_only(data), None, key)
+    let matching = Matching {
+        find,
+        spent: Cell::new(0),
+    };
+    let query = QueryScope {
+        key,
+        unknown: false,
+        matching: Some(&matching),
+    };
+    evaluate_scoped(predicate, ctx, None, query)
 }
 
 /// Evaluates a permission-policy condition (`TG-AUTHZ-002`) with no resource:
@@ -125,7 +146,7 @@ pub fn evaluate_policy_condition(
             unknown,
             resource: None,
         }),
-        None,
+        QueryScope::default(),
     )
 }
 
@@ -143,7 +164,9 @@ pub fn evaluate_policy_condition(
 ///
 /// A malformed node ([`malformed`]) is unknown too, and so is a leaf whose
 /// `value_ref` names a pattern that does not compile, whatever the record holds
-/// and also without one: were it false, `Not` would open access.
+/// and also without one: were it false, `Not` would open access. That pattern can
+/// be a client's, so it has the limits of one: too large, or matched against a text
+/// too long for it, the leaf is unknown as well.
 ///
 /// `ctx.data` is `Nil` exactly where the operation does not show its record: a
 /// read, which is decided for a whole map, or the value of an OR-Map add. A leaf
@@ -163,7 +186,7 @@ pub fn evaluate_policy_condition_on(
             unknown,
             resource: Some(resource),
         }),
-        None,
+        QueryScope::default(),
     )
 }
 
@@ -175,12 +198,33 @@ struct PolicyScope<'a> {
     resource: Option<&'a rmpv::Value>,
 }
 
-/// `key` is the record's, in a query that knows it.
+/// What a client's predicate is evaluated with. The default is a policy's, which
+/// has none of it.
+#[derive(Clone, Copy, Default)]
+struct QueryScope<'a> {
+    /// The record's key, in a query that knows it.
+    key: Option<&'a str>,
+    /// The value a pattern leaf that was not matched takes at this depth, so that
+    /// the record is left out, also under `not`.
+    unknown: bool,
+    matching: Option<&'a Matching<'a>>,
+}
+
+/// The matching of one record against the patterns of one predicate.
+struct Matching<'a> {
+    find: FindPattern<'a>,
+    /// Compiled size times length of the text, over the leaves matched so far.
+    spent: Cell<u64>,
+}
+
+/// Gives the compiled form of a pattern, or `None` where it has none.
+type FindPattern<'a> = &'a dyn Fn(Pattern) -> Option<Arc<ClientPattern>>;
+
 fn evaluate_scoped(
     predicate: &PredicateNode,
     ctx: &EvalContext,
     scope: Option<PolicyScope>,
-    key: Option<&str>,
+    query: QueryScope,
 ) -> bool {
     // Before the record is read: a writer could leave the field out, and a read
     // has no record.
@@ -198,13 +242,13 @@ fn evaluate_scoped(
             let children = predicate.children.as_deref().unwrap_or(&[]);
             children
                 .iter()
-                .all(|child| evaluate_scoped(child, ctx, scope, key))
+                .all(|child| evaluate_scoped(child, ctx, scope, query))
         }
         PredicateOp::Or => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
             children
                 .iter()
-                .any(|child| evaluate_scoped(child, ctx, scope, key))
+                .any(|child| evaluate_scoped(child, ctx, scope, query))
         }
         PredicateOp::Not => {
             let children = predicate.children.as_deref().unwrap_or(&[]);
@@ -219,15 +263,19 @@ fn evaluate_scoped(
                     unknown: !s.unknown,
                     ..s
                 });
-                !evaluate_scoped(&children[0], ctx, flipped, key)
+                let query = QueryScope {
+                    unknown: !query.unknown,
+                    ..query
+                };
+                !evaluate_scoped(&children[0], ctx, flipped, query)
             }
         }
         // Null-check operators (don't require a value field)
         PredicateOp::IsNull | PredicateOp::IsNotNull => {
-            evaluate_null_check(predicate, ctx, scope, key)
+            evaluate_null_check(predicate, ctx, scope, query.key)
         }
         // L1 leaf operators (require attribute + value)
-        _ => evaluate_leaf(predicate, ctx, scope, key),
+        _ => evaluate_leaf(predicate, ctx, scope, query),
     }
 }
 
@@ -254,23 +302,34 @@ fn where_holds<S: BuildHasher>(
 }
 
 /// Whether a record matches both the query's `where` and its predicate, where it
-/// has them. With the record's `key` given, `_key` names it (`TG-PRED-001`).
+/// has them. With the record's `key` given, `_key` names it (`TG-PRED-001`). For
+/// live queries: the patterns come from [`LIVE_PATTERNS`].
 pub(crate) fn matches_query(query: &Query, key: Option<&str>, data: &rmpv::Value) -> bool {
     let (entries, predicate) = (query.r#where.as_ref(), query.predicate.as_ref());
     entries.is_none_or(|entries| where_holds(entries, data, key))
-        && predicate.is_none_or(|predicate| evaluate_keyed(predicate, key, data))
+        && predicate.is_none_or(|predicate| {
+            let ctx = EvalContext::data_only(data);
+            evaluate_query(predicate, &ctx, key, &|pattern| LIVE_PATTERNS.get(pattern))
+        })
 }
 
 /// Evaluates a complete `Query` against a set of key-value entries.
 ///
 /// Returns filtered, sorted, limited results. `_key` is a field of the record
-/// here: HTTP `/sync` asks through this what it asked `evaluate_where` before.
+/// here. No query a client sends is answered through this.
 #[must_use]
 pub fn execute_query(entries: Vec<(String, rmpv::Value)>, query: &Query) -> Vec<QueryResultEntry> {
     // 1. Filter
+    let predicate = query.predicate.as_ref();
+    let patterns = predicate
+        .and_then(QueryPatterns::compile_now)
+        .unwrap_or_default();
     let filtered: Vec<(String, rmpv::Value)> = entries
         .into_iter()
-        .filter(|(_, data)| matches_query(query, None, data))
+        .filter(|(_, data)| {
+            (query.r#where.as_ref()).is_none_or(|entries| where_holds(entries, data, None))
+                && predicate.is_none_or(|predicate| patterns.matches(predicate, None, data))
+        })
         .collect();
 
     // 2. Sort
@@ -329,7 +388,7 @@ fn evaluate_leaf(
     predicate: &PredicateNode,
     ctx: &EvalContext,
     scope: Option<PolicyScope>,
-    key: Option<&str>,
+    query: QueryScope,
 ) -> bool {
     if let Some(scope) = scope {
         let unresolved = |path: &str| {
@@ -370,16 +429,11 @@ fn evaluate_leaf(
     let mut policy_pattern = None;
     if let Some(scope) = scope {
         if let Some(source) = pattern_source(&predicate.op, expected) {
-            // One that a reference names can be a client's, so it is not kept.
-            let compiled = if predicate.value_ref.is_some() {
-                compile_pattern(&source)
-            } else {
-                PATTERNS.get(&source)
-            };
-            if compiled.is_err() {
+            let named = predicate.value_ref.is_some();
+            let Some(pattern) = PolicyPattern::compile(&source, named) else {
                 return scope.unknown;
-            }
-            policy_pattern = Some(compiled);
+            };
+            policy_pattern = Some((scope, pattern));
         }
     }
 
@@ -392,7 +446,7 @@ fn evaluate_leaf(
     } else if scope.is_some() && is_auth_ref(attribute) {
         resolve_auth(ctx, attribute).map(Cow::Borrowed)
     } else {
-        record_field(ctx.data, key, attribute)
+        record_field(ctx.data, query.key, attribute)
     };
     let Some(actual) = resolved.as_deref() else {
         return false;
@@ -409,8 +463,9 @@ fn evaluate_leaf(
         return false;
     }
 
-    if let Some(Ok(pattern)) = policy_pattern.as_deref() {
-        return actual.as_str().is_some_and(|text| pattern.is_match(text));
+    if let Some((scope, pattern)) = policy_pattern {
+        return (actual.as_str())
+            .is_some_and(|text| pattern.is_match(text).unwrap_or(scope.unknown));
     }
 
     // By content in a policy too: a client chooses the order of the names in an
@@ -434,8 +489,10 @@ fn evaluate_leaf(
             compare_ordered(actual, expected),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
-        PredicateOp::Like => evaluate_like(actual, expected),
-        PredicateOp::Regex => evaluate_regex(actual, expected),
+        PredicateOp::Like | PredicateOp::Regex => {
+            let like = predicate.op == PredicateOp::Like;
+            evaluate_pattern(actual, expected, like, query)
+        }
         PredicateOp::In => evaluate_in(actual, expected, equal),
         PredicateOp::Between => evaluate_between(actual, expected),
         PredicateOp::ContainsAll => evaluate_contains_all(actual, expected, equal),
@@ -492,16 +549,57 @@ fn evaluate_null_check(
     }
 }
 
-/// Evaluates LIKE pattern matching (SQL wildcards, case-insensitive).
+/// Evaluates a `like` or `regex` leaf of a client's predicate.
 ///
-/// `%` matches any sequence of characters; `_` matches exactly one character.
-/// Matching is case-insensitive to align with TS client behaviour.
-fn evaluate_like(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
-    let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
+/// `like` knows the wildcards `%` (any sequence) and `_` (one character) and no
+/// case, as the client does; `regex` is case-sensitive unless it holds `(?i)`. A
+/// `regex` that only stands for a text is searched as that text (see
+/// [`literal_text`]).
+///
+/// A match cannot be interrupted, and its time grows with the compiled size times
+/// the length of the text. So a leaf that would take the record's sum above
+/// [`MAX_RECORD_COST`] is not matched but unknown, and so is one whose pattern has
+/// no compiled form (`TG-PRED-001`).
+fn evaluate_pattern(
+    actual: &rmpv::Value,
+    pattern: &rmpv::Value,
+    like: bool,
+    query: QueryScope,
+) -> bool {
+    let (Some(text), Some(pattern), Some(matching)) =
+        (actual.as_str(), pattern.as_str(), query.matching)
+    else {
         return false;
     };
+    let affordable = |size: usize| {
+        let spent = matching.spent.get().saturating_add(cost(size, text));
+        let fits = spent <= MAX_RECORD_COST;
+        if fits {
+            matching.spent.set(spent);
+        }
+        fits
+    };
 
-    Regex::new(&like_source(pattern)).is_ok_and(|re| re.is_match(text))
+    let pattern = Pattern {
+        like,
+        text: pattern,
+    };
+    if let Some(literal) = pattern.literal() {
+        return if affordable(LITERAL_SIZE) {
+            text.contains(&literal)
+        } else {
+            query.unknown
+        };
+    }
+    match (matching.find)(pattern) {
+        Some(compiled) if affordable(compiled.size) => compiled.is_match(text),
+        _ => query.unknown,
+    }
+}
+
+/// What matching a pattern of a compiled `size` against `text` counts as.
+fn cost(size: usize, text: &str) -> u64 {
+    (size as u64).saturating_mul(text.len() as u64)
 }
 
 /// The regular expression of a LIKE pattern.
@@ -511,25 +609,6 @@ fn like_source(pattern: &str) -> String {
     let escaped = regex::escape(pattern);
     let regex_str = escaped.replace('%', ".*").replace('_', ".");
     format!("^(?i){regex_str}$")
-}
-
-/// Evaluates REGEX pattern matching in a query (case-sensitive by default).
-///
-/// Users may embed `(?i)` in the pattern for case-insensitive matching.
-/// Compilation failures return `false` rather than panicking.
-///
-/// A pattern that only stands for a text is searched as that text (see
-/// [`literal_text`]).
-fn evaluate_regex(actual: &rmpv::Value, pattern_val: &rmpv::Value) -> bool {
-    let (Some(text), Some(pattern)) = (actual.as_str(), pattern_val.as_str()) else {
-        return false;
-    };
-
-    if let Some(literal) = literal_text(pattern) {
-        return text.contains(&literal);
-    }
-
-    Regex::new(pattern).is_ok_and(|re| re.is_match(text))
 }
 
 /// The signs a pattern gives a meaning to, which the client's `contains`
@@ -556,25 +635,598 @@ fn literal_text(pattern: &str) -> Option<String> {
     Some(text)
 }
 
-/// The regular expressions of a query's predicate, in no particular order.
-/// Compiles none: that is for the caller, one at a time ([`is_bad_pattern`]).
-pub(crate) fn patterns_of(predicate: &PredicateNode) -> Vec<&str> {
+/// How long a scan works before it lets other tasks run (`TG-SRCH-003`): it ends
+/// its turn at the next record.
+pub(crate) const TURN: Duration = Duration::from_millis(10);
+
+/// What the patterns of one predicate of a client may need compiled, in equal
+/// shares.
+const MAX_PATTERN_BYTES: usize = 2 * 1024 * 1024;
+
+/// How many different patterns of one predicate of a client may need compiling.
+/// Each keeps memory for matching beside its compiled size, and the store of the
+/// live queries has to hold all of one predicate at the same time.
+const MAX_PATTERNS: usize = 32;
+
+/// How long the text of a pattern may be that is compiled. Its size is only known
+/// once it is read, and reading takes up to some 15 KiB for each byte of it.
+const MAX_PATTERN_TEXT: usize = 8 * 1024;
+
+/// What a match may keep, in each direction, of the automaton it builds as it goes:
+/// four times what the pattern needs at the start, between these two, and beside that
+/// the [`Shape::room`] of its branches. An ordinary pattern stays below that, so it never builds a
+/// part twice.
+const MATCH_CACHE_BYTES: std::ops::RangeInclusive<usize> = 32 * 1024..=256 * 1024;
+
+/// The most one cache may take; a pattern that may need more is refused. Every match
+/// under way can add one to what the budgets hold.
+const MAX_CACHE: usize = 2 * 1024 * 1024;
+
+/// The most one pattern may take compiled, on the heap. The matcher builds an automaton
+/// for the words a pattern stands for outside its own limit, and a short pattern can
+/// stand for many long words.
+const MAX_COMPILED: usize = 4 * 1024 * 1024;
+
+/// The most the patterns of one predicate may take compiled together, so that one scan
+/// stays below 32 MiB with its caches ([`MAX_SCAN_CACHES`]).
+pub(crate) const MAX_PREDICATE_COMPILED: usize = 8 * 1024 * 1024;
+
+/// What the caches of the patterns of one scan may take.
+const MAX_SCAN_CACHES: usize = 20 * 1024 * 1024;
+
+/// Compiled size times length of the text, in bytes, that one record may cost one
+/// predicate; about 0.3 s for the costliest pattern.
+const MAX_RECORD_COST: u64 = 4 * 1024 * 1024 * 1024;
+
+/// What a literal pattern counts as in that sum: a search reads the whole text
+/// too, and one frame can hold tens of thousands.
+const LITERAL_SIZE: usize = 16;
+
+/// The sizes a compiled pattern is measured in: its size is the least of them its
+/// automaton can be built under. It has the same one whatever limit it was compiled
+/// with, so the first answer and the updates of a query agree on it.
+const PATTERN_SIZES: [usize; 36] = {
+    let mut sizes = [1024; 36];
+    let mut at = 1;
+    while at < sizes.len() {
+        sizes[at] = sizes[at - 1] + sizes[at - 1] / 4;
+        at += 1;
+    }
+    sizes
+};
+const _: () = assert!(PATTERN_SIZES[35] >= MAX_PATTERN_BYTES);
+
+/// The pattern of a `like` or `regex` leaf of a client's predicate.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Pattern<'a> {
+    like: bool,
+    text: &'a str,
+}
+
+/// The memory the matching of some patterns may take together. A cache does not tell
+/// what it holds, because it keeps the room of what it has dropped, so each is counted
+/// with the most it can come to.
+pub(crate) struct CacheBudget {
+    max: usize,
+    kept: AtomicUsize,
+    /// One had no room, so it is time to drop those that wait.
+    full: AtomicBool,
+}
+
+impl Default for CacheBudget {
+    fn default() -> Self {
+        Self::of(MAX_SCAN_CACHES)
+    }
+}
+
+impl CacheBudget {
+    fn of(max: usize) -> Self {
+        Self {
+            max,
+            kept: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+        }
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let fits = self.kept.fetch_add(bytes, Ordering::Relaxed) + bytes <= self.max;
+        if !fits {
+            self.give_back(bytes);
+            self.full.store(true, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.kept.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether one had no room since this was asked.
+    fn was_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed) && self.full.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// A compiled pattern of a client. Its matching needs a cache, which `regex::Regex`
+/// would keep for every thread that ever matched, without telling how many. So these
+/// are held here, where they can be counted and dropped.
+pub(crate) struct ClientPattern {
+    regex: meta::Regex,
+    /// What a match of it costs for each byte of a text, in bytes compiled.
+    size: usize,
+    /// The most one cache takes.
+    cache: usize,
+    /// The caches no match is using. Boxed, because moving one twice for each match
+    /// takes longer than many a match.
+    #[allow(clippy::vec_box)]
+    spare: Mutex<Vec<Box<meta::Cache>>>,
+    budget: Arc<CacheBudget>,
+}
+
+impl Pattern<'_> {
+    /// The text it is searched as, in place of being compiled.
+    fn literal(self) -> Option<String> {
+        (!self.like).then(|| literal_text(self.text)).flatten()
+    }
+
+    /// `None` when it does not compile or needs more than `limit` bytes.
+    pub(crate) fn compile(self, limit: usize, budget: &Arc<CacheBudget>) -> Option<ClientPattern> {
+        #[cfg(test)]
+        {
+            *(CLIENT_COMPILATIONS.entry(self.text.to_string())).or_default() += 1;
+        }
+        let source = if self.like {
+            Cow::Owned(like_source(self.text))
+        } else {
+            Cow::Borrowed(self.text)
+        };
+        ClientPattern::compile(&source, limit, budget)
+    }
+}
+
+impl ClientPattern {
+    /// `None` when `source` is too long, does not compile or needs more than `limit`
+    /// bytes. It means what it means to `regex::Regex`, which is a cover of the same
+    /// matcher with these settings.
+    fn compile(source: &str, limit: usize, budget: &Arc<CacheBudget>) -> Option<Self> {
+        if source.len() > MAX_PATTERN_TEXT {
+            return None;
+        }
+        #[cfg(test)]
+        COMPILATIONS.set(COMPILATIONS.get() + 1);
+        let syntax = syntax::Config::new().unicode(true).utf8(true);
+
+        // The matcher does not tell the size and the shape of the automata inside it, so
+        // they are built here too. A build ends where it passes its limit.
+        let parsed = syntax::parse_with(source, &syntax).ok()?;
+        let automaton = |size: usize, reverse: bool| {
+            let captures = if reverse {
+                WhichCaptures::None
+            } else {
+                WhichCaptures::Implicit
+            };
+            let config = thompson::Config::new()
+                .nfa_size_limit(Some(size))
+                .reverse(reverse)
+                .which_captures(captures);
+            let mut compiler = thompson::Compiler::new();
+            compiler.configure(config).build_from_hir(&parsed).ok()
+        };
+        let reverse = Shape::of(&automaton(limit, true)?);
+        let below = PATTERN_SIZES.partition_point(|size| *size < limit);
+        let at = PATTERN_SIZES[..below].partition_point(|size| automaton(*size, false).is_none());
+        let size = PATTERN_SIZES[at];
+        let shape = Shape::of(&automaton(size, false)?);
+        let both = shape.or(reverse);
+
+        let (least, most) = MATCH_CACHE_BYTES.into_inner();
+        let lazy = both.stays() <= most;
+        // Two directions with their tables, and what the slow matcher keeps for each
+        // state and for each branch that waits, in a stack that doubles as it grows
+        // (`count_alloc_the_charge_covers_a_cache`).
+        let charge = |keeps: usize| {
+            let lazily = if lazy { 2 * (keeps + both.room()) } else { 0 };
+            lazily + 32 * 1024 + 64 * shape.states + 32 * shape.waiting
+        };
+        // Judged before the first match, that on "a" below included.
+        if charge(most) > MAX_CACHE {
+            return None;
+        }
+
+        let build = |keeps: usize| {
+            let config = meta::Config::new()
+                .match_kind(MatchKind::LeftmostFirst)
+                .utf8_empty(true)
+                .nfa_size_limit(Some(limit))
+                // Nobody asks for the groups, and the slowest matcher would keep them
+                // for each state. Without the implicit one it finds nothing.
+                .which_captures(WhichCaptures::Implicit)
+                // Its stack grows with the states times the text, and it does not tell.
+                .backtrack(false)
+                .hybrid(lazy)
+                .hybrid_cache_capacity(keeps + both.room());
+            let builder = meta::Builder::new()
+                .configure(config)
+                .syntax(syntax)
+                .build(source);
+            builder.ok()
+        };
+        let mut regex = build(most)?;
+        if compiled_bytes(&regex) > MAX_COMPILED {
+            return None;
+        }
+        let mut keeps = most;
+        if lazy {
+            let mut first = regex.create_cache();
+            regex.search_half_with(&mut first, &Input::new("a").earliest(true));
+            keeps = (4 * first.memory_usage()).clamp(least, most);
+            if keeps < most {
+                regex = build(keeps)?;
+            }
+        }
+        let cache = charge(keeps);
+        Some(Self {
+            regex,
+            size,
+            cache,
+            spare: Mutex::default(),
+            budget: Arc::clone(budget),
+        })
+    }
+
+    /// Holds no lock while it matches. A match that panics loses its cache.
+    fn is_match(&self, text: &str) -> bool {
+        let spare = self.spare.lock().pop();
+        let mut lent = Lent {
+            // One more than the budget has room for goes with this match.
+            counted: spare.is_some() || self.budget.take(self.cache),
+            cache: Some(spare.unwrap_or_else(|| Box::new(self.regex.create_cache()))),
+            of: self,
+        };
+        #[cfg(test)]
+        assert!(text != PANICKING_TEXT, "injected");
+        let input = Input::new(text).earliest(true);
+        let found = (lent.cache.as_mut())
+            .and_then(|cache| self.regex.search_half_with(cache, &input))
+            .is_some();
+        if lent.counted {
+            self.spare.lock().extend(lent.cache.take());
+        }
+        found
+    }
+
+    fn drop_caches(&self) {
+        let spare = std::mem::take(&mut *self.spare.lock());
+        let bytes = spare.len() * self.cache;
+        drop(spare);
+        self.budget.give_back(bytes);
+    }
+
+    /// The most it takes compiled, on the heap: the matcher's own figure leaves out what
+    /// it does not fill.
+    pub(crate) fn bytes(&self) -> usize {
+        compiled_bytes(&self.regex)
+    }
+}
+
+fn compiled_bytes(regex: &meta::Regex) -> usize {
+    regex.memory_usage() * 5 / 4 + 8 * 1024
+}
+
+/// What of an automaton decides how much its matching keeps.
+#[derive(Clone, Copy)]
+struct Shape {
+    states: usize,
+    /// The most branches that can wait on the stack of a match: all but the first of
+    /// each state that has several.
+    waiting: usize,
+}
+
+impl Shape {
+    fn of(automaton: &thompson::NFA) -> Self {
+        let waiting = automaton.states().iter().map(|state| match state {
+            thompson::State::Union { alternates } => alternates.len().saturating_sub(1),
+            thompson::State::BinaryUnion { .. } => 1,
+            _ => 0,
+        });
+        Self {
+            states: automaton.states().len(),
+            waiting: waiting.sum(),
+        }
+    }
+
+    /// The larger of each.
+    fn or(self, other: Self) -> Self {
+        Self {
+            states: self.states.max(other.states),
+            waiting: self.waiting.max(other.waiting),
+        }
+    }
+
+    /// What a cache of the lazy automaton must always have room for, but for the
+    /// [`room`](Self::room) of the branches: about 24 bytes a state. A pattern for which
+    /// that is more than a cache may take is matched without it (`TG-PRED-001`).
+    fn stays(self) -> usize {
+        24 * self.states + 8 * 1024
+    }
+
+    /// What a cache needs beside that for the branches of a pattern.
+    fn room(self) -> usize {
+        8 * self.waiting
+    }
+}
+
+impl Drop for ClientPattern {
+    fn drop(&mut self) {
+        self.drop_caches();
+    }
+}
+
+/// A cache while one match uses it. Dropped with it, the cache is not counted any
+/// more.
+struct Lent<'a> {
+    counted: bool,
+    cache: Option<Box<meta::Cache>>,
+    of: &'a ClientPattern,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if self.counted && self.cache.is_some() {
+            self.of.budget.give_back(self.of.cache);
+        }
+    }
+}
+
+/// The patterns of a client's predicate that need compiling, each once and in no
+/// particular order, and the bytes each may take. Compiles none: that is for the
+/// caller, one at a time.
+///
+/// `None` when they are more than [`MAX_PATTERNS`], or when a leaf takes its pattern
+/// from the record (`valueRef`), which would be compiled for each record.
+pub(crate) fn patterns_of(predicate: &PredicateNode) -> Option<(Vec<Pattern<'_>>, usize)> {
+    let mut seen = HashSet::new();
     let mut patterns = Vec::new();
     let mut nodes = vec![predicate];
     while let Some(node) = nodes.pop() {
-        if node.op == PredicateOp::Regex {
-            patterns.extend(node.value.as_ref().and_then(rmpv::Value::as_str));
+        if matches!(node.op, PredicateOp::Regex | PredicateOp::Like) {
+            if node.value_ref.is_some() {
+                return None;
+            }
+            if let Some(text) = node.value.as_ref().and_then(rmpv::Value::as_str) {
+                let like = node.op == PredicateOp::Like;
+                let pattern = Pattern { like, text };
+                if seen.insert(pattern) && pattern.literal().is_none() {
+                    if patterns.len() == MAX_PATTERNS {
+                        return None;
+                    }
+                    patterns.push(pattern);
+                }
+            }
         }
         nodes.extend(node.children.iter().flatten());
     }
-    patterns
+    let share = MAX_PATTERN_BYTES / patterns.len().max(1);
+    Some((patterns, share))
 }
 
-/// Whether a regular expression of a query does not compile here. It would
-/// match nothing without a word, so the query is refused instead
-/// (`TG-LIVE-006`).
-pub(crate) fn is_bad_pattern(pattern: &str) -> bool {
-    literal_text(pattern).is_none() && Regex::new(pattern).is_err()
+/// Values by pattern: those of `regex`, then those of `like`.
+type ByPattern<T> = [HashMap<String, T>; 2];
+
+/// The compiled patterns of one predicate of a client, for as long as one query,
+/// search or pass needs them. A subscription keeps none, because a client may hold
+/// any number of those (`TG-PRED-001`).
+#[derive(Default)]
+pub(crate) struct QueryPatterns {
+    compiled: ByPattern<Arc<ClientPattern>>,
+    budget: Arc<CacheBudget>,
+}
+
+impl QueryPatterns {
+    /// Compiles the patterns of `predicate`; `None` when they are refused. Lets other
+    /// tasks run after each.
+    pub(crate) async fn compile(predicate: &PredicateNode) -> Option<Self> {
+        Self::compile_with(predicate, &Arc::default()).await
+    }
+
+    /// As [`compile`](Self::compile); their caches share `budget` with those of the
+    /// other predicates of one scan.
+    pub(crate) async fn compile_with(
+        predicate: &PredicateNode,
+        budget: &Arc<CacheBudget>,
+    ) -> Option<Self> {
+        let mut patterns = Self {
+            budget: Arc::clone(budget),
+            ..Self::default()
+        };
+        let (sources, share) = patterns_of(predicate)?;
+        for source in sources {
+            patterns.add(source, share)?;
+            tokio::task::yield_now().await;
+        }
+        Some(patterns)
+    }
+
+    /// As [`compile`](Self::compile), where nothing can wait.
+    pub(crate) fn compile_now(predicate: &PredicateNode) -> Option<Self> {
+        let mut patterns = Self::default();
+        let (sources, share) = patterns_of(predicate)?;
+        for source in sources {
+            patterns.add(source, share)?;
+        }
+        Some(patterns)
+    }
+
+    fn add(&mut self, pattern: Pattern, share: usize) -> Option<()> {
+        let compiled = Arc::new(pattern.compile(share, &self.budget)?);
+        self.compiled[usize::from(pattern.like)].insert(pattern.text.to_string(), compiled);
+        // The automata of the words in a pattern are not held to its share.
+        (self.bytes() <= MAX_PREDICATE_COMPILED).then_some(())
+    }
+
+    /// What they take compiled, on the heap.
+    pub(crate) fn bytes(&self) -> usize {
+        let held = self.compiled.iter().flat_map(HashMap::values);
+        held.map(|pattern| pattern.bytes()).sum()
+    }
+
+    /// Whether a match of the scan had no room for its cache since this was asked.
+    pub(crate) fn lack_room(&self) -> bool {
+        self.budget.was_full()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keep_some(&self) -> bool {
+        let mut held = self.compiled.iter().flat_map(HashMap::values);
+        held.any(|pattern| !pattern.spare.lock().is_empty())
+    }
+
+    pub(crate) fn drop_caches(&self) {
+        for pattern in self.compiled.iter().flat_map(HashMap::values) {
+            pattern.drop_caches();
+        }
+    }
+
+    fn get(&self, pattern: Pattern) -> Option<Arc<ClientPattern>> {
+        let held = self.compiled[usize::from(pattern.like)].get(pattern.text)?;
+        Some(Arc::clone(held))
+    }
+
+    /// Whether a record matches `predicate`, whose patterns these are. With the
+    /// record's `key` given, `_key` names it.
+    pub(crate) fn matches(
+        &self,
+        predicate: &PredicateNode,
+        key: Option<&str>,
+        data: &rmpv::Value,
+    ) -> bool {
+        let ctx = EvalContext::data_only(data);
+        evaluate_query(predicate, &ctx, key, &|pattern| self.get(pattern))
+    }
+}
+
+/// The compiled patterns of the live queries, shared by all of them and bounded by
+/// their size. Apart from the store of the policies, which a client must not fill.
+struct LivePatterns {
+    held: Mutex<HeldPatterns>,
+    budget: Arc<CacheBudget>,
+}
+
+impl Default for LivePatterns {
+    fn default() -> Self {
+        Self {
+            held: Mutex::default(),
+            budget: Arc::new(CacheBudget::of(Self::MAX_CACHES)),
+        }
+    }
+}
+
+static LIVE_PATTERNS: LazyLock<LivePatterns> = LazyLock::new(LivePatterns::default);
+
+#[derive(Default)]
+struct HeldPatterns {
+    by_pattern: ByPattern<HeldPattern>,
+    /// The charges of all of them.
+    charged: usize,
+    /// Counts the uses.
+    clock: u64,
+}
+
+struct HeldPattern {
+    compiled: Arc<ClientPattern>,
+    charge: usize,
+    /// The clock at its last use.
+    used: u64,
+}
+
+impl LivePatterns {
+    const MAX_BYTES: usize = 40 * 1024 * 1024;
+
+    /// The least a pattern is charged; a short one takes 6 KiB on the heap.
+    const MIN_CHARGE: usize = 16 * 1024;
+
+    /// What all caches that are kept may take. When one has no room, those that wait
+    /// are dropped.
+    const MAX_CACHES: usize = 56 * 1024 * 1024;
+
+    /// Compiles outside the lock, so two threads may compile one pattern at the
+    /// same moment.
+    fn get(&self, pattern: Pattern) -> Option<Arc<ClientPattern>> {
+        let kind = usize::from(pattern.like);
+        {
+            let mut store = self.held.lock();
+            if self.budget.was_full() {
+                for held in store.by_pattern.iter().flat_map(HashMap::values) {
+                    held.compiled.drop_caches();
+                }
+            }
+            store.clock += 1;
+            let clock = store.clock;
+            if let Some(held) = store.by_pattern[kind].get_mut(pattern.text) {
+                held.used = clock;
+                return Some(Arc::clone(&held.compiled));
+            }
+        }
+        let compiled = Arc::new(pattern.compile(MAX_PATTERN_BYTES, &self.budget)?);
+        // The text can be long where little is compiled of it, as with the comments of
+        // `(?x)`.
+        let charge = (compiled.bytes() + pattern.text.len()).max(Self::MIN_CHARGE);
+        let mut store = self.held.lock();
+        let store = &mut *store;
+        let held = HeldPattern {
+            compiled: Arc::clone(&compiled),
+            charge,
+            used: store.clock,
+        };
+        store.charged += charge;
+        if let Some(other) = store.by_pattern[kind].insert(pattern.text.to_string(), held) {
+            store.charged -= other.charge;
+        }
+        while store.charged > Self::MAX_BYTES {
+            let oldest = (store.by_pattern.iter().enumerate())
+                .flat_map(|(kind, held)| held.iter().map(move |(text, held)| (held, kind, text)))
+                .min_by_key(|(held, ..)| held.used)
+                .map(|(_, kind, text)| (kind, text.clone()));
+            let Some(gone) = oldest.and_then(|(kind, text)| store.by_pattern[kind].remove(&text))
+            else {
+                break;
+            };
+            store.charged -= gone.charge;
+        }
+        Some(compiled)
+    }
+}
+
+/// The pattern of a leaf of a policy: written in it by an administrator, or named by a
+/// reference, so that a client may have written it.
+enum PolicyPattern {
+    Own(Compiled),
+    Named(ClientPattern),
+}
+
+impl PolicyPattern {
+    /// `None` when it is refused. One that is `named` is not kept, and it has the
+    /// limits of a client's.
+    fn compile(source: &str, named: bool) -> Option<Self> {
+        if named {
+            ClientPattern::compile(source, MAX_PATTERN_BYTES, &Arc::default()).map(Self::Named)
+        } else {
+            Some(PATTERNS.get(source))
+                .filter(|own| own.is_ok())
+                .map(Self::Own)
+        }
+    }
+
+    /// `None` when it is not matched, because the text is too long for a client's. How
+    /// long one may be matched that the policy itself holds is the administrator's to
+    /// choose.
+    fn is_match(&self, text: &str) -> Option<bool> {
+        match self {
+            Self::Own(own) => Some(own.as_ref().as_ref().is_ok_and(|own| own.is_match(text))),
+            Self::Named(named) if cost(named.size, text) > MAX_RECORD_COST => None,
+            Self::Named(named) => Some(named.is_match(text)),
+        }
+    }
 }
 
 /// A compiled pattern of a policy, or why it does not compile. Shared, because a
@@ -594,7 +1246,16 @@ fn pattern_source<'a>(op: &PredicateOp, value: &'a rmpv::Value) -> Option<Cow<'a
 pub(crate) fn compile_pattern(source: &str) -> Compiled {
     #[cfg(test)]
     COMPILATIONS.set(COMPILATIONS.get() + 1);
-    Arc::new(Regex::new(source).map_err(|error| {
+    // The cache is never smaller than the limit of the compiled size, so it has room for
+    // what a match holds (`TG-PRED-001`). These are the crate's own two limits.
+    let build = |bytes: usize| {
+        RegexBuilder::new(source)
+            .size_limit(bytes)
+            .dfa_size_limit(bytes)
+            .build()
+    };
+    let compiled = build(2 * 1024 * 1024).or_else(|_| build(10 * 1024 * 1024));
+    Arc::new(compiled.map_err(|error| {
         // The lines before the last repeat the pattern.
         let text = error.to_string();
         text.lines().last().unwrap_or_default().to_string()
@@ -1189,8 +1850,71 @@ fn compare_rmpv_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> std:
 
 #[cfg(test)]
 thread_local! {
-    /// How many patterns of policies were compiled on this thread.
+    /// How many patterns were compiled on this thread.
     pub(crate) static COMPILATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A match against this text panics.
+#[cfg(test)]
+const PANICKING_TEXT: &str = "a match that panics";
+
+/// How often each pattern of a client's predicate was compiled, on any thread. Tests
+/// run side by side, so each counts patterns of its own.
+#[cfg(test)]
+pub(crate) static CLIENT_COMPILATIONS: LazyLock<DashMap<String, u64>> = LazyLock::new(DashMap::new);
+
+/// A predicate on `t` and a text it matches, which takes longer than [`TURN`].
+#[cfg(test)]
+pub(crate) fn costly_match() -> (PredicateNode, String) {
+    let costly = PredicateNode {
+        op: PredicateOp::Regex,
+        attribute: Some("t".to_string()),
+        value: Some("[01]*1[01]{400}x".into()),
+        ..PredicateNode::default()
+    };
+    // Not found, so that `not` of it shows the record.
+    let not = PredicateNode {
+        op: PredicateOp::Not,
+        children: Some(vec![costly]),
+        ..PredicateNode::default()
+    };
+    let mut state = 1_u32;
+    let text = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        char::from(b'0' + u8::from(state >> 31 == 1))
+    });
+    (not, text.take(16 * 1024).collect())
+}
+
+/// Some hundred bytes that stand for `words` long words: the classes at the start are
+/// multiplied out, and the matcher builds an automaton for all of them, outside the
+/// limit it is given.
+#[cfg(test)]
+pub(crate) fn standing_for_words(words: usize) -> String {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+    assert_eq!(words % 25, 0);
+    format!(
+        "[a-{}][0-4][0-4]{letters}",
+        char::from(b'a' + u8::try_from(words / 25).unwrap() - 1)
+    )
+}
+
+/// How often another task of the thread runs while `work` does.
+#[cfg(test)]
+pub(crate) async fn turns_of_others<T>(work: impl std::future::Future<Output = T>) -> (T, usize) {
+    let mut turns = 0;
+    let others = async {
+        loop {
+            turns += 1;
+            tokio::task::yield_now().await;
+        }
+    };
+    let done = tokio::select! {
+        biased;
+        done = work => done,
+        () = others => unreachable!(),
+    };
+    (done, turns)
 }
 
 #[cfg(test)]
@@ -3894,5 +4618,958 @@ mod tests {
         let condition = leaf(PredicateOp::IsNull, "auth.roles", s("alice"));
         let forged = make_map(vec![("auth", make_map(vec![("roles", s("alice"))]))]);
         assert!(policy_verdict(&condition, None, &forged));
+    }
+
+    // ---- The patterns of a client's predicate (TG-PRED-001) ----
+
+    fn regex(pattern: &str) -> PredicateNode {
+        leaf(PredicateOp::Regex, "t", s(pattern))
+    }
+
+    fn like(pattern: &str) -> PredicateNode {
+        leaf(PredicateOp::Like, "t", s(pattern))
+    }
+
+    fn accepted(predicate: &PredicateNode) -> bool {
+        QueryPatterns::compile_now(predicate).is_some()
+    }
+
+    #[test]
+    fn a_predicate_has_two_mebibytes_for_its_patterns_in_equal_shares() {
+        let or = |children| combinator(PredicateOp::Or, children);
+        let many = |n: usize| (0..n).map(|n| regex(&format!("^{n}"))).collect::<Vec<_>>();
+        let free = [many(32), vec![regex("^7"), regex("text"), regex("more")]].concat();
+        let emails: Vec<_> = (0..10)
+            .map(|n| regex(&format!(r"\w+@\w+\.\w+{n}")))
+            .collect();
+        // As long as `len` says, but little is compiled of it.
+        let commented = |len: usize| regex(&format!("{:c<len$}", "(?x)a.#"));
+        for good in [
+            regex(r"\w{40}"),
+            // The same pattern again takes no share of its own.
+            or(vec![regex(r"\w{40}"), regex(r"\w{40}")]),
+            // Nor does one that is searched as text.
+            or(vec![regex(r"\w{40}"), regex(&r"a\.".repeat(500_000))]),
+            or(emails.clone()),
+            like("%machine learning%"),
+            or(many(32)),
+            or(free),
+            commented(8 * 1024),
+        ] {
+            assert!(accepted(&good));
+        }
+        for bad in [
+            or(vec![regex(r"\w{40}"), regex("^a")]),
+            or([emails, vec![regex(r"\w{10}")]].concat()),
+            regex(r"\w{400}"),
+            regex("("),
+            like(&"_".repeat(4_000)),
+            commented(8 * 1024 + 1),
+            or(many(33)),
+            or([many(32), vec![like("7%")]].concat()),
+        ] {
+            assert!(!accepted(&bad));
+            assert!(!accepted(&combinator(PredicateOp::Not, vec![bad.clone()])));
+            // Evaluated all the same, it shows no record.
+            let data = make_map(vec![("t", s(&"a".repeat(4_000)))]);
+            let not = combinator(PredicateOp::Not, vec![bad]);
+            assert!(!evaluate_predicate(&not, &EvalContext::data_only(&data)));
+        }
+    }
+
+    /// A pattern that each record names would be compiled for each record.
+    #[test]
+    fn a_pattern_named_by_a_reference_is_refused_in_a_query() {
+        for (op, refused) in [
+            (PredicateOp::Regex, true),
+            (PredicateOp::Like, true),
+            (PredicateOp::Eq, false),
+        ] {
+            let mut node = leaf(op, "t", s("a"));
+            node.value_ref = Some("data.p".to_string());
+            assert_eq!(!accepted(&node), refused, "{node:?}");
+            let nested = combinator(PredicateOp::Not, vec![node.clone()]);
+            assert_eq!(!accepted(&nested), refused, "{node:?}");
+        }
+    }
+
+    /// The first answer and the updates of a query compile with other limits.
+    #[test]
+    fn a_pattern_has_one_size_whatever_its_limit() {
+        for text in ["abc", r"\w+", "%machine learning%", r"\w{40}"] {
+            let like = text.starts_with('%');
+            let pattern = Pattern { like, text };
+            let size = |limit| Some(pattern.compile(limit, &Arc::default())?.size);
+            let whole = size(MAX_PATTERN_BYTES).expect("compiles");
+            println!(
+                "{text}: {whole}, up to {} bytes of text",
+                MAX_RECORD_COST / whole as u64
+            );
+            assert_eq!(size(MAX_PATTERN_BYTES - 90_000), Some(whole), "{text}");
+            assert_eq!(size(MAX_PATTERN_BYTES * 2), Some(whole), "{text}");
+            assert_eq!(size(60_000).unwrap_or(whole), whole, "{text}");
+        }
+    }
+
+    /// Patterns whose matching takes much memory, `n` of them, and a text.
+    fn hoarders(n: usize) -> (Vec<String>, String) {
+        let patterns = (0..n).map(|n| format!(r"\w+@\w+[a-f]\w+{n}"));
+        (patterns.collect(), "ab@cd ".repeat(100))
+    }
+
+    /// Runs `work` on eight threads at the same moment.
+    fn together(work: impl Fn() + Sync) {
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    gate.wait();
+                    work();
+                });
+            }
+        });
+    }
+
+    fn kept(budget: &CacheBudget) -> usize {
+        budget.kept.load(Ordering::Relaxed)
+    }
+
+    fn counted(pattern: &ClientPattern) -> usize {
+        pattern.spare.lock().len() * pattern.cache
+    }
+
+    /// A one-shot scan matches a record at a time, on whatever thread.
+    #[test]
+    fn the_patterns_of_a_scan_and_their_caches_stay_below_32_mebibytes() {
+        // No more of these fit into the size of one predicate.
+        let (large, text) = hoarders(13);
+        let states = (0..MAX_PATTERNS).map(|n| format!("[01]*1[01]{{850}}[a-f]{n}"));
+        let bits = "0110100110010110".repeat(100);
+        for (sources, text) in [(large, text), (states.collect(), bits)] {
+            let leaves = sources.iter().map(|pattern| regex(pattern)).collect();
+            let predicate = combinator(PredicateOp::Or, leaves);
+            let patterns = QueryPatterns::compile_now(&predicate).expect("accepted");
+            let data = make_map(vec![("t", s(&text))]);
+            for _ in 0..12 {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| assert!(!patterns.matches(&predicate, None, &data)));
+                });
+            }
+            let held: Vec<_> = patterns.compiled[0].values().collect();
+            assert!(
+                held.iter().all(|held| held.spare.lock().len() == 1),
+                "one for each"
+            );
+            let caches = held.iter().map(|held| counted(held)).sum::<usize>();
+            assert_eq!(kept(&patterns.budget), caches);
+            let all = patterns.bytes() + caches;
+            assert!(all < 32 * 1024 * 1024, "{all}");
+            assert!(
+                !patterns.budget.was_full(),
+                "a predicate has room for all of its own"
+            );
+            patterns.drop_caches();
+            assert_eq!(kept(&patterns.budget), 0);
+        }
+    }
+
+    /// Two matches never share a cache. One without room in the budget goes with its
+    /// match, and so does one whose match panicked, with its bytes.
+    #[test]
+    fn a_cache_is_used_by_one_match_and_dropped_without_room_or_when_broken() {
+        let budget = Arc::default();
+        let small = ClientPattern::compile(r"\d+-\w+$", MAX_PATTERN_BYTES, &budget).unwrap();
+        together(|| {
+            for _ in 0..200 {
+                assert!(small.is_match("no 12-word"));
+                assert!(!small.is_match("no 12 word"));
+            }
+        });
+        assert!((1..=8).contains(&small.spare.lock().len()));
+        assert_eq!(kept(&budget), counted(&small));
+
+        small.drop_caches();
+        assert!(small.is_match("12-word"));
+        assert_eq!(kept(&budget), small.cache);
+        let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            small.is_match(PANICKING_TEXT)
+        }));
+        assert!(broken.is_err());
+        assert_eq!((small.spare.lock().len(), kept(&budget)), (0, 0));
+        assert!(small.is_match("12-word"));
+        assert_eq!(kept(&budget), small.cache);
+        drop(small);
+        assert_eq!(kept(&budget), 0);
+
+        let none = Arc::new(CacheBudget::of(1_000));
+        let small = ClientPattern::compile("ab.d", MAX_PATTERN_BYTES, &none).unwrap();
+        assert!(!none.was_full());
+        assert!(small.is_match("abcd"));
+        assert_eq!((small.spare.lock().len(), kept(&none)), (0, 0));
+        assert!(none.was_full());
+        assert!(!none.was_full(), "told once");
+    }
+
+    /// A pattern with many groups that needs one of the slow matchers: the automaton
+    /// gives up at a `\b` beside a letter that is not ASCII.
+    fn with_groups(times: usize) -> String {
+        format!(r"\b\w{}[0-9]", "()".repeat(times))
+    }
+
+    /// The groups of a pattern are not asked for, so a cache holds nothing for them. The
+    /// matcher does not tell the stack of the backtracker, so only its setting is asked
+    /// for; what it would take is seen by `count_alloc_the_charge_covers_a_cache` alone,
+    /// which is run by hand.
+    #[test]
+    fn a_cache_keeps_nothing_for_the_groups_of_a_pattern() {
+        let budget = Arc::default();
+        let pattern = with_groups(1_000);
+        let pattern = ClientPattern::compile(&pattern, MAX_PATTERN_BYTES, &budget).unwrap();
+        assert!(!pattern.regex.get_config().get_backtrack());
+        // Of up to 128 bytes, and longer: with the backtracker each would have a slow
+        // matcher of its own.
+        for times in [30, 600] {
+            assert!(!pattern.is_match(&"é ".repeat(times)));
+            assert!(pattern.is_match(&format!("{}é7", "é ".repeat(times))));
+            let told = pattern.spare.lock()[0].memory_usage();
+            assert!(told <= pattern.cache, "{told} of {}", pattern.cache);
+        }
+    }
+
+    /// A pattern whose states alone would fill the cache is matched without the lazy
+    /// automaton; a small one keeps it. The reverse automaton counts too: a pattern
+    /// bounded by anchors has far more states backwards (`TG-PRED-001`).
+    #[test]
+    fn a_pattern_whose_states_fill_the_cache_has_no_lazy_automaton() {
+        for (source, text, lazy) in [
+            (r"\w{4}", "aaaa".to_string(), true),
+            (r"^\w{10}$", "a".repeat(10), false),
+            (r"\w{40}", "a".repeat(40), false),
+        ] {
+            let pattern =
+                ClientPattern::compile(source, MAX_PATTERN_BYTES, &Arc::default()).unwrap();
+            assert_eq!(pattern.regex.get_config().get_hybrid(), lazy, "{source}");
+            assert!(pattern.is_match(&text), "{source}");
+        }
+        // The branches have their room beside the most a cache is given otherwise.
+        let words = r"^\w+ \w+ \w+ \w+ \w+ \w+$";
+        let pattern = ClientPattern::compile(words, MAX_PATTERN_BYTES, &Arc::default()).unwrap();
+        let config = pattern.regex.get_config();
+        assert!(config.get_hybrid());
+        assert!(config.get_hybrid_cache_capacity() > *MATCH_CACHE_BYTES.end());
+    }
+
+    /// The automata of the words a pattern stands for are not held to its share, so one
+    /// pattern or a predicate of them is bounded by what is compiled.
+    #[test]
+    fn the_words_of_patterns_are_limited_with_what_is_compiled() {
+        let compile = |text: &str| ClientPattern::compile(text, MAX_PATTERN_BYTES, &Arc::default());
+        assert!(compile(&standing_for_words(250)).is_none());
+        let each = |n: usize| format!("{}{n}", standing_for_words(75));
+        let one = compile(&each(1)).expect("accepted").bytes();
+        assert!((2 * 1024 * 1024..MAX_COMPILED).contains(&one), "{one}");
+        let or = |n| combinator(PredicateOp::Or, (0..n).map(|n| regex(&each(n))).collect());
+        let fit = MAX_PREDICATE_COMPILED / one;
+        assert!(accepted(&or(fit)));
+        assert!(!accepted(&or(fit + 1)));
+    }
+
+    /// Lets eight threads ask `store` for `sources` in turn, each on `text` with four
+    /// matches at the same moment, and gives the most it held by its own count.
+    fn ask_for_all(store: &LivePatterns, sources: &[String], text: &str) -> usize {
+        let (most, next) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        together(|| {
+            while let Some(text_of) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let pattern = Pattern {
+                    like: false,
+                    text: text_of,
+                };
+                let held = store.get(pattern).expect("compiles");
+                let mut caches = Vec::new();
+                for _ in 0..4 {
+                    caches.push(std::mem::take(&mut *held.spare.lock()));
+                    held.is_match(text);
+                }
+                held.spare.lock().extend(caches.into_iter().flatten());
+                let charged = store.held.lock().charged;
+                most.fetch_max(charged + kept(&store.budget), Ordering::Relaxed);
+            }
+        });
+        most.into_inner()
+    }
+
+    /// The live queries have 40 MiB for their compiled patterns and 56 for the caches
+    /// that are kept; a thread that matches meanwhile adds one at the most.
+    #[test]
+    fn the_live_queries_and_their_caches_stay_below_128_mebibytes() {
+        let store = LivePatterns::default();
+        let (patterns, text) = hoarders(300);
+        let most = ask_for_all(&store, &patterns, &text);
+        assert!(
+            most > 56 * 1024 * 1024,
+            "the caches never filled up: {most}"
+        );
+        assert!(most <= 96 * 1024 * 1024, "{most}");
+        let held = store.held.lock();
+        let caches = held.by_pattern[0]
+            .values()
+            .map(|held| counted(&held.compiled))
+            .sum::<usize>();
+        assert_eq!(kept(&store.budget), caches);
+        assert!(caches > 0, "dropped once, not each time");
+        // The most one cache takes, of the largest pattern there is.
+        let largest = Pattern {
+            like: false,
+            text: "[01]{29000}",
+        };
+        let one = largest
+            .compile(MAX_PATTERN_BYTES, &Arc::default())
+            .unwrap()
+            .cache;
+        assert!(16 * one <= 32 * 1024 * 1024, "{one} for each of 16 lanes");
+        // One that may need more for a match is refused, though little is compiled of it.
+        let compile = |text| ClientPattern::compile(text, MAX_PATTERN_BYTES, &Arc::default());
+        assert!(compile("a{30000}").is_some());
+        assert!(compile("a{40000}").is_none());
+    }
+
+    #[cfg(feature = "count-alloc")]
+    fn live_bytes() -> usize {
+        let stats = stats_alloc::INSTRUMENTED_SYSTEM.stats();
+        stats
+            .bytes_allocated
+            .saturating_sub(stats.bytes_deallocated)
+    }
+
+    #[cfg(feature = "count-alloc")]
+    #[allow(clippy::cast_precision_loss)]
+    fn mib(bytes: usize) -> f64 {
+        bytes as f64 / 1_048_576.0
+    }
+
+    #[cfg(feature = "count-alloc")]
+    fn random_texts() -> [String; 3] {
+        let mut state = 1_u32;
+        ["01", "aéя1文 x_٣", "abcdefgh"].map(|letters| {
+            let letters: Vec<char> = letters.chars().collect();
+            let mut letter = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                letters[state as usize / 65_536 % letters.len()]
+            };
+            (0..20_000).map(|_| letter()).collect()
+        })
+    }
+
+    /// The first `len` bytes of `text`, or a few less.
+    #[cfg(feature = "count-alloc")]
+    fn start(text: &str, len: usize) -> &str {
+        let mut ends = (0..=len.min(text.len())).rev();
+        &text[..ends.find(|at| text.is_char_boundary(*at)).unwrap_or(0)]
+    }
+
+    /// The most that was live while `work` ran, above what was before.
+    #[cfg(feature = "count-alloc")]
+    fn most(work: &dyn Fn()) -> usize {
+        let (before, most, done) = (live_bytes(), AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    most.fetch_max(live_bytes().saturating_sub(before), Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+            // Also when it fails, or the scope would wait for ever.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            done.store(true, Ordering::Relaxed);
+            ended.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+        });
+        most.into_inner()
+    }
+
+    /// What is counted is not less than what the allocator gives: the matcher's own
+    /// figures do not say it.
+    ///
+    /// A local allocation proof, not a CI guard: CI never enables `count-alloc`, and
+    /// the counters are process-global, so it is meaningful only when run alone and
+    /// single-threaded:
+    /// `cargo test --release -p topgun-server --lib --features count-alloc -- --ignored --test-threads=1 count_alloc_`
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_the_charge_covers_a_cache() {
+        let texts = random_texts();
+        let families = [
+            "[01]*1[01]{N}[a-f]7",
+            "(?:[01]*1[01]{N}a|0[01]{N}b)",
+            "(?i)[a-h]*b[a-h]{N}$",
+            r"\w{N}$",
+            r"\w*\d\w{N}[!-~]$",
+            r"(?:\pL\d?|\s){N}$",
+            r"^(?i).*[a0].{N}$",
+            r"(?:\w+ ){N}zz",
+            r"\w+N",
+            "x1.*N",
+            "^(?i).*machine learningN.*$",
+            r"\d{4}-\d{2}-N",
+        ];
+        let sizes = [1, 4, 12, 20, 40, 100, 400, 904, 2_000, 7_000, 20_000];
+        let mut sources: Vec<String> = (families.iter())
+            .flat_map(|family| sizes.map(|n| family.replace('N', &n.to_string())))
+            .collect();
+        sources.extend([20, 100, 1_000, 4_000].map(with_groups));
+        sources.push(format!(r"\b{}z", r"(\w)".repeat(20)));
+        sources.extend(
+            [100, 1_000, 3_000, 7_000].map(|n| format!(r"\b\w(?:(?:b??){{{n}}}[^~\s])*[!-9]")),
+        );
+        // An inner literal builds a third automaton (the core backwards): a `\w` with a
+        // much larger form backwards, beside a `\b`.
+        sources.push(r"\b\w{40} machine \w{40}\b".to_string());
+        sources.push(r"(?i)\b\w{30} learning \w{30}\b".to_string());
+        sources.extend([25, 50, 75].map(standing_for_words));
+        let slow = ["é ".repeat(10_000), format!("é{}", "c".repeat(20_000))];
+        let (mut worst, mut worst_compiled) = (0.0_f64, 0.0_f64);
+        for source in sources {
+            let budget = Arc::new(CacheBudget::of(usize::MAX));
+            drop(ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget));
+            let before = live_bytes();
+            let Some(pattern) = ClientPattern::compile(&source, MAX_PATTERN_BYTES, &budget) else {
+                continue;
+            };
+            let compiled = live_bytes() - before;
+            #[allow(clippy::cast_precision_loss)]
+            let part = |given: usize, counted: usize| given as f64 / counted as f64;
+            worst_compiled = worst_compiled.max(part(compiled, pattern.bytes()));
+            assert!(compiled <= pattern.bytes(), "{source}: {compiled} compiled");
+            for len in [72, 100, 600, 1_800, 9_000, 20_000, 300] {
+                for text in texts.iter().chain(&slow) {
+                    pattern.is_match(start(text, len));
+                    let given = live_bytes() - before - compiled;
+                    worst = worst.max(part(given, pattern.cache));
+                    assert!(
+                        given <= pattern.cache,
+                        "{} … on {len}: {given} of {}",
+                        start(&source, 40),
+                        pattern.cache
+                    );
+                }
+            }
+        }
+        println!("count_alloc: the fullest cache takes {worst:.2} of its charge, the fullest pattern {worst_compiled:.2}");
+    }
+
+    /// What reading a pattern takes for a moment, most for one that is then refused. Run
+    /// it as the one above.
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_reading_a_pattern_has_a_bound() {
+        // Without case the classes are folded, before a limit of the size is looked at.
+        let parts = [
+            r"\w", r"\W", r"\d", r"\D", r"\s", r"\S", r"\b", r"\pL", r"\PL", r"[\w]", r"[^\w]",
+            r"[\W\d]", "[^a]", "[!-~]", "()", "(a)", "a|", "a?", "k", "é", ".",
+        ];
+        for (case, part) in ["", "(?i)"]
+            .iter()
+            .flat_map(|case| parts.map(|part| (case, part)))
+        {
+            let source = format!("{case}{}", part.repeat((MAX_PATTERN_TEXT - 4) / part.len()));
+            let peak = (0..5).map(|_| {
+                most(&|| {
+                    drop(ClientPattern::compile(
+                        &source,
+                        MAX_PATTERN_BYTES,
+                        &Arc::default(),
+                    ));
+                })
+            });
+            let peak = peak.max().unwrap_or_default();
+            println!(
+                "count_alloc: reading 8 KiB of {case}{part} takes {:.1} MiB",
+                mib(peak)
+            );
+            assert!(peak <= 256 * 1024 * 1024, "{case}{part}: {peak}");
+        }
+    }
+
+    /// The bounds of `TG-PRED-001` (e) in what the allocator gave, asked again and again
+    /// while the matches run, for the patterns whose caches grow most. Run it as the
+    /// one above.
+    #[cfg(feature = "count-alloc")]
+    #[test]
+    #[ignore = "local allocation proof: run single-threaded under count-alloc"]
+    fn count_alloc_a_scan_and_the_live_queries_keep_their_bounds() {
+        const MIB: usize = 1024 * 1024;
+        let texts = random_texts();
+        let families = [
+            "[01]*1[01]{100}[a-f]N",
+            "[01]*1[01]{40}[a-f]N",
+            "[01]*1[01]{850}[a-f]N",
+            r"\w+@\w+[a-f]\w+N",
+            r"\w{4}N$",
+            r"\w*\d\w[!-~]N$",
+            r"(?:\pL\d?|\s){3}N$",
+            "x1.*N",
+            "N[a-h]{850}",
+            "N[01]*1[01]{28000}",
+            r"N\w{39}",
+        ];
+        let (mut scan, mut shared, mut store) = (0, 0, 0);
+        for family in families {
+            let sources: Vec<String> = (0..2_048)
+                .map(|n| family.replace('N', &format!("{n:04}")))
+                .collect();
+            let or = |some: &[String]| {
+                combinator(PredicateOp::Or, some.iter().map(|one| regex(one)).collect())
+            };
+            // As many in one predicate as its size allows.
+            let each = (1..=MAX_PATTERNS)
+                .rev()
+                .find(|each| QueryPatterns::compile_now(&or(&sources[..*each])).is_some())
+                .expect("one fits");
+            let rows: Vec<_> = (texts.iter())
+                .flat_map(|text| {
+                    [72, 1_960, 4_000].map(|len| make_map(vec![("t", s(start(text, len)))]))
+                })
+                .collect();
+            let predicates: Vec<_> = sources.chunks(each).take(64).map(or).collect();
+
+            let one = most(&|| {
+                let patterns = QueryPatterns::compile_now(&predicates[0]).expect("accepted");
+                for row in rows.iter().chain(&rows) {
+                    patterns.matches(&predicates[0], None, row);
+                }
+            });
+            // As the notifier fills and runs a scan that live hybrid searches share.
+            let many = most(&|| {
+                let (budget, mut taken, mut bytes) = (Arc::default(), Vec::new(), 0);
+                for predicate in &predicates {
+                    let mut patterns = QueryPatterns {
+                        budget: Arc::clone(&budget),
+                        ..QueryPatterns::default()
+                    };
+                    let (sources, share) = patterns_of(predicate).expect("accepted");
+                    for source in sources {
+                        patterns.add(source, share).expect("compiles");
+                    }
+                    bytes += patterns.bytes();
+                    taken.push((predicate, patterns));
+                    if bytes >= crate::service::domain::search::MAX_SCAN_PATTERN_BYTES {
+                        break;
+                    }
+                }
+                for row in &rows {
+                    for (predicate, patterns) in &taken {
+                        if patterns.lack_room() {
+                            for (_, patterns) in &taken {
+                                patterns.drop_caches();
+                            }
+                        }
+                        patterns.matches(predicate, None, row);
+                    }
+                }
+            });
+            // 64 live queries of 32 patterns each, whose writes 16 threads judge.
+            let live = most(&|| {
+                let (store, next) = (LivePatterns::default(), AtomicUsize::new(0));
+                std::thread::scope(|scope| {
+                    for _ in 0..16 {
+                        scope.spawn(|| loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            if at >= 3 * predicates.len() {
+                                break;
+                            }
+                            let ctx = EvalContext::data_only(&rows[at % rows.len()]);
+                            let predicate = &predicates[at % predicates.len()];
+                            evaluate_query(predicate, &ctx, None, &|pattern| store.get(pattern));
+                        });
+                    }
+                });
+            });
+            println!(
+                "count_alloc: {family}, {each} in each: a scan {:.1} MiB, a shared one {:.1}, 64 live queries {:.1}",
+                mib(one), mib(many), mib(live)
+            );
+            (scan, shared, store) = (scan.max(one), shared.max(many), store.max(live));
+        }
+        assert!(scan <= 32 * MIB, "{scan}");
+        assert!(shared <= 32 * MIB, "{shared}");
+        assert!(store <= 128 * MIB, "{store}");
+    }
+
+    #[test]
+    fn a_text_too_long_for_its_pattern_leaves_the_record_out() {
+        let not = |child| combinator(PredicateOp::Not, vec![child]);
+        let or = |children| combinator(PredicateOp::Or, children);
+        let and = |children| combinator(PredicateOp::And, children);
+        let word = regex(r"\w+");
+        let there = leaf(PredicateOp::Eq, "k", s("v"));
+        let row = |len: usize| {
+            let text = s(&format!("{} word", "-".repeat(len)));
+            make_map(vec![("t", text), ("k", s("v"))])
+        };
+        let shows = |predicate: &PredicateNode, len| {
+            let query = Query {
+                predicate: Some(predicate.clone()),
+                ..Query::default()
+            };
+            let first = evaluate_predicate(predicate, &EvalContext::data_only(&row(len)));
+            assert_eq!(
+                matches_query(&query, None, &row(len)),
+                first,
+                "{predicate:?}"
+            );
+            first
+        };
+        assert!(shows(&word, 50_000));
+        for hidden in [
+            word.clone(),
+            not(word.clone()),
+            not(not(word.clone())),
+            and(vec![word.clone(), there.clone()]),
+            not(or(vec![word.clone(), not(there.clone())])),
+        ] {
+            assert!(!shows(&hidden, 200_000), "{hidden:?}");
+        }
+        // What is known decides.
+        assert!(shows(&or(vec![word.clone(), there.clone()]), 200_000));
+        assert!(shows(&not(and(vec![word.clone(), not(there)])), 200_000));
+        // Written out, the class is some hundred times smaller.
+        assert!(shows(&regex("[A-Za-z]+"), 200_000));
+        assert!(shows(&regex("word"), 2_000_000));
+    }
+
+    /// The limit is a sum over the leaves that are matched: with one for each, a
+    /// predicate of a thousand leaves would hold its thread for minutes.
+    #[test]
+    fn the_leaves_of_a_predicate_share_the_limit_of_a_record() {
+        let or = |leaves: &[&PredicateNode]| {
+            let children = leaves.iter().copied().cloned().collect();
+            combinator(PredicateOp::Or, children)
+        };
+        let matches = |predicate: &PredicateNode, data: &rmpv::Value| {
+            evaluate_predicate(predicate, &EvalContext::data_only(data))
+        };
+        let data = make_map(vec![("t", s(&format!("{} word", "-".repeat(120_000))))]);
+        let (absent, there) = (regex(r"\w+@"), regex(r"\w+"));
+        assert!(matches(
+            &or(&[&absent, &there]),
+            &make_map(vec![("t", s("- word"))])
+        ));
+        assert!(matches(&there, &data));
+        assert!(!matches(&or(&[&absent, &there]), &data));
+
+        // A text that is searched counts too: 128 times for one of 2 MiB.
+        let data = make_map(vec![("t", s(&"a".repeat(2 * 1024 * 1024)))]);
+        let (absent, there) = (regex("b"), regex("a"));
+        for (searched, expected) in [(127, true), (128, false)] {
+            let mut leaves = vec![&absent; searched];
+            leaves.push(&there);
+            assert_eq!(matches(&or(&leaves), &data), expected, "after {searched}");
+        }
+    }
+
+    #[test]
+    fn the_store_of_the_live_queries_is_bounded_by_size() {
+        fn hold(store: &LivePatterns, text: &str) {
+            assert!(store.get(Pattern { like: false, text }).is_some());
+        }
+        let has =
+            |store: &LivePatterns, text: &str| store.held.lock().by_pattern[0].contains_key(text);
+        let store = LivePatterns::default();
+        hold(&store, "^used$");
+        let names: Vec<String> = (0..10_000).map(|n| format!("^{n:04}")).collect();
+        for name in &names {
+            hold(&store, name);
+            hold(&store, "^used$");
+        }
+        let held = store.held.lock().by_pattern[0].len();
+        assert_eq!(held, 2_560, "one at 16 KiB each");
+        assert!(has(&store, "^used$"));
+        assert!(names[10_000 - 2_559..].iter().all(|name| has(&store, name)));
+
+        // One of 2 MiB takes the place of some 170 of these, those used longest ago.
+        hold(&store, r"\w{40}");
+        assert!(!has(&store, &names[10_000 - 2_559]));
+        assert!(has(&store, &names[9_999]) && has(&store, "^used$"));
+        assert!(store.held.lock().charged <= LivePatterns::MAX_BYTES);
+
+        // A long text of which little is compiled is charged for its length.
+        for n in 0..3_000 {
+            hold(&store, &format!("(?x)^{n}#{}", "c".repeat(8_000)));
+        }
+        let held = store.held.lock().by_pattern[0].len();
+        assert!((1..=2_300).contains(&held), "{held}");
+    }
+
+    #[test]
+    fn the_store_of_the_policies_holds_no_pattern_of_a_client() {
+        let predicate = regex("^only of a client$");
+        let data = make_map(vec![("t", s("only of a client"))]);
+        assert!(evaluate_predicate(
+            &predicate,
+            &EvalContext::data_only(&data)
+        ));
+        let query = Query {
+            predicate: Some(predicate),
+            ..Query::default()
+        };
+        assert!(matches_query(&query, None, &data));
+        assert!(!PATTERNS.0.contains_key("^only of a client$"));
+    }
+
+    /// TG-AUTHZ-003: a pattern that a policy takes from the record is a client's. Too
+    /// large, or on a text too long for it, it is unknown, as one that does not
+    /// compile: an allow does not apply and a deny does, also under `not`. One of the
+    /// policy itself is matched.
+    #[test]
+    fn a_pattern_a_policy_takes_from_the_record_has_the_limits_of_a_client() {
+        let word = format!("{} word", "-".repeat(200_000));
+        let short = "a word".to_string();
+        let large = "_".repeat(4_000);
+        for (op, pattern, text, verdict) in [
+            (PredicateOp::Regex, r"\w+$", &short, Some(true)),
+            (PredicateOp::Regex, r"\d+$", &short, Some(false)),
+            (PredicateOp::Regex, r"[a-z]+$", &word, Some(true)),
+            (PredicateOp::Regex, r"\w+$", &word, None),
+            (PredicateOp::Regex, r"\w{400}", &short, None),
+            (PredicateOp::Regex, "(", &short, None),
+            (PredicateOp::Like, "%WORD", &short, Some(true)),
+            (PredicateOp::Like, &large, &short, None),
+        ] {
+            let mut named = leaf(op.clone(), "t", rmpv::Value::Nil);
+            (named.value, named.value_ref) = (None, Some("data.p".to_string()));
+            let not = combinator(PredicateOp::Not, vec![named.clone()]);
+            let data = make_map(vec![("t", s(text)), ("p", s(pattern))]);
+            let case = format!("{op:?} of {} on {}", pattern.len(), text.len());
+            for denies in [false, true] {
+                let applies = |condition| policy(condition, None, &data, denies);
+                assert_eq!(
+                    applies(&named),
+                    verdict.unwrap_or(denies),
+                    "{case}, {denies}"
+                );
+                let negated = verdict.map_or(denies, |found| !found);
+                assert_eq!(applies(&not), negated, "not {case}, {denies}");
+            }
+        }
+        let own = regex(r"\w+$");
+        let data = make_map(vec![("t", s(&word))]);
+        for denies in [false, true] {
+            assert!(policy(&own, None, &data, denies));
+        }
+    }
+
+    /// Its limit holds in a release build only, so the gate runs it by name.
+    #[test]
+    #[ignore = "a release build, by name"]
+    fn the_costliest_patterns_take_less_than_a_second_for_a_record() {
+        // Random bits, so that the states of the matcher do not repeat.
+        let mut state = 1_u32;
+        let bits: String = (0..2_000_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if state >> 31 == 1 {
+                    '1'
+                } else {
+                    '0'
+                }
+            })
+            .collect();
+        let costly = |n: usize| format!("[01]*1[01]{{{n}}}x");
+        // The same with classes of many ranges, on a text of all of them.
+        let wide = |n: usize| format!(r"\w*\d\w{{{n}}}!");
+        let mixed: String = (bits.chars().take(100_000))
+            .map(|bit| if bit == '1' { '\u{0661}' } else { '\u{0451}' })
+            .collect();
+        for (costly, text_of, len, times) in [
+            (&costly as &dyn Fn(usize) -> String, &bits, 16 * 1024, 1),
+            (&costly as &dyn Fn(usize) -> String, &bits, 256 * 1024, 1),
+            (&costly as &dyn Fn(usize) -> String, &bits, 2_000_000, 1),
+            (
+                &costly as &dyn Fn(usize) -> String,
+                &bits,
+                256 * 1024,
+                1_000,
+            ),
+            (&wide, &mixed, 3 * 1024, 1),
+            (&wide, &mixed, 16 * 1024, 1),
+            (&wide, &mixed, 64 * 1024, 1),
+        ] {
+            let fits = |n: &usize| {
+                let text = &costly(*n);
+                let compiled =
+                    Pattern { like: false, text }.compile(MAX_PATTERN_BYTES, &Arc::default());
+                compiled.is_some_and(|c| cost(c.size, &text_of[..len]) <= MAX_RECORD_COST)
+            };
+            let sizes: Vec<usize> = (1..30_000).collect();
+            let n = sizes.partition_point(fits);
+            // Matched, and not found, so that `not` of it shows the record.
+            let once = combinator(PredicateOp::Not, vec![regex(&costly(n))]);
+            let all = combinator(PredicateOp::Or, vec![regex(&costly(n)); times]);
+            let predicate = if times == 1 { &once } else { &all };
+            let data = make_map(vec![("t", s(&text_of[..len]))]);
+            let patterns = QueryPatterns::compile_now(predicate).expect("accepted");
+            let started = std::time::Instant::now();
+            assert_eq!(patterns.matches(predicate, None, &data), times == 1);
+            let took = started.elapsed();
+            println!("{times} times n = {n} on {len} bytes: {took:?}");
+            assert!(took.as_secs() < 1, "{took:?}");
+        }
+    }
+
+    /// Prints what a record costs a predicate with one ordinary pattern: in a scan, and
+    /// for 1 to 500 live queries with patterns of their own on ten threads.
+    #[test]
+    #[ignore = "a measurement in a release build, by name"]
+    #[allow(clippy::cast_precision_loss, clippy::cast_lossless)]
+    fn the_time_to_match_ordinary_patterns() {
+        let base = "The quick brown fox jumps over 13 lazy dogs near the Größe of Київ. ";
+        let texts = [
+            "a machine learning course for the 2026-12-28, mail ann.smith@example.org".to_string(),
+            base.repeat(15),
+        ];
+        let line = |what: &str, mut ns: Vec<f64>| {
+            ns.sort_by(f64::total_cmp);
+            println!(
+                "{what} | mean {:.0} median {:.0} longest {:.0}",
+                ns.iter().sum::<f64>() / ns.len() as f64,
+                ns[ns.len() / 2],
+                ns[ns.len() - 1]
+            );
+        };
+        let words: Vec<String> = (0..300).map(|n| format!("w{}x", n * 7_919)).collect();
+        let leaves = [
+            like("%machine learning%"),
+            like("john%"),
+            regex("x1.*"),
+            regex("[0-9]+"),
+            regex(r"^.*@gmail\.com$"),
+            regex(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+            regex(r"\d{4}-\d{2}-\d{2}"),
+            regex(r"\w+@\w+\.\w+"),
+            regex(r"\p{L}+ \p{L}+$"),
+            regex("^(draft|review|done)$"),
+            regex(r"\w+\s+\w+\s+\w+ zz"),
+            regex(r"^\w+ \w+ \w+ \w+ \w+ \w+"),
+            regex(r"^\w{40}$"),
+            like(&"_".repeat(72)),
+            like(&"_".repeat(500)),
+            regex(&words.join("|")),
+            regex(&format!("(?i)^({})$", words.join("|"))),
+        ];
+        for leaf in &leaves {
+            let patterns = QueryPatterns::compile_now(leaf).expect("accepted");
+            for text in &texts {
+                let data = make_map(vec![("t", s(text))]);
+                let rounds = (0..25).map(|_| {
+                    let started = std::time::Instant::now();
+                    for _ in 0..400 {
+                        std::hint::black_box(patterns.matches(leaf, None, &data));
+                    }
+                    started.elapsed().as_nanos() as f64 / 400.0
+                });
+                let name = leaf.value.as_ref().and_then(rmpv::Value::as_str).unwrap();
+                line(
+                    &format!("scan, ns a record | {name:.60} | {} bytes", text.len()),
+                    rounds.collect(),
+                );
+            }
+        }
+        for count in [1, 10, 100, 500] {
+            for (kind, part) in [("like", ""), ("words", r"\w+ ")] {
+                let queries: Vec<Query> = (0..count)
+                    .map(|n| Query {
+                        predicate: Some(if part.is_empty() {
+                            like(&format!("%lazy {kind}{count}x{n}%"))
+                        } else {
+                            regex(&format!(r"{part}{kind}{count}x{n}$"))
+                        }),
+                        ..Query::default()
+                    })
+                    .collect();
+                let data = make_map(vec![("t", s(&texts[0]))]);
+                for state in ["first", "then"] {
+                    let times = std::sync::Mutex::new(Vec::new());
+                    std::thread::scope(|scope| {
+                        for _ in 0..10 {
+                            scope.spawn(|| {
+                                for _ in 0..if state == "first" { 1 } else { 20 } {
+                                    let started = std::time::Instant::now();
+                                    for query in &queries {
+                                        std::hint::black_box(matches_query(query, None, &data));
+                                    }
+                                    let ns = started.elapsed().as_nanos() as f64 / count as f64;
+                                    times.lock().unwrap().push(ns);
+                                }
+                            });
+                        }
+                    });
+                    line(
+                        &format!(
+                            "live, ns a record and query, {count} of {kind}, 10 threads, {state}"
+                        ),
+                        times.into_inner().unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Prints what compiling costs at the limits.
+    #[test]
+    #[ignore = "a measurement in a release build, by name"]
+    fn the_time_to_compile_patterns() {
+        let time = |what: &str, predicate: &PredicateNode| {
+            let mut ms: Vec<f64> = (0..15)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let compiled = QueryPatterns::compile_now(predicate);
+                    let ms = started.elapsed().as_secs_f64() * 1e3;
+                    drop(compiled);
+                    ms
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "{what}: accepted {}, mean {:.2} ms, median {:.2}, longest {:.2}",
+                accepted(predicate),
+                ms.iter().sum::<f64>() / 15.0,
+                ms[7],
+                ms[14]
+            );
+        };
+        let many = |n: usize| {
+            let leaves = (0..n).map(|i| regex(&format!("^{i}"))).collect();
+            combinator(PredicateOp::Or, leaves)
+        };
+        let commented = |pattern: &str| format!("(?x){pattern}#{}", "c".repeat(8_000));
+        for (what, predicate) in [
+            ("abc.", regex("abc.")),
+            ("like %machine learning%", like("%machine learning%")),
+            (r"\w+", regex(r"\w+")),
+            (r"\w{40}", regex(r"\w{40}")),
+            (r"\w{41}", regex(r"\w{41}")),
+            (r"\w{400}", regex(r"\w{400}")),
+            (r"(?i)\w{20}", regex(r"(?i)\w{20}")),
+            (r"\p{L}{45}", regex(r"\p{L}{45}")),
+            (r"(\w{2}|\d{3}){12}", regex(r"(\w{2}|\d{3}){12}")),
+            ("[01]*1[01]{29000}x", regex("[01]*1[01]{29000}x")),
+            ("nested, 1,000,000 times", regex("((a{100}){100}){100}")),
+            ("like, 8 KB", like(&"a".repeat(8_000))),
+            ("like, 2,000 signs", like(&"_".repeat(2_000))),
+            ("8 KB of comment", regex(&commented("abc."))),
+            (r"\w{40} and 8 KB of comment", regex(&commented(r"\w{40}"))),
+            ("32 patterns", many(32)),
+            (
+                "32 large patterns",
+                combinator(
+                    PredicateOp::Or,
+                    (0..32).map(|i| regex(&format!(r"\w+{i}"))).collect(),
+                ),
+            ),
+            ("33 patterns", many(33)),
+        ] {
+            time(what, &predicate);
+        }
     }
 }

@@ -7508,7 +7508,8 @@ mod tests {
 
     const UNREADABLE: &str = "topgun_query_sub_failures_total{kind=\"unreadable_query\"}";
     const NOT_READ: &str = "the query could not be read by this server";
-    const NOT_COMPILED: &str = "a regular expression of the query does not compile on this server";
+    const NOT_COMPILED: &str =
+        "a regular expression of the query is invalid, or its patterns are too many or too large";
     const TOKENS: u32 = 100;
 
     fn object(fields: &[(&str, rmpv::Value)]) -> rmpv::Value {
@@ -7907,8 +7908,8 @@ mod tests {
         );
     }
 
-    /// TG-LIVE-006: a query sent after one with thousands of regular
-    /// expressions is answered before those are all compiled, whatever a
+    /// TG-LIVE-006: a query sent after one with as many large regular
+    /// expressions as it may have is answered before those are all compiled, whatever a
     /// compilation costs: they are the subscribe task's work, which lets others
     /// run after each, and not the global worker's. The last one is bad, so in
     /// the worker the refusal would go out before the other query is read.
@@ -7918,8 +7919,9 @@ mod tests {
             |svc| svc,
             |server| async move {
                 let (mut sink, mut rx) = read_frames(server.client);
+                // Each different, and small enough for its share of the limit.
                 let mut children = vec![predicate("regex", "a(?=b)")];
-                children.resize(5_000, predicate("regex", "^a"));
+                children.extend((0..31).map(|n| predicate("regex", &format!(r"\w+{n}"))));
                 let many = object(&[("op", "or".into()), ("children", children.into())]);
                 send_bytes(&mut sink, raw_query("QUERY_SUB", "many", false, many)).await;
                 send_frame(&mut sink, &query_sub("other", "m", true, None)).await;

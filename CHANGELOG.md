@@ -110,6 +110,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full is found by the next search.
 - **Fixed (server): a hybrid search with a vector of the wrong length is answered with an error.** So is
   a vector or hybrid search whose vector holds `NaN` or an infinite value.
+- **Changed (server): regular expressions in predicates (`TG-PRED-001`).** The patterns of a predicate
+  may be 32 different ones, none longer than 8 KiB, and need 2 MiB compiled, `like` included; more is
+  refused, in vector and hybrid searches too. A pattern that would take too much memory to compile or to
+  match is refused as well. What `contains` sends does not count. A large
+  one does not match a very long text: `\w+` up to about 180 KB. Queries with `regex` or `like` are much
+  faster. A `regex` or `like` with a `valueRef`, which no client API makes, is refused in a query and a
+  search.
+- **Changed (server): a policy condition whose `regex` or `like` takes its pattern from a record or a key
+  (`valueRef`) can be unknown where it was matched before:** when the pattern is longer than 8 KiB
+  or needs more than 2 MiB compiled, or is large and the text long. The last limit holds for each
+  comparison. An `allow` then does not apply, a `deny` does
+  (`TG-AUTHZ-003`). Patterns written in the policy are unchanged.
+- **Changed (server): a live hybrid search that cannot be brought up to date says so** in `error`, until
+  it can. It is tried again at the next write to the map.
+- **Fixed (server): a query whose store cannot be read is answered with `QUERY_FAILED`
+  (`TG-READ-001`).** Before, it got only the records in memory, without an error.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
@@ -318,6 +334,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete those later. If you set the variables, nothing changes; an empty value now counts as unset. A
   path of your own may lie in the data directory only under these two names, each list only under its
   own default name. Each start logs both paths.
+- **Security (server): a pattern in a query can no longer end the server or fill its memory
+  (`TG-PRED-001`, GHSA-2xvf-xw4x-h6hc).** A client that may read one map could send a `regex`
+  that ended the server process, or one whose matching took far more memory than its size
+  suggests. This holds for 2.0.0 to 2.2.2 and for builds of `main` before this entry; 2.2.3 repairs it too.
+  Patterns now have limits, see "regular expressions in predicates" above.
 - **Security (server): an empty `TOPGUN_ADMIN_PASSWORD` no longer admits anyone.** Set to an empty
   value, as `${TOPGUN_ADMIN_PASSWORD:-}` in a compose file gives when nobody set one, it was taken as
   the password, so `POST /api/auth/login` gave an admin token for the user name and an empty password.
@@ -2349,6 +2370,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `merkleRootHash` is no longer returned. Reconnect falls back to a full snapshot
   (correct, less efficient) until the map-level Merkle tree-walk SYNC lands; clients
   degrade gracefully (`merkleRootHash` undefined → full snapshot).
+
+## [2.2.3] - 2026-12-30
+
+> A patch of the server, `@topgunbuild/server` 2.2.x, with one security repair.
+> Upgrade every server that clients you do not trust can reach. The store format
+> is unchanged and no client needs a new version. **2.2.3 does not have every
+> security repair of 3.0.0.**
+
+### Security
+
+- **A pattern in a query can no longer end the server or fill its memory** — a
+  client that may read one map could send a query with a `regex` that ended the
+  server process, or whose matching took far more memory than its size suggests.
+  A pattern is now held to limits that rule out both. _Affected:_ every server, 2.0.0
+  to 2.2.2, that clients you do not trust can send queries to.
+  _To do:_ upgrade; there is no setting that helps instead. What an app may
+  notice, in the `regex` and `like` of queries:
+  - A pattern longer than 8 KiB matches nothing. The server turns a `like` into a
+    `regex` first, so each `%` in it counts double, as does each sign that has a
+    meaning in a `regex`, and six bytes are added.
+  - A pattern that takes more than 2 MiB once compiled matches nothing; before,
+    this was so above 10 MiB. Few patterns come near: `\w{40}` and a `like` with
+    2,000 `_` stay below, `\w{150}` and 4,000 `_` do not.
+  - As with a pattern that is not valid, the client gets no error: the comparison
+    is false. A query then finds no records by it, and under a `not` it finds all
+    of them. Every other pattern finds what it found.
+
+  _To do_ where an app uses longer patterns: split them into several joined by
+  `or`, or use `in` for a list of values.
+
+  A pattern written in the condition of a policy keeps the limit it had, 10 MiB
+  compiled, so your policies decide as before. Only a pattern that a condition
+  takes from a record or from the login (`valueRef`) is held to the new limits.
+  Above them the comparison is false, as it already was for a pattern that is not
+  valid, so **a deny policy with such a condition does not deny**. Write the
+  patterns of a deny policy in the policy itself.
+
+### Known, not repaired in 2.2.x
+
+- **A costly query can still delay other clients** — a pattern is still compiled
+  for each record it is compared with, so a query with a large pattern over many
+  records holds up the queries and searches of others while it runs, as in 2.2.2.
+  Reading a large pattern also takes a good deal of memory for a moment, once for
+  each thread that does so, so do not run the server at its memory limit.
+- Removing one entry of an OR-Map key removes its other entries on the server,
+  as described under 2.2.2.
 
 ## [2.2.2] - 2026-12-29
 

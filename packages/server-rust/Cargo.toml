@@ -92,6 +92,8 @@ ahash = "0.8"
 indexmap = "2"
 ordered-float = "4"
 regex = "1"
+# What `regex` is built on, for the patterns of clients: `regex` neither shows nor bounds what matching keeps. No feature that `regex` does not enable.
+regex-automata = { version = "0.4.14", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm"] }
 redb = { version = "2", optional = true }
 # No compression features: the engine runs with block compression off (values
 # are incompressible or sealed), so no compression library is linked.

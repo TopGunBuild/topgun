@@ -15,15 +15,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use topgun_core::hlc::Timestamp;
 use topgun_core::messages::base::{AggFunc, Aggregation, PredicateNode, SortDirection};
 
 use crate::dag::types::{Inbox, Outbox, Processor, ProcessorContext, ProcessorSupplier};
 use crate::query::full_scan_pager::FullScanPager;
 use crate::query::sort_key::SortKey;
-use crate::service::domain::predicate::evaluate_keyed;
+use crate::service::domain::predicate::{QueryPatterns, TURN};
 use crate::storage::expiry::lww_is_live;
 use crate::storage::factory::RecordStoreFactory;
 use crate::storage::record::RecordValue;
@@ -347,17 +348,22 @@ impl ScanProcessor {
     ///
     /// Only rows live at `now` reach the pager (TG-TTL-001), so an expired row never
     /// takes a top-N slot; the merge itself still decides on every row.
+    ///
+    /// # Errors
+    ///
+    /// The scan of the store failed: the resident rows alone would pass for the
+    /// whole answer (`TG-READ-001`).
     fn scan_bounded(
         &self,
         mut resident: BTreeMap<String, ScanRow>,
         limit: u32,
         now: u64,
-    ) -> Vec<rmpv::Value> {
+    ) -> Result<Vec<rmpv::Value>> {
         let mut pager = FullScanPager::new(self.sort_fields.clone(), limit as usize);
         let data_store = self.factory.data_store();
         if !data_store.is_null() {
             let map_name = self.map_name.clone();
-            let scan_result: anyhow::Result<()> = tokio::task::block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let batch_cost: u64 = 0; // use backend default
                     let mut batch = data_store.scan_values(&map_name, false, batch_cost).await?;
@@ -401,14 +407,7 @@ impl ScanProcessor {
                     }
                     anyhow::Ok(())
                 })
-            });
-            if let Err(e) = scan_result {
-                tracing::warn!(
-                    map = %self.map_name,
-                    error = %e,
-                    "datastore scan for bounded full-scan query failed; serving resident snapshot only"
-                );
-            }
+            })?;
         }
         // Feed the surviving resident rows (resident-only, or resident-wins keys).
         for (key, (value, timestamp, ttl_ms)) in resident {
@@ -416,11 +415,11 @@ impl ScanProcessor {
                 pager.push(&key, &value);
             }
         }
-        pager
+        Ok(pager
             .into_sorted_rows()
             .into_iter()
             .map(|(key, value)| inject_key(&key, value))
-            .collect()
+            .collect())
     }
 
     /// UNBOUNDED path (no limit): the caller asked for every matching row, so the
@@ -429,15 +428,19 @@ impl ScanProcessor {
     /// never hydrates the in-memory engine — so only the transient result set, which
     /// the caller explicitly requested in full, is O(result). The merge keeps every
     /// row; the rows not live at `now` are dropped when flattening (TG-TTL-001).
+    ///
+    /// # Errors
+    ///
+    /// As [`scan_bounded`](Self::scan_bounded).
     fn scan_unbounded(
         &self,
         mut resident: BTreeMap<String, ScanRow>,
         now: u64,
-    ) -> Vec<rmpv::Value> {
+    ) -> Result<Vec<rmpv::Value>> {
         let data_store = self.factory.data_store();
         if !data_store.is_null() {
             let map_name = self.map_name.clone();
-            let scan_result: anyhow::Result<()> = tokio::task::block_in_place(|| {
+            tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let batch_cost: u64 = 0; // use backend default
                     let mut batch = data_store.scan_values(&map_name, false, batch_cost).await?;
@@ -472,20 +475,13 @@ impl ScanProcessor {
                     }
                     anyhow::Ok(())
                 })
-            });
-            if let Err(e) = scan_result {
-                tracing::warn!(
-                    map = %self.map_name,
-                    error = %e,
-                    "datastore scan for full-scan query failed; serving resident snapshot only"
-                );
-            }
+            })?;
         }
-        resident
+        Ok(resident
             .into_iter()
             .filter(|(_, (_, timestamp, ttl_ms))| lww_is_live(timestamp, *ttl_ms, now))
             .map(|(key, (value, _, _))| inject_key(&key, value))
-            .collect()
+            .collect())
     }
 }
 
@@ -504,7 +500,11 @@ impl Processor for ScanProcessor {
         self.buffer = match self.bounded_limit {
             Some(limit) => self.scan_bounded(resident, limit, now),
             None => self.scan_unbounded(resident, now),
-        };
+        }
+        .inspect_err(|error| {
+            // The client gets a fixed text without the cause.
+            tracing::warn!(map = %self.map_name, %error, "the store scan of a query failed");
+        })?;
         self.initialized = true;
         Ok(())
     }
@@ -519,9 +519,10 @@ impl Processor for ScanProcessor {
             return Ok(true);
         }
         let end = (self.cursor + BATCH_SIZE).min(self.buffer.len());
-        for i in self.cursor..end {
-            let item = self.buffer[i].clone();
-            outbox.offer(0, item);
+        // Moved out: what comes after may take the rows slower than they are handed on,
+        // and a copy of each would wait there while the buffer still holds it.
+        for row in &mut self.buffer[self.cursor..end] {
+            outbox.offer(0, std::mem::replace(row, rmpv::Value::Nil));
         }
         self.cursor = end;
         if self.cursor >= self.buffer.len() {
@@ -589,11 +590,17 @@ impl ProcessorSupplier for ScanProcessorSupplier {
 /// under that name, and a record that is not a map has no fields (`TG-PRED-001`).
 pub struct FilterProcessor {
     predicate: PredicateNode,
+    /// `None` when a pattern of the predicate is refused.
+    patterns: Option<QueryPatterns>,
 }
 
 impl FilterProcessor {
     fn new(predicate: PredicateNode) -> Self {
-        Self { predicate }
+        let patterns = QueryPatterns::compile_now(&predicate);
+        Self {
+            predicate,
+            patterns,
+        }
     }
 }
 
@@ -608,13 +615,22 @@ impl Processor for FilterProcessor {
         inbox: &mut dyn Inbox,
         outbox: &mut dyn Outbox,
     ) -> Result<bool> {
+        // The subscribe refuses such a query before it scans.
+        let patterns = (self.patterns.as_ref())
+            .context("a regular expression of the query is invalid, or its patterns are too many or too large")?;
         // Poll items one at a time up to BATCH_SIZE to avoid consuming items
         // beyond the batch limit (drain() would remove ALL items permanently).
+        // One record can take long, and the executor lets other tasks run only
+        // between two calls, so the turn also ends by the clock.
+        let started = Instant::now();
         for _ in 0..BATCH_SIZE {
             let Some(item) = inbox.poll() else { break };
             let (key, record) = dag_row(&item);
-            if evaluate_keyed(&self.predicate, Some(key), record) {
+            if patterns.matches(&self.predicate, Some(key), record) {
                 outbox.offer(0, item);
+            }
+            if started.elapsed() >= TURN {
+                break;
             }
         }
         Ok(false) // filter never completes on its own; executor marks done when upstream completes
@@ -1354,8 +1370,7 @@ impl ProcessorSupplier for LimitProcessorSupplier {
 /// filtering runs on the pre-sort result set. The cursor payload is decoded once during
 /// `init` and reused for every item in `process`.
 ///
-/// Reuses `crate::query::cursor` (the shared transport-neutral cursor module) so both
-/// the HTTP sync handler and this DAG stage share one keyset cursor implementation.
+/// `crate::query::cursor` holds the keyset cursor itself.
 pub struct CursorProcessor {
     /// Encoded cursor string read from the vertex config; decoded in `init`.
     raw_cursor: String,
@@ -1567,6 +1582,24 @@ mod tests {
 
         let drained: Vec<_> = outbox.drain_bucket(0).collect();
         assert_eq!(drained.len(), 2, "only 2 active items should pass");
+    }
+
+    /// TG-PRED-001: the executor lets other tasks run between two calls, so one call
+    /// ends once it has worked for its turn.
+    #[test]
+    fn a_costly_filter_ends_its_turn_after_a_record() {
+        let (predicate, text) = crate::service::domain::predicate::costly_match();
+        let mut proc = FilterProcessor::new(predicate);
+        let mut inbox = VecDequeInbox::new(16);
+        for _ in 0..3 {
+            inbox.push(make_map_item(&[("t", text.as_str().into())]));
+        }
+        let mut outbox = VecDequeOutbox::new(1, 16);
+        for left in [2, 1, 0] {
+            assert!(!proc.process(0, &mut inbox, &mut outbox).unwrap());
+            assert_eq!(inbox.len(), left, "records after this turn");
+        }
+        assert_eq!(outbox.drain_bucket(0).count(), 3);
     }
 
     // --- ProjectProcessor ---
@@ -2510,6 +2543,33 @@ mod tests {
             .collect()
     }
 
+    /// The filter ends its turn after one costly record, so what the scan hands on waits.
+    #[test]
+    fn a_scan_does_not_keep_the_rows_that_wait_for_the_filter() {
+        const ROWS: usize = 2 * BATCH_SIZE + 100;
+        let store = Arc::new(crate::storage::datastores::NullDataStore);
+        let config = crate::storage::impls::StorageConfig::default();
+        let factory = RecordStoreFactory::new(config, store, Vec::new());
+        let mut scan = ScanProcessor::new("m".to_string(), Arc::new(factory), Vec::new(), None);
+        scan.buffer = (0..ROWS)
+            .map(|n| make_map_item(&[("_key", format!("k{n}").into())]))
+            .collect();
+        let (mut none, mut out) = (VecDequeInbox::new(0), VecDequeOutbox::new(1, 0));
+        let mut inbox = VecDequeInbox::new(0);
+        let mut done = false;
+        while !done {
+            done = scan.process(0, &mut none, &mut out).unwrap();
+            for row in out.drain_bucket(0) {
+                inbox.push(row);
+            }
+            let kept = scan.buffer.iter().filter(|row| !row.is_nil()).count();
+            assert_eq!(kept + inbox.len(), ROWS, "each row is in one place");
+        }
+        let handed: Vec<_> = std::iter::from_fn(|| inbox.poll()).collect();
+        let keys: Vec<_> = (0..ROWS).map(|n| format!("k{n}")).collect();
+        assert_eq!(keys_of(&handed), keys);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bounded_scan_returns_a_staged_non_resident_key_once() {
         let (factory, _dir) = big_map_with_a_staged_key().await;
@@ -2547,7 +2607,7 @@ mod tests {
             ),
         );
 
-        let rows = processor.scan_bounded(resident, 5, 0);
+        let rows = processor.scan_bounded(resident, 5, 0).expect("scans");
 
         assert_eq!(
             keys_of(&rows),

@@ -10,8 +10,8 @@ use topgun_core::messages::base::{PredicateNode, PredicateOp, Query};
 
 use super::{
     compile_pattern, evaluate_leaf, evaluate_policy_condition_on, evaluate_predicate,
-    evaluate_where, execute_query, is_bad_pattern, malformed, matches_query, patterns_of,
-    EvalContext, PolicyScope,
+    evaluate_where, execute_query, like_source, malformed, matches_query, ClientPattern,
+    EvalContext, PolicyScope, QueryPatterns, QueryScope, MAX_PATTERN_BYTES,
 };
 use crate::dag::converter::QueryToDagConverter;
 use crate::dag::coordinator::make_supplier_from_descriptor;
@@ -1043,7 +1043,7 @@ impl Vector {
 
 /// Whether the server refuses the query for one of its patterns.
 fn has_bad_pattern(predicate: &PredicateNode) -> bool {
-    patterns_of(predicate).into_iter().any(is_bad_pattern)
+    QueryPatterns::compile_now(predicate).is_none()
 }
 
 /// The key of every record of the vectors.
@@ -1202,9 +1202,8 @@ fn a_null_value_in_where_matches_nothing() {
     assert!(evaluate_where(&wanted(yx()), &object(&[("o", xy())])));
 }
 
-/// TG-PRED-001: without a key, as in a filter over HTTP `/sync` and in vector and
-/// hybrid search, `_key` is a field like any other. HTTP `/sync` asks twice, by
-/// `evaluate_where` and by `execute_query`, which have to agree.
+/// TG-PRED-001: without a key, as in vector and hybrid search, `_key` is a field
+/// like any other, for `evaluate_where` and `execute_query` alike.
 #[test]
 fn without_a_key_the_name_is_a_field() {
     let data = object(&[("_key", text("own")), ("a", object(&[("b", V::from(1))]))]);
@@ -1246,6 +1245,150 @@ fn an_escaped_sign_is_the_sign_itself() {
             "no range or set operation: {sign}"
         );
     }
+}
+
+/// TG-PRED-001: the matcher of client patterns, whose caches are held here, takes and
+/// refuses the same patterns as `regex::Regex` and gives the same answers, on every
+/// pattern and text of the vectors and on ordinary ones.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_client_pattern_means_what_it_means_to_regex() {
+    fn collect(value: &V, texts: &mut Vec<String>) {
+        match value {
+            V::String(text) => texts.extend(text.as_str().map(str::to_string)),
+            V::Array(items) => items.iter().for_each(|item| collect(item, texts)),
+            V::Map(fields) => fields.iter().for_each(|(_, value)| collect(value, texts)),
+            _ => {}
+        }
+    }
+    let mut sources: Vec<String> = [
+        "",
+        "^$",
+        "x1.*",
+        "[0-9]+",
+        r"^.*@gmail\.com$",
+        "^[A-Z]{2}-[0-9]{4}$",
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        r"\d{4}-\d{2}-\d{2}",
+        r"\w+",
+        r"\w+@\w+\.\w+",
+        r"\bdog\b",
+        "^(draft|review|done)$",
+        r"\p{L}+ \p{L}+$",
+        "(?i)(alpha|beta|größe)",
+        r"\w+\s+\w+\s+\w+ zz",
+        "(?i)KIEL",
+        "(?i)strasse|ß",
+        "a|ab",
+        "a*?$",
+        "(?-u:a)",
+        r"(?-u:\xFF)",
+        r"(?-u)\w",
+        r"\W",
+        ".",
+        "(?s).",
+        r"^\s*$",
+        r"[^a]",
+        r"\P{Greek}",
+        "k",
+        "(",
+        "a(?=b)",
+        r"\pX",
+        "[z-a]",
+        "a{1000}{1000}",
+        r"\b\w()()[0-9]",
+        r"\b(\w+) (\w+)\b (?P<last>x)$",
+        r"(é)\b|\b(z)\b",
+        r"\b\w(?:(?:b??){9}[^~\s])*[!-9]",
+        r"\B(ß|ss)\B",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let mut texts: Vec<String> = [
+        "",
+        " ",
+        "a",
+        "ab",
+        "é",
+        "ß",
+        "K",
+        "Größe",
+        "GRÖSSE",
+        "κόσμε",
+        "٣",
+        "日本 語",
+        "x\ny",
+        "\r\n",
+        "\u{2028}",
+        "x12",
+        "draft",
+        "hot dog stand",
+        "ann@example.org",
+        "AB-1234",
+        "2026-12-28",
+        "one two three zz",
+        "\0",
+        "🦊",
+        "é7",
+        "é z",
+        "éccc7",
+        "Größe",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    // Longer than 128 bytes and not ASCII, where a slow matcher takes over.
+    texts.extend(["é7", "é z", "é x", "écc7", "Größe", "é"].map(|end| "é ".repeat(100) + end));
+    let Vectors { cases, differences } = vectors();
+    for vector in cases.iter().chain(&differences) {
+        collect(&vector.record(), &mut texts);
+        let Some(query) = vector.query() else {
+            continue;
+        };
+        let mut nodes: Vec<PredicateNode> = query.predicate.into_iter().collect();
+        while let Some(node) = nodes.pop() {
+            if let Some(text) = node.value.as_ref().and_then(V::as_str) {
+                match node.op {
+                    PredicateOp::Regex => sources.push(text.to_string()),
+                    PredicateOp::Like => sources.push(like_source(text)),
+                    _ => {}
+                }
+            }
+            nodes.extend(node.children.into_iter().flatten());
+        }
+    }
+    assert!(
+        sources.len() > 60 && texts.len() > 100,
+        "the vectors are read"
+    );
+    texts.truncate(2_000);
+    let (mut taken, mut found) = (0, 0);
+    for source in &sources {
+        for limit in [MAX_PATTERN_BYTES, 60_000] {
+            let ours = ClientPattern::compile(source, limit, &Arc::default());
+            let theirs = regex::RegexBuilder::new(source)
+                .size_limit(limit)
+                .build()
+                .ok();
+            assert_eq!(
+                ours.is_some(),
+                theirs.is_some(),
+                "{source:?} within {limit}"
+            );
+            let (Some(ours), Some(theirs)) = (ours, theirs) else {
+                continue;
+            };
+            taken += 1;
+            for text in &texts {
+                let expected = theirs.is_match(text);
+                assert_eq!(ours.is_match(text), expected, "{source:?} on {text:?}");
+                found += usize::from(expected);
+            }
+        }
+    }
+    assert!(
+        taken > 60 && found > 500,
+        "{taken} patterns, {found} matches"
+    );
 }
 
 /// TG-PRED-001: what `contains` sends for a long text, and what comes near it.
@@ -1528,7 +1671,7 @@ fn compared(node: &PredicateNode, setting: &Setting) -> Option<bool> {
             unknown,
             resource: Some(&setting.resource),
         };
-        evaluate_leaf(node, &ctx, Some(scope), None)
+        evaluate_leaf(node, &ctx, Some(scope), QueryScope::default())
     };
     let (allow, deny) = (answer(false), answer(true));
     (allow == deny).then_some(allow)
