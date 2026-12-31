@@ -1518,6 +1518,7 @@ async fn commit_versions(
             key,
             store_time: 0,
             seq: *seq,
+            removed_at: None,
         }))
         .collect();
     store

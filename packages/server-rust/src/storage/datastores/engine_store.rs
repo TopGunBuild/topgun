@@ -13,6 +13,7 @@
 //! | `0x11` | backup records | as `0x10` | as `0x10` |
 //! | `0x12` | record versions | WAL partition u32 BE ‖ map id u32 BE ‖ user key | seq u64 BE ‖ kind u8 (`0` record, `1` removed) |
 //! | `0x12` | the `max_version` row | nothing: the key is the single byte | sequence u64 BE |
+//! | `0x13` | removed keys | as `0x10` | the stamp of the remove: millis u64 BE ‖ counter u32 BE ‖ node id, UTF-8 |
 //! | `0x20` | applied WAL watermarks | WAL partition u32 BE ‖ `applied` | sequence u64 BE |
 //!
 //! Every other first byte is reserved. The partition of a record key is
@@ -43,6 +44,16 @@
 //! so the WAL seeds its sequence above every version (`TG-WAL-010`). A store
 //! that never stored a record under a WAL holds no `0x12` row. Version rows
 //! are not sealed: they hold no value.
+//!
+//! # Removed keys (`TG-ENG-004`)
+//!
+//! A `0x13` row holds the server's stamp of a remove, put by a
+//! [`MapDataStore::commit`] in the batch that deletes the record. It says the
+//! key was removed, not that it holds no record now: a later put leaves it,
+//! because deleting it would cost every put a write. Only
+//! [`MapDataStore::load_removed`], [`MapDataStore::reclaim_removed`] and a
+//! tenant drop touch these rows, so no scan of a map meets one. They are not
+//! sealed: they hold the key, which is plain in every row, and a time.
 //!
 //! # Registry (`TG-ENG-005`) and metadata (`TG-ENG-006`)
 //!
@@ -77,11 +88,12 @@
 //!
 //! # Durability
 //!
-//! Every [`MapDataStore`] method except [`MapDataStore::commit`] and
-//! [`MapDataStore::reclaim_record_versions`] writes with `sync = true`: the
+//! Every [`MapDataStore`] method except [`MapDataStore::commit`],
+//! [`MapDataStore::reclaim_record_versions`] and
+//! [`MapDataStore::reclaim_removed`] writes with `sync = true`: the
 //! store is write-through, durable on return. A reclaim drops only dead rows,
 //! which a crash may bring back harmlessly. A `commit` is one engine batch
-//! holding its records, their `0x12` rows, `max_version` and its `0x20` rows,
+//! holding its records, their `0x12` and `0x13` rows, `max_version` and its `0x20` rows,
 //! written `sync = true` unless the engine has
 //! [`unsynced_write_survives_process_crash`](super::kv_engine::KvCapabilities::unsynced_write_survives_process_crash)
 //! and a WAL is attached to the store (RocksDB under a WAL; never redb). Such
@@ -98,6 +110,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
 use parking_lot::{Mutex, MutexGuard, RwLock};
+use topgun_core::hlc::Timestamp;
 use topgun_core::partition::{hash_to_partition, PARTITION_COUNT};
 use topgun_core::types::tenant_owns;
 
@@ -126,6 +139,8 @@ pub const KS_PRIMARY: u8 = 0x10;
 pub const KS_BACKUP: u8 = 0x11;
 /// Record versions and, under the one-byte key, the `max_version` row.
 pub const KS_RECORD_VERSION: u8 = 0x12;
+/// Removed keys: the stamp of a remove, kept apart from the records.
+pub const KS_REMOVED: u8 = 0x13;
 /// Partition metadata: the applied watermark row of every WAL partition.
 pub const KS_PARTITION_META: u8 = 0x20;
 
@@ -180,9 +195,112 @@ const LEAF_BATCH_SIZE: usize = 1024;
 /// as the redb store's.
 const DEFAULT_SCAN_BATCH_COST: u64 = 8 * 1024 * 1024;
 
-/// The most version rows one reclaim deletes per hold of the commit lock, so
+/// The most version or removed-key rows a reclaim deletes per hold of the commit lock, so
 /// a large reclaim never stalls a commit for long.
 const RECLAIM_CHUNK: usize = 1_000;
+
+/// How long a removed key is remembered, by the stamp of its remove.
+const REMOVED_KEEP_DAYS: u8 = 30;
+/// The most days a remembered row lies back.
+const REMOVED_MAX_AGE: usize = REMOVED_KEEP_DAYS as usize;
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The limits of [`EngineMapDataStore::reclaim_removed_within`]; a test sets
+/// its own.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RemovedLimits {
+    /// Above this many rows a map loses its oldest days, never those of today
+    /// and yesterday.
+    pub(crate) rows_per_map: u64,
+    /// The most rows one call walks over.
+    pub(crate) rows_per_call: usize,
+    /// The least time between the beginnings of two walks.
+    pub(crate) walk_every_ms: u64,
+}
+
+impl RemovedLimits {
+    /// What the server runs with.
+    pub(crate) const PRODUCTION: Self = Self {
+        rows_per_map: 1_000_000,
+        rows_per_call: 50_000,
+        walk_every_ms: 60 * 60 * 1_000,
+    };
+}
+
+/// Rows of removed keys the last whole walk of the clean-up met.
+const REMOVED_KEYS_GAUGE: &str = "topgun_removed_keys";
+/// Rows of removed keys the clean-up dropped.
+const REMOVED_KEYS_DROPPED_COUNTER: &str = "topgun_removed_keys_dropped_total";
+
+/// Where the walk over the removed keys stands.
+#[derive(Default)]
+struct RemovedWalk {
+    /// The clock when the last walk began; `None` before the first one.
+    began_ms: Option<u64>,
+    /// That walk has not ended.
+    running: bool,
+    /// The engine key of the last row it met.
+    after: Option<Vec<u8>>,
+    /// The rows it met.
+    rows: u64,
+    /// The rows it left, per map and per age in days when it began.
+    left: HashMap<u32, [u32; REMOVED_MAX_AGE + 1]>,
+    /// The first day a map keeps, for the maps the walk before it found above
+    /// their limit.
+    first_kept_day: HashMap<u32, u64>,
+}
+
+impl RemovedWalk {
+    /// Whether the row of `map_id` stamped `at` is to be forgotten.
+    fn forgets(&self, map_id: u32, at: &Timestamp, now_ms: u64) -> bool {
+        if at
+            .millis
+            .saturating_add(u64::from(REMOVED_KEEP_DAYS) * DAY_MS)
+            < now_ms
+        {
+            return true;
+        }
+        let day = at.millis / DAY_MS;
+        // Whatever the count says, today and yesterday are kept, by the clock
+        // of now: it may have been set back since the walk that counted.
+        self.first_kept_day
+            .get(&map_id)
+            .is_some_and(|&first| day < first)
+            && day + 1 < now_ms / DAY_MS
+    }
+
+    /// Counts a row the walk leaves.
+    fn count(&mut self, map_id: u32, at: &Timestamp) {
+        let today = self.began_ms.unwrap_or(0) / DAY_MS;
+        let age = usize::try_from(today.saturating_sub(at.millis / DAY_MS))
+            .unwrap_or(usize::MAX)
+            .min(REMOVED_MAX_AGE);
+        let by_age = self.left.entry(map_id).or_insert([0; REMOVED_MAX_AGE + 1]);
+        by_age[age] = by_age[age].saturating_add(1);
+    }
+
+    /// Ends the walk: from what it left, the first day each map above
+    /// `rows_per_map` keeps.
+    fn end(&mut self, rows_per_map: u64) {
+        let today = self.began_ms.unwrap_or(0) / DAY_MS;
+        self.running = false;
+        self.after = None;
+        self.first_kept_day.clear();
+        for (map_id, by_age) in std::mem::take(&mut self.left) {
+            let mut left: u64 = by_age.iter().map(|&n| u64::from(n)).sum();
+            // Oldest first. A map with too many rows of today and yesterday
+            // alone gets a day `forgets` does not go up to.
+            for (age, &rows) in by_age.iter().enumerate().rev() {
+                if left <= rows_per_map {
+                    break;
+                }
+                left -= u64::from(rows);
+                self.first_kept_day
+                    .insert(map_id, (today + 1).saturating_sub(len_u64(age)));
+            }
+        }
+    }
+}
 
 /// The tail of every applied watermark row key.
 const APPLIED_TAIL: &[u8] = b"applied";
@@ -253,6 +371,46 @@ pub fn decode_version_value(value: &[u8]) -> anyhow::Result<KeyVersion> {
         seq: u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
         removed,
     })
+}
+
+/// The engine key of the removed-key row of `(map_id, key)`:
+/// `KS_REMOVED ‖ hash_to_partition(key) ‖ map id ‖ user key`.
+fn removed_row_key(map_id: u32, key: &str) -> Vec<u8> {
+    let mut bytes = record_prefix(KS_REMOVED, hash_to_partition(key), map_id);
+    bytes.extend_from_slice(key.as_bytes());
+    bytes
+}
+
+/// The value of a removed-key row.
+fn removed_row_value(at: &Timestamp) -> Vec<u8> {
+    let mut value = Vec::with_capacity(12 + at.node_id.len());
+    value.extend_from_slice(&at.millis.to_be_bytes());
+    value.extend_from_slice(&at.counter.to_be_bytes());
+    value.extend_from_slice(at.node_id.as_bytes());
+    value
+}
+
+/// Decodes the value of a removed-key row; never "not removed" for one that
+/// does not decode.
+fn decode_removed_value(value: &[u8]) -> anyhow::Result<Timestamp> {
+    if value.len() < 12 {
+        bail!("removed-key row is {} bytes, shorter than 12", value.len());
+    }
+    let node_id = std::str::from_utf8(&value[12..])
+        .map_err(|e| anyhow!("the node id of a removed-key row is not valid UTF-8: {e}"))?;
+    Ok(Timestamp {
+        millis: u64::from(be_u32(&value[..4])) << 32 | u64::from(be_u32(&value[4..8])),
+        counter: be_u32(&value[8..12]),
+        node_id: node_id.to_string(),
+    })
+}
+
+/// The map id and the stamp of a removed-key row.
+fn decode_removed_row(key: &[u8], value: &[u8]) -> anyhow::Result<(u32, Timestamp)> {
+    if key.len() < 9 {
+        bail!("removed-key row key is {} bytes, shorter than 9", key.len());
+    }
+    Ok((be_u32(&key[5..9]), decode_removed_value(value)?))
 }
 
 /// The `max_version` row of `snapshot`, 0 when absent.
@@ -760,7 +918,7 @@ fn read_store_metadata(snapshot: &dyn KvSnapshot) -> anyhow::Result<Option<Store
             end: Some(vec![KS_PRIMARY]),
         },
         KeyRange {
-            start: Some(vec![KS_RECORD_VERSION + 1]),
+            start: Some(vec![KS_REMOVED + 1]),
             end: Some(vec![KS_PARTITION_META]),
         },
         KeyRange {
@@ -852,9 +1010,33 @@ pub enum RecordOp<'a> {
         /// `max_version`.
         row: bool,
     },
+    /// Keeps `at` as the stamp of the remove of the primary record
+    /// `(map, key)` (`TG-ENG-004`). Like a `Delete` it never issues an id: it
+    /// stores nothing when the map has none after the plan of its batch.
+    Removed {
+        /// The map.
+        map: &'a str,
+        /// The user key.
+        key: &'a str,
+        /// The server's stamp of the remove.
+        at: &'a Timestamp,
+    },
 }
 
-impl RecordOp<'_> {
+impl<'a> RecordOp<'a> {
+    /// The [`Self::Removed`] op of a remove that carries a stamp.
+    fn removed(write: &StoreWrite<'a>) -> Option<Self> {
+        match *write {
+            StoreWrite::Remove {
+                map,
+                key,
+                removed_at: Some(at),
+                ..
+            } => Some(Self::Removed { map, key, at }),
+            _ => None,
+        }
+    }
+
     /// The map the op names and the flag bits it needs on that map's row:
     /// a `Delete` needs none, so it never issues an id or sets a flag.
     fn map_need(&self) -> Option<(&str, u8)> {
@@ -862,7 +1044,9 @@ impl RecordOp<'_> {
             Self::Put { map, backup, .. } | Self::Touch { map, backup } => {
                 Some((map, RecordSpace::of(backup).flag()))
             }
-            Self::Delete { map, .. } | Self::Version { map, .. } => Some((map, 0)),
+            Self::Delete { map, .. } | Self::Version { map, .. } | Self::Removed { map, .. } => {
+                Some((map, 0))
+            }
             // Metadata ops name no map. Listed one by one so a new variant
             // must decide whether it names a map.
             Self::SetMigrationMark(_)
@@ -940,6 +1124,9 @@ pub struct EngineMapDataStore<E: KvEngine> {
     /// across the write that raises it, so two raises cannot leave the lower
     /// value on disk.
     prune_boundary: Mutex<Option<u64>>,
+    /// Where the clean-up of removed keys stands; in memory only, so a start
+    /// begins a new walk.
+    removed_walk: Mutex<RemovedWalk>,
     /// The effective unwrapped keyring: `None` for a store that never had
     /// encryption on. Values are sealed while it has an active key.
     keyring: Option<Arc<Keyring>>,
@@ -1252,6 +1439,16 @@ impl<E: KvEngine> EngineMapDataStore<E> {
         prune_boundary: Option<u64>,
         keyring: Option<Arc<Keyring>>,
     ) -> Self {
+        metrics::describe_gauge!(
+            REMOVED_KEYS_GAUGE,
+            "Removed keys the store remembers, as the last whole walk of the clean-up met them"
+        );
+        metrics::describe_counter!(
+            REMOVED_KEYS_DROPPED_COUNTER,
+            "Removed keys the clean-up forgot"
+        );
+        metrics::gauge!(REMOVED_KEYS_GAUGE).set(0.0);
+        metrics::counter!(REMOVED_KEYS_DROPPED_COUNTER).increment(0);
         Self {
             engine,
             registry_lock: Mutex::new(()),
@@ -1264,6 +1461,7 @@ impl<E: KvEngine> EngineMapDataStore<E> {
             pass_sync: None,
             wal_attached: AtomicBool::new(false),
             prune_boundary: Mutex::new(prune_boundary),
+            removed_walk: Mutex::new(RemovedWalk::default()),
             keyring,
             #[cfg(test)]
             registry_park: Mutex::new(None),
@@ -1640,6 +1838,11 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                         highest = highest.max(seq);
                     }
                 }
+                RecordOp::Removed { map, key, at } => {
+                    if let Some((map_id, _)) = plan.rows.get(map).copied().flatten() {
+                        batch.put(removed_row_key(map_id, key), removed_row_value(at));
+                    }
+                }
             }
         }
         // Never lowered: only a higher value is put.
@@ -1793,8 +1996,9 @@ impl<E: KvEngine> EngineMapDataStore<E> {
     }
 
     /// Removes `name`'s registry rows, every record of it, primary and
-    /// backup, and every version row of it, in one durable engine batch under `registry_lock`; `false`
-    /// when it has no registry row (dropped already). The cache entry is
+    /// backup, and every version and removed-key row of it, in one durable
+    /// engine batch under `registry_lock`; `false` when it has no registry row
+    /// (dropped already). The cache entry is
     /// evicted after the batch returned: a reader that re-inserts a stale
     /// row meanwhile is harmless only because the write-behind close refuses
     /// every later write of the name in this process (`TG-TEN-002`).
@@ -1822,13 +2026,16 @@ impl<E: KvEngine> EngineMapDataStore<E> {
                 );
             }
         }
-        // Version rows are keyed by WAL partition, so the map has one range
-        // in each; with its records gone they describe nothing (TG-TEN-002).
-        for partition in 0..PARTITION_COUNT {
-            batch.delete_range(
-                record_prefix(KS_RECORD_VERSION, partition, map_id),
-                record_prefix(KS_RECORD_VERSION, partition, map_id + 1),
-            );
+        // Version rows are keyed by WAL partition, removed keys by record
+        // partition, so the map has one range of each in every partition;
+        // with its records gone they describe nothing (TG-TEN-002).
+        for space in [KS_RECORD_VERSION, KS_REMOVED] {
+            for partition in 0..PARTITION_COUNT {
+                batch.delete_range(
+                    record_prefix(space, partition, map_id),
+                    record_prefix(space, partition, map_id + 1),
+                );
+            }
         }
         self.engine.write(batch, WriteOptions { sync: true })?;
         drop(guard);
@@ -1902,6 +2109,111 @@ impl<E: KvEngine> EngineMapDataStore<E> {
             });
         }
         Ok(())
+    }
+
+    /// Deletes those rows of `candidates` that `dead` still holds for, in
+    /// chunks of at most [`RECLAIM_CHUNK`] per hold of the commit lock. Each
+    /// row is read again under the lock, so a commit that rewrote one since
+    /// the caller read it keeps it. Not synced: a row a crash brings back is
+    /// dead, and a later reclaim drops it again.
+    fn delete_dead_rows(
+        &self,
+        candidates: &[Vec<u8>],
+        dead: impl Fn(&[u8], &[u8]) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<u64> {
+        let mut dropped = 0;
+        for chunk in candidates.chunks(RECLAIM_CHUNK) {
+            let _held = self.applied.lock();
+            let mut batch = WriteBatch::new();
+            for key in chunk {
+                let Some(value) = self.engine.get(key)? else {
+                    continue;
+                };
+                if dead(key, &value)? {
+                    batch.delete(key.clone());
+                }
+            }
+            let rows = len_u64(batch.len());
+            if !batch.is_empty() {
+                self.engine.write(batch, WriteOptions { sync: false })?;
+            }
+            dropped += rows;
+        }
+        Ok(dropped)
+    }
+
+    /// [`MapDataStore::reclaim_removed`] with the limits given.
+    ///
+    /// A map's limit is applied from the counts of the last whole walk, so the
+    /// first walk after a start drops by age only. A row that does not decode
+    /// is left, and reported once the rest of the call is done, so it holds up
+    /// nothing. A call that fails otherwise goes on after the rows it has met;
+    /// what it did not delete is met again by the next walk.
+    pub(crate) fn reclaim_removed_within(
+        &self,
+        now_ms: u64,
+        limits: &RemovedLimits,
+    ) -> anyhow::Result<u64> {
+        let mut walk = self.removed_walk.lock();
+        if !walk.running {
+            // A clock behind the last beginning was set back: begin.
+            let paused = walk
+                .began_ms
+                .and_then(|began| now_ms.checked_sub(began))
+                .is_some_and(|since| since < limits.walk_every_ms);
+            if paused {
+                return Ok(0);
+            }
+            walk.began_ms = Some(now_ms);
+            walk.running = true;
+            walk.rows = 0;
+        }
+        let mut start = walk.after.clone().unwrap_or_else(|| vec![KS_REMOVED]);
+        if walk.after.is_some() {
+            // The least key above it.
+            start.push(0x00);
+        }
+        let mut met = 0;
+        let mut ended = false;
+        let mut forgotten = Vec::new();
+        let mut undecodable = None;
+        {
+            let snapshot = self.engine.snapshot()?;
+            let mut rows = snapshot.iter(KeyRange {
+                start: Some(start),
+                end: Some(vec![KS_REMOVED + 1]),
+            })?;
+            while met < limits.rows_per_call {
+                let Some(row) = rows.next() else {
+                    ended = true;
+                    break;
+                };
+                let (key, value) = row?;
+                met += 1;
+                walk.rows += 1;
+                match decode_removed_row(&key, &value) {
+                    Ok((map_id, at)) if walk.forgets(map_id, &at, now_ms) => {
+                        forgotten.push(key.clone());
+                    }
+                    Ok((map_id, at)) => walk.count(map_id, &at),
+                    Err(err) => undecodable = undecodable.or(Some(err)),
+                }
+                walk.after = Some(key);
+            }
+        }
+        let dropped = self.delete_dead_rows(&forgotten, |key, value| {
+            let (map_id, at) = decode_removed_row(key, value)?;
+            Ok(walk.forgets(map_id, &at, now_ms))
+        })?;
+        metrics::counter!(REMOVED_KEYS_DROPPED_COUNTER).increment(dropped);
+        // After the deletes, which are decided by what the walk began with.
+        if ended {
+            walk.end(limits.rows_per_map);
+            // Precision loss only past 2^53 rows.
+            #[allow(clippy::cast_precision_loss)]
+            metrics::gauge!(REMOVED_KEYS_GAUGE).set(walk.rows as f64);
+        }
+        undecodable.map_or(Ok(dropped), Err)
     }
 
     /// Writes one op for `(map, key)` and nothing else.
@@ -2422,6 +2734,8 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
                 sequence,
             });
         }
+        // Whatever the watermark: a stamp is no version, and lives past it.
+        ops.extend(commit.writes.iter().filter_map(RecordOp::removed));
         // After the watermarks, so `next` is each partition's watermark as
         // this commit leaves it (TG-WAL-015).
         self.push_versions(&commit.writes, &next, &mut ops)?;
@@ -2495,17 +2809,13 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
     }
 
     /// Collects the candidates of every partition from one snapshot without
-    /// the commit lock, then deletes them under it in chunks of at most
-    /// [`RECLAIM_CHUNK`], each re-read by a point get and deleted only while
-    /// it is still at or below the watermark: a commit that rewrote the row
-    /// above it meanwhile keeps it (`TG-WAL-015`). The `max_version` row lies
-    /// outside every partition range. The deletes are not synced: a row a
-    /// crash brings back is at or below a durable watermark, dead, and the
-    /// next reclaim drops it again.
+    /// the commit lock, then deletes those still at or below the watermark by
+    /// `delete_dead_rows` (`TG-WAL-015`). The `max_version` row lies outside
+    /// every partition range.
     fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
         let started = std::time::Instant::now();
         let mut rows_seen: u64 = 0;
-        let mut candidates: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
         {
             let snapshot = self.engine.snapshot()?;
             for (partition, &watermark) in (0..PARTITION_COUNT).zip(watermarks) {
@@ -2521,29 +2831,15 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
                     let (key, value) = entry?;
                     rows_seen += 1;
                     if decode_version_value(&value)?.seq <= watermark {
-                        candidates.push((key, watermark));
+                        candidates.push(key);
                     }
                 }
             }
         }
-        let mut rows_dropped: u64 = 0;
-        for chunk in candidates.chunks(RECLAIM_CHUNK) {
-            let _held = self.applied.lock();
-            let mut batch = WriteBatch::new();
-            for (key, watermark) in chunk {
-                let Some(value) = self.engine.get(key)? else {
-                    continue;
-                };
-                if decode_version_value(&value)?.seq <= *watermark {
-                    batch.delete(key.clone());
-                }
-            }
-            let dropped = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-            if !batch.is_empty() {
-                self.engine.write(batch, WriteOptions { sync: false })?;
-            }
-            rows_dropped += dropped;
-        }
+        let rows_dropped = self.delete_dead_rows(&candidates, |key, value| {
+            let watermark = watermarks[be_u32(&key[1..5]) as usize];
+            Ok(decode_version_value(value)?.seq <= watermark)
+        })?;
         tracing::debug!(
             rows_seen,
             rows_dropped,
@@ -2551,6 +2847,22 @@ impl<E: KvEngine> MapDataStore for EngineMapDataStore<E> {
             "record versions reclaimed"
         );
         Ok(rows_dropped)
+    }
+
+    async fn load_removed(&self, map: &str, key: &str) -> anyhow::Result<Option<Timestamp>> {
+        check_name(map)?;
+        let snapshot = self.engine.snapshot()?;
+        let Some(map_id) = self.read_map_id(&*snapshot, map)? else {
+            return Ok(None);
+        };
+        snapshot
+            .get(&removed_row_key(map_id, key))?
+            .map(|value| decode_removed_value(&value))
+            .transpose()
+    }
+
+    fn reclaim_removed(&self, now_ms: u64) -> anyhow::Result<u64> {
+        self.reclaim_removed_within(now_ms, &RemovedLimits::PRODUCTION)
     }
 
     fn wal_keyring(&self) -> Option<Arc<Keyring>> {
@@ -2890,9 +3202,9 @@ mod sealing_tests {
         }
     }
 
-    /// Seal and unseal passes walk `0x10`/`0x11` only: the version rows and
-    /// the `max_version` row stay byte for byte, and the store reopens and
-    /// reads them (`TG-WAL-015`).
+    /// Seal and unseal passes walk `0x10`/`0x11` only: the version rows, the
+    /// `max_version` row and the removed keys stay byte for byte, and the
+    /// store reopens and reads the versions (`TG-WAL-015`).
     #[test]
     fn seal_and_unseal_passes_leave_record_versions_byte_identical() {
         versions_survive_passes(&Arc::new(MemKvEngine::new()));
@@ -2906,12 +3218,17 @@ mod sealing_tests {
         let version_rows = |engine: &E| -> Rows {
             rows(engine)
                 .into_iter()
-                .filter(|(k, _)| k[0] == KS_RECORD_VERSION)
+                .filter(|(k, _)| matches!(k[0], KS_RECORD_VERSION | KS_REMOVED))
                 .collect()
         };
         {
             let store = EngineMapDataStore::open(Arc::clone(engine)).expect("open");
             let value = lww("v");
+            let removed_at = Timestamp {
+                millis: 7,
+                counter: 1,
+                node_id: "server".to_string(),
+            };
             let writes = vec![
                 StoreWrite::Put {
                     map: "m",
@@ -2925,6 +3242,7 @@ mod sealing_tests {
                     key: "b",
                     store_time: 0,
                     seq: 6,
+                    removed_at: Some(&removed_at),
                 },
             ];
             block_on(store.commit(&FlushCommit {
@@ -2934,7 +3252,11 @@ mod sealing_tests {
             .expect("commit");
         }
         let before = version_rows(engine);
-        assert_eq!(before.len(), 3, "two version rows and max_version");
+        assert_eq!(
+            before.len(),
+            4,
+            "two version rows, max_version and a removed key"
+        );
         let provider = kek();
         for (encryption, sealed) in [(on(&provider), true), (off(&provider), false)] {
             let store =
@@ -2947,7 +3269,7 @@ mod sealing_tests {
                     .all(|v| (v[0] == SEALED_MARK) == sealed),
                 "the pass did not run"
             );
-            assert_eq!(version_rows(engine), before, "a pass touched 0x12");
+            assert_eq!(version_rows(engine), before, "a pass touched 0x12 or 0x13");
             let store =
                 EngineMapDataStore::open_sealed(Arc::clone(engine), &encryption).expect("reopen");
             block_on(async {

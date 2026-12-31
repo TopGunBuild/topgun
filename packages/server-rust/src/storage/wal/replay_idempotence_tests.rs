@@ -115,6 +115,7 @@ async fn flush(node: &FaultNode, writes: &[(&str, Option<&RecordValue>, u64)], a
                 key,
                 store_time: 0,
                 seq: *seq,
+                removed_at: None,
             },
         })
         .collect();
@@ -870,6 +871,7 @@ async fn check_history(history: &History) -> Result<usize, String> {
                         key,
                         store_time: 0,
                         seq: *seq,
+                        removed_at: None,
                     },
                 })
                 .collect();

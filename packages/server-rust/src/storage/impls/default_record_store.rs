@@ -802,7 +802,7 @@ impl RecordStore for DefaultRecordStore {
         let now = now_millis();
         let _ = provenance; // provenance available for future use
         self.data_store
-            .remove_marked(&self.name, key, now, writer.op_mark())
+            .remove_marked(&self.name, key, now, None, writer.op_mark())
             .await?;
 
         // Step 2: Remove from the engine, advancing the vacancy generation.
@@ -4242,6 +4242,7 @@ mod tests {
                 _: &str,
                 _: &str,
                 _: i64,
+                _: Option<&Timestamp>,
                 mark: Option<OpMarkRef<'_>>,
             ) -> anyhow::Result<()> {
                 self.note("remove_marked", seen(mark));

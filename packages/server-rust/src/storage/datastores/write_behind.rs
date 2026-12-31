@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use tokio::sync::{watch, Notify};
+use topgun_core::hlc::Timestamp;
 use topgun_core::types::tenant_owns;
 use topgun_core::PARTITION_COUNT;
 use tracing::{error, info, warn};
@@ -4608,6 +4609,7 @@ impl WriteBehindDataStore {
                             key,
                             store_time,
                             seq: version(entry),
+                            removed_at: None,
                         }
                     }
                     DelayedOp::Store { value } => Some(value.as_ref()),
@@ -5614,7 +5616,7 @@ impl MapDataStore for WriteBehindDataStore {
     }
 
     async fn remove(&self, map: &str, key: &str, now: i64) -> anyhow::Result<()> {
-        self.remove_marked(map, key, now, None).await
+        self.remove_marked(map, key, now, None, None).await
     }
 
     /// The one body of every buffered remove: `remove` is this with no mark.
@@ -5624,8 +5626,10 @@ impl MapDataStore for WriteBehindDataStore {
         map: &str,
         key: &str,
         now: i64,
+        removed_at: Option<&Timestamp>,
         mark: Option<OpMarkRef<'_>>,
     ) -> anyhow::Result<()> {
+        let _ = removed_at;
         // Reject once graceful drain begins or the store has failed — same
         // reasoning as `add`.
         match self.lifecycle.load(Ordering::Acquire) {
@@ -15304,7 +15308,7 @@ mod tests {
                 .await
                 .unwrap();
             store
-                .remove_marked("m", "b", 1, Some(mark_ref(2)))
+                .remove_marked("m", "b", 1, None, Some(mark_ref(2)))
                 .await
                 .unwrap();
             store.add("m", "c", &v, 1).await.unwrap();
@@ -21062,6 +21066,7 @@ mod write_path_measure {
                                     key,
                                     store_time: 0,
                                     seq,
+                                    removed_at: None,
                                 }
                             } else {
                                 StoreWrite::Put {

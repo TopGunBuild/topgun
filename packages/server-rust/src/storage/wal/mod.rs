@@ -3926,6 +3926,7 @@ fn batch_writes<'a>(
                 key: &entry.key,
                 store_time: now,
                 seq: entry.sequence,
+                removed_at: None,
             },
             Prepared::Nothing | Prepared::Failed => continue,
         };

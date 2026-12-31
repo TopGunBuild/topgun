@@ -22,6 +22,7 @@ use super::record::RecordValue;
 use super::sealing::Keyring;
 use super::wal::{OrDelta, RecoveredOpMark};
 use topgun_core::hash::{fnv1a_hash, fnv1a_update, FNV1A_OFFSET_BASIS};
+use topgun_core::hlc::Timestamp;
 
 /// Which CRDT-kind tree a durable leaf belongs to.
 ///
@@ -498,6 +499,9 @@ pub enum StoreWrite<'a> {
         store_time: i64,
         /// The WAL sequence this write stores, as for [`StoreWrite::Put`].
         seq: u64,
+        /// The stamp the store keeps for the removed key
+        /// ([`MapDataStore::load_removed`]); `None` keeps none.
+        removed_at: Option<&'a Timestamp>,
     },
 }
 
@@ -792,17 +796,36 @@ pub trait MapDataStore: Send + Sync {
     }
 
     /// [`remove()`](MapDataStore::remove) with the replay mark of the client
-    /// op whose apply removes, as [`add_marked()`](MapDataStore::add_marked).
-    /// The default drops the mark and calls `remove`.
+    /// op whose apply removes, as [`add_marked()`](MapDataStore::add_marked),
+    /// and with `removed_at`, the server's stamp of the remove: a store that
+    /// keeps stamps answers it from [`load_removed()`](MapDataStore::load_removed).
+    /// The default drops both and calls `remove`; a dropped stamp is safe, it
+    /// only means nobody learns of the remove later.
     async fn remove_marked(
         &self,
         map: &str,
         key: &str,
         now: i64,
+        removed_at: Option<&Timestamp>,
         mark: Option<OpMarkRef<'_>>,
     ) -> anyhow::Result<()> {
-        let _ = mark;
+        let _ = (removed_at, mark);
         self.remove(map, key, now).await
+    }
+
+    /// The stamp of the last remove of `key` this store remembers, or `None`.
+    /// `None` says nothing about the key: the remove may be unknown, stamped
+    /// by nobody, or forgotten by [`reclaim_removed()`](MapDataStore::reclaim_removed).
+    /// The key may hold a record again, written after the remove.
+    ///
+    /// The default is `None`, for a store that keeps no stamp.
+    ///
+    /// # Errors
+    ///
+    /// A store error, or a stored stamp that does not decode: never `None`.
+    async fn load_removed(&self, map: &str, key: &str) -> anyhow::Result<Option<Timestamp>> {
+        let _ = (map, key);
+        Ok(None)
     }
 
     /// The op marks the recovery of this store's WAL rebuilt, once: a second
@@ -1272,6 +1295,22 @@ pub trait MapDataStore: Send + Sync {
     /// A store error.
     fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
         let _ = watermarks;
+        Ok(0)
+    }
+
+    /// Forgets stamps of removes that are too old, or too many in one map, as
+    /// of the wall clock `now_ms`, and returns how many it dropped. One call
+    /// does a bounded part of the work and the next one goes on from there.
+    ///
+    /// Synchronous, and called by the WAL off the runtime workers, as
+    /// [`reclaim_record_versions`](MapDataStore::reclaim_record_versions). The
+    /// default drops nothing, for a store that keeps no stamp.
+    ///
+    /// # Errors
+    ///
+    /// A store error, or a stored stamp that does not decode.
+    fn reclaim_removed(&self, now_ms: u64) -> anyhow::Result<u64> {
+        let _ = now_ms;
         Ok(0)
     }
 
@@ -3050,6 +3089,7 @@ mod watermark_keeping_versions {
             key,
             store_time: 0,
             seq,
+            removed_at: None,
         }
     }
 
