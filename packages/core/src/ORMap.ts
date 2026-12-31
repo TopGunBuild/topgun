@@ -126,13 +126,19 @@ export class ORMap<K, V> {
     return this.listeners.subscribe(callback);
   }
 
-  /**
-   * Runs `change` and tells the listeners once of all of it. See `LWWMap.together`.
-   *
-   * @internal
-   */
-  public together<T>(change: () => T): T {
-    return this.listeners.together(change);
+  /** See `LWWMap.hold`. @internal */
+  public hold(): () => void {
+    return this.listeners.hold();
+  }
+
+  /** See `LWWMap.silently`. @internal */
+  public silently(change: () => void): void {
+    this.listeners.silently(change);
+  }
+
+  /** See `LWWMap.tell`. @internal */
+  public tell(): void {
+    this.listeners.tell();
   }
 
   public get size(): number {

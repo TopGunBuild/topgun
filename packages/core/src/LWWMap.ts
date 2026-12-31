@@ -82,14 +82,34 @@ export class LWWMap<K, V> {
   }
 
   /**
-   * Runs `change` and tells the listeners once of everything it changed in this map, also if
-   * it throws. Without a change they are not told. It must not await: a write made meanwhile
-   * would be shown late. A listener that throws is logged; the result does not depend on it.
+   * Holds the listeners back until the returned function is called, which tells them once of
+   * everything that changed meanwhile, or nothing if nothing did. Call it in the same step,
+   * also after an error: a write made while the listeners are held would be shown late. A
+   * listener that throws then is logged.
    *
    * @internal
    */
-  public together<T>(change: () => T): T {
-    return this.listeners.together(change);
+  public hold(): () => void {
+    return this.listeners.hold();
+  }
+
+  /**
+   * Runs `change` without telling the listeners. They hear of it with the next change that is
+   * told, or by `tell`. Unlike a hold, this delays no other change.
+   *
+   * @internal
+   */
+  public silently(change: () => void): void {
+    this.listeners.silently(change);
+  }
+
+  /**
+   * Tells the listeners if they have not heard of a silent change yet. One that throws is logged.
+   *
+   * @internal
+   */
+  public tell(): void {
+    this.listeners.tell();
   }
 
   public getMerkleTree(): MerkleTree {

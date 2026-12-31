@@ -11,7 +11,10 @@ type Entries = Array<[string, unknown]>;
 
 interface Subject {
   subscribe(listener: (entries: Entries) => void): () => void;
+  /** Runs `change` while the listeners are held. */
   together<T>(change: () => T): T;
+  silently(change: () => void): void;
+  tell(): void;
   /** Takes the server's record of the key. */
   take(key: string): unknown;
   /** A write of this device. */
@@ -20,6 +23,15 @@ interface Subject {
   copies(): number;
 }
 
+const held = <T>(map: { hold(): () => void }, change: () => T): T => {
+  const release = map.hold();
+  try {
+    return change();
+  } finally {
+    release();
+  }
+};
+
 const server = new HLC('server');
 
 const lww = (): Subject => {
@@ -27,7 +39,9 @@ const lww = (): Subject => {
   const copies = jest.spyOn(map, 'entries');
   return {
     subscribe: (listener) => map.subscribe(listener),
-    together: (change) => map.together(change),
+    together: (change) => held(map, change),
+    silently: (change) => map.silently(change),
+    tell: () => map.tell(),
     take: (key) => map.merge(key, { value: 'v', timestamp: server.now() }),
     write: (key) => void map.set(key, 'v'),
     copies: () => copies.mock.calls.length,
@@ -39,7 +53,9 @@ const or = (): Subject => {
   const copies = jest.spyOn(map, 'allKeys');
   return {
     subscribe: (listener) => map.subscribe(listener),
-    together: (change) => map.together(change),
+    together: (change) => held(map, change),
+    silently: (change) => map.silently(change),
+    tell: () => map.tell(),
     take: (key) => {
       const timestamp = server.now();
       return map.apply(key, { value: 'v', timestamp, tag: HLC.toString(timestamp) });
@@ -160,5 +176,70 @@ describe.each([
     expect(calls).toEqual([['a']]);
     map.write('b');
     expect(calls).toEqual([['a'], ['a', 'b']]);
+  });
+
+  it('are not told of silent changes until they are asked to be, and then once', () => {
+    const map = make();
+    const calls = listen(map);
+
+    names(50).forEach((key) => map.silently(() => map.take(key)));
+    expect(calls).toEqual([]);
+
+    map.tell();
+    map.tell();
+    expect(calls).toEqual([names(50)]);
+    expect(map.copies()).toBe(1);
+  });
+
+  it.each(['a write', 'a batch'])('are told of silent changes with %s that follows', (kind) => {
+    const map = make();
+    const calls = listen(map);
+
+    map.silently(() => map.take('a'));
+    if (kind === 'a write') map.write('b');
+    else map.together(() => map.take('b'));
+    expect(calls).toEqual([['a', 'b']]);
+
+    map.tell();
+    expect(calls).toEqual([['a', 'b']]);
+  });
+
+  it('are not told of silent changes by a batch that changed nothing', () => {
+    const map = make();
+    const calls = listen(map);
+
+    map.silently(() => map.take('a'));
+    map.together(() => undefined);
+    expect(calls).toEqual([]);
+
+    map.tell();
+    expect(calls).toEqual([['a']]);
+  });
+
+  it('are told at once of the change after a silent one that threw', () => {
+    const map = make();
+    const calls = listen(map);
+
+    expect(() =>
+      map.silently(() => {
+        map.take('a');
+        throw new Error('a bad record');
+      }),
+    ).toThrow('a bad record');
+    map.write('b');
+    expect(calls).toEqual([['a', 'b']]);
+  });
+
+  it('one that throws when told of silent changes: the others are told, and the caller goes on', () => {
+    const map = make();
+    map.subscribe(() => {
+      throw new Error('a listener throws');
+    });
+    const calls = listen(map);
+
+    map.silently(() => map.take('a'));
+    map.tell();
+
+    expect(calls).toEqual([['a']]);
   });
 });
