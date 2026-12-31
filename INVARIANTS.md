@@ -4169,12 +4169,29 @@ weaker than a test.
   `a_follower_entered_during_a_removal_is_not_lost` (`service/domain/query.rs`); the simulation test
   `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`); on the client
   `packages/client/src/__tests__/openMapSync.test.ts` and `packages/react/src/__tests__/openMaps.test.tsx`;
-  over a real server `tests/integration-rust/open-map.test.ts`.
+  over a real server `tests/integration-rust/open-map.test.ts`. The table below names the mutants
+  each was shown red on.
 - **Violation consequence:** a map stands still or stays empty while the client reports `CONNECTED`; an
   app that writes back what it read there overwrites newer values.
 - **Discovered by:** TODO-1272 (a map opened on an open connection was never asked for, and a map
   without a live query got no changes); SPEC-485.
 - **Status:** decided, **enforced** within the gaps above.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `a_write_around_a_sync_init_is_in_its_snapshot_or_delivered` (`sync.rs`) | (b), (c), order forced with a hook on either side of the snapshot's build, LWW and OR: a write before the init, before the snapshot, before the answer and after it is in the snapshot or delivered. Shown red on the tree without followers and on the one that follows after the snapshot is built | CI (`cargo test`) |
+| `a_second_or_sync_init_is_answered_from_a_fresh_snapshot` (`sync.rs`) | (b): a second OR init at an unchanged epoch shows an add made since the first. Shown red on the tree that rebuilds a session only when the epoch moved | CI (`cargo test`) |
+| `a_connection_that_sent_a_sync_init_receives_the_maps_events_once` (`sync.rs`) | (c): the receivers of a write — a connection that only asked, once also after a second init and beside a query; not the writer; nobody for an init without a connection. Shown red on the trees where only the LWW init follows, that send to the queries' owners and then to the followers, and that send to the writer | CI (`cargo test`) |
+| `a_refused_sync_init_follows_nothing` (`sync.rs`) | (b): an init the policy refuses enters no follower. A guard: the check runs before the handler | CI (`cargo test`) |
+| `a_maps_receivers_are_its_queries_owners_and_its_followers` (`query.rs`) | the receivers through every order of `follow`, `register`, unsubscribe and disconnect; a follower is no query; nothing is left at the end. Shown red on the trees without the clean-up, that drop the entry with the last query, that keep a map on its connection's list, and whose `follow` leaves the cached set | CI (`cargo test`) |
+| `a_map_with_followers_only_fans_out_writes_and_no_replay` (`query.rs`) | the two enqueue decisions. Shown red on the tree whose write asks for a query and on the one whose replay asks for a receiver | CI (`cargo test`) |
+| `the_removals_visit_no_map_of_other_connections` (`query.rs`) | an unsubscribe and a disconnect beside 10,000 maps others follow visit only their connection's own. Shown red on the tree whose removals walk every entry | CI (`cargo test`) |
+| `a_follower_entered_during_a_removal_is_not_lost` (`query.rs`) | the race between `follow` and the removal of the emptied entry, 5,000 rounds. Shown red on the tree that enters the follower after it released the entry's guard | CI (`cargo test`) |
+| `a_disconnect_touches_no_other_connections_sessions` (`sync.rs`) | the end of a connection waits for no other connection's sessions. Shown red on the tree that walks all sessions | CI (`cargo test`) |
+| `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`) | (b), (c) on the in-memory trees: a map opened under a writer, with the other nodes partitioned, ends as stored; so does one on a node that was killed and started again. Its events are applied after the walk, so gap (iii) is not covered. Shown red on the tree without an OR follower | CI (`cargo test --test simulation`) |
+| `openMapSync.test.ts` (`packages/client/src/__tests__`) | (a): one init per map and connection, opened before, in the listeners of, during and after the admission, and again after a reconnect; an init not taken goes on the next connection; the epochs of `TG-MRK-002`. Shown red on the trees whose `registerMap` does not ask, without the mark, that clear the mark at the sync start, that keep the marks or the held maps over the loss | CI (`pnpm test`) |
+| `openMaps.test.tsx` (`packages/react/src/__tests__`) | a page mounted on an open connection, left and entered again. Shown red on the tree whose `registerMap` does not ask | CI (`pnpm test`) |
+| `open-map` (`tests/integration-rust`) | end to end, LWW and OR, over the in-memory store and RocksDB: no query, a late opening, a late query, a query closed and opened again, a writer that does not pause, a reconnect. Every case shown red on the build before followers | CI (`pnpm test:integration-rust`) |
 
 ### TG-AUTHZ-001: A client operation that names a map or a topic is authorized against it, and a journal event reaches a principal only for a map it may read
 
