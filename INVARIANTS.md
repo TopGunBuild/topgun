@@ -652,7 +652,7 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   flush's version (the highest WAL sequence an entry resolves, `0` with no WAL);
   `storage/map_data_store.rs` — `StoreWrite::{Put, Remove}` `seq`, `KeyVersion`, `load_version`,
   `reclaim_record_versions`, `AppliedWatermarks::max_version`, `WatermarkKeeping`.
-- **Enforcing test:** the engine rows — v01 and v03–v12 in
+- **Enforcing test:** the engine rows — v01 and v03–v13 in
   `engine_store_tests.rs::record_versions::{mem,rocksdb}`, over the in-memory and RocksDB engines;
   v02 in `engine_store_tests.rs::record_versions`, over the in-memory engine (crash image) —
   `v01_a_commit_stores_version_rows_in_the_r1_layout`,
@@ -665,7 +665,8 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   `v09_max_version_is_lazy_and_a_malformed_one_refuses_the_open`,
   `v10_a_tenant_drop_removes_the_version_rows_of_its_maps`,
   `v11_version_rows_open_and_0x14_is_still_refused`,
-  `v12_reclaim_drops_rows_at_or_below_the_watermark_only`, and
+  `v12_reclaim_drops_rows_at_or_below_the_watermark_only`,
+  `v13_a_malformed_version_key_does_not_stop_the_reclaim`, and
   `engine_store.rs::sealing_tests::seal_and_unseal_passes_leave_record_versions_byte_identical`;
   the gate per frame kind, `wal/mod.rs::tests::replay_version_gate_discards_a_frame_at_or_below_the_version_isolated`,
   `replay_version_gate_covers_or_crosskind_and_legacy_frames`,
@@ -7646,8 +7647,9 @@ weaker than a test.
   an error, never "not removed". The clean-up (`reclaim_removed`, in the WAL collection tick) drops a
   row more than 30 days after its stamp and, in a map where the last whole walk left more than
   1 000 000 rows, the oldest days beyond that number, never those of today and yesterday. One call
-  walks at most 50 000 rows and goes on where the last one stopped; a walk begins at most once an
-  hour; each row is read again under the commit lock before its delete, at most 1 000 per hold.
+  walks at most 50 000 rows, or 8 MiB of them, and goes on where the last one stopped; a walk begins
+  at most once an hour, or when the clock was set back; each row is read again under the commit lock
+  before its delete, at most 1 000 per hold.
 - **Maintaining code:** `engine_store.rs` — `RecordKey::{encode, decode}`, `PARTITION_THEN_KEY`,
   `partition_range`, `resume_partition`, `scan_from`, `enumerate_leaves`, `visit_records`; for the
   removed keys `removed_row_key`, `decode_removed_value`, `RecordOp::Removed`, `load_removed`,
@@ -7664,8 +7666,9 @@ weaker than a test.
   `s32_partition_then_key_positions_agree_with_engine_key_order` — in
   `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
   engines (`mem`, `redb`, `rocksdb` arms). The removed keys: the module `removed_keys` there
-  (`r01_a_stamped_remove_leaves_its_row_and_no_other_remove_does` to `r11_…`), over the in-memory
-  and RocksDB engines; `b21_a_buffered_remove_answers_its_stamp_and_an_unstamped_one_keeps_it` and
+  (`r01_a_stamped_remove_leaves_its_row_and_no_other_remove_does` to `r14_…`), over the in-memory
+  and RocksDB engines, but for `r02`, `r11` and `r13` (in-memory only) and `r14` (the limits, no
+  engine); `b21_a_buffered_remove_answers_its_stamp_and_an_unstamped_one_keeps_it` and
   `b22_a_put_over_a_buffered_stamped_remove_leaves_a_record_and_no_stamp`
   (`write_behind_batch_tests.rs`); `a_replayed_remove_leaves_the_stamp_of_its_frame`
   (`replay_idempotence_tests.rs`);
@@ -7683,6 +7686,10 @@ weaker than a test.
   That every remove leaves a stamp: only one whose caller hands a stamp over does, and no write path
   of the server does so yet. A remove of a map without an id, a remove replaced in the write buffer
   by a later put, and every remove with `STORAGE_BACKEND=null` leave none.
+  That a map is always brought under its limit: the first walk after a start drops by age and
+  counts, the second applies the limit, so a server restarted more often than hourly does not
+  enforce it. That the clean-up keeps up with any load: it
+  reads at most 50 000 rows per tick, about 10 000 per second.
 - **Discovered by:** SPEC-394b2.
 - **Status:** decided, **enforced**.
 

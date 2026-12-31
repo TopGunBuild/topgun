@@ -477,9 +477,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New metrics, at zero from the start: the gauge `topgun_removed_keys` and the counter
     `topgun_removed_keys_dropped_total`.
   - The rows are not sealed under encryption at rest: they hold keys, which are plain already.
-  - A RocksDB server binary built before this change refuses a data directory that holds such a row
-    (`store format: refusing to open: a key in the reserved keyspace 0x13`, exit 1, changing no
-    record).
+  - Every RocksDB server binary built before this change refuses a data directory that holds such a row
+    (`store format: refusing to open: …`, exit 1, changing no record). The text names the keyspace
+    `0x13` or, by the binary's age, `0x12` or `prune_boundary`.
 - **Changed (on-disk format): the store holds the prune boundary (`TG-OR-010`, `TG-ENG-006`).** One new
   metadata row, `prune_boundary`, is written once a device has confirmed an OR-Map epoch, and by a
   start that finds too many records of removed values. Nothing has to be done on an upgrade. A RocksDB server
