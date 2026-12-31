@@ -7,19 +7,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
  * React 18 added `useSyncExternalStore` as a named export. The package's
  * peer range is `react >= 16.8`, so we cannot assume the export exists.
  * When it does, we use it directly — it returns the cached snapshot
- * synchronously during render (no first-paint loading flash) and re-checks
+ * synchronously during render (no first-paint loading flash), re-checks
  * the snapshot immediately after subscribing (closing the
  * subscribe-in-passive-effect gap), and is tear-free under concurrent
- * rendering. When it does not (React 16.8 / 17), we fall back to a
- * `useState` + `useEffect(subscribe)` shim that preserves the same call
- * signature; the synchronous-snapshot and tearing guarantees simply reduce
- * to the legacy behaviour on those older runtimes.
- *
- * The fallback intentionally mirrors React's own
- * `use-sync-external-store/shim` semantics closely enough for our hooks: it
- * seeds state from `getSnapshot()` (so the first render still reads the
- * cached value), re-reads after subscribing, and re-reads on every store
- * notification.
+ * rendering. When it does not (React 16.8 / 17, which have no concurrent
+ * rendering), we fall back to a shim over `useState` + `useEffect` that keeps
+ * the first two of these.
  */
 
 type Subscribe = (onStoreChange: () => void) => () => void;
@@ -32,28 +25,23 @@ const nativeUSES = (
 ).useSyncExternalStore;
 
 function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () => T): T {
-  // Seed from the snapshot so the first render reflects the cached value,
-  // matching useSyncExternalStore's synchronous-read contract as closely as
-  // a passive-effect shim can.
-  const [snapshot, setSnapshot] = useState<T>(getSnapshot);
-
-  // Keep the latest getSnapshot in a ref so the subscribe effect does not
-  // need it as a dependency (subscribe identity drives re-subscription).
-  const getSnapshotRef = useRef(getSnapshot);
-  getSnapshotRef.current = getSnapshot;
+  // Read in every render: a value kept from the render before may be of another store, and
+  // so of another user.
+  const value = getSnapshot();
+  const rendered = useRef({ value, getSnapshot });
+  rendered.current = { value, getSnapshot };
+  const [, renderAgain] = useState({});
 
   useEffect(() => {
     let mounted = true;
     const checkForUpdates = () => {
       if (!mounted) return;
-      const next = getSnapshotRef.current();
-      // Functional update so we compare against the freshest committed value
-      // and avoid scheduling a render when the snapshot is referentially equal.
-      setSnapshot((prev) => (Object.is(prev, next) ? prev : next));
+      // Against what is on the page: a render for another reason may have read a newer value.
+      const { value, getSnapshot } = rendered.current;
+      if (!Object.is(value, getSnapshot())) renderAgain({});
     };
     const unsubscribe = subscribe(checkForUpdates);
-    // Re-check immediately after subscribing to catch a mutation that landed
-    // between the initial getSnapshot() seed and the subscription taking effect.
+    // The store may have changed between the render and the subscription.
     checkForUpdates();
     return () => {
       mounted = false;
@@ -61,7 +49,7 @@ function fallbackUseSyncExternalStore<T>(subscribe: Subscribe, getSnapshot: () =
     };
   }, [subscribe]);
 
-  return snapshot;
+  return value;
 }
 
 /**
