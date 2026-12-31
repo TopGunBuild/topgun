@@ -32,7 +32,8 @@ export interface UseVectorSearchResult {
 /**
  * React hook for one-shot ANN vector search.
  *
- * Executes a VECTOR_SEARCH request whenever the query vector content changes.
+ * Executes a VECTOR_SEARCH request whenever the query vector content changes, and again on every new
+ * connection: after a login the answer is that of the new user.
  * Uses an element-wise string key to avoid re-firing when a new Float32Array
  * reference is passed with identical values.
  *

@@ -1,6 +1,6 @@
 # topgun-server
 
-The TopGun Rust server. Single binary built on [axum](https://docs.rs/axum) and [tokio](https://tokio.rs); ships the CRDT merge engine, WebSocket sync protocol, BM25 + HNSW search, cluster routing, and the embedded redb storage.
+The TopGun Rust server. Single binary built on [axum](https://docs.rs/axum) and [tokio](https://tokio.rs); ships the CRDT merge engine, WebSocket sync protocol, BM25 + HNSW search, cluster routing, and the embedded RocksDB storage.
 
 Internal workspace crate — depends on [`topgun-core`](../core-rust/) for the CRDT primitives. Not published to crates.io; distribution is the Docker image at `ghcr.io/topgunbuild/topgun-server`.
 
@@ -9,7 +9,7 @@ Internal workspace crate — depends on [`topgun-core`](../core-rust/) for the C
 From the repository root:
 
 ```bash
-# Compile and run with the embedded redb backend (store in ./topgun-data)
+# Compile and run with the embedded RocksDB store (store in ./topgun-data)
 pnpm start:server
 
 # Or directly with cargo
@@ -33,7 +33,7 @@ src/
 │   ├── dispatch/          # PartitionDispatcher — 271-partition routing
 │   ├── middleware/        # Tower middleware (auth, observability, rate-limit)
 │   └── policy/            # ACL / write-validator
-├── storage/               # Backends (redb, null) + eviction + write-behind
+├── storage/               # Backends (RocksDB, null; redb only for the migration) + eviction + write-behind
 ├── cluster/               # Quorum election, membership, failure detection, peer connection
 └── sim/                   # Deterministic in-memory simulation harness (feature `simulation`)
 

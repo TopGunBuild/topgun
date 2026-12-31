@@ -108,13 +108,25 @@ function useQuery<T = any>(
 | Field | Description |
 |---|---|
 | `data` | `QueryResultItem<T>[]` — current rows; each item carries `_key`. |
-| `loading` | True until first result arrives. |
+| `loading` | True until there are rows, an answer or an error, or nobody is left to ask. See [When `loading` ends](#when-loading-ends). |
 | `error` | `Error \| null`. |
 | `lastChange` | Most recent `ChangeEvent<T>` (or `null`). |
 | `changes` | All `ChangeEvent<T>` since the last `clearChanges()`. |
 | `clearChanges` | Resets `changes` and `lastChange`. |
 | `nextCursor` / `hasMore` / `cursorStatus` | Pagination state. |
 | `syncState` | `ReadonlyMap<string, RecordSyncState>` keyed by `_key`. |
+
+#### When `loading` ends
+
+`loading` is `true` from the first render of a query and ends with the first of these:
+
+- **rows**: stored on the device, written by this client, or from the server. A row your client writes while the device is still being read shows at once, but `loading` waits for the other stored rows;
+- **the server's answer**, also when nothing matches, or an error;
+- **nobody is left to ask**: the device has been read, and there is no server, no connection, or the attempt to connect has failed.
+
+It does not come back until the client, the map or the filter changes, also not after a lost connection. So without a connection an empty list with `loading: false` means only that this device has nothing to show for the query. While the client is connected there is no time limit: `loading` waits for a slow server. A login does not end it: after `setAuthToken` on an open connection it stays `true` until the answer, or until the new connection cannot be made.
+
+Once `loading` has ended, an empty list can be shown before the server has answered. The usual case: the query was opened without a connection, and the connection has just come back. To know whether the server has answered, subscribe with the client: `client.query('todos').subscribe((rows, meta) => …)` gives `meta.settled`, which is `true` once the server has answered. See [`{ settled }`](/docs/reference/client#knowing-when-a-result-is-authoritative--subscribe--settled).
 
 Pagination example:
 
@@ -370,7 +382,7 @@ function useHybridSearch(
 
 `null`, an empty text and `enabled: false` search nothing and show nothing.
 
-`loading` is `true` from the first render of a search until it is answered. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
+`loading` is `true` from the first render of a search until it is answered. A search made while the client is still connecting waits for the connection. Without a connection you get the error `Not connected to server`, and the search is made again once there is one. It is also made again on every later connection, so after a login the rows are those the new user may see: the old ones stay until the new answer or its error. `loading` does not come back for that. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
 
 The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 

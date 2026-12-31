@@ -298,7 +298,7 @@ This launches the Vite dev server alongside the Rust server for hot-reload while
 
   <h3 className="text-lg font-semibold text-foreground mb-2">Server Development</h3>
   <p className="text-neutral-600 dark:text-neutral-300 mb-4">
-    To run a prebuilt server without cloning anything, use <code>npx @topgunbuild/server</code> (no Rust toolchain needed). To boot it from the repository root instead: the default backend is embedded redb (durable, on-disk, no separate database to run), and the only prerequisite is a Rust toolchain to compile the binary.
+    To run a prebuilt server without cloning anything, use <code>npx @topgunbuild/server</code> (no Rust toolchain needed). To boot it from the repository root instead: the default backend is embedded RocksDB (durable, on-disk, no separate database to run), and the only prerequisite is a Rust toolchain to compile the binary.
   </p>
   <CodeBlock
     title="terminal"
@@ -702,7 +702,7 @@ While clients are "Local-First", TopGun is backed by a Rust server (single-node 
     <h4 className="font-bold text-foreground">2. Partition Engine</h4>
     <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">In-memory sharding logic that distributes data across the cluster.</p>
     <h4 className="font-bold text-foreground">3. Persistence Layer</h4>
-    <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">Async write-behind to the configured backend (the embedded redb store).</p>
+    <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">Async write-behind to the configured backend (the embedded RocksDB store).</p>
     <h4 className="font-bold text-foreground">4. Pub/Sub Bus</h4>
     <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">Broadcasts updates to other connected clients in real-time.</p>
 
@@ -962,11 +962,11 @@ Most apps treat the network as a requirement: reads block on a fetch, writes fai
 
 ## Setting up IDBAdapter
 
-Pass a `new IDBAdapter()` to the client constructor. The adapter persists the CRDT state to IndexedDB in the browser. No configuration needed — the database name is derived from the client's `nodeId`.
+Pass a `new IDBAdapter()` to the client constructor. The adapter persists the CRDT state to IndexedDB in the browser. No configuration needed: the database opens by itself when the client is created, and it is named `topgun_offline_db`. See [how to choose another name](/docs/reference/adapters#choosing-the-database-name).
 
 
 
-Once the client has started, writes survive a page reload. On the next load, the in-memory state is rebuilt from IndexedDB before the server connection is attempted — so your app renders instantly from local state.
+Writes survive a page reload. On the next load your app shows what is stored on the device, without waiting for the server.
 
 ---
 
@@ -1201,17 +1201,17 @@ The agent reads `llms-full.txt`, sees the canonical hook-first snippet, and prod
 
 **User (one correction):**
 
-> The checkbox isn't persisting after reload. The `update` call looks right — make sure `await client.start()` runs before the component mounts, not inside it.
+> While the tasks are still loading, the list looks empty. Show "Loading…" until they are there.
 
 **Agent (correction):**
 
-The agent moves `await client.start()` to module scope (before the component function), which is already correct in the example above. With `await client.start()` at module level, the client is connected before the first render, and `update` calls go through immediately.
+The agent takes `loading` from `useQuery` as well and adds `if (loading) return <p>Loading…</p>;` before the list. `loading` ends with the first tasks or with the server's answer, also when there are none, and without a connection once the device has been read.
 
 **Result:** Working app in under five minutes. Data persists across reloads via IndexedDB and syncs across browser tabs in real time.
 
 ---
 
-**Why this works reliably:** The `llms-full.txt` bundle gives the agent ~120 KB of accurate TopGun API documentation in its context window. Agents don't need to be pre-trained on TopGun — they just need accurate docs at the start of the session.
+**Why this works reliably:** The `llms-full.txt` bundle gives the agent about 200 KB of accurate TopGun API documentation in its context window. Agents don't need to be pre-trained on TopGun — they just need accurate docs at the start of the session.
 
   <a href="/docs/guides/mcp-server" className="group flex flex-col gap-1 px-6 py-4 rounded-lg border border-card-border hover:border-neutral-400 dark:hover:border-neutral-700 transition-colors">
     <span className="text-xs text-neutral-500">Previous</span>
@@ -2777,13 +2777,25 @@ function useQuery<T = any>(
 | Field | Description |
 |---|---|
 | `data` | `QueryResultItem<T>[]` — current rows; each item carries `_key`. |
-| `loading` | True until first result arrives. |
+| `loading` | True until there are rows, an answer or an error, or nobody is left to ask. See [When `loading` ends](#when-loading-ends). |
 | `error` | `Error \| null`. |
 | `lastChange` | Most recent `ChangeEvent<T>` (or `null`). |
 | `changes` | All `ChangeEvent<T>` since the last `clearChanges()`. |
 | `clearChanges` | Resets `changes` and `lastChange`. |
 | `nextCursor` / `hasMore` / `cursorStatus` | Pagination state. |
 | `syncState` | `ReadonlyMap<string, RecordSyncState>` keyed by `_key`. |
+
+#### When `loading` ends
+
+`loading` is `true` from the first render of a query and ends with the first of these:
+
+- **rows**: stored on the device, written by this client, or from the server. A row your client writes while the device is still being read shows at once, but `loading` waits for the other stored rows;
+- **the server's answer**, also when nothing matches, or an error;
+- **nobody is left to ask**: the device has been read, and there is no server, no connection, or the attempt to connect has failed.
+
+It does not come back until the client, the map or the filter changes, also not after a lost connection. So without a connection an empty list with `loading: false` means only that this device has nothing to show for the query. While the client is connected there is no time limit: `loading` waits for a slow server. A login does not end it: after `setAuthToken` on an open connection it stays `true` until the answer, or until the new connection cannot be made.
+
+Once `loading` has ended, an empty list can be shown before the server has answered. The usual case: the query was opened without a connection, and the connection has just come back. To know whether the server has answered, subscribe with the client: `client.query('todos').subscribe((rows, meta) => …)` gives `meta.settled`, which is `true` once the server has answered. See [`{ settled }`](/docs/reference/client#knowing-when-a-result-is-authoritative--subscribe--settled).
 
 Pagination example:
 
@@ -3032,7 +3044,7 @@ function useHybridSearch(
 
 `null`, an empty text and `enabled: false` search nothing and show nothing.
 
-`loading` is `true` from the first render of a search until it is answered. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
+`loading` is `true` from the first render of a search until it is answered. A search made while the client is still connecting waits for the connection. Without a connection you get the error `Not connected to server`, and the search is made again once there is one. It is also made again on every later connection, so after a login the rows are those the new user may see: the old ones stay until the new answer or its error. `loading` does not come back for that. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
 
 The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
 
@@ -3671,7 +3683,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-client.start(); // non-await: lazy init, do NOT await
 
 function App() {
   return (
@@ -3719,7 +3730,7 @@ const client = new TopGunClient({
 ## Add real-time sync
 
 ```bash
-pnpm start:server   # embedded redb backend, zero-config
+pnpm start:server   # embedded storage, zero-config
 ```
 
 ```tsx
@@ -3753,7 +3764,7 @@ client.setAuthToken(jwt);
 
 ## Common pitfalls
 
-- Do NOT `await client.start()` — lazy init; calling `await` is incorrect
+- The storage opens by itself when the client is created: there is nothing to start or to await first
 - Use `record._key` (not `record.id`) to identify records in mutation callbacks
 - `useMutation` requires the generic param `<T>` for type-safety: `useMutation<Todo>('todos')`
 - IndexedDB only persists when `IDBAdapter` is wired in `new TopGunClient({ storage: new IDBAdapter() })`

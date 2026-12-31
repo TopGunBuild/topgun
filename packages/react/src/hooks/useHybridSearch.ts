@@ -32,7 +32,8 @@ export interface UseHybridSearchResult {
 /**
  * React hook for one-shot tri-hybrid search (exact + fullText + semantic via RRF).
  *
- * Executes a HYBRID_SEARCH request whenever the relevant inputs change.
+ * Executes a HYBRID_SEARCH request whenever the relevant inputs change, and again on every new
+ * connection: after a login the answer is that of the new user.
  * Options are compared by content: a new array or object with the same values does not
  * search again.
  *

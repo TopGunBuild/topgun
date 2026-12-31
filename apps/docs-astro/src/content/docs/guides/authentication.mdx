@@ -67,9 +67,7 @@ export const tokenProviderCode = `// The provider must return a valid JWT or nul
 tgClient.setAuthTokenProvider(async () => {
   const token = await yourAuthProvider.getToken();
   return token ?? null;
-});
-
-await tgClient.start();`;
+});`;
 
 <div className="not-prose">
   <CodeBlock title="src/lib/topgun.ts" language="typescript" code={tokenProviderCode} />

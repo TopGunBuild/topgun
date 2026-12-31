@@ -118,6 +118,7 @@ describe('rendering on a server', () => {
     ['useSyncState', 'synced', 'local-only', (client) => client.getMap('m').set('k', 1)],
     ['useMapWithSyncState', '0', '1', (client) => client.getMap('m').set('k', 1)],
     ['useORMapWithSyncState', '0', '1', (client) => client.getORMap('o').add('k', 1)],
+    ['useQuery', '0 loading fine', '0 done fine', (client) => client.close()],
     ['useSearch', '0 loading fine', '0 done fine', (client) => client.close()],
     ['useHybridSearchSubscribe', '0 loading fine', '0 done fine', (client) => client.close()],
   ])(

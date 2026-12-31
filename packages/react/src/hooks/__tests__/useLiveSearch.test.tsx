@@ -1,12 +1,11 @@
 /** @jest-environment-options {"customExportConditions": ["node", "node-addons"]} */
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { randomUUID, webcrypto } from 'crypto';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import React from 'react';
 import ts from 'typescript';
-import { TextEncoder as NodeTextEncoder } from 'util';
-import { deserialize, Predicates, serialize } from '@topgunbuild/core';
+import { emptyStorage, FakeSocket } from '../../__tests__/helpers/fakeServer';
+import { Predicates } from '@topgunbuild/core';
 import type { TopGunClient } from '@topgunbuild/client';
 
 /**
@@ -14,60 +13,7 @@ import type { TopGunClient } from '@topgunbuild/client';
  * fake, whose other end the tests play. Every render is recorded.
  */
 
-// What a browser has and the browser-like test environment lacks.
-if (!('TextEncoder' in globalThis)) {
-  Object.defineProperty(globalThis, 'TextEncoder', { value: NodeTextEncoder });
-}
-if (typeof globalThis.crypto?.randomUUID !== 'function') {
-  const getRandomValues = webcrypto.getRandomValues.bind(webcrypto);
-  Object.defineProperty(globalThis, 'crypto', { value: { randomUUID, getRandomValues } });
-}
-
 /* eslint-disable @typescript-eslint/no-explicit-any -- frames of every type, read field by field */
-class FakeSocket {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSED = 3;
-  static last: FakeSocket;
-  /** While set, no connection opens. */
-  static down = false;
-  static frames: any[] = [];
-
-  readyState = FakeSocket.CONNECTING;
-  binaryType = 'blob';
-  onopen?: () => void;
-  onmessage?: (event: { data: ArrayBuffer }) => void;
-  onclose?: (event: { code: number; reason: string }) => void;
-
-  constructor(readonly url: string) {
-    FakeSocket.last = this;
-    setTimeout(() => {
-      if (FakeSocket.down) return this.close();
-      this.readyState = FakeSocket.OPEN;
-      this.onopen?.();
-    }, 1);
-  }
-
-  send(data: Uint8Array): void {
-    const frame = deserialize<any>(data);
-    FakeSocket.frames.push(frame);
-    if (frame.type === 'DEVICE_HELLO') {
-      setTimeout(() => this.say({ type: 'DEVICE_ACK', deviceId: 'device' }), 1);
-    }
-  }
-
-  close(): void {
-    if (this.readyState === FakeSocket.CLOSED) return;
-    this.readyState = FakeSocket.CLOSED;
-    this.onclose?.({ code: 1006, reason: '' });
-  }
-
-  say(message: unknown): void {
-    this.onmessage?.({ data: new Uint8Array(serialize(message)).buffer });
-  }
-}
-(globalThis as any).WebSocket = FakeSocket;
-
 const { TopGunClient: Client } =
   jest.requireActual<typeof import('@topgunbuild/client')>('@topgunbuild/client');
 const { TopGunProvider, useHybridSearch, useHybridSearchSubscribe, useQuery, useSearch } =
@@ -89,15 +35,7 @@ let client: TopGunClient;
 let mapName: string;
 
 function connect(to: { serverUrl?: string } = { serverUrl: 'ws://fake/ws' }): void {
-  const none = async () => undefined;
-  const empty = async () => [];
-  const storage = {
-    ...{ initialize: none, close: none, get: none, put: none, remove: none, getMeta: none },
-    ...{ setMeta: none, batchPut: none, markOpsSynced: none, deleteOp: none },
-    ...{ appendOpLog: async () => 1, commitWrite: async () => 1 },
-    ...{ getPendingOps: empty, getAllKeys: empty, getAllMetaKeys: empty },
-  };
-  client = new Client({ ...to, storage: storage as any });
+  client = new Client({ ...to, storage: emptyStorage() });
 }
 
 const pass = (ms: number) =>

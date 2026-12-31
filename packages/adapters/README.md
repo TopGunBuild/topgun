@@ -17,10 +17,9 @@ import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
 
 const client = new TopGunClient({
-  storage: new IDBAdapter('my-app'),   // database name
+  storage: new IDBAdapter(),
   // serverUrl: 'ws://localhost:8080', // optional
 });
-client.start();
 ```
 
 ## `IDBAdapter`
@@ -28,7 +27,15 @@ client.start();
 Non-blocking IndexedDB adapter. Operations queue in memory and replay once the database is ready, so the UI can render immediately without waiting for IDB to open (typically 50–500ms on first visit).
 
 ```typescript
-new IDBAdapter(databaseName: string)
+new IDBAdapter()
+```
+
+The database opens when you create the client, and it is named `topgun_offline_db`. To use another name, call `initialize()` before you create the client:
+
+```typescript
+const adapter = new IDBAdapter();
+adapter.initialize('my-app');
+const client = new TopGunClient({ storage: adapter });
 ```
 
 The adapter creates three object stores:
@@ -37,16 +44,7 @@ The adapter creates three object stores:
 - `op_log` — append-only operation log (auto-incrementing id)
 - `meta_store` — metadata (sync cursors, schema versions, etc.)
 
-### Waiting for initialization (rare)
-
-By default, the adapter is fire-and-forget. If you specifically need to ensure persistence is online (e.g., before importing a backup), use:
-
-```typescript
-const adapter = new IDBAdapter('my-app');
-const client = new TopGunClient({ storage: adapter });
-client.start();
-await adapter.waitForReady();   // optional — blocks until openDB resolves
-```
+Reads and writes wait until the database is open. To find out whether it could be opened, see [`start()`](https://topgun.build/docs/reference/client#start) of the client.
 
 ## Browser support
 

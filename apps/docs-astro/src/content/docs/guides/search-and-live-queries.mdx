@@ -117,8 +117,6 @@ const client = new TopGunClient({
   storage: new IDBAdapter(),
 });
 
-await client.start();
-
 const handle = client.query('orders', {
   where: { status: 'pending' },
   sort: { createdAt: 'desc' },
@@ -317,8 +315,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-
-await client.start();
 
 client.getMap<string, Article>('articles').set('intro', {
   title: 'Machine learning, briefly',

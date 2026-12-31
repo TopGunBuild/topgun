@@ -22,7 +22,9 @@ const WAITING: LiveSearch = { results: [], loading: true, error: null };
 
 // By name, not by the client's enum: this package takes only types from the client.
 const ANSWER_DUE = ['CONNECTING', 'AUTHENTICATING', 'SYNCING', 'CONNECTED'];
-const isAnswerDue = (client: TopGunClient) => ANSWER_DUE.includes(client.getConnectionState());
+// A test's own client may tell no state: nobody is asked there.
+export const isAnswerDue = (client: TopGunClient) =>
+  ANSWER_DUE.includes(client.getConnectionState?.());
 
 /**
  * One live search handle for each (client, map, text, options): made in an effect, and

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import {
   QueryFilter,
   QueryResultItem,
@@ -7,13 +7,136 @@ import {
   CursorStatus,
   PaginationInfo,
 } from '@topgunbuild/client';
-import type { RecordSyncState } from '@topgunbuild/client';
+import type { RecordSyncState, TopGunClient } from '@topgunbuild/client';
 import { useClient } from './useClient';
 import { filterKeyOf } from './internal/filterKey';
 import { useExternalStore } from './internal/useExternalStore';
+import { isAnswerDue } from './internal/useLiveSearch';
 
 const EMPTY_SYNC_STATE: ReadonlyMap<string, RecordSyncState> = new Map();
-const EMPTY_DATA: QueryResultItem<unknown>[] = [];
+/**
+ * What one render shows of the query. In one object, so that all of it changes in one render, and
+ * all of it is of the same client, map and filter.
+ */
+interface Shown<T> {
+  data: QueryResultItem<T>[];
+  loading: boolean;
+  error: Error | null;
+  changes: ChangeEvent<T>[];
+  lastChange: ChangeEvent<T> | null;
+  page: PaginationInfo;
+  syncState: ReadonlyMap<string, RecordSyncState>;
+}
+
+/** Tells the options' callbacks of the changes. */
+function tell<T>(options: UseQueryOptions<T>, changes: ChangeEvent<T>[]): void {
+  for (const change of changes) {
+    const { type, key, value, previousValue } = change;
+    options.onChange?.(change);
+    if (type === 'add' && value !== undefined) options.onAdd?.(key, value);
+    if (type === 'update' && value !== undefined && previousValue !== undefined) {
+      options.onUpdate?.(key, value, previousValue);
+    }
+    if (type === 'remove' && previousValue !== undefined) options.onRemove?.(key, previousValue);
+  }
+}
+
+/**
+ * Makes the handle of a query and the store that tells what to show of it. client.query() is a
+ * pure constructor: the server is asked by handle.subscribe(), within the store's subscribe. A
+ * throw of it is shown as `error`.
+ *
+ * @param options - the options of the latest render, read when a change comes
+ */
+function openQuery<T>(
+  client: TopGunClient,
+  mapName: string,
+  query: QueryFilter,
+  options: { current: UseQueryOptions<T> | undefined },
+) {
+  let shown: Shown<T> = {
+    ...{ data: [], loading: true, error: null, changes: [], lastChange: null },
+    ...{ page: { hasMore: false, cursorStatus: 'none' }, syncState: EMPTY_SYNC_STATE },
+  };
+  let handle: QueryHandle<T> | undefined;
+  try {
+    handle = client.query<T>(mapName, query);
+  } catch (err) {
+    shown.loading = false;
+    shown.error = err instanceof Error ? err : new Error(String(err));
+  }
+
+  let settled = false;
+  // The device was read, or the server's rows are there: before that an own write may stand alone.
+  let localReadEnded = false;
+  // Set while the hook shows this query.
+  let notify: (() => void) | undefined;
+  const show = (part: Partial<Shown<T>>) => {
+    shown = { ...shown, ...part };
+    notify?.();
+  };
+
+  const getShown = (): Shown<T> => {
+    // The handle's own list, when it has one: a test's own handle may only tell its lists.
+    const data = handle?.getSnapshot?.() ?? shown.data;
+    // Until there is something to show, or nobody left who may still answer. Once ended it stays
+    // so: a new connection asks again, but the user has seen the end.
+    const loading =
+      shown.loading &&
+      !shown.error &&
+      !settled &&
+      !(localReadEnded && (data.length > 0 || !isAnswerDue(client)));
+    if (data !== shown.data || loading !== shown.loading) shown = { ...shown, data, loading };
+    return shown;
+  };
+
+  const subscribe = (onChange: () => void) => {
+    if (!handle) return () => {};
+    notify = onChange;
+    // A test's own handle and client may lack all but the first two.
+    const stops = [
+      handle.subscribe((data, meta) => {
+        settled ||= meta?.settled === true;
+        localReadEnded = true;
+        if (typeof handle.getSnapshot === 'function') notify?.();
+        else show({ data });
+      }),
+      handle.onDelta((added) => {
+        // The handle holds changes back too until then, and tells them before the list.
+        localReadEnded = true;
+        const changes = [...shown.changes, ...added].slice(-(options.current?.maxChanges ?? 1000));
+        show({ changes, lastChange: added[added.length - 1] ?? shown.lastChange });
+        if (options.current) tell(options.current, added);
+      }),
+      handle.onPaginationChange?.((page) => show({ page })),
+      handle.onSyncStateChange?.((syncState) => show({ syncState })),
+      handle.onError?.((error) => {
+        if (error !== shown.error) show({ error });
+      }),
+      client.onConnectionStateChange?.(onChange),
+    ];
+    const end = () => {
+      localReadEnded = true;
+      notify?.();
+    };
+    // A read that failed gives no list.
+    handle.whenLocalRead?.().then(end, end);
+    return () => {
+      notify = undefined;
+      stops.forEach((stop) => stop?.());
+    };
+  };
+
+  return {
+    subscribe,
+    getShown,
+    clearChanges: () => show({ changes: [], lastChange: null }),
+    // Not for a query the hook shows no more, whose client may be that of another user.
+    loadMore: async () => {
+      if (notify && shown.page.hasMore) await handle?.loadMore?.();
+    },
+  };
+}
 
 /**
  * Options for useQuery change callbacks.
@@ -41,7 +164,11 @@ export interface UseQueryOptions<T> {
 export interface UseQueryResult<T> {
   /** Current data array */
   data: QueryResultItem<T>[];
-  /** Loading state */
+  /**
+   * True while the device is being read, and then while the server's answer is on its way and
+   * there is nothing to show. It ends with rows, the server's answer, an error, or when nobody is
+   * left to ask, and does not come back until the query changes.
+   */
   loading: boolean;
   /** Error if query failed */
   error: Error | null;
@@ -133,237 +260,29 @@ export function useQuery<T = any>(
   // We serialize the query to use it as a stable dependency.
   const queryJson = filterKeyOf(query);
 
-  // Construct the handle in render, memoized by [client, mapName, queryJson].
-  // client.query() is a pure constructor — it only news up a QueryHandle; the
-  // server subscription is activated by handle.subscribe(), which runs inside
-  // useExternalStore's subscribe. Memoizing keeps the handle identity stable so
-  // the store subscription is not torn down on unrelated re-renders. A throw
-  // during construction is captured (not propagated) and surfaced as `error`,
-  // matching the prior effect-based error contract.
-  const { handle, constructError } = useMemo<{
-    handle: QueryHandle<T> | null;
-    constructError: Error | null;
-  }>(
-    () => {
-      try {
-        return { handle: client.query<T>(mapName, query), constructError: null };
-      } catch (err) {
-        return {
-          handle: null,
-          constructError: err instanceof Error ? err : new Error(String(err)),
-        };
-      }
-    },
+  // In a ref: the options are new in every render, and that must not make the query anew.
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+
+  // Made in render and kept while the query stays the same, so the subscription is not torn down
+  // on unrelated re-renders, and the first render shows what the handle already holds.
+  const store = useMemo(
+    () => openQuery<T>(client, mapName, query, optionsRef),
     // queryJson is the serialized form of `query`; depending on the `query`
     // object identity would re-create the handle every render.
     [client, mapName, queryJson],
   );
+  const shown = useExternalStore(store.subscribe, store.getShown);
 
-  // ---- data + loading via useSyncExternalStore ----------------------------
-  // The handle exposes synchronous, referentially-stable accessors
-  // (getSnapshot / getSnapshotMeta). When present, the first render returns the
-  // currently-cached results with loading derived synchronously — no
-  // {loading:true, data:[]} flash when local data already exists. A
-  // hook-local cache mirrors the handle for the rare path where a handle does
-  // not expose getSnapshot (kept referentially stable to satisfy the
-  // useSyncExternalStore contract).
-  const dataCacheRef = useRef<{ value: QueryResultItem<T>[]; settled: boolean; emitted: boolean }>({
-    value: EMPTY_DATA as QueryResultItem<T>[],
-    settled: false,
-    emitted: false,
-  });
-  // Reset the local cache when the handle identity changes (new query).
-  const lastHandleRef = useRef<QueryHandle<T> | null>(null);
-  if (lastHandleRef.current !== handle) {
-    lastHandleRef.current = handle;
-    dataCacheRef.current = {
-      value: EMPTY_DATA as QueryResultItem<T>[],
-      settled: false,
-      emitted: false,
-    };
-  }
+  const { hasMore } = shown.page;
+  const loadMore = useCallback(() => store.loadMore(), [store, hasMore]);
 
-  const subscribeData = useCallback(
-    (onChange: () => void) => {
-      // handle.subscribe both activates the server subscription and delivers
-      // the latest sorted results. We mirror them into the local cache (for
-      // handles without getSnapshot) and notify React.
-      if (!handle) return () => {};
-      return handle.subscribe((results, meta) => {
-        dataCacheRef.current = {
-          value: results as QueryResultItem<T>[],
-          settled: meta?.settled ?? dataCacheRef.current.settled,
-          emitted: true,
-        };
-        onChange();
-      });
-    },
-    [handle],
-  );
-
-  const getData = useCallback((): QueryResultItem<T>[] => {
-    if (handle && typeof handle.getSnapshot === 'function') {
-      return handle.getSnapshot() as QueryResultItem<T>[];
-    }
-    return dataCacheRef.current.value;
-  }, [handle]);
-
-  const data = useExternalStore(subscribeData, getData);
-
-  // ---- error: construction errors surface synchronously; a server error on
-  // the handle (QueryHandle.onError) lands in the runtime slot. The rows stay
-  // in `data` while either is set.
-  const [runtimeError, setRuntimeError] = useState<Error | null>(null);
-  const error = constructError ?? runtimeError;
-
-  const loading = useMemo(() => {
-    // An answered query is not loading, even when the answer is an error.
-    if (error) return false;
-    if (handle && typeof handle.getSnapshotMeta === 'function') {
-      return !handle.getSnapshotMeta().hasEmitted;
-    }
-    return !dataCacheRef.current.emitted;
-    // `data` is included so loading re-derives after each emission for the
-    // fallback path; the getSnapshotMeta path is also re-read per render.
-  }, [handle, error, data]);
-
-  // ---- change accumulation (genuine reducer over a push stream) -----------
-  const [changes, setChanges] = useState<ChangeEvent<T>[]>([]);
-  const [lastChange, setLastChange] = useState<ChangeEvent<T> | null>(null);
-
-  // ---- pagination ----------------------------------------------------------
-  const [paginationInfo, setPaginationInfo] = useState<PaginationInfo>({
-    hasMore: false,
-    cursorStatus: 'none',
-  });
-
-  // ---- per-record sync state ----------------------------------------------
-  const [syncState, setSyncState] =
-    useState<ReadonlyMap<string, RecordSyncState>>(EMPTY_SYNC_STATE);
-
-  const clearChanges = useCallback(() => {
-    setChanges([]);
-    setLastChange(null);
-  }, []);
-
-  // Stable loadMore that always routes to the current handle.
-  const loadMore = useCallback((): Promise<void> => {
-    if (!handle || !paginationInfo.hasMore || typeof handle.loadMore !== 'function') {
-      return Promise.resolve();
-    }
-    return handle.loadMore();
-  }, [handle, paginationInfo.hasMore]);
-
-  // Keep latest options in a ref so the side-effect wiring does not re-run when
-  // only callback identities change.
-  const optionsRef = useRef(options);
-  optionsRef.current = options;
-
-  // Side-effecting extras: change accumulation, pagination, options callbacks,
-  // and per-record sync state. These are genuine side effects (accumulation /
-  // external callbacks) so they remain effect-based; useExternalStore handles
-  // unmount safety, so there is no isMounted ref. Re-runs only on handle change.
-  useEffect(() => {
-    // Reset accumulation when the query (handle) changes.
-    setChanges([]);
-    setLastChange(null);
-    setRuntimeError(null);
-
-    if (!handle) return;
-
-    const noop = () => {};
-    const unsubscribeChanges = handle.onDelta((newChanges) => {
-      const maxChanges = optionsRef.current?.maxChanges ?? 1000;
-
-      setChanges((prev) => {
-        const combined = [...prev, ...newChanges];
-        if (combined.length > maxChanges) {
-          return combined.slice(-maxChanges);
-        }
-        return combined;
-      });
-
-      if (newChanges.length > 0) {
-        setLastChange(newChanges[newChanges.length - 1]);
-      }
-
-      const opts = optionsRef.current;
-      if (opts) {
-        for (const change of newChanges) {
-          opts.onChange?.(change);
-
-          switch (change.type) {
-            case 'add':
-              if (change.value !== undefined) {
-                opts.onAdd?.(change.key, change.value);
-              }
-              break;
-            case 'update':
-              if (change.value !== undefined && change.previousValue !== undefined) {
-                opts.onUpdate?.(change.key, change.value, change.previousValue);
-              }
-              break;
-            case 'remove':
-              if (change.previousValue !== undefined) {
-                opts.onRemove?.(change.key, change.previousValue);
-              }
-              break;
-          }
-        }
-      }
-    });
-
-    // onPaginationChange / onSyncStateChange / onError always exist on the real
-    // QueryHandle; guard for partial test handles that omit them.
-    const unsubscribePagination =
-      typeof handle.onPaginationChange === 'function'
-        ? handle.onPaginationChange((info) => {
-            setPaginationInfo(info);
-          })
-        : noop;
-
-    const unsubscribeSyncState =
-      typeof handle.onSyncStateChange === 'function'
-        ? handle.onSyncStateChange((snapshot) => {
-            setSyncState(snapshot);
-          })
-        : noop;
-
-    const unsubscribeError =
-      typeof handle.onError === 'function'
-        ? handle.onError((queryError) => {
-            setRuntimeError(queryError);
-          })
-        : noop;
-
-    return () => {
-      unsubscribeChanges();
-      unsubscribePagination();
-      unsubscribeSyncState();
-      unsubscribeError();
-    };
-    // mapName + queryJson are included so the change-accumulation reset fires
-    // whenever the query identity changes — even if a (test) client reuses the
-    // same handle object across queries. A real client returns a fresh handle,
-    // so `handle` alone would also suffice there.
-  }, [handle, mapName, queryJson]);
-
-  return useMemo(
-    () => ({
-      data,
-      loading,
-      error,
-      lastChange,
-      changes,
-      clearChanges,
-      nextCursor: paginationInfo.nextCursor,
-      hasMore: paginationInfo.hasMore,
-      cursorStatus: paginationInfo.cursorStatus,
-      syncState,
-      loadMore,
-    }),
-    [data, loading, error, lastChange, changes, clearChanges, paginationInfo, syncState, loadMore],
-  );
+  return useMemo(() => {
+    const { page, ...rest } = shown;
+    const { nextCursor, hasMore, cursorStatus } = page;
+    const { clearChanges } = store;
+    return { ...rest, nextCursor, hasMore, cursorStatus, clearChanges, loadMore };
+  }, [shown, store, loadMore]);
 }
 
 // Re-export the type so consumers can `import type { RecordSyncState } from '@topgunbuild/react'`.

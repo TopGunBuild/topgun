@@ -34,7 +34,7 @@ Most apps treat the network as a requirement: reads block on a fetch, writes fai
 
 ## Setting up IDBAdapter
 
-Pass a `new IDBAdapter()` to the client constructor. The adapter persists the CRDT state to IndexedDB in the browser. No configuration needed — the database name is derived from the client's `nodeId`.
+Pass a `new IDBAdapter()` to the client constructor. The adapter persists the CRDT state to IndexedDB in the browser. No configuration needed: the database opens by itself when the client is created, and it is named `topgun_offline_db`. See [how to choose another name](/docs/reference/adapters#choosing-the-database-name).
 
 export const setupCode = `import { TopGunClient } from '@topgunbuild/client';
 import { IDBAdapter } from '@topgunbuild/adapters';
@@ -42,15 +42,13 @@ import { IDBAdapter } from '@topgunbuild/adapters';
 export const client = new TopGunClient({
   serverUrl: 'ws://your-server.example.com',
   storage: new IDBAdapter(),   // zero-arg: persists to IndexedDB automatically
-});
-
-await client.start();`;
+});`;
 
 <div className="not-prose">
   <CodeBlock title="src/lib/topgun.ts" language="typescript" code={setupCode} />
 </div>
 
-Once the client has started, writes survive a page reload. On the next load, the in-memory state is rebuilt from IndexedDB before the server connection is attempted — so your app renders instantly from local state.
+Writes survive a page reload. On the next load your app shows what is stored on the device, without waiting for the server.
 
 ---
 
@@ -62,15 +60,15 @@ Use the `useSyncState` hook to get per-record sync status, or listen to the clie
 
 export const syncStateCode = `import { useSyncState } from '@topgunbuild/react';
 
-// 'synced' | 'pending' | 'conflict' | 'offline'
+// 'synced' | 'pending' | 'local-only' | 'conflicted'
 function SyncBadge({ mapName, itemKey }: { mapName: string; itemKey: string }) {
   const state = useSyncState(mapName, itemKey);
 
   const labels = {
     synced: 'Saved',
     pending: 'Saving...',
-    conflict: 'Conflict',
-    offline: 'Offline',
+    'local-only': 'Offline',
+    conflicted: 'Not saved',
   };
 
   return (
@@ -159,8 +157,6 @@ import { IDBAdapter } from '@topgunbuild/adapters';
 const client = new TopGunClient({
   storage: new IDBAdapter(),
 });
-
-await client.start();
 
 // All reads and writes go to local IndexedDB only
 const prefs = client.getMap('user-preferences');

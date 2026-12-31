@@ -26,7 +26,6 @@ const client = new TopGunClient({
   serverUrl: 'ws://localhost:8080',
   storage: new IDBAdapter(),
 });
-client.start(); // non-await: lazy init, do NOT await
 
 function App() {
   return (
@@ -82,7 +81,7 @@ const client = new TopGunClient({
 ## Add real-time sync
 
 ```bash
-pnpm start:server   # embedded redb backend, zero-config
+pnpm start:server   # embedded storage, zero-config
 ```
 
 ```tsx
@@ -118,7 +117,7 @@ client.setAuthToken(jwt);
 
 ## Common pitfalls
 
-- Do NOT `await client.start()` — lazy init; calling `await` is incorrect
+- The storage opens by itself when the client is created: there is nothing to start or to await first
 - Use `record._key` (not `record.id`) to identify records in mutation callbacks
 - `useMutation` requires the generic param `<T>` for type-safety: `useMutation<Todo>('todos')`
 - IndexedDB only persists when `IDBAdapter` is wired in `new TopGunClient({ storage: new IDBAdapter() })`

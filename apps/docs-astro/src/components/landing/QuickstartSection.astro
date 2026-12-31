@@ -19,7 +19,6 @@ const code = `<span style="${warn}">import</span> &#123; <span style="${accent}"
 <span style="${warn}">const</span> client = <span style="${warn}">new</span> <span style="${accent}">TopGunClient</span>(&#123;
   storage: <span style="${warn}">new</span> <span style="${accent}">IDBAdapter</span>(),
 &#125;);
-client.<span style="${accent}">start</span>();
 
 <span style="${dim}">// 2. read — reactive, local, instant</span>
 <span style="${warn}">const</span> todos = client.<span style="${accent}">getMap</span>(<span style="${accent}">'todos'</span>);
@@ -32,7 +31,7 @@ const steps = [
   {
     n: '01',
     title: 'Connect',
-    body: 'Construct the client with a storage adapter, then call start() once to wire up IndexedDB. No server required for local-first apps — add a serverUrl later when you want sync.',
+    body: 'Construct the client with a storage adapter; IndexedDB opens by itself. No server required for local-first apps — add a serverUrl later when you want sync.',
   },
   {
     n: '02',

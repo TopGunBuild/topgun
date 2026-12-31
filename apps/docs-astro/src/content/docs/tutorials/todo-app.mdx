@@ -120,10 +120,6 @@ import { TopGunProvider } from '@topgunbuild/react';
 import App, { client } from './App';
 import './index.css';
 
-// Start the client so IndexedDB initializes and queued writes can persist.
-// Non-blocking — UI renders immediately, persistence drains in the background.
-client.start();
-
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <TopGunProvider client={client}>
@@ -136,7 +132,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
 Key points:
 - `IDBAdapter` persists data to IndexedDB so todos survive page refreshes
 - `TopGunProvider` makes the client available to all React hooks
-- `client.start()` is non-blocking — the UI renders immediately, IndexedDB initializes lazily and queued writes drain in the background
+- The UI renders immediately: IndexedDB opens in the background, and reads and writes wait in line until it is open
 
 ---
 
