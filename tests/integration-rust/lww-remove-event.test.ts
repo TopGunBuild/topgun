@@ -83,7 +83,7 @@ describe('Integration: an LWW delete reaches other online clients', () => {
     return client;
   };
 
-  /** Opens the map and registers a live query, which routes the map's SERVER_EVENTs here. */
+  /** Opens the map and a live query on it; once the query has settled the map's events come. */
   const subscribed = async (client: TopGunClient, mapName: string) => {
     const map = client.getMap<string, string>(mapName);
     const query = client.query(mapName, {});
