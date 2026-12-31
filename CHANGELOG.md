@@ -130,6 +130,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
   until the connection ended.
+- **Fixed (server): nothing of a closed connection stays behind (`TG-WS-005`).** When a client went away
+  while the server was still busy with its requests, a lock it had just asked for could stay taken with
+  nobody holding it, for good if it had no `ttl`, and a subscription or the state of a sync could stay in
+  memory until the restart. Now they go when the last of those requests ends. Locks the client already
+  held are released as soon as before, and also when all of its 32 request slots are in use. Only if it
+  had sent still more requests before it closed, the server notices the close once it has taken those up,
+  each of which waits for a free slot, or when the connection has been silent for too long. An expired token now closes a
+  connection in that state too.
 - **Fixed (react): the hooks render on a server again.** Since they read through `useSyncExternalStore`,
   not released yet, `useQuery`, `useMap` and most other hooks threw `Missing getServerSnapshot` in
   `renderToString`, and so in frameworks that render on a server.

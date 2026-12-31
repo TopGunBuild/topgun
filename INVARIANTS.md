@@ -4536,8 +4536,9 @@ weaker than a test.
   `network/handlers/auth.rs` `AuthHandler::verify_token_with_expiry`, `AuthHandler::handle_auth`;
   `bin/topgun_server.rs` `close_on_token_expiry_from_env`.
 - **Enforcing test:** `expiry_deadline_saturates_instead_of_panicking`,
-  `in_band_refresh_extends_only_the_same_principal` (`websocket.rs`); `expired_token_rejected`
-  (`auth.rs`); `close_on_token_expiry_unknown_empty_or_not_unicode_is_fatal` (`topgun_server.rs`);
+  `in_band_refresh_extends_only_the_same_principal`,
+  `a_token_that_expires_while_its_connection_waits_for_a_permit_closes_it` (`websocket.rs`);
+  `expired_token_rejected` (`auth.rs`); `close_on_token_expiry_unknown_empty_or_not_unicode_is_fatal` (`topgun_server.rs`);
   `tests/integration-rust/token-expiry.test.ts` "an expired socket is closed with 4401", "the
   closing can be turned off", "a refresh with changed roles closes the socket", "an AUTH on a
   NO_AUTH server is ignored".
@@ -5714,8 +5715,13 @@ weaker than a test.
     heartbeat closes it from its side) (TODO-1019); every teardown whose writer is still running
     when the read loop ends waits for the writer's 2 s join timeout because `drop(handle)` does not
     close the channel the registry still holds (TODO-1019).
-  - How long the teardown after (f) takes: the read loop first waits for its in-flight dispatches
-    (up to `MAX_IN_FLIGHT`), and owed events dropped meanwhile are not counted; which of the causes
+  - When the teardown after (f) begins: at once while the read loop waits for a frame, for a free
+    dispatch permit (`MAX_IN_FLIGHT` requests of its connection in flight) or for a frame's subscribes
+    to be handed on (`TG-LIVE-006`), but not while it handles a `DEVICE_HELLO`, a token refresh or an
+    apply ack, which it does inline. In the two waits after a frame it reads no further one, so it
+    sees a client's close, or the end of its socket, only after the wait. The teardown itself
+    removes the connection without waiting for its requests in flight (`TG-WS-005`). Owed events
+    dropped meanwhile are not counted; which of the causes
     ended the writer: no metric tells them apart, and only a panic is logged (above).
   - An owed send that read the flag before a concurrent loss set it may still be enqueued after the
     loss; response-path frames (snapshots, acknowledgements) after the loss are not suppressed.
@@ -9160,6 +9166,57 @@ weaker than a test.
   later write of the same key leaves the older value; or a slow link reconnects through the
   owed-loss disconnect and resends the snapshot (livelock).
 - **Discovered by:** TODO-1036 (SPEC-428 Audit v1).
+- **Status:** decided, **enforced**.
+
+### TG-WS-005: Once the teardown of a client connection is over, no session registry holds anything of the connection, whatever requests were in flight when it ended
+
+- **Scope:** the end of `handle_socket` (`network/handlers/websocket.rs`) after its read loop, on every
+  way out of that loop (a close frame, the end or an error of the socket, a cancelled token, an
+  expired or refused token, the server's shutdown). The session registries are those of
+  `release_session_state` (locks, topics, counters, live queries, journal, live searches and hybrid
+  searches, the frontier's per-connection state) and the owners behind the disconnect observers of
+  `ConnectionRegistry::remove` (the sync sessions).
+- **Statement:**
+  - (a) What the connection holds is released, and the connection leaves the `ConnectionRegistry`,
+    once its writer has ended or was aborted, without waiting for a request in flight. The lock of a
+    connection that is gone is free however long its requests take.
+  - (b) If a request was in flight then, the same release runs once more after the last of them has
+    ended. A request is in flight from before its frame's task is spawned until its worker has
+    answered, and a worker answers only after the handler has returned or was dropped by the
+    operation timeout. So no request can enter the connection into a registry after (b).
+  - (c) The client's socket is closed before the wait of (b).
+  - (d) A subscribe task outlives its request, but registers only while its reservation is there
+    (`TG-LIVE-006`), and both releases drop the reservations of the connection.
+- **Relies on:** every release is idempotent and touches only entries of the given connection id, and a
+  connection id is never used again; no handler of a request leaves a task behind that enters the
+  connection into a registry, but for (d).
+- **Not claimed:**
+  - A bound on (b). The operation timeout (5 s in the server binary) runs from the start of the
+    handler, not from the enqueue, an inbox holds up to 256 operations, an envelope hands its messages
+    on one after another, and a handler that blocks its thread is not timed out. Until (b), what a
+    late request entered stays: a lock it took is held for nobody that long, also one the connection
+    held before and a late request took again. A request that never ends keeps its entry, one waiting
+    task and its worker.
+  - When the read loop ends: while it waits for a dispatch permit, a cancel or an expired token ends
+    it at once, but a client's close only once the frame that waits, and every one sent before the
+    close, has been taken up (`TG-LIVE-003`, Not claimed). And the 2 s the teardown waits for a writer
+    that is still running (TODO-1019).
+- **Maintaining code:** `network/handlers/websocket.rs` — `handle_socket`, `release_session_state`,
+  `join_outbound_with_timeout`; `network/connection.rs` — `ConnectionRegistry::remove`;
+  `service/dispatch.rs` — `spawn_worker`; `service/middleware/timeout.rs`.
+- **Enforcing test:** `nothing_is_left_of_a_closed_connection_with_requests_in_flight`,
+  `nothing_is_left_of_a_cancelled_connection_with_requests_in_flight`,
+  `nothing_is_left_of_a_dropped_connection_with_requests_in_flight`,
+  `nothing_is_left_of_a_drained_connection_with_requests_in_flight`,
+  `nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight` (b);
+  `a_lock_is_released_while_every_request_slot_is_in_use` (a), (c);
+  `a_connection_cancelled_while_it_waits_for_a_permit_releases_its_lock` (a);
+  `the_second_release_leaves_another_owner_alone` (only entries of the given id);
+  `a_timed_out_request_ends_the_wait_and_never_runs_on` (the timeout half of (b));
+  `an_idle_connection_is_released_once` (`network/handlers/websocket.rs`).
+- **Violation consequence:** a lock without a `ttl` stays taken by a connection that is gone until the
+  server restarts, and sync sessions and subscriptions of such connections pile up in memory.
+- **Discovered by:** TODO-800.
 - **Status:** decided, **enforced**.
 
 ### TG-EPH-001: A record store of an ephemeral map touches no durable surface
