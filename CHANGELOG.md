@@ -683,8 +683,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **If your code counts on a call for each record,** compare the entries with those of the last call.
 - **Fixed (client, core): a map listener that throws no longer keeps records or other listeners from
   their turn.** It ended the reading of a stored LWW map, and a record of the server was shown but not
-  stored. The error is now logged; at a write of your own, that write still throws it, but only after
-  every listener was called. And when a listener writes to the map, the listeners after it no longer
+  stored. The error is now logged. At a write of your own, that write still throws it, but only after
+  every listener was called; the value is then in the map, but, as before, neither stored nor sent, so
+  a listener should not throw. And when a listener writes to the map, the listeners after it no longer
   get the older state last.
 - **Fixed (client): an OR-Map keeps what it stored, whenever it is written to (`TG-SYNC-004` (g),
   `TG-MRK-002`).** A value added or removed right after `getORMap()`, before the map had been read

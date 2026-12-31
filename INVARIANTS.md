@@ -8628,8 +8628,8 @@ weaker than a test.
   restore does not merge it back; nor does the restore merge a key whose memory already holds a
   record with the `record.timestamp` of one of its pending local writes, PUT or REMOVE (any other
   key, e.g. one whose pending write comes from an earlier session, is merged by stamp). The restore
-  merges what it read in steps of many keys, so a key can change between its read and its step: a
-  record that memory got in that time stays, whatever its stamp. A pending local PUT keeps
+  puts a record into memory in the step in which its read ends, so whatever reaches the key next is
+  decided against it; only the listeners hear of many keys at once. A pending local PUT keeps
   the key: the server orders LWW writes by arrival (`TG-KEY-001`) and that PUT has not arrived.
 - **Not claimed:**
   1. The writer itself: it keeps the tombstone of its own remove (TODO-736 (1)).
@@ -8701,8 +8701,9 @@ weaker than a test.
   whose only pending PUT came from an earlier session", "the
   restore merges by stamp when memory holds a record other than the pending PUT");
   `packages/client/src/__tests__/mapNotifications.test.ts`, under "and a key changes after it was read
-  and before it is shown" ("a REMOVE of the server is not undone", "a write that is acknowledged
-  already is not replaced by a stored record with a later stamp"); and
+  and before its step ends" ("a REMOVE of the server is not undone", "a server record with an earlier
+  stamp does not replace it, in memory or on the disk", "a write that is acknowledged already is not
+  replaced by a stored record with a later stamp"); and
   `packages/core/src/__tests__/LWWMap.forget.test.ts` (`LWWMap.forget`, `IndexedLWWMap.forget`).
 - **Integration tests:** `tests/integration-rust/lww-remove-event.test.ts` — "client delete
   reaches an online client", "expiry-sweep variant", "Merkle parity after the delete".
@@ -8767,8 +8768,8 @@ weaker than a test.
      next server record; with a clock ahead and a different server value they stay until then. The
      same holds for a key whose acknowledgement `batchPut` failed (memory holds the server stamp,
      storage the client stamp), and for the restore race: `TopGunClient`'s map restore merges a
-     stored record by stamp, so a pre-upgrade record (client stamp, clock ahead) read after a server
-     record was adopted and before it was persisted can overwrite the adopted record in memory.
+     stored record by stamp, so a pre-upgrade record (client stamp, clock ahead) read before an
+     adopted server record was persisted can overwrite the adopted record in memory.
   4. A reload between a stampless acknowledgement and the key's next server record: *unconfirmed*
      is in memory only, so the record falls back to stamp comparison after the reload.
   5. Server REMOVE events carry no stamp, so the client cannot place one against its own ops. Two
