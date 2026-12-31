@@ -9197,9 +9197,9 @@ weaker than a test.
     late request entered stays: a lock it took is held for nobody that long, also one the connection
     held before and a late request took again. A request that never ends keeps its entry, one waiting
     task and its worker.
-  - When the read loop ends: with every dispatch permit in use and one more frame read, a cancel or
-    an expired token ends it at once, but a client's close only once a request has ended
-    (`TG-LIVE-003`, Not claimed). And the 2 s the teardown waits for a writer
+  - When the read loop ends: while it waits for a dispatch permit, a cancel or an expired token ends
+    it at once, but a client's close only once the frame that waits, and every one sent before the
+    close, has been taken up (`TG-LIVE-003`, Not claimed). And the 2 s the teardown waits for a writer
     that is still running (TODO-1019).
 - **Maintaining code:** `network/handlers/websocket.rs` — `handle_socket`, `release_session_state`,
   `join_outbound_with_timeout`; `network/connection.rs` — `ConnectionRegistry::remove`;
