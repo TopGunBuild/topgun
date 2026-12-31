@@ -7,6 +7,7 @@
  */
 
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -57,6 +58,46 @@ const kinds: Record<'LWW' | 'OR', Kind> = {
   },
 };
 
+/** A TCP relay in front of the server, so a test can end a connection and hold the next one closed. */
+class Link {
+  port = 0;
+  up = true;
+  readonly sockets = new Set<net.Socket>();
+  private readonly relay: net.Server;
+
+  constructor(target: number) {
+    this.relay = net.createServer((inbound) => {
+      if (!this.up) return void inbound.destroy();
+      const outbound = net.connect(target, 'localhost');
+      for (const socket of [inbound, outbound]) {
+        this.sockets.add(socket);
+        socket.on('error', () => undefined);
+        socket.on('close', () => {
+          inbound.destroy();
+          outbound.destroy();
+          this.sockets.delete(socket);
+        });
+      }
+      inbound.pipe(outbound).pipe(inbound);
+    });
+  }
+
+  async listen(): Promise<void> {
+    await new Promise<void>((resolve) => this.relay.listen(0, 'localhost', resolve));
+    this.port = (this.relay.address() as net.AddressInfo).port;
+  }
+
+  cut(): void {
+    this.up = false;
+    for (const socket of this.sockets) socket.destroy();
+  }
+
+  close(): void {
+    this.cut();
+    this.relay.close();
+  }
+}
+
 describe.each(['null', 'rocksdb'])('Integration: an open map, store %s', (store) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'topgun-open-map-'));
   const opened: TopGunClient[] = [];
@@ -82,9 +123,13 @@ describe.each(['null', 'rocksdb'])('Integration: an open map, store %s', (store)
   });
 
   /** `open` runs before the connection. */
-  async function connect(open?: (client: TopGunClient) => void): Promise<TopGunClient> {
+  async function connect(
+    open?: (client: TopGunClient) => void,
+    port = server.port,
+  ): Promise<TopGunClient> {
     const client = new TopGunClient({
-      serverUrl: `ws://localhost:${server.port}/ws`,
+      serverUrl: `ws://localhost:${port}/ws`,
+      backoff: { initialDelayMs: 50, maxDelayMs: 100, jitter: false },
       storage: new MemoryStorageAdapter(),
       auth: { getToken: async () => createTestToken(`user-${opened.length}`, ['admin']) },
     });
@@ -201,18 +246,43 @@ describe.each(['null', 'rocksdb'])('Integration: an open map, store %s', (store)
 
     it('after a reconnect it has what was written meanwhile and goes on', async () => {
       const map = `${name}-reconnect`;
-      const reader = await connect();
-      open(reader, map);
-      await write((client) => put(client, map, 'a', 'first'));
-      await expectRows(reader, map, { a: 'first' });
+      const link = new Link(server.port);
+      await link.listen();
+      try {
+        const reader = await connect(undefined, link.port);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
+        const { webSocketManager } = (reader as any).syncEngine;
+        const sent = jest.spyOn(webSocketManager, 'sendMessage');
+        const inits = () =>
+          sent.mock.calls.filter(([frame]) => {
+            const { type, mapName } = frame as { type: string; mapName?: string };
+            return /^(ORMAP_)?SYNC_INIT$/.test(type) && mapName === map;
+          }).length;
+        open(reader, map);
+        await write((client) => put(client, map, 'a', 'first'));
+        await expectRows(reader, map, { a: 'first' });
+        expect(inits()).toBe(1);
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the engine is private to the client
-      const { webSocketManager } = (reader as any).syncEngine;
-      webSocketManager.replaceConnection();
-      await write((client) => put(client, map, 'b', 'meanwhile'));
-      await expectRows(reader, map, { a: 'first', b: 'meanwhile' });
-      await write((client) => put(client, map, 'c', 'live'));
-      await expectRows(reader, map, { a: 'first', b: 'meanwhile', c: 'live' });
+        link.cut();
+        await until(
+          () => link.sockets.size === 0 && reader.getConnectionState() !== SyncState.CONNECTED,
+        );
+        expect(link.sockets.size).toBe(0);
+        expect(reader.getConnectionState()).not.toBe(SyncState.CONNECTED);
+        // `write` returns once the server has acknowledged it.
+        await write((client) => put(client, map, 'b', 'meanwhile'));
+        await sleep(100);
+        expect(rows(reader, map)).toEqual({ a: 'first' });
+        expect(inits()).toBe(1);
+
+        link.up = true;
+        await expectRows(reader, map, { a: 'first', b: 'meanwhile' });
+        expect(inits()).toBe(2);
+        await write((client) => put(client, map, 'c', 'live'));
+        await expectRows(reader, map, { a: 'first', b: 'meanwhile', c: 'live' });
+      } finally {
+        link.close();
+      }
     });
   });
 });
