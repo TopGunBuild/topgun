@@ -125,7 +125,7 @@ pub(crate) struct Prepared {
     /// The compiled patterns of the predicate, if it has one.
     patterns: Option<QueryPatterns>,
     /// The index `semantic` searches: the one its vector was checked against.
-    index: Option<Arc<VectorIndex>>,
+    pub(crate) index: Option<Arc<VectorIndex>>,
     /// The vector of the text, unless the caller gave one or none is needed.
     pub(crate) embedded: Option<Vec<f32>>,
 }
@@ -135,6 +135,9 @@ const MAX_HITS: usize = super::MAX_SEARCH_RESULTS as usize;
 
 /// How many keys the searches of one pass share the records of.
 const MAX_SHARED_KEYS: usize = 10_000;
+
+/// How many bytes these records may take in memory together.
+const MAX_SHARED_BYTES: usize = 64 * 1024 * 1024;
 
 /// After how many reads a search lets other tasks run, also if they were quick: a read
 /// from memory never waits.
@@ -153,8 +156,21 @@ enum Part<'a> {
 #[derive(Clone)]
 enum Row {
     Record(Arc<rmpv::Value>),
-    /// The key of an OR-Map holds several values and no record.
-    Set,
+    /// No record to return: the key of an OR-Map, which holds several values, or a search
+    /// without values.
+    Bare,
+}
+
+/// About how many bytes `value` takes in memory.
+fn held_by(value: &rmpv::Value) -> usize {
+    let inner = match value {
+        rmpv::Value::String(text) => text.as_bytes().len(),
+        rmpv::Value::Binary(bytes) | rmpv::Value::Ext(_, bytes) => bytes.len(),
+        rmpv::Value::Array(items) => items.iter().map(held_by).sum(),
+        rmpv::Value::Map(fields) => fields.iter().map(|(k, v)| held_by(k) + held_by(v)).sum(),
+        _ => 0,
+    };
+    size_of::<rmpv::Value>() + inner
 }
 
 /// The hits of a ranking, best first, each with its score or distance.
@@ -165,8 +181,10 @@ type Hits = Vec<(String, f64)>;
 pub(crate) struct Shared {
     /// The one time at which all of them judge what a reader may see.
     now: u64,
-    /// How many keys `rows` takes. What does not fit is read again by each search.
+    /// How many keys `rows` takes, and how many bytes more. What does not fit is read
+    /// again by each search.
     room: usize,
+    bytes: usize,
     rows: HashMap<String, Option<Row>>,
     /// The rankings of one text by the number of hits asked for. The searches of a pass
     /// come in the order of their texts, so no other text is held beside it.
@@ -179,6 +197,7 @@ struct Walk<'a> {
     factory: &'a RecordStoreFactory,
     map_name: &'a str,
     condition: Option<&'a Condition<'a>>,
+    include_value: bool,
     shared: &'a mut Shared,
     /// The keys judged so far, with what they hold if they are results. One that is none
     /// and whose row is shared is not noted: it is judged again from the same row.
@@ -206,11 +225,18 @@ impl Walk<'_> {
             let record = read_visible(self.factory, self.map_name, key, self.shared.now).await;
             let row = record.map(|record| match record {
                 RecordValue::Lww { value, .. } => Row::Record(Arc::new(value_to_rmpv(&value))),
-                RecordValue::OrMap { .. } | RecordValue::OrTombstones { .. } => Row::Set,
+                RecordValue::OrMap { .. } | RecordValue::OrTombstones { .. } => Row::Bare,
             });
-            let fits = self.shared.rows.len() < self.shared.room;
+            let bytes = match &row {
+                Some(Row::Record(record)) if self.shared.room > 0 => held_by(record) + key.len(),
+                _ => key.len(),
+            };
+            let fits = self.shared.rows.len() < self.shared.room && bytes <= self.shared.bytes;
             if fits {
+                self.shared.bytes -= bytes;
                 self.shared.rows.insert(key.to_string(), row.clone());
+                #[cfg(test)]
+                super::SHARED_BYTES.set(super::SHARED_BYTES.get() + bytes);
             }
             (row, fits)
         };
@@ -219,8 +245,9 @@ impl Walk<'_> {
             (Some((predicate, patterns)), Row::Record(record)) => {
                 patterns.matches(predicate, None, record)
             }
-            (Some(_), Row::Set) => false,
+            (Some(_), Row::Bare) => false,
         });
+        let row = row.map(|row| if self.include_value { row } else { Row::Bare });
         let keeps = row.is_some();
         if keeps || !shared {
             self.judged.insert(key.to_string(), row);
@@ -293,6 +320,9 @@ pub struct HybridSearchEngine {
     /// How many keys the searches of one pass may share.
     #[cfg(test)]
     pub(crate) shared_keys: std::sync::atomic::AtomicUsize,
+    /// How many bytes of records they may share.
+    #[cfg(test)]
+    pub(crate) shared_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl HybridSearchEngine {
@@ -313,6 +343,8 @@ impl HybridSearchEngine {
             vector_panic: std::sync::atomic::AtomicBool::default(),
             #[cfg(test)]
             shared_keys: std::sync::atomic::AtomicUsize::new(MAX_SHARED_KEYS),
+            #[cfg(test)]
+            shared_bytes: std::sync::atomic::AtomicUsize::new(MAX_SHARED_BYTES),
         }
     }
 
@@ -468,24 +500,28 @@ impl HybridSearchEngine {
             condition.as_ref(),
             exact,
             index,
-            &mut self.shared(0),
+            &mut self.shared(1),
         )
         .await
     }
 
-    /// What the searches of a pass share, up to [`MAX_SHARED_KEYS`] records.
-    pub(crate) fn shared_by_a_pass(&self) -> Shared {
+    /// What `searches` searches of one pass share, or one that is asked once: records only
+    /// if there are more than one, up to [`MAX_SHARED_KEYS`] and [`MAX_SHARED_BYTES`].
+    pub(crate) fn shared(&self, searches: usize) -> Shared {
         #[cfg(not(test))]
-        let room = MAX_SHARED_KEYS;
+        let (room, bytes) = (MAX_SHARED_KEYS, MAX_SHARED_BYTES);
         #[cfg(test)]
-        let room = self.shared_keys.load(std::sync::atomic::Ordering::Relaxed);
-        self.shared(room)
-    }
-
-    fn shared(&self, room: usize) -> Shared {
+        let (room, bytes) = {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                self.shared_keys.load(Relaxed),
+                self.shared_bytes.load(Relaxed),
+            )
+        };
         Shared {
             now: self.record_store_factory.now_ms(),
-            room,
+            room: if searches > 1 { room } else { 0 },
+            bytes,
             rows: HashMap::new(),
             text: String::new(),
             rankings: HashMap::new(),
@@ -520,6 +556,7 @@ impl HybridSearchEngine {
             factory: &self.record_store_factory,
             map_name: params.map_name,
             condition,
+            include_value: params.include_value,
             shared,
             judged: HashMap::new(),
             steps: 0,
@@ -554,6 +591,12 @@ impl HybridSearchEngine {
             method_order.push(SearchMethod::Semantic);
         }
 
+        #[cfg(test)]
+        {
+            let bodies = walk.judged.values();
+            let bodies = bodies.filter(|row| matches!(row, Some(Row::Record(_))));
+            super::BODIES.set(super::BODIES.get().max(bodies.count()));
+        }
         let mut results = Vec::new();
         // The parts that rank gave keys that are judged already.
         let mut unread = MAX_HITS;
@@ -572,8 +615,8 @@ impl HybridSearchEngine {
                 continue;
             };
             let value = match row {
-                Row::Record(record) if params.include_value => Some(Arc::unwrap_or_clone(record)),
-                _ => None,
+                Row::Record(record) => Some(Arc::unwrap_or_clone(record)),
+                Row::Bare => None,
             };
             let scores = fused.method_scores.iter();
             results.push(HybridSearchResult {
@@ -1365,7 +1408,7 @@ mod tests {
                             .to_vec(),
                     ),
                     None,
-                    &mut engine.shared(0),
+                    &mut engine.shared(1),
                 )
                 .await
                 .expect("the search answers")
