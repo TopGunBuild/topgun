@@ -67,6 +67,7 @@ function openQuery<T>(
   }
 
   let settled = false;
+  // The device was read, or the server's rows are there: before that an own write may stand alone.
   let localReadEnded = false;
   // Set while the hook shows this query.
   let notify: (() => void) | undefined;
@@ -82,10 +83,9 @@ function openQuery<T>(
     // so: a new connection asks again, but the user has seen the end.
     const loading =
       shown.loading &&
-      data.length === 0 &&
       !shown.error &&
       !settled &&
-      !(localReadEnded && !isAnswerDue(client));
+      !(localReadEnded && (data.length > 0 || !isAnswerDue(client)));
     if (data !== shown.data || loading !== shown.loading) shown = { ...shown, data, loading };
     return shown;
   };
@@ -97,12 +97,13 @@ function openQuery<T>(
     const stops = [
       handle.subscribe((data, meta) => {
         settled ||= meta?.settled === true;
-        // The first list comes after the read of the device, or is the server's.
         localReadEnded = true;
         if (typeof handle.getSnapshot === 'function') notify?.();
         else show({ data });
       }),
       handle.onDelta((added) => {
+        // The handle holds changes back too until then, and tells them before the list.
+        localReadEnded = true;
         const changes = [...shown.changes, ...added].slice(-(options.current?.maxChanges ?? 1000));
         show({ changes, lastChange: added[added.length - 1] ?? shown.lastChange });
         if (options.current) tell(options.current, added);
@@ -164,9 +165,9 @@ export interface UseQueryResult<T> {
   /** Current data array */
   data: QueryResultItem<T>[];
   /**
-   * True while an answer is on its way and there is nothing to show. It ends with rows, the
-   * server's answer, an error, or when nobody is left to ask, and does not come back until the
-   * query changes.
+   * True while the device is being read, and then while the server's answer is on its way and
+   * there is nothing to show. It ends with rows, the server's answer, an error, or when nobody is
+   * left to ask, and does not come back until the query changes.
    */
   loading: boolean;
   /** Error if query failed */

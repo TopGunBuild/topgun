@@ -146,6 +146,39 @@ describe('connected', () => {
     for (const [keys, loading] of renders) expect(loading).toBe(keys === '');
   });
 
+  it('does not end with an own write alone while the device is still being read', async () => {
+    await client.close();
+    let read!: (keys: string[]) => void;
+    // One for all who read: the map reads its keys too.
+    const keys = new Promise<string[]>((resolve) => (read = resolve));
+    connect(ONLINE, {
+      getAllKeys: () => keys,
+      get: async (key) => (key.startsWith('todos:') ? { value: { n: 1 } } : undefined),
+    });
+    await pass(50);
+    mount();
+    client.getMap('todos').set('mine', { n: 1 });
+    await pass(100);
+    // Its sync state renders the component, and the row is there for every render.
+    act(() => client.getMap('todos').set('mine', { n: 2 }));
+    await pass(100);
+    expect(renders.every(([, loading]) => loading)).toBe(true);
+    await act(async () => read(['todos:s1', 'todos:s2']));
+    await pass(10);
+    expect(last()).toEqual(['mine,s1,s2', false, undefined]);
+    for (const [shown, loading] of renders) expect(loading).toBe(shown !== 'mine,s1,s2');
+  });
+
+  it("ends with the server's rows, however long the device is read", async () => {
+    await client.close();
+    connect(ONLINE, { getAllKeys: () => new Promise(() => {}) });
+    await pass(50);
+    mount();
+    await pass(10);
+    answer(['a']);
+    expect(last()).toEqual(['a', false, undefined]);
+  });
+
   it('ends when the connection is lost, and does not come back with the next one', async () => {
     mount();
     await pass(10);

@@ -48,6 +48,8 @@ function createSnapshotQueryHandle(initial: any[]) {
     subscribe: jest.fn((cb: (results: any[], meta?: any) => void) => {
       subscribeCount++;
       dataListeners.add(cb);
+      // As a real handle that holds an answer: the listener hears it at once.
+      if (emitted) cb(snapshot, { settled: true });
       return () => {
         unsubscribeCount++;
         dataListeners.delete(cb);
@@ -71,7 +73,7 @@ function createSnapshotQueryHandle(initial: any[]) {
 }
 
 describe('useSyncExternalStore migration — useQuery synchronous snapshot', () => {
-  it('returns cached results synchronously on first render with loading:false (no loading flash)', () => {
+  it('returns cached results synchronously on first render, and ends loading as it subscribes', () => {
     const handle = createSnapshotQueryHandle([{ _key: 'a', title: 'cached' }]);
     const client = {
       query: jest.fn().mockReturnValue(handle),
@@ -92,13 +94,14 @@ describe('useSyncExternalStore migration — useQuery synchronous snapshot', () 
       { wrapper },
     );
 
-    // The FIRST commit must already carry the cached row with loading:false.
+    // The FIRST commit must already carry the cached row.
     // Negative control: before the migration this first commit was
     // {loading:true, len:0} (a flash), because subscribe did not deliver the
     // first listener synchronously and the snapshot was read async.
-    expect(commits[0]).toEqual({ loading: false, len: 1 });
-    // And there must be NO intermediate {loading:true, len:0} commit at all.
-    expect(commits.some((c) => c.loading === true && c.len === 0)).toBe(false);
+    expect(commits[0].len).toBe(1);
+    expect(commits[commits.length - 1]).toEqual({ loading: false, len: 1 });
+    // And there must be NO commit without the row at all.
+    expect(commits.some((c) => c.len === 0)).toBe(false);
   });
 
   it('still falls back to loading:true when the handle has no cached data', () => {

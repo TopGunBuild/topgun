@@ -119,9 +119,8 @@ describe('the store of a render', () => {
     // Changed without a word, and seen by a render that had another reason.
     store.value = 'b';
     rerender(<Reader store={store} />);
-    expect(seen.pop()).toBe('b');
     act(() => store.set('a'));
-    expect(seen.pop()).toBe('a');
+    expect(seen).toEqual(['a', 'b', 'a']);
   });
 
   it('is not rendered again while it stays the same', () => {
@@ -227,6 +226,37 @@ it('useQuery shows no row of the client or of the filter before', async () => {
   }
   unmount();
   await Promise.all(clients.map((client) => client.close()));
+});
+
+it('useQuery ends loading in the render that shows the rows, also where each change renders at once', async () => {
+  const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const storage = {
+    ...emptyStorage(),
+    getAllKeys: async () => ['todos:stored'],
+    get: async () => ({ value: { n: 1 } }),
+  };
+  const client = new Client({ storage });
+  const seen: string[] = [];
+  const Todos = () => {
+    const { data, loading } = useQuery('todos');
+    seen.push(`${data.length} ${loading}`);
+    return null;
+  };
+  const warnings = jest.spyOn(console, 'error').mockImplementation(() => {});
+  const { unmount } = render(
+    <TopGunProvider client={client}>
+      <Todos />
+    </TopGunProvider>,
+    { legacyRoot: true },
+  );
+  // Outside act(), which would hold the changes back and render them together.
+  environment.IS_REACT_ACT_ENVIRONMENT = false;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  environment.IS_REACT_ACT_ENVIRONMENT = true;
+  expect([...new Set(seen)]).toEqual(['0 true', '1 false']);
+  unmount();
+  warnings.mockRestore();
+  await client.close();
 });
 
 // The tests of the hooks that read through it, once more.
