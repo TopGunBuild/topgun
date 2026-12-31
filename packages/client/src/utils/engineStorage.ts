@@ -8,6 +8,15 @@ export type StorageCalls = Omit<
 >;
 
 /**
+ * Whether a map that is loaded takes, and shows, what was read of it when that is `read` keys:
+ * after the first, 10, 100 and 1,000 keys and then after every 10,000, besides at the end. Each
+ * time costs a copy of the map, so once per key would freeze the page; only at the end, a slow
+ * storage or a large map would show nothing for long and then hold up the page at once.
+ */
+export const endsRestoreStep = (read: number): boolean =>
+  read === 1 || read === 10 || read === 100 || read === 1_000 || read % 10_000 === 0;
+
+/**
  * The storage of an engine: it opens the adapter, and everything that reads or writes
  * for the engine does it here (TG-SYNC-004 (f)).
  *

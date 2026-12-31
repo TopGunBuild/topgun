@@ -135,7 +135,8 @@ export class Storage implements IStorageAdapter {
     );
   };
   batchPut = async (entries: Map<string, unknown>): Promise<void> => {
-    for (const [key, value] of entries) await this.put(key, value);
+    // In one step, as the contract of the adapters asks: a later write stays the later one.
+    await Promise.all(Array.from(entries, ([key, value]) => this.put(key, value)));
   };
   commitWrite = (mutations: StorageMutation[], op: Omit<OpLogEntry, 'id'>): Promise<number> => {
     const stored = structuredClone(mutations);

@@ -727,17 +727,20 @@ describe('the covering epoch of a map that owes', () => {
   );
 
   test.each(responses)(
-    'a %s response during which a listener throws: what it changed is stored all the same',
+    'a %s response whose listener throws: all of it is merged and stored all the same',
     async (_kind, handle) => {
+      errorLines();
       const { map, engine, doomed, disk } = await connected();
       const off = map.subscribe(() => {
         throw new Error('a listener throws');
       });
-      const handled = engine.orMapSyncHandler[handle](leafOf(map, doomed.tag));
-      await expect(handled).rejects.toThrow('a listener throws');
+      const response = leafOf(map, doomed.tag);
+      response.entries.push({ key: 'Late', records: [stored('late')], tombstones: [] });
+      await engine.orMapSyncHandler[handle](response);
       off();
       await settle(8);
       expect(map.isTombstoned(doomed.tag)).toBe(true);
+      expect(map.get('Late')).toEqual(['late']);
       expect(tombstonesOf(disk)).toContain(doomed.tag);
       expectStoredAsShown(disk, map);
     },

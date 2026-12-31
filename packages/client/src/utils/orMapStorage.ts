@@ -1,6 +1,7 @@
 import { ORMap } from '@topgunbuild/core';
 import type { ORMapRecord } from '@topgunbuild/core';
 import type { StorageMutation } from '../IStorageAdapter';
+import { endsRestoreStep } from './engineStorage';
 import type { StorageCalls } from './engineStorage';
 import { logger } from './logger';
 import { keyBelongsToLongerHeldName } from './mapName';
@@ -505,24 +506,38 @@ export class OrMapStorage {
         return bucket;
       }),
     );
-    if (Array.isArray(tombstones)) {
-      for (const tag of tombstones) {
-        if (typeof tag === 'string') this.quietly(s, () => map.applyTombstone(tag));
+    map.together(() => {
+      if (Array.isArray(tombstones)) {
+        for (const tag of tombstones) {
+          if (typeof tag === 'string') this.quietly(s, () => map.applyTombstone(tag));
+        }
       }
-    }
-    this.quietly(s, () => restoreOrMapKeyTombstones(map, buckets));
+      this.quietly(s, () => restoreOrMapKeyTombstones(map, buckets));
+    });
 
     const longerNames = storedOrMapNames(metaKeys);
+    let unshown: Array<[string, unknown[]]> = [];
+    let listsRead = 0;
+    const show = () => {
+      map.together(() => {
+        for (const [key, list] of unshown) {
+          for (const record of list as ORMapRecord<unknown>[]) {
+            if (tagIn(record) !== undefined) this.quietly(s, () => map.apply(key, record));
+          }
+        }
+      });
+      unshown = [];
+    };
     for (const storageKey of (await read(ALL_LISTS, '(the keys)', () => listing.keys)) ?? []) {
       const key = keyOf(name, storageKey, longerNames);
       if (key === undefined) continue;
       const list = await read(listEntry(key), storageKey, () => storage.get(storageKey));
       if (!Array.isArray(list)) continue;
       stored.set(listEntry(key), list);
-      for (const record of list) {
-        if (tagIn(record) !== undefined) this.quietly(s, () => map.apply(key, record));
-      }
+      unshown.push([key, list]);
+      if (endsRestoreStep(++listsRead)) show();
     }
+    show();
     return stored;
   }
 

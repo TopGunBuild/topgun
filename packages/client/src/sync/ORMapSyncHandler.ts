@@ -460,8 +460,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    * Every change is handed to the storage in that step too, before anything is awaited.
    * Left for later it would be lost to it: once the connection is replaced a response
    * stops, memory already equals the server, and the next root confirms an epoch whose
-   * tombstones no storage entry holds (TG-MRK-002). For the same reason a listener of the
-   * map that throws ends the merge, but not the storing of what was merged.
+   * tombstones no storage entry holds (TG-MRK-002). For the same reason a malformed record
+   * that throws ends the merge, but not the storing of what was merged. The listeners of the
+   * map are told once, at the end of the merge.
    *
    * @param covered the keys the response speaks for; one it has no entry for is held by
    * the server in no form
@@ -484,17 +485,19 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     let updated = 0;
     const thrown: unknown[] = [];
     try {
-      for (const { key, records, tombstones } of entries) {
-        mergedKeys.add(key);
-        if (this.mirrorKeyTombstones(map, key, tombstones, pendingFor, changedKeys, records)) {
-          healedKeys.add(key);
+      map.together(() => {
+        for (const { key, records, tombstones } of entries) {
+          mergedKeys.add(key);
+          if (this.mirrorKeyTombstones(map, key, tombstones, pendingFor, changedKeys, records)) {
+            healedKeys.add(key);
+          }
+          const result = map.mergeKey(key, records, tombstones);
+          added += result.added;
+          updated += result.updated;
         }
-        const result = map.mergeKey(key, records, tombstones);
-        added += result.added;
-        updated += result.updated;
-      }
-      const omitted = covered.filter((key) => !mergedKeys.has(key));
-      this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
+        const omitted = covered.filter((key) => !mergedKeys.has(key));
+        this.resetKeyTombstonesToPending(map, omitted, pendingFor, changedKeys);
+      });
     } catch (err) {
       thrown.push(err);
     }
