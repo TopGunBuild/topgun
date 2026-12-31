@@ -107,34 +107,35 @@ export function useLocalStore<T>(
   return [value, notify];
 }
 
+/** What `useMapVersion` needs of an `LWWMap` or `ORMap`. */
+interface LiveMap {
+  subscribe(callback: () => void): () => void;
+  getMerkleTree(): { getRootHash(): number };
+}
+
 /**
- * Subscribe to a store that notifies a bare `() => void` callback (the common
- * shape of TopGun's CRDT maps, counters, and trackers) and drive re-renders via
- * a monotonically increasing **version counter**. The returned number is a
- * stable primitive that only changes when the store notifies, so it satisfies
- * the `getSnapshot` referential-stability contract while the caller continues
- * to return the live store object from the hook.
+ * Render again on every change of `map`, for a hook that returns the live map itself.
  *
- * `subscribeToStore(onChange)` must register `onChange` with the store and
- * return an unsubscribe function. It must be stable (memoize by store identity).
+ * The count of notifications starts with the subscription, which an effect makes after the
+ * render. What changed in between, such as by a child that writes in its first effect, shows in
+ * the root hash: the map keeps it up to date, so reading it costs nothing, and a map that did not
+ * change is not rendered again.
  */
-export function useStoreVersion(subscribeToStore: Subscribe): number {
-  // A mutable cell holding the current version. Bumped inside the store's
-  // notify callback (before React's onStoreChange) so getSnapshot reads the
-  // new value synchronously. Never recreated, so its identity is stable.
-  const versionRef = useRef(0);
+export function useMapVersion(map: LiveMap): void {
+  const notifications = useRef(0);
 
   const subscribe = useCallback<Subscribe>(
-    (onStoreChange) => {
-      return subscribeToStore(() => {
-        versionRef.current += 1;
+    (onStoreChange) =>
+      map.subscribe(() => {
+        // Before React is told: it reads the snapshot at once.
+        notifications.current += 1;
         onStoreChange();
-      });
-    },
-    [subscribeToStore],
+      }),
+    [map],
   );
 
-  const getSnapshot = useCallback(() => versionRef.current, []);
+  // A test's own map may have no tree. It is then heard from the subscription on.
+  const getSnapshot = () => `${notifications.current} ${map.getMerkleTree?.().getRootHash()}`;
 
-  return useExternalStore(subscribe, getSnapshot);
+  useExternalStore(subscribe, getSnapshot);
 }

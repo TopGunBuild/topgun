@@ -10,7 +10,7 @@ jest.mock('react', () => ({
   useSyncExternalStore: undefined,
 }));
 
-const { useExternalStore, useLocalStore, useStoreVersion } = jest.requireActual<
+const { useExternalStore, useLocalStore, useMapVersion } = jest.requireActual<
   typeof import('../internal/useExternalStore')
 >('../internal/useExternalStore');
 const { TopGunProvider, useQuery } =
@@ -159,29 +159,30 @@ describe('the store of a render', () => {
   });
 });
 
-it('useLocalStore and useStoreVersion render again on every change', () => {
+it('useLocalStore and useMapVersion render again on every change', () => {
+  // A map without a tree, as a test's own may be: only its notifications tell of a change.
   const store = storeOf('a');
+  const map = { subscribe: store.subscribe } as Parameters<typeof useMapVersion>[0];
   const local = { current: 'a' };
   let notify!: () => void;
   let seen: unknown[] = [];
   const Reader = () => {
     const [value, tell] = useLocalStore(React.useCallback(() => local.current, []));
     notify = tell;
-    seen = [value, useStoreVersion(store.subscribe)];
+    useMapVersion(map);
+    seen = [value, store.value];
     return null;
   };
   render(<Reader />);
-  expect(seen).toEqual(['a', 0]);
-  for (const [value, version] of [
-    ['b', 1],
-    ['a', 2],
-  ] as const) {
-    act(() => {
-      local.current = value;
-      notify();
-      store.set(value);
-    });
-    expect(seen).toEqual([value, version]);
+  expect(seen).toEqual(['a', 'a']);
+  act(() => {
+    local.current = 'b';
+    notify();
+  });
+  expect(seen).toEqual(['b', 'a']);
+  for (const value of ['b', 'a']) {
+    act(() => store.set(value));
+    expect(seen).toEqual(['b', value]);
   }
 });
 
@@ -264,6 +265,9 @@ describe('over the fallback', () => {
   /* eslint-disable @typescript-eslint/no-require-imports -- each file registers its tests here */
   describe('useQuery', () => {
     require('../../__tests__/useQuery.loading.test');
+  });
+  describe('maps', () => {
+    require('../../__tests__/useMap.beforeSubscription.test');
   });
   describe('one-shot searches', () => {
     require('./useOneShotSearch.test');

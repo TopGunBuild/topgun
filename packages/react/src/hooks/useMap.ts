@@ -1,8 +1,8 @@
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import { LWWMap } from '@topgunbuild/core';
 import type { RecordSyncState } from '@topgunbuild/client';
 import { useClient } from './useClient';
-import { useStoreVersion } from './internal/useExternalStore';
+import { useMapVersion } from './internal/useExternalStore';
 import { useTrackerMapSnapshot } from './internal/useTrackerMapSnapshot';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- V defaults to any so callers without a schema type still get a usable map; narrowed via generic at call site
@@ -13,10 +13,8 @@ export function useMap<K = string, V = any>(mapName: string): LWWMap<K, V> {
   // the CRDT + kicks an async restore).
   const map = useMemo(() => client.getMap<K, V>(mapName), [client, mapName]);
 
-  // Stable subscribe keyed by the map identity. Drives re-renders via a version
-  // counter snapshot — the returned LWWMap stays the same mutable object.
-  const subscribe = useCallback((onChange: () => void) => map.subscribe(onChange), [map]);
-  useStoreVersion(subscribe);
+  // The map stays the same mutable object; this renders again when it changes.
+  useMapVersion(map);
 
   return map;
 }
@@ -44,8 +42,7 @@ export function useMapWithSyncState<K = string, V = any>(
   const client = useClient();
   const map = useMemo(() => client.getMap<K, V>(mapName), [client, mapName]);
 
-  const subscribe = useCallback((onChange: () => void) => map.subscribe(onChange), [map]);
-  useStoreVersion(subscribe);
+  useMapVersion(map);
 
   const syncState = useTrackerMapSnapshot(mapName);
 

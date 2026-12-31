@@ -1,8 +1,8 @@
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import { ORMap } from '@topgunbuild/core';
 import type { RecordSyncState } from '@topgunbuild/client';
 import { useClient } from './useClient';
-import { useStoreVersion } from './internal/useExternalStore';
+import { useMapVersion } from './internal/useExternalStore';
 import { useTrackerMapSnapshot } from './internal/useTrackerMapSnapshot';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- V defaults to any so callers without a schema type still get a usable ORMap; narrowed via generic at call site
@@ -12,10 +12,8 @@ export function useORMap<K = string, V = any>(mapName: string): ORMap<K, V> {
   // handle during every render (render-purity).
   const map = useMemo(() => client.getORMap<K, V>(mapName), [client, mapName]);
 
-  // Stable subscribe keyed by the map identity; re-renders via version counter.
-  // The returned ORMap stays the same mutable object.
-  const subscribe = useCallback((onChange: () => void) => map.subscribe(onChange), [map]);
-  useStoreVersion(subscribe);
+  // The map stays the same mutable object; this renders again when it changes.
+  useMapVersion(map);
 
   return map;
 }
@@ -33,8 +31,7 @@ export function useORMapWithSyncState<K = string, V = any>(
   const client = useClient();
   const map = useMemo(() => client.getORMap<K, V>(mapName), [client, mapName]);
 
-  const subscribe = useCallback((onChange: () => void) => map.subscribe(onChange), [map]);
-  useStoreVersion(subscribe);
+  useMapVersion(map);
 
   const syncState = useTrackerMapSnapshot(mapName);
 
