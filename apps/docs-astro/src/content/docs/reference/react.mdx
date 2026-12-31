@@ -108,7 +108,7 @@ function useQuery<T = any>(
 | Field | Description |
 |---|---|
 | `data` | `QueryResultItem<T>[]` — current rows; each item carries `_key`. |
-| `loading` | True while an answer is on its way and there is nothing to show. See [When `loading` ends](#when-loading-ends). |
+| `loading` | True until there are rows, an answer or an error, or nobody is left to ask. See [When `loading` ends](#when-loading-ends). |
 | `error` | `Error \| null`. |
 | `lastChange` | Most recent `ChangeEvent<T>` (or `null`). |
 | `changes` | All `ChangeEvent<T>` since the last `clearChanges()`. |
@@ -120,7 +120,7 @@ function useQuery<T = any>(
 
 `loading` is `true` from the first render of a query and ends with the first of these:
 
-- **rows**: stored on the device, written by this client, or from the server;
+- **rows**: stored on the device, written by this client, or from the server. A row your client writes while the device is still being read shows at once, but `loading` waits for the other stored rows;
 - **the server's answer**, also when nothing matches, or an error;
 - **nobody is left to ask**: the device has been read, and there is no server, no connection, or the attempt to connect has failed.
 

@@ -27,7 +27,7 @@ No. TopGun works as a fully local-first library — instantiate `new TopGunClien
 
 Add a server when you need: multi-device sync, multi-user collaboration, durable cloud persistence, or AI-agent access via the MCP server. The server is opt-in — your code path stays the same; you add `serverUrl: 'wss://...'` and your data syncs.
 
-Run a server locally with `pnpm start:server` (embedded redb backend, zero-config) when you are ready to add sync. See the [Quickstart](/docs/quickstart) for the local-only-by-default flow.
+Run a server locally with `pnpm start:server` (embedded storage, zero-config) when you are ready to add sync. See the [Quickstart](/docs/quickstart) for the local-only-by-default flow.
 
 ---
 
@@ -38,7 +38,7 @@ PowerSync and ElectricSQL are sync layers that sit between your existing databas
 - **Integrated server.** TopGun includes its own Rust server with storage, clustering, search, and pub/sub -- not just a sync proxy
 - **CRDT conflict resolution.** PowerSync and ElectricSQL use SQL-based conflict resolution (last-write-wins at the row level, or custom SQL rules). TopGun uses purpose-built CRDTs (LWWMap, ORMap) ordered by Hybrid Logical Clocks, resolved per key: an LWWMap keeps the write that reached the server last, an ORMap keeps concurrent adds side by side
 - **Pub/Sub and search built-in.** TopGun includes real-time topics and full-text search (via Tantivy) as core features, not add-ons
-- **No existing database required.** TopGun keeps its data in an embedded store inside the server (redb, zero-config), or in memory only with the null backend for testing. There is no database to set up or run. See [storage backends](/docs/deploy/storage-backends)
+- **No existing database required.** TopGun keeps its data in an embedded store inside the server (RocksDB, zero-config), or in memory only with the null backend for testing. There is no database to set up or run. See [storage backends](/docs/deploy/storage-backends)
 
 PowerSync and ElectricSQL are better if you already have a PostgreSQL database and want to add sync. TopGun is better for greenfield projects that want an integrated offline-first data platform.
 
@@ -81,7 +81,7 @@ It depends on the layer:
 - **Server (single node):** Limited by RAM for in-memory data and the configured storage backend for durable storage. The Rust server is designed for high throughput — 480,000+ ops/sec fire-and-forget, ~37,000 ops/sec fire-and-wait at 1.5ms p50 on M1 Max. See [benchmarks](/docs/benchmarks) for measurement details
 - **Server (cluster):** Data is partitioned across nodes using 271 partitions. Adding nodes increases both storage capacity and throughput. Each node handles a subset of partitions
 
-For most applications (task managers, collaboration tools, dashboards), a single server node with the default embedded redb backend is sufficient.
+For most applications (task managers, collaboration tools, dashboards), a single server node with the default embedded RocksDB store is sufficient.
 
 ---
 

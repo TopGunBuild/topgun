@@ -78,7 +78,7 @@ export JWT_SECRET="$(cat /path/to/clerk-public-key.pem)"
 pnpm start:server
 ```
 
-The server defaults to embedded redb storage on disk. The notes app expects the server on `ws://localhost:8080`; set `VITE_TOPGUN_SERVER_URL` if you bind elsewhere.
+The server defaults to embedded RocksDB storage on disk. The notes app expects the server on `ws://localhost:8080`; set `VITE_TOPGUN_SERVER_URL` if you bind elsewhere.
 
 > **Tip:** for quick, auth-free experimentation (no Clerk integration), run `TOPGUN_NO_AUTH=1 pnpm start:server` and skip Clerk wiring entirely.
 

@@ -131,11 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same map is loading, the old rows stay, as before.
 - **Fixed (react): `loading` of `useQuery` ends, and not too early.** It stayed `true` for ever on an empty
   map, with and without a server, and it could end before the server had answered. It is now `true` while
-  an answer is on its way and there is nothing to show. It ends with rows, the server's answer, an error,
-  or when nobody is left to ask, and does not come back until the query changes. After a new filter, the
-  error of the old one is gone in the same render. If your tests replace the client by a fake, it needs
-  `getConnectionState` and `onConnectionStateChange` to follow this; without them `loading` ends with the
-  first list.
+  the device is being read, and then while an answer is on its way and there is nothing to show. It ends with rows, the server's answer, an error,
+  or when nobody is left to ask, and does not come back until the query changes. After a new
+  client, map or filter, all that the old one showed is gone in the same render, also `error`, `changes`,
+  `hasMore` and `syncState`. If your tests replace the client by a fake, `loading` ends with the first
+  list. If the fake has a `getConnectionState` that says `CONNECTED`, an empty list ends it only when it
+  comes as the server's: call the listener with `([], { settled: true })`.
 - **Changed (react): `useHybridSearch` and `useVectorSearch` ask again on every new connection.** A search
   made while the client was still connecting failed with `Not connected to server` until the text
   changed; it now waits for the connection. After a login on the same client, the rows of the user before
