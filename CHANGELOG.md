@@ -153,6 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hasMore` and `syncState`. If your tests replace the client by a fake, `loading` ends with the first
   list. If the fake has a `getConnectionState` that says `CONNECTED`, an empty list ends it only when it
   comes as the server's: call the listener with `([], { settled: true })`.
+- **Fixed (react): `useMap` and `useORMap` show a change made while the component mounts.** A write in the
+  first effect of a child, or a record of the server that came between the first render and its effects,
+  was in the map but not on the page until the next change. The same held after a new map name, and for
+  `useMapWithSyncState` and `useORMapWithSyncState`. A map that did not change is still rendered once.
 - **Changed (react): `useHybridSearch` and `useVectorSearch` ask again on every new connection.** A search
   made while the client was still connecting failed with `Not connected to server` until the text
   changed; it now waits for the connection. After a login on the same client, the rows of the user before

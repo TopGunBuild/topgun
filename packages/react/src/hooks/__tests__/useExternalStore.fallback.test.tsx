@@ -10,7 +10,7 @@ jest.mock('react', () => ({
   useSyncExternalStore: undefined,
 }));
 
-const { useExternalStore, useLocalStore, useStoreVersion } = jest.requireActual<
+const { useExternalStore, useLocalStore, useMapVersion } = jest.requireActual<
   typeof import('../internal/useExternalStore')
 >('../internal/useExternalStore');
 const { TopGunProvider, useQuery } =
@@ -159,31 +159,40 @@ describe('the store of a render', () => {
   });
 });
 
-it('useLocalStore and useStoreVersion render again on every change', () => {
-  const store = storeOf('a');
-  const local = { current: 'a' };
-  let notify!: () => void;
-  let seen: unknown[] = [];
-  const Reader = () => {
-    const [value, tell] = useLocalStore(React.useCallback(() => local.current, []));
-    notify = tell;
-    seen = [value, useStoreVersion(store.subscribe)];
-    return null;
-  };
-  render(<Reader />);
-  expect(seen).toEqual(['a', 0]);
-  for (const [value, version] of [
-    ['b', 1],
-    ['a', 2],
-  ] as const) {
+it.each([
+  ['has no tree', {}],
+  ['has a mock that returns none', { getMerkleTree: () => undefined }],
+])(
+  'useLocalStore and useMapVersion render again on every change of a map that %s',
+  (_name, own) => {
+    // As a test's own map may be: only its notifications tell of a change.
+    const store = storeOf('a');
+    const map = { ...own, subscribe: store.subscribe } as unknown as Parameters<
+      typeof useMapVersion
+    >[0];
+    const local = { current: 'a' };
+    let notify!: () => void;
+    let seen: unknown[] = [];
+    const Reader = () => {
+      const [value, tell] = useLocalStore(React.useCallback(() => local.current, []));
+      notify = tell;
+      useMapVersion(map);
+      seen = [value, store.value];
+      return null;
+    };
+    render(<Reader />);
+    expect(seen).toEqual(['a', 'a']);
     act(() => {
-      local.current = value;
+      local.current = 'b';
       notify();
-      store.set(value);
     });
-    expect(seen).toEqual([value, version]);
-  }
-});
+    expect(seen).toEqual(['b', 'a']);
+    for (const value of ['b', 'a']) {
+      act(() => store.set(value));
+      expect(seen).toEqual(['b', value]);
+    }
+  },
+);
 
 it('useQuery shows no row of the client or of the filter before', async () => {
   const clients: TopGunClient[] = [];
@@ -264,6 +273,9 @@ describe('over the fallback', () => {
   /* eslint-disable @typescript-eslint/no-require-imports -- each file registers its tests here */
   describe('useQuery', () => {
     require('../../__tests__/useQuery.loading.test');
+  });
+  describe('maps', () => {
+    require('../../__tests__/useMap.beforeSubscription.test');
   });
   describe('one-shot searches', () => {
     require('./useOneShotSearch.test');
