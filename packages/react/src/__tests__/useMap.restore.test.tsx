@@ -33,12 +33,21 @@ it.each([
   },
 ])('$hook renders a stored map once for each step it is shown in', async ({ stored, use }) => {
   const kv = new Map(Array.from({ length: KEYS }, (_, i) => [`items:k${i}`, stored(i)]));
+  // The read after the end of each step waits until the step was looked at.
+  const steps = [1, 10, 100];
+  const reached = new Map<number, () => void>();
   client = new Client({
     storage: {
       ...emptyStorage(),
       getAllKeys: async () => [...kv.keys()],
-      // In a turn of its own, as IndexedDB answers.
-      get: (key: string) => new Promise((answer) => setTimeout(() => answer(kv.get(key)), 0)),
+      get: (key: string) =>
+        new Promise((resolve) => {
+          const answer = () => resolve(kv.get(key));
+          const read = Number(key.slice('items:k'.length));
+          if (steps.includes(read)) reached.set(read, answer);
+          // In a turn of its own, as IndexedDB answers.
+          else setTimeout(answer, 0);
+        }),
     },
   });
   const renders: number[] = [];
@@ -51,11 +60,18 @@ it.each([
       <View />
     </TopGunProvider>,
   );
-  for (let i = 0; i < 200 && renders[renders.length - 1] !== KEYS; i++) {
-    await act(() => new Promise<void>((next) => setTimeout(next, 10)));
+  const until = async (isTrue: () => boolean) => {
+    for (let i = 0; i < 500 && !isTrue(); i++) {
+      await act(() => new Promise<void>((next) => setTimeout(next, 5)));
+    }
+    expect(isTrue()).toBe(true);
+  };
+  expect(renders).toEqual([0]);
+  for (const [i, step] of steps.entries()) {
+    await until(() => reached.has(step));
+    expect(renders).toEqual([0, ...steps.slice(0, i + 1)]);
+    reached.get(step)?.();
   }
-
-  expect(renders[renders.length - 1]).toBe(KEYS);
-  // Empty, then after 1, 10, 100 and all keys; React may take some of them together.
-  expect(renders.length).toBeLessThanOrEqual(5);
+  await until(() => renders[renders.length - 1] === KEYS);
+  expect(renders).toEqual([0, ...steps, KEYS]);
 });
