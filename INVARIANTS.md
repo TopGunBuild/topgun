@@ -5520,7 +5520,7 @@ weaker than a test.
     seeded; it starts one more pass only when a pass was skipped, so a subscribe on a quiet map
     adds none. Before that swap the handler queues the first answer itself, so nothing of the
     registration is in the queue before it, and nothing passes it on the way
-    (`TG-SRCH-002` (g)).
+    (`TG-SRCH-002` (g)). Only where the queue has no slot is it returned instead.
   - **Coverage: the index covers the registration.** Each registry keeps per map a count of its
     subscriptions, raised before an insert and lowered after every removal (a token in the
     registry entry), and the write generation from which the map has been covered without a gap
@@ -5555,6 +5555,8 @@ weaker than a test.
     channel), as when an index cannot be written for long (`TG-SRCH-003` (f)). A dropped event also leaves the older record in the view.
     A one-shot search finds the write: the drop marks the map as needing a population.
   - A panic while the live searches of a map are told of a batch (`TG-SRCH-003`, stated limits).
+  - A hybrid subscribe that finds the queue of its connection without a free slot: an answer of a pass can
+    then come before the first one, which replaces its rows (`TG-SRCH-003`, stated limits).
   - Clients without the pre-response hold of a resubscribe.
   - Frames of a replaced registration of the same `(connection, id)`, or of one that was left and
     opened again under its id.
@@ -5666,8 +5668,11 @@ weaker than a test.
 
 - **Scope:** the live events a client connection is owed on one node: an OR-Map `SERVER_EVENT`
   (`OR_ADD`, `OR_REMOVE`) sent by `broadcast_server_event` (to the connections holding a query on
-  the map), and a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`. A
-  **loss** is an owed event that was not enqueued because the connection's outbound queue was full,
+  the map), a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`, and a
+  `HYBRID_SEARCH_RESP` of a notifier pass sent by `SearchService::send_answer` (not the first answer
+  to a subscribe). A **loss** is an owed event that was not enqueued because the connection's outbound
+  queue was full, because more than 16 MiB of answers to live hybrid searches would wait for the
+  connection (`TG-SRCH-002` (g); its cause is `channel_full` too, although the queue has room),
   because it could not be encoded, or because the fan-out lane's delivery of its write panicked
   (`TG-FAN-001`; every connection holding a query on the write's map loses it). A `QUERY_UPDATE` and
   an LWW `SERVER_EVENT` (`PUT`, `REMOVE`) are out of scope (`TG-LIVE-004`) but for these causes: a
@@ -5745,7 +5750,7 @@ weaker than a test.
   `ConnectionRegistry::new`; `service/domain/crdt.rs` — `broadcast_server_event` (its OR-Map
   route);
   `service/domain/query.rs` — `QueryService::resnapshot_failed`; `service/domain/search/mod.rs` —
-  `send_to_connection`, `notify_key`, `SearchService::close_subscribe`;
+  `send_to_connection`, `notify_key`, `SearchService::close_subscribe`, `SearchService::send_answer`;
   `network/handlers/websocket.rs` — `outbound_task` (its exit guard), `handle_socket`'s cancel of
   the connection token at read-loop exit. Citations are line-number-free.
 - **Enforcing test:** `an_owed_event_lost_on_a_full_queue_disconnects_at_the_first_loss`,
@@ -5761,7 +5766,9 @@ weaker than a test.
   `the_writer_is_not_disconnected_by_its_own_full_queue`,
   `after_a_loss_no_owed_event_is_encoded_or_sent_to_that_connection` (`service/domain/query.rs`);
   `a_search_update_lost_on_a_full_queue_disconnects_the_subscriber`,
-  `a_hybrid_search_update_lost_on_a_full_queue_disconnects_the_subscriber`
+  `a_hybrid_search_update_lost_on_a_full_queue_disconnects_the_subscriber`,
+  `the_whole_answers_that_wait_for_a_connection_are_bounded`,
+  `an_answer_to_a_search_that_was_left_ends_no_connection`
   (`service/domain/search/mod.rs`); `every_writer_exit_cancels_its_connection`,
   `a_connection_whose_writer_fails_is_torn_down_with_its_subscriptions`,
   `a_writer_panic_is_logged_at_error_with_its_connection` (`network/handlers/websocket.rs`); the integration test `live-event-loss` (real server, a
@@ -6832,8 +6839,9 @@ weaker than a test.
   that matches, also one without the text, and they rank equal. The key of an OR-Map holds several
   values and no record: with a predicate it is no result, without one it is, without a `value`. `_key`
   in the predicate is a field like any other. A record on which a pattern is not matched
-  (`TG-PRED-001` (e)) is no result, also under `not`. With `includeValue: false` a record is let go
-  once it was judged.
+  (`TG-PRED-001` (e)) is no result, also under `not`. With `includeValue: false` a
+  search keeps no record it has judged; those that several searches of a pass share stay until the
+  pass ends (g).
   (f) **`k` counts results.** `fullText` and `semantic` each give the fusion their best `k` hits that are
   results, and ranks are counted among those; the fused list is walked until `k` are found. So a hit
   that is expired, deleted, unreadable or does not match takes no place, and there are `min(k, matches)`
@@ -6850,10 +6858,11 @@ weaker than a test.
   that ends an error (`TG-SRCH-003` (c)) is the same one and is sent once if both cases meet. No later
   message overtakes such an answer, nor the first one, because their type is encoded so that the writer
   keeps them in order (`TG-WS-004` (a)): a client would undo the updates that came before an older
-  answer. The answers to live searches that wait for one connection, the first ones that their handler
-  queued included, take at most 16 MiB together, or are one alone of any size; one more is an owed loss, which ends the
-  connection (`TG-LIVE-003`). They count until they are written. A pass that finds its search left or
-  replaced under its id sends it nothing. If a pass serves more than one live search they share one time
+  answer. A pass adds an answer to those that wait for a connection only if they take at most 16 MiB
+  together with it, or if none waits; else it is an owed loss, which ends the connection (`TG-LIVE-003`).
+  The first answers that a handler queued count too, until they are written, but are never refused for
+  their size. A pass that finds its search left or replaced under its id sends it nothing, also if
+  that happened while its answer was encoded. If a pass serves more than one live search they share one time
   for "now" and the records of up to 10,000 keys and 64 MiB, which each judges by its own predicate; what
   does not fit is read again. Those with the same text and number asked for share one ranking. The pass
   lets others run between two of them.
@@ -6868,6 +6877,9 @@ weaker than a test.
   - several live searches with many rows, or one over several passes, can fill the queue of a connection or
     its 16 MiB, and a slow reader then loses the connection (`TG-LIVE-003`). One that is slower than the
     writes to its map may be disconnected again after each reconnect;
+  - a fast connection can lose it too, and again at every write: a pass queues its answers faster than a
+    link takes them, so the answers of one pass to one connection count together. Nine live searches of one map
+    with 200 rows of 10 KB each need 18 MB when all their rows change;
   - on a connection that lets small messages pass (`TG-WS-004`), acknowledgements and updates wait behind
     a large answer to a live hybrid search;
   - whether a search was left or replaced is checked right before a pass sends to it, without a lock, so a
@@ -6891,7 +6903,8 @@ weaker than a test.
   `HybridSearchEngine::prepare` / `check` / `embed` / `search_parts` / `rank` / `rank_text` / `nearest`,
   `Walk`, `Shared`, `fits`; `search/mod.rs` — `index_registry`, `hybrid_answer`, `for_log`,
   `RegistrationGuard`, `handle_hybrid_search_subscribe`, `notify_hybrid_subscriptions_for_map`,
-  `evaluate_hybrid_subscription`, `answer`, `WaitingAnswer`, `is_replaced`, `TantivyMapIndex::rank`.
+  `evaluate_hybrid_subscription`, `send_answer`,
+  `encode_answer`, `counted`, `WaitingAnswer`, `TantivyMapIndex::rank`; `search/registry.rs` — `is_registered`.
 - **Enforcing test:** `a_hit_that_is_no_result_takes_no_place`, `a_hybrid_search_reads_each_key_once`,
   `a_record_changed_after_the_ranking_is_judged_as_it_is_read`,
   `a_key_of_an_or_map_is_a_result_without_a_predicate_only`, `a_text_is_ranked_twice_at_the_most`,
@@ -6899,6 +6912,7 @@ weaker than a test.
   `the_rounds_of_a_search_share_one_population`, `a_pass_reads_and_ranks_once_for_all_its_searches`,
   `a_pass_sends_the_changed_rows_or_one_whole_answer`, `no_update_passes_the_whole_answer_of_a_pass`,
   `the_first_answer_is_in_the_queue_before_a_pass_sends_one`, `a_subscribe_with_a_full_queue_returns_its_answer`,
+  `a_first_answer_is_queued_whatever_waits_before_it`, `an_answer_to_a_search_that_was_left_ends_no_connection`,
   `the_whole_answers_that_wait_for_a_connection_are_bounded`, `what_the_searches_of_a_pass_share_is_bounded`,
   `a_search_without_values_holds_no_record`, `a_pass_sends_a_replaced_live_search_nothing`,
   `a_subscribe_reads_the_vector_index_that_is_there_after_its_embedding`,
@@ -9166,7 +9180,7 @@ weaker than a test.
 - **Discovered by:** TODO-1033.
 - **Status:** decided, **enforced**.
 
-### TG-WS-004: On a chunk-capable connection, a message queued after another reaches the client first only when the earlier one is a passable answer (`QUERY_RESP`, `SEARCH_RESP`, `HYBRID_SEARCH_RESP` but not to a live hybrid search) longer than `C` and the later one is at most `C` bytes; the TS client applies a live query's updates and its overflow answer after that query's snapshot, and ignores every frame of a superseded send
+### TG-WS-004: On a chunk-capable connection, a message queued after another reaches the client first only when the earlier one is a passable answer (`QUERY_RESP`, `SEARCH_RESP`, `HYBRID_SEARCH_RESP` but not one that the search service queued itself for a live hybrid search) longer than `C` and the later one is at most `C` bytes; the TS client applies a live query's updates and its overflow answer after that query's snapshot, and ignores every frame of a superseded send
 
 - **Scope:** `passable`, `PASSABLE_TYPES`, `outbound_task`, `interleaving_writer`,
   `MAX_WAITING_LARGE`, `CLIENT_NOTSENT_LOWAT`, `tune_client_socket`
