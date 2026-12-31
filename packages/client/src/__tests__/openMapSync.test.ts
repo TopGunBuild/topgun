@@ -7,7 +7,7 @@ import { LWWMap } from '@topgunbuild/core';
 import { TopGunClient } from '../TopGunClient';
 import { logger } from '../utils/logger';
 import { Disk, ServerModel, Storage, Wire, settle } from './helpers/orMapHarness';
-import type { Frame } from './helpers/orMapHarness';
+import type { Frame, StorageCall } from './helpers/orMapHarness';
 
 jest.mock('../connection/SingleServerProvider', () => ({
   get SingleServerProvider() {
@@ -62,7 +62,7 @@ const acks = ({ wire }: Session): number[] =>
 /** Answers the frames of the walks sent since the last call, but for those `keeps` takes. */
 function server(session: Session, model: ServerModel) {
   let next = 0;
-  const kept: Frame[] = [];
+  let kept: Frame[] = [];
   const answer = (frame: Frame): void => {
     const said = frame.type === INIT.or ? model.init(frame, false) : model.walk(frame);
     if (said) session.wire.say(said);
@@ -79,13 +79,19 @@ function server(session: Session, model: ServerModel) {
       }
     }
   };
-  /** Answers what was kept. */
-  const release = async (): Promise<void> => {
-    kept.splice(0).forEach(answer);
+  /** Answers what was kept and `which` takes, and all that follows from it. */
+  const release = async (which: (frame: Frame) => boolean = () => true): Promise<void> => {
+    const due = kept.filter(which);
+    kept = kept.filter((frame) => !due.includes(frame));
+    due.forEach(answer);
     await serve();
   };
   return { serve, release };
 }
+
+/** The read of the held maps, and of nothing a map's own load waits for. */
+const readsHeldMaps = (call: StorageCall): boolean =>
+  call.op === 'getMeta' && call.key === '__sys__:ormapBackfillDone';
 
 const mapOf = (frame: Frame): string => frame.mapName ?? frame.payload.mapName;
 
@@ -108,7 +114,7 @@ describe('one sync init per open map and connection', () => {
     const { wire, storage } = session;
     open(session, kind, 'before');
     await settle(8);
-    const hold = storage.hold((call) => call.op === 'getAllMetaKeys');
+    const hold = storage.hold(readsHeldMaps);
     whenAdmitted(session, () => open(session, kind, 'in-the-listener'));
     wire.admit();
     await hold.reached;
@@ -142,7 +148,7 @@ describe('one sync init per open map and connection', () => {
     await settle(8);
     expect(wire.of(INIT[kind])).toHaveLength(2);
 
-    const hold = storage.hold((call) => call.op === 'getAllMetaKeys');
+    const hold = storage.hold(readsHeldMaps);
     whenAdmitted(session, () => open(session, kind, 'in-the-listener'));
     wire.admit();
     await hold.reached;
@@ -184,7 +190,7 @@ describe('one sync init per open map and connection', () => {
     jest.spyOn(logger, 'error').mockImplementation(() => undefined as never);
     const session = start();
     const { wire, storage } = session;
-    const failing = storage.hold((call) => call.op === 'getAllMetaKeys');
+    const failing = storage.hold(readsHeldMaps);
     failing.fail(new Error('no listing'));
     wire.admit();
     await settle(8);
@@ -193,7 +199,7 @@ describe('one sync init per open map and connection', () => {
     expect(inits(session, 'or', 'late')).toBe(1);
 
     storage.gate = () => undefined;
-    const hold = storage.hold((call) => call.op === 'getAllMetaKeys');
+    const hold = storage.hold(readsHeldMaps);
     wire.lose();
     whenAdmitted(session, () => open(session, 'or', 'in-the-listener'));
     wire.admit();
@@ -221,7 +227,7 @@ describe('one sync init per open map and connection', () => {
   test('an OR-Map opened at any step of the read of the held maps is asked for once and held', async () => {
     for (let steps = 0; steps < 24; steps++) {
       const session = start();
-      const hold = session.storage.hold((call) => call.op === 'getAllMetaKeys');
+      const hold = session.storage.hold(readsHeldMaps);
       session.wire.admit();
       await hold.reached;
       hold.open();
@@ -243,26 +249,33 @@ describe('the confirmed epoch and an OR-Map opened late', () => {
     return at;
   }
 
-  test('opened while another walk is out: nothing is confirmed until both have drained, then the lower epoch', async () => {
-    const session = start();
-    const at = model(5, 'a', 'c');
-    const { serve, release } = server(session, at);
-    const a = session.client.getORMap<string, string>('a');
-    await settle(8);
-    session.wire.admit();
-    await serve((frame) => mapOf(frame) === 'a' && frame.type !== INIT.or);
-    expect(session.wire.of('ORMAP_MERKLE_REQ_BUCKET')).toHaveLength(1);
+  test.each(['a', 'c'])(
+    'opened while another walk is out, the walk of %s the last to drain: nothing is confirmed before, then the lower epoch',
+    async (last) => {
+      const session = start();
+      const at = model(5, 'a', 'c');
+      const { serve, release } = server(session, at);
+      const isWalk = (frame: Frame, name: string) =>
+        frame.type !== INIT.or && mapOf(frame) === name;
+      const a = session.client.getORMap<string, string>('a');
+      await settle(8);
+      session.wire.admit();
+      await serve((frame) => isWalk(frame, 'a'));
+      expect(session.wire.of('ORMAP_MERKLE_REQ_BUCKET')).toHaveLength(1);
 
-    at.epoch = 9;
-    const c = session.client.getORMap<string, string>('c');
-    await serve();
-    expect(c.get('k')).toEqual(['of c']);
-    expect(acks(session)).toEqual([]);
+      at.epoch = 9;
+      const c = session.client.getORMap<string, string>('c');
+      await serve((frame) => isWalk(frame, 'c'));
+      expect(acks(session)).toEqual([]);
+      await release((frame) => mapOf(frame) !== last);
+      expect([a.get('k'), c.get('k')]).toEqual(last === 'a' ? [[], ['of c']] : [['of a'], []]);
+      expect(acks(session)).toEqual([]);
 
-    await release();
-    expect(a.get('k')).toEqual(['of a']);
-    expect(acks(session)).toEqual([5]);
-  });
+      await release();
+      expect([a.get('k'), c.get('k')]).toEqual([['of a'], ['of c']]);
+      expect(acks(session)).toEqual([5]);
+    },
+  );
 
   test('the first OR-Map of the device, opened on an open connection, is confirmed after its walk', async () => {
     const session = start();
