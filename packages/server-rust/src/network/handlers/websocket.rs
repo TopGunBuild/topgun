@@ -79,7 +79,7 @@ use topgun_core::Principal;
 /// This bounds memory and task overhead: at 6-11µs per op, 32 slots is
 /// ~200µs of parallelism — enough to saturate the pipeline without
 /// accumulating an unbounded backlog.
-const MAX_IN_FLIGHT: usize = 32;
+const MAX_IN_FLIGHT: u32 = 32;
 
 /// The server side of a client WebSocket connection.
 pub(crate) type ServerSocket = WebSocketStream<TokioIo<Upgraded>>;
@@ -237,9 +237,10 @@ fn ws_config(connection: &ConnectionConfig) -> WebSocketConfig {
 /// - Phase 2 (pipeline): each binary frame spawns a concurrent dispatch task
 ///   bounded by `MAX_IN_FLIGHT` semaphore permits.
 ///
-/// On exit, the semaphore is closed and drained to ensure all in-flight
-/// tasks complete before the connection handle (and its outbound sender)
-/// is dropped, allowing the outbound task to flush cleanly.
+/// On exit, what the connection holds in the session registries is released
+/// without waiting for its requests in flight, and, if there were any, once
+/// more after the last of them ended, because a request may enter the
+/// connection into a registry until its handler has ended (`TG-WS-005`).
 #[allow(clippy::too_many_lines)]
 async fn handle_socket(
     mut socket: ServerSocket,
@@ -294,9 +295,10 @@ async fn handle_socket(
     // so domain services can read the principal.
     let authenticated = AtomicBool::new(false);
 
-    // Semaphore limits in-flight dispatch tasks to MAX_IN_FLIGHT.
-    // Closed on shutdown to unblock any pending acquire.
-    let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    // Semaphore limits in-flight dispatch tasks to MAX_IN_FLIGHT. A task holds
+    // its permit until its worker has answered, so all permits free means that
+    // no request of this connection can touch a registry any more.
+    let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize));
 
     // The connection's subscribe slots, apart from the dispatch permits above:
     // a `QUERY_SUB` holds one until its subscribe task ends, so one connection
@@ -694,10 +696,10 @@ async fn handle_socket(
                     continue;
                 }
 
-                // Acquire a permit before spawning; if the semaphore is closed
-                // (shutdown signal), exit the reader loop.
+                // Acquire a permit before spawning. Nothing closes the semaphore
+                // while this loop runs, so the `else` is never taken.
                 let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                    break; // Semaphore closed — exit reader loop
+                    break;
                 };
 
                 // No later frame is read until every `QUERY_SUB` of this one
@@ -781,26 +783,34 @@ async fn handle_socket(
     // below, rather than scanning for a client that is gone (TG-LIVE-006).
     cancel.cancel();
 
-    // Graceful shutdown: acquire all permits to wait for in-flight dispatch
-    // tasks to complete. Each task holds one permit and drops it when done.
-    // Once all permits are re-acquired, close the semaphore so any racing
-    // acquire in the reader loop returns Err (defensive — loop has exited).
-    for _ in 0..MAX_IN_FLIGHT {
-        let _ = semaphore.acquire().await;
-    }
-    semaphore.close();
-
-    // All in-flight tasks have completed; drop the handle to close handle.tx.
-    // The outbound task will drain remaining buffered messages before exiting.
     drop(handle);
 
     // Wait for the outbound task to finish flushing, then abort it if it is
-    // wedged so a stuck writer cannot linger holding the socket.
+    // wedged so a stuck writer cannot linger holding the socket. This comes
+    // before any wait for the requests in flight: one of them may be parked on
+    // the full outbound queue, which only the end of the writer frees.
     join_outbound_with_timeout(outbound_handle, conn_id).await;
 
+    // Another client may be waiting for a lock of this connection, and a
+    // request in flight can take as long as its worker's inbox and its handler
+    // take, so what is held now is released without waiting for the requests.
+    let none_in_flight = semaphore.try_acquire_many(MAX_IN_FLIGHT).is_ok();
     release_session_state(&state, conn_id);
     state.registry.remove(conn_id);
     debug!("WebSocket disconnected: {:?}", conn_id);
+
+    if !none_in_flight {
+        // The read half keeps the TCP connection open.
+        drop(receiver);
+        // A request that ran after the release above entered a dead connection
+        // into a registry, and nothing else would take it out (`TG-WS-005`).
+        // The wait has no time limit, because a request that outlived the limit
+        // would leave its entry for good. A request that never ends keeps this
+        // task waiting, and what the connection held before is free already.
+        let _all = semaphore.acquire_many(MAX_IN_FLIGHT).await;
+        release_session_state(&state, conn_id);
+        state.registry.remove(conn_id);
+    }
 }
 
 /// The counter of connections closed because their token expired.
@@ -12610,5 +12620,639 @@ mod writer_tests {
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains("conn_id=ConnectionId(42)"), "{logged:?}");
         assert!(logged[0].contains("writer test panic"), "{logged:?}");
+    }
+}
+
+/// The end of a connection whose requests are still in flight (`TG-WS-005`),
+/// over a real socket with the real services.
+#[cfg(test)]
+mod close_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::sync::watch;
+    use topgun_core::messages::{
+        BatchMessage, CounterRequestPayload, JournalSubscribeData, LockRequestPayload,
+        MerkleReqBucketMessage, MerkleReqBucketPayload, Query, QuerySubMessage, QuerySubPayload,
+        SearchSubPayload, SyncInitMessage, TopicSubPayload,
+    };
+    use topgun_core::{SystemClock, Timestamp, HLC};
+    use tower::{Service, ServiceExt};
+
+    use super::*;
+    use crate::cluster::state::ClusterState;
+    use crate::cluster::types::ClusterConfig;
+    use crate::network::connection::ConnectionRegistry;
+    use crate::service::config::ServerConfig;
+    use crate::service::dispatch::DispatchConfig;
+    use crate::service::domain::coordination_lock::{LockOutcome, LockRegistry};
+    use crate::service::domain::counter::CounterRegistry;
+    use crate::service::domain::index::IndexObserverFactory;
+    use crate::service::domain::journal::JournalStore;
+    use crate::service::domain::messaging::TopicRegistry;
+    use crate::service::domain::query::QueryRegistry;
+    use crate::service::domain::search::{HybridSearchRegistry, SearchRegistry};
+    use crate::service::domain::{
+        CoordinationService, MessagingService, PersistenceService, QueryService, SearchService,
+        SyncService,
+    };
+    use crate::service::middleware::pipeline::build_operation_pipeline;
+    use crate::service::operation::{service_names, OperationContext};
+    use crate::service::router::OperationRouter;
+    use crate::storage::datastores::NullDataStore;
+    use crate::storage::factory::RecordStoreFactory;
+    use crate::storage::impls::StorageConfig;
+    use crate::storage::map_data_store::{DurableMerkleIndex, MapDataStore, MerkleSession};
+
+    /// The bound of every wait. The teardown takes 2 s on its own, for the
+    /// writer whose channel the registered handle keeps open.
+    const BOUND: Duration = Duration::from_secs(10);
+
+    type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// Stops every request in its handler while closed. The requests behind it
+    /// wait in their worker's inbox.
+    struct Gate {
+        open: watch::Sender<bool>,
+        /// Requests whose handler ended, served or dropped by the timeout.
+        ended: AtomicUsize,
+        /// Requests the service behind the gate has served.
+        served: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    struct Gated<S> {
+        service: S,
+        gate: Arc<Gate>,
+    }
+
+    struct CountsItsEnd(Arc<Gate>);
+
+    impl Drop for CountsItsEnd {
+        fn drop(&mut self) {
+            self.0.ended.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl<S> Service<Operation> for Gated<S>
+    where
+        S: Service<Operation, Response = OperationResponse, Error = OperationError>
+            + Clone
+            + Send
+            + 'static,
+        S::Future: Send,
+    {
+        type Response = OperationResponse;
+        type Error = OperationError;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OperationResponse, OperationError>> + Send>,
+        >;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, op: Operation) -> Self::Future {
+            let (service, gate) = (self.service.clone(), Arc::clone(&self.gate));
+            Box::pin(async move {
+                let _end = CountsItsEnd(Arc::clone(&gate));
+                let mut open = gate.open.subscribe();
+                let _ = open.wait_for(|open| *open).await;
+                let result = service.oneshot(op).await;
+                gate.served.fetch_add(1, Ordering::SeqCst);
+                result
+            })
+        }
+    }
+
+    /// Counts the sync sessions built: a request that finds its connection's
+    /// session builds none, which is how a test sees that one is left.
+    #[derive(Default)]
+    struct CountsBuilds(AtomicUsize);
+
+    impl DurableMerkleIndex for CountsBuilds {
+        fn build_session(&self, _: &str, _: &dyn MapDataStore) -> anyhow::Result<MerkleSession> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(MerkleSession {
+                lww_nodes: HashMap::new(),
+                ormap_nodes: HashMap::new(),
+                lww_root: 0,
+                ormap_root: 0,
+                leaf_keys_by_path: HashMap::new(),
+            })
+        }
+    }
+
+    struct Server {
+        addr: std::net::SocketAddr,
+        gate: Arc<Gate>,
+        dispatcher: Arc<PartitionDispatcher>,
+        registry: Arc<ConnectionRegistry>,
+        sync: Arc<SyncService>,
+        sessions_built: Arc<CountsBuilds>,
+        locks: Arc<LockRegistry>,
+        topics: Arc<TopicRegistry>,
+        counters: Arc<CounterRegistry>,
+        journal: Arc<JournalStore>,
+        queries: Arc<QueryRegistry>,
+        searches: Arc<SearchRegistry>,
+        /// The ids the registry's disconnect observers were called with.
+        disconnects: Arc<parking_lot::Mutex<Vec<ConnectionId>>>,
+        /// Owners of the lock registry while no connection is served. A
+        /// connection's `AppState` is one more until `handle_socket` returns.
+        idle_owners: usize,
+    }
+
+    impl Server {
+        #[allow(clippy::too_many_lines)]
+        async fn start(config: ServerConfig) -> Self {
+            let config = Arc::new(config);
+            let gate = Arc::new(Gate {
+                open: watch::channel(true).0,
+                ended: AtomicUsize::new(0),
+                served: AtomicUsize::new(0),
+            });
+            let registry = Arc::new(ConnectionRegistry::new());
+            let disconnects = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&disconnects);
+            registry.on_disconnect(Arc::new(move |id| seen.lock().push(id)));
+
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                Arc::new(NullDataStore),
+                Vec::new(),
+            ));
+            let queries = Arc::new(QueryRegistry::new());
+            let sessions_built = Arc::new(CountsBuilds::default());
+            let sync = Arc::new(
+                SyncService::new(
+                    Arc::new(crate::storage::merkle_sync::MerkleSyncManager::default()),
+                    Arc::clone(&factory),
+                    Arc::clone(&registry),
+                    Arc::clone(&queries),
+                )
+                .with_durable_index(
+                    Arc::clone(&sessions_built) as Arc<dyn DurableMerkleIndex + Send + Sync>,
+                    Arc::new(NullDataStore),
+                ),
+            );
+            let query = Arc::new(QueryService::new(
+                Arc::clone(&queries),
+                Arc::clone(&factory),
+                Arc::clone(&registry),
+                10_000,
+                None,
+                #[cfg(feature = "datafusion")]
+                None,
+            ));
+            let (cluster, _changes) =
+                ClusterState::new(Arc::new(ClusterConfig::default()), "close-test".to_string());
+            let coordination = Arc::new(CoordinationService::new(
+                Arc::new(cluster),
+                Arc::clone(&registry),
+            ));
+            let messaging = Arc::new(MessagingService::new(Arc::clone(&registry)));
+            let journal = Arc::new(JournalStore::new(16));
+            let persistence = Arc::new(PersistenceService::with_journal_store(
+                Arc::clone(&registry),
+                "close-test".to_string(),
+                Arc::clone(&journal),
+            ));
+            let searches = Arc::new(SearchRegistry::new());
+            let search = Arc::new(SearchService::new(
+                Arc::clone(&searches),
+                Arc::new(HybridSearchRegistry::new()),
+                Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                factory,
+                Arc::clone(&registry),
+                Arc::new(dashmap::DashMap::new()),
+                Arc::new(IndexObserverFactory::new()),
+            ));
+            let locks = Arc::clone(coordination.lock_registry());
+            let topics = messaging.topic_registry_arc();
+            let counters = persistence.counter_registry_arc();
+
+            macro_rules! gated {
+                ($service:expr) => {
+                    Gated {
+                        service: Arc::clone(&$service),
+                        gate: Arc::clone(&gate),
+                    }
+                };
+            }
+            let dispatcher = Arc::new(PartitionDispatcher::new(
+                &DispatchConfig {
+                    worker_count: 1,
+                    channel_buffer_size: 64,
+                },
+                || {
+                    let mut router = OperationRouter::new();
+                    router.register(service_names::SYNC, gated!(sync));
+                    router.register(service_names::QUERY, gated!(query));
+                    router.register(service_names::COORDINATION, gated!(coordination));
+                    router.register(service_names::MESSAGING, gated!(messaging));
+                    router.register(service_names::PERSISTENCE, gated!(persistence));
+                    router.register(service_names::SEARCH, gated!(search));
+                    build_operation_pipeline(router, &config, None)
+                },
+            ));
+            let hlc = HLC::new("close-test".to_string(), Box::new(SystemClock));
+            let state = AppState {
+                registry: Arc::clone(&registry),
+                operation_service: Some(Arc::new(OperationService::new(
+                    Arc::new(parking_lot::Mutex::new(hlc)),
+                    Arc::clone(&config),
+                ))),
+                dispatcher: Some(Arc::clone(&dispatcher)),
+                lock_registry: Some(Arc::clone(&locks)),
+                topic_registry: Some(Arc::clone(&topics)),
+                counter_registry: Some(Arc::clone(&counters)),
+                query_registry: Some(Arc::clone(&queries)),
+                journal_store: Some(Arc::clone(&journal)),
+                search_registry: Some(Arc::clone(&searches)),
+                ..AppState::for_test()
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let app = axum::Router::new()
+                .route("/ws", axum::routing::get(ws_upgrade_handler))
+                .with_state(state);
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            // Let the serve task start, so that its owners are counted.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let idle_owners = Arc::strong_count(&locks);
+            Self {
+                addr,
+                gate,
+                dispatcher,
+                registry,
+                sync,
+                sessions_built,
+                locks,
+                topics,
+                counters,
+                journal,
+                queries,
+                searches,
+                disconnects,
+                idle_owners,
+            }
+        }
+
+        async fn connect(&self) -> (Client, ConnectionId) {
+            let (client, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.addr))
+                .await
+                .expect("connect");
+            until("the connection registers", || self.registry.count() == 1).await;
+            (client, self.registry.connections()[0].id)
+        }
+
+        /// Sends `messages` with the gate closed and returns once `enqueued` of
+        /// them are in an inbox or in their handler.
+        async fn hold(&self, client: &mut Client, messages: &[TopGunMessage], enqueued: usize) {
+            self.gate.open.send_replace(false);
+            let before = self.dispatcher.test_enqueue_log().len();
+            for message in messages {
+                send(client, message).await;
+            }
+            until("the requests are in flight", || {
+                self.dispatcher.test_enqueue_log().len() == before + enqueued
+            })
+            .await;
+        }
+
+        /// Opens the gate and waits until `requests` more handlers have ended.
+        async fn let_run(&self, requests: usize) {
+            let all = self.gate.ended.load(Ordering::SeqCst) + requests;
+            self.gate.open.send_replace(true);
+            until("every request ends", || {
+                self.gate.ended.load(Ordering::SeqCst) == all
+            })
+            .await;
+        }
+
+        /// Waits until `handle_socket` has returned.
+        async fn teardown_over(&self) {
+            until("the teardown is over", || {
+                Arc::strong_count(&self.locks) == self.idle_owners
+            })
+            .await;
+        }
+
+        /// The registries that still know `conn`.
+        async fn left(&self, conn: ConnectionId) -> Vec<&'static str> {
+            let mut left = Vec::new();
+            let mut check = |name, holds: bool| {
+                if holds {
+                    left.push(name);
+                }
+            };
+            check("connection", self.registry.get(conn).is_some());
+            check("lock", self.locks.lock_count() > 0);
+            check("topic", self.topics.subscribers("t").contains(&conn));
+            check("counter", self.counters.subscribers("c").contains(&conn));
+            check(
+                "journal",
+                self.journal.subscription_count_for_connection(conn) > 0,
+            );
+            check("query", self.queries.subscription_count() > 0);
+            check(
+                "search",
+                !self.searches.get_subscriptions_for_map("m").is_empty(),
+            );
+            let mut ctx = OperationContext::new(
+                0,
+                service_names::SYNC,
+                Timestamp {
+                    millis: 1,
+                    counter: 0,
+                    node_id: "close-test".to_string(),
+                },
+                30_000,
+            );
+            ctx.connection_id = Some(conn);
+            let built = self.sessions_built.0.load(Ordering::SeqCst);
+            Arc::clone(&self.sync)
+                .oneshot(Operation::MerkleReqBucket {
+                    ctx,
+                    payload: MerkleReqBucketMessage {
+                        payload: MerkleReqBucketPayload {
+                            map_name: "m".to_string(),
+                            path: String::new(),
+                        },
+                    },
+                })
+                .await
+                .expect("the bucket request is served");
+            check(
+                "sync session",
+                self.sessions_built.0.load(Ordering::SeqCst) == built,
+            );
+            left
+        }
+
+        /// Waits until `held`'s lock can be taken by another connection.
+        async fn lock_is_free(&self, name: &str) {
+            until("another client gets the lock", || {
+                matches!(
+                    self.locks.try_acquire(name, ConnectionId(9_999), None),
+                    Ok(LockOutcome::Granted { .. })
+                )
+            })
+            .await;
+            self.locks.release_on_disconnect(ConnectionId(9_999));
+        }
+    }
+
+    /// Waits until `holds`, and fails naming `what` after [`BOUND`].
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        let held = tokio::time::timeout(BOUND, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(held.is_ok(), "not within {BOUND:?}: {what}");
+    }
+
+    async fn send(client: &mut Client, message: &TopGunMessage) {
+        let frame = rmp_serde::to_vec_named(message).expect("encodes");
+        tokio::time::timeout(BOUND, client.send(Message::Binary(frame.into())))
+            .await
+            .expect("sent in time")
+            .expect("send");
+    }
+
+    fn lock(name: &str) -> TopGunMessage {
+        TopGunMessage::LockRequest {
+            payload: LockRequestPayload {
+                request_id: name.to_string(),
+                name: name.to_string(),
+                ttl: None,
+            },
+        }
+    }
+
+    fn sync_init() -> TopGunMessage {
+        TopGunMessage::SyncInit(SyncInitMessage {
+            map_name: "m".to_string(),
+            last_sync_timestamp: None,
+        })
+    }
+
+    /// One request per registry a request enters its connection into.
+    fn one_of_each() -> Vec<TopGunMessage> {
+        vec![
+            sync_init(),
+            lock("late"),
+            TopGunMessage::TopicSub {
+                payload: TopicSubPayload {
+                    topic: "t".to_string(),
+                },
+            },
+            TopGunMessage::CounterRequest {
+                payload: CounterRequestPayload {
+                    name: "c".to_string(),
+                },
+            },
+            TopGunMessage::JournalSubscribe(JournalSubscribeData {
+                request_id: "j".to_string(),
+                from_sequence: None,
+                map_name: None,
+                types: None,
+            }),
+            TopGunMessage::SearchSub {
+                payload: SearchSubPayload {
+                    subscription_id: "s".to_string(),
+                    map_name: "m".to_string(),
+                    query: "word".to_string(),
+                    options: None,
+                },
+            },
+            TopGunMessage::QuerySub(QuerySubMessage {
+                payload: QuerySubPayload {
+                    query_id: "q".to_string(),
+                    map_name: "m".to_string(),
+                    query: Query::default(),
+                    fields: None,
+                    snapshot_only: false,
+                },
+            }),
+        ]
+    }
+
+    /// Takes the lock `held` for the client, so that a test sees when the
+    /// teardown releases what the connection holds.
+    async fn take_lock(server: &Server, client: &mut Client, conn: ConnectionId) {
+        send(client, &lock("held")).await;
+        until("the client holds its lock", || {
+            server.locks.holder("held") == Some(conn)
+        })
+        .await;
+    }
+
+    /// Ends a connection with `end` while one request per registry is in
+    /// flight: its lock is free before any of them ends, and once they have
+    /// ended and the teardown is over no registry knows the connection.
+    async fn ends_with_requests_in_flight<F: std::future::Future<Output = Option<Client>>>(
+        end: impl FnOnce(Client, Arc<ConnectionRegistry>) -> F,
+    ) {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        let requests = one_of_each();
+        server.hold(&mut client, &requests, requests.len()).await;
+
+        let _client = end(client, Arc::clone(&server.registry)).await;
+        server.lock_is_free("held").await;
+        assert_eq!(server.gate.served.load(Ordering::SeqCst), 1, "all held");
+
+        server.let_run(requests.len()).await;
+        server.teardown_over().await;
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+    }
+
+    /// TG-WS-005, a close frame of the client.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_closed_connection_with_requests_in_flight() {
+        ends_with_requests_in_flight(|mut client, _| async move {
+            client.send(Message::Close(None)).await.expect("close");
+            Some(client)
+        })
+        .await;
+    }
+
+    /// TG-WS-005, a cancelled connection: the reaper, a lost owed event, a
+    /// device takeover and an ended writer all end it so.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_cancelled_connection_with_requests_in_flight() {
+        ends_with_requests_in_flight(|client, registry| async move {
+            registry.connections()[0].cancel();
+            Some(client)
+        })
+        .await;
+    }
+
+    /// TG-WS-005, a socket that ends without a close frame.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_dropped_connection_with_requests_in_flight() {
+        ends_with_requests_in_flight(|client, _| async move {
+            drop(client);
+            None
+        })
+        .await;
+    }
+
+    /// TG-WS-005, the server's own shutdown, which takes the connection out of
+    /// the registry before its teardown begins.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_drained_connection_with_requests_in_flight() {
+        ends_with_requests_in_flight(|client, registry| async move {
+            for handle in registry.drain_all() {
+                assert!(handle.try_send(OutboundMessage::Close(None)));
+            }
+            Some(client)
+        })
+        .await;
+    }
+
+    /// TG-WS-005, an envelope: its messages are handed on one after another, so
+    /// all but the first reach a worker only after the first release.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        // A `QUERY_SUB` waits for a subscribe slot, which a cancelled
+        // connection does not get, and that ends its envelope.
+        let mut requests = one_of_each();
+        requests.retain(|request| !matches!(request, TopGunMessage::QuerySub(_)));
+        let mut data = Vec::new();
+        for request in &requests {
+            let item = rmp_serde::to_vec_named(request).expect("encodes");
+            data.extend_from_slice(&u32::try_from(item.len()).expect("fits").to_be_bytes());
+            data.extend_from_slice(&item);
+        }
+        let envelope = TopGunMessage::Batch(BatchMessage {
+            count: u32::try_from(requests.len()).expect("fits"),
+            data,
+        });
+        server.hold(&mut client, &[envelope], 1).await;
+
+        // Cancelled, not closed: the read loop reads no close frame before the
+        // envelope's search subscribe has been handed on.
+        server.registry.connections()[0].cancel();
+        server.lock_is_free("held").await;
+        server.let_run(requests.len()).await;
+        server.teardown_over().await;
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+    }
+
+    /// TG-WS-005: the release waits for no request, also when the connection
+    /// has every dispatch permit in use, and the client's socket ends with it.
+    #[tokio::test]
+    async fn a_lock_is_released_while_every_request_slot_is_in_use() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        let requests: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|i| lock(&format!("late{i}")))
+            .collect();
+        server.hold(&mut client, &requests, requests.len()).await;
+
+        server.registry.connections()[0].cancel();
+        server.lock_is_free("held").await;
+        tokio::time::timeout(BOUND, async {
+            while let Some(Ok(_)) = client.next().await {}
+        })
+        .await
+        .expect("the client's socket ends while the requests are in flight");
+        assert_eq!(server.gate.served.load(Ordering::SeqCst), 1, "all held");
+
+        server.let_run(requests.len()).await;
+        server.teardown_over().await;
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+    }
+
+    /// TG-WS-005: a request the operation timeout ended frees its permit, and
+    /// its handler is gone by then: it enters nothing afterwards.
+    #[tokio::test]
+    async fn a_timed_out_request_ends_the_wait_and_never_runs_on() {
+        let server = Server::start(ServerConfig {
+            default_operation_timeout_ms: 1_000,
+            ..ServerConfig::default()
+        })
+        .await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        server
+            .hold(&mut client, &[sync_init(), lock("late")], 2)
+            .await;
+        client.send(Message::Close(None)).await.expect("close");
+
+        server.teardown_over().await;
+        assert_eq!(server.gate.ended.load(Ordering::SeqCst), 3, "all ended");
+        server.gate.open.send_replace(true);
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
+        assert_eq!(server.gate.served.load(Ordering::SeqCst), 1);
+    }
+
+    /// The second release is paid only by a connection that had requests in
+    /// flight: it walks every session of the node.
+    #[tokio::test]
+    async fn an_idle_connection_is_released_once() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        take_lock(&server, &mut client, conn).await;
+        client.send(Message::Close(None)).await.expect("close");
+        server.lock_is_free("held").await;
+        server.teardown_over().await;
+        assert_eq!(*server.disconnects.lock(), vec![conn]);
+        assert_eq!(server.left(conn).await, Vec::<&str>::new());
     }
 }
