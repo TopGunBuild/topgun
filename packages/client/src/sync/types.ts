@@ -1366,8 +1366,9 @@ export interface HybridSearchClientOptions {
   /** Which methods to combine via RRF. Defaults to ['fullText'] if omitted. */
   methods?: HybridSearchMethod[];
   /**
-   * Number of results to return. Default: 10. You get that many if that many match; at most
-   * 10,000 hits each of the text and of the vectors are looked at.
+   * Number of results to return, at most 10,000. Default: 10. You get that many if that many
+   * match, but at most 10,000 hits each of the text and of the vectors are looked at, so a
+   * `predicate` that almost none of them meets can give fewer.
    */
   k?: number;
   /** Pre-computed embedding for the semantic leg. Required when 'semantic' is in methods and the server does not auto-embed. */
