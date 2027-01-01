@@ -1419,7 +1419,7 @@ pub(super) mod cases {
     }
 
     pub(in super::super) fn s21<K: EngineKind>() {
-        for first in [0x03u8, 0x0F, 0x13, 0x1F, 0x20, 0xFF] {
+        for first in [0x03u8, 0x0F, 0x14, 0x1F, 0x20, 0xFF] {
             let fresh = K::fresh();
             let mut rows = meta_rows(1, 0, 1);
             rows.push((vec![first, 0x01, 0x02], vec![0x07]));
@@ -2928,6 +2928,7 @@ mod record_versions {
             key,
             store_time: 0,
             seq,
+            removed_at: None,
         }
     }
 
@@ -3360,7 +3361,7 @@ mod record_versions {
         assert_eq!(max_version_row(&*engine), Some(239));
     }
 
-    /// AC 3 (M8): a store holding `0x12` rows opens; a key in `0x13` is still
+    /// AC 3 (M8): a store holding `0x12` rows opens; a key in `0x14` is still
     /// refused with the reserved-keyspace message.
     fn v11<K: EngineKind>() {
         let fresh = K::fresh();
@@ -3384,12 +3385,12 @@ mod record_versions {
             })
         );
         drop(reopened);
-        raw_put(&*engine, &[(vec![0x13, 0x00], vec![0x01])]);
+        raw_put(&*engine, &[(vec![0x14, 0x00], vec![0x01])]);
         let before = dump(&*engine);
         let text = error_text(&EngineMapDataStore::open(Arc::clone(&engine)));
         assert_eq!(
             text,
-            "store format: refusing to open: a key in the reserved keyspace 0x13"
+            "store format: refusing to open: a key in the reserved keyspace 0x14"
         );
         assert_eq!(dump(&*engine), before);
     }
@@ -3423,6 +3424,27 @@ mod record_versions {
             store.reclaim_record_versions(&watermarks).expect("again"),
             0
         );
+    }
+
+    /// A row whose key is too short to name a partition is reclaimed like any
+    /// other, and holds up none.
+    fn v13<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let value = lww("v", 1);
+        commit(&store, vec![put_at("m", "a", &value, 4)], vec![]).expect("commit");
+        // Between the heads of the partitions 255 and 256.
+        raw_put(
+            &*engine,
+            &[(vec![0x12, 0x00, 0x00, 0x01], expected_row_value(4, 0))],
+        );
+        let watermarks = vec![9; PARTITION_COUNT as usize];
+        assert_eq!(
+            store.reclaim_record_versions(&watermarks).expect("reclaim"),
+            2
+        );
+        assert!(version_rows(&*engine).is_empty());
     }
 
     macro_rules! record_versions_suite {
@@ -3476,13 +3498,18 @@ mod record_versions {
                 }
 
                 #[test]
-                fn v11_version_rows_open_and_0x13_is_still_refused() {
+                fn v11_version_rows_open_and_0x14_is_still_refused() {
                     super::v11::<K>();
                 }
 
                 #[test]
                 fn v12_reclaim_drops_rows_at_or_below_the_watermark_only() {
                     super::v12::<K>();
+                }
+
+                #[test]
+                fn v13_a_malformed_version_key_does_not_stop_the_reclaim() {
+                    super::v13::<K>();
                 }
             }
         };
@@ -3537,6 +3564,7 @@ mod admission {
             key,
             store_time: 0,
             seq,
+            removed_at: None,
         }
     }
 
@@ -3868,4 +3896,696 @@ mod admission {
         assert_eq!(store.classify_error(&err), INCONSISTENT, "{err:#}");
         assert!(block_on(store.load("m", "s2")).expect("load").is_none());
     }
+}
+
+/// Removed keys (`TG-ENG-004`): the `0x13` row a commit writes with a stamped
+/// remove, its read, who never sees it, its clean-up and its drop.
+mod removed_keys {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::super::engine_store::{decode_version_value, RemovedLimits, KS_RECORD_VERSION};
+    use super::super::kv_engine::KvIter;
+    use super::*;
+    use crate::storage::map_data_store::{
+        wal_partition, DropOutcome, FlushCommit, PutValue, StoreWrite,
+    };
+    use crate::storage::{RecordStoreFactory, StorageConfig};
+
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    const DAY_MS: u64 = 24 * HOUR_MS;
+    /// Noon of a day, so a few hours either way stay in it.
+    const NOW: u64 = 20_000 * DAY_MS + 12 * HOUR_MS;
+
+    fn stamp(millis: u64, counter: u32, node: &str) -> Timestamp {
+        Timestamp {
+            millis,
+            counter,
+            node_id: node.to_string(),
+        }
+    }
+
+    fn days_ago(days: u64) -> Timestamp {
+        stamp(NOW - days * DAY_MS, 0, "server")
+    }
+
+    fn put_at<'a>(map: &'a str, key: &'a str, value: &'a RecordValue, seq: u64) -> StoreWrite<'a> {
+        StoreWrite::Put {
+            map,
+            key,
+            value: PutValue::Value(value),
+            store_time: 0,
+            seq,
+        }
+    }
+
+    fn remove_at<'a>(
+        map: &'a str,
+        key: &'a str,
+        seq: u64,
+        removed_at: Option<&'a Timestamp>,
+    ) -> StoreWrite<'a> {
+        StoreWrite::Remove {
+            map,
+            key,
+            store_time: 0,
+            seq,
+            removed_at,
+        }
+    }
+
+    fn commit<E: KvEngine>(
+        store: &EngineMapDataStore<E>,
+        writes: Vec<StoreWrite<'_>>,
+        applied: Vec<(u32, u64)>,
+    ) {
+        block_on(store.commit(&FlushCommit { writes, applied })).expect("commit");
+    }
+
+    /// Removes `keys` of `map` with `at`, giving the map an id first.
+    fn remove_all_at<E: KvEngine>(
+        store: &EngineMapDataStore<E>,
+        map: &str,
+        keys: &[String],
+        at: &Timestamp,
+    ) {
+        let value = lww("v", 1);
+        commit(store, vec![put_at(map, "anchor", &value, 0)], vec![]);
+        let writes = keys
+            .iter()
+            .map(|key| remove_at(map, key, 0, Some(at)))
+            .collect();
+        commit(store, writes, vec![]);
+    }
+
+    fn load_removed<E: KvEngine>(
+        store: &EngineMapDataStore<E>,
+        map: &str,
+        key: &str,
+    ) -> Option<Timestamp> {
+        block_on(store.load_removed(map, key)).expect("load_removed")
+    }
+
+    fn leaves_of(store: &dyn MapDataStore) -> Vec<(String, u32)> {
+        let mut sink = CollectingSink::default();
+        block_on(store.enumerate_leaves("m", false, &mut sink)).expect("enumerate_leaves");
+        leaf_triples(&sink.leaves)
+    }
+
+    /// How many of `keys` the store remembers as removed.
+    fn remembered<E: KvEngine>(store: &EngineMapDataStore<E>, map: &str, keys: &[String]) -> usize {
+        keys.iter()
+            .filter(|key| load_removed(store, map, key).is_some())
+            .count()
+    }
+
+    /// `0x13 ‖ partition ‖ map id ‖ key`, spelled out byte by byte.
+    fn row_key(map_id: u32, key: &str) -> Vec<u8> {
+        let mut bytes = vec![0x13];
+        bytes.extend_from_slice(&hash_to_partition(key).to_be_bytes());
+        bytes.extend_from_slice(&map_id.to_be_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        bytes
+    }
+
+    fn row_value(millis: u64, counter: u32, node: &str) -> Vec<u8> {
+        let mut value = millis.to_be_bytes().to_vec();
+        value.extend_from_slice(&counter.to_be_bytes());
+        value.extend_from_slice(node.as_bytes());
+        value
+    }
+
+    fn removed_rows<E: KvEngine + ?Sized>(engine: &E) -> Vec<(Vec<u8>, Vec<u8>)> {
+        dump(engine)
+            .into_iter()
+            .filter(|(k, _)| k.first() == Some(&0x13))
+            .collect()
+    }
+
+    /// Walks to the end of the walk in progress, or of a new one, and returns
+    /// the rows it dropped.
+    fn whole_walk<E: KvEngine>(
+        store: &EngineMapDataStore<E>,
+        now: u64,
+        limits: &RemovedLimits,
+        calls: usize,
+    ) -> u64 {
+        (0..calls)
+            .map(|_| store.reclaim_removed_within(now, limits).expect("reclaim"))
+            .sum()
+    }
+
+    /// A stamped remove leaves the row, byte for byte, and no record, also at
+    /// or below its partition's watermark and with no WAL sequence. A remove
+    /// without a stamp, a per-record remove, `remove_all` and a backup remove
+    /// leave none, and touch none that is there.
+    fn r01<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let value = lww("v", 1);
+        let at = stamp(0x0102_0304_0506, 7, "server-ä");
+        let keys = ["above", "below", "bare", "plain"];
+        commit(
+            &store,
+            keys.iter().map(|key| put_at("m", key, &value, 0)).collect(),
+            vec![],
+        );
+        commit(
+            &store,
+            vec![
+                remove_at("m", "above", 9, Some(&at)),
+                remove_at("m", "below", 3, Some(&at)),
+                remove_at("m", "bare", 0, Some(&at)),
+                remove_at("m", "plain", 10, None),
+            ],
+            vec![(wal_partition("m", "below"), 3)],
+        );
+        let map_id = id_of(&*engine, "m").expect("id");
+        let mut expected: Vec<_> = ["above", "below", "bare"]
+            .iter()
+            .map(|key| {
+                (
+                    row_key(map_id, key),
+                    row_value(0x0102_0304_0506, 7, "server-ä"),
+                )
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(removed_rows(&*engine), expected);
+        assert!(keys_in_space(&*engine, KS_PRIMARY).is_empty());
+        assert_eq!(load_removed(&store, "m", "above"), Some(at.clone()));
+        assert_eq!(load_removed(&store, "m", "below"), Some(at));
+        assert_eq!(load_removed(&store, "m", "plain"), None);
+        assert_eq!(load_removed(&store, "unknown", "above"), None);
+
+        block_on(store.add_backup("m", "b", &value, 0)).expect("backup");
+        block_on(store.remove("m", "above", 0)).expect("remove");
+        block_on(store.remove("m", "r", 0)).expect("remove");
+        block_on(store.remove_all("m", &["s".to_string(), "t".to_string()])).expect("remove_all");
+        block_on(store.remove_backup("m", "b", 0)).expect("remove_backup");
+        assert_eq!(removed_rows(&*engine), expected);
+    }
+
+    /// A crash after any write shows the record's delete, the row and the
+    /// version row together, or none of them.
+    #[test]
+    fn r02_a_crash_shows_the_delete_the_stamp_and_the_version_together_or_none() {
+        let engine = Arc::new(MemKvEngine::new());
+        let mut store = open(&engine);
+        store.set_pass_sync(false);
+        let value = lww("v", 1);
+        commit(&store, vec![put_at("m", "a", &value, 5)], vec![]);
+        let at = days_ago(0);
+        commit(&store, vec![remove_at("m", "a", 7, Some(&at))], vec![]);
+        let map_id = id_of(&*engine, "m").expect("id");
+        let record = RecordKey::encode(RecordSpace::Primary, map_id, "a");
+        let mut states = Vec::new();
+        for keep in 0..=6 {
+            let image = engine.crash_image(keep);
+            let held = image.get(&record).expect("get").is_some();
+            let stamped = image.get(&row_key(map_id, "a")).expect("get").is_some();
+            let removed = dump(&image)
+                .into_iter()
+                .filter(|(k, _)| k.first() == Some(&KS_RECORD_VERSION) && k.len() > 1)
+                .any(|(_, v)| decode_version_value(&v).expect("well-formed").removed);
+            states.push((held, stamped, removed));
+        }
+        states.dedup();
+        assert_eq!(
+            states,
+            vec![
+                (false, false, false),
+                (true, false, false),
+                (false, true, true)
+            ],
+            "(record, stamp, removed version) after each write"
+        );
+    }
+
+    /// A stamped remove of a map without an id stores nothing and issues no
+    /// id.
+    fn r03<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let before = dump(&*engine);
+        let at = days_ago(0);
+        commit(&store, vec![remove_at("ghost", "k", 7, Some(&at))], vec![]);
+        assert_eq!(dump(&*engine), before, "a row was written");
+        assert_eq!(load_removed(&store, "ghost", "k"), None);
+    }
+
+    /// A row that does not decode is an error, never "not removed"; the
+    /// clean-up reports it and still drops the rows after it.
+    fn r04<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let keys = numbered("k", 50);
+        remove_all_at(&store, "m", &keys, &days_ago(31));
+        let first = removed_rows(&*engine).remove(0).0;
+        let key = std::str::from_utf8(&first[9..]).expect("key").to_string();
+        for bad in [vec![], vec![0u8; 11], [vec![0u8; 12], vec![0xFF]].concat()] {
+            raw_put(&*engine, &[(first.clone(), bad.clone())]);
+            let outcome = block_on(store.load_removed("m", &key));
+            assert!(outcome.is_err(), "{bad:?} read as {outcome:?}");
+        }
+        let outcome = store.reclaim_removed(NOW);
+        assert!(outcome.is_err(), "the clean-up said nothing: {outcome:?}");
+        assert_eq!(
+            removed_rows(&*engine)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>(),
+            vec![first],
+            "only the row that does not decode is left"
+        );
+    }
+
+    /// 29 days are remembered, 31 are not.
+    fn r05<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let (young, old) = (numbered("young", 40), numbered("old", 40));
+        remove_all_at(&store, "m", &young, &days_ago(29));
+        remove_all_at(&store, "m", &old, &days_ago(31));
+        assert_eq!(store.reclaim_removed(NOW).expect("reclaim"), 40);
+        assert_eq!(remembered(&store, "m", &young), 40);
+        assert_eq!(remembered(&store, "m", &old), 0);
+        assert_eq!(
+            block_on(store.load("m", "anchor")).expect("load"),
+            Some(lww("v", 1)),
+            "a record is no business of the clean-up"
+        );
+    }
+
+    /// A map above its limit loses its oldest days, whole and no more than it
+    /// takes, never those of today and yesterday; another map keeps all.
+    fn r06<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let limits = RemovedLimits {
+            rows_per_map: 100,
+            ..RemovedLimits::PRODUCTION
+        };
+        // 1.2 times the limit.
+        let of_day = |map: &str, day: u64, n: usize| {
+            let keys = numbered(&format!("d{day}-"), n);
+            remove_all_at(&store, map, &keys, &days_ago(day));
+            keys
+        };
+        let oldest = of_day("full", 20, 15);
+        let older = of_day("full", 10, 15);
+        let old = of_day("full", 5, 30);
+        let yesterday = of_day("full", 1, 30);
+        let today = of_day("full", 0, 30);
+        let other = of_day("other", 20, 90);
+        // Above the limit with nothing but today and yesterday.
+        let busy_yesterday = of_day("busy", 1, 80);
+        let busy_today = of_day("busy", 0, 80);
+
+        assert_eq!(
+            whole_walk(&store, NOW, &limits, 1),
+            0,
+            "the walk that counts"
+        );
+        let later = NOW + 2 * HOUR_MS;
+        assert_eq!(whole_walk(&store, later, &limits, 1), 30);
+        let left = |map, keys: &[String]| remembered(&store, map, keys);
+        assert_eq!(
+            (left("full", &oldest), left("full", &older)),
+            (0, 0),
+            "the oldest days go"
+        );
+        assert_eq!(
+            (
+                left("full", &old),
+                left("full", &yesterday),
+                left("full", &today)
+            ),
+            (30, 30, 30)
+        );
+        assert_eq!(left("other", &other), 90, "the limit is each map's own");
+        assert_eq!(
+            (left("busy", &busy_yesterday), left("busy", &busy_today)),
+            (80, 80)
+        );
+        // Below the limit again, so the next walk drops nothing.
+        assert_eq!(whole_walk(&store, later + 2 * HOUR_MS, &limits, 1), 0);
+    }
+
+    /// An engine that counts the rows its snapshots hand out.
+    struct RowCount<E>(Arc<E>, Arc<AtomicUsize>);
+
+    struct RowCountSnapshot<'s>(Box<dyn KvSnapshot + 's>, Arc<AtomicUsize>);
+
+    impl KvSnapshot for RowCountSnapshot<'_> {
+        fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
+            self.0.get(key)
+        }
+
+        fn iter(&self, range: KeyRange) -> KvResult<KvIter<'_>> {
+            let rows = Arc::clone(&self.1);
+            Ok(Box::new(self.0.iter(range)?.inspect(move |_| {
+                rows.fetch_add(1, Ordering::SeqCst);
+            })))
+        }
+    }
+
+    impl<E: KvEngine> KvEngine for RowCount<E> {
+        fn capabilities(&self) -> KvCapabilities {
+            self.0.capabilities()
+        }
+
+        fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
+            self.0.get(key)
+        }
+
+        fn write(&self, batch: WriteBatch, opts: WriteOptions) -> KvResult<()> {
+            self.0.write(batch, opts)
+        }
+
+        fn snapshot(&self) -> KvResult<Box<dyn KvSnapshot + '_>> {
+            Ok(Box::new(RowCountSnapshot(
+                self.0.snapshot()?,
+                Arc::clone(&self.1),
+            )))
+        }
+
+        fn ingest(
+            &self,
+            range: KeyRange,
+            sorted: Vec<(Vec<u8>, Vec<u8>)>,
+            opts: WriteOptions,
+        ) -> KvResult<()> {
+            self.0.ingest(range, sorted, opts)
+        }
+
+        fn sync(&self) -> KvResult<()> {
+            self.0.sync()
+        }
+
+        fn shutdown(&self) -> KvResult<()> {
+            self.0.shutdown()
+        }
+    }
+
+    /// A call walks at most its limit of rows, the next goes on after it, and
+    /// within an hour of a walk's beginning no second one begins and no row
+    /// is read; a clock set back begins one.
+    fn r07<K: EngineKind>() {
+        let fresh = K::fresh();
+        let rows = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RowCount(Arc::clone(&fresh.engine), Arc::clone(&rows)));
+        let store = open(&engine);
+        let limits = RemovedLimits {
+            rows_per_call: 40,
+            ..RemovedLimits::PRODUCTION
+        };
+        let old = numbered("k", 100);
+        remove_all_at(&store, "m", &old, &days_ago(31));
+        let read = |now: u64| {
+            rows.store(0, Ordering::SeqCst);
+            let dropped = store.reclaim_removed_within(now, &limits).expect("reclaim");
+            (rows.load(Ordering::SeqCst), dropped)
+        };
+        assert_eq!(
+            [read(NOW), read(NOW + 5_000), read(NOW + 10_000)],
+            [(40, 40), (40, 40), (20, 20)]
+        );
+        assert!(removed_rows(&*fresh.engine).is_empty());
+
+        remove_all_at(&store, "m", &old[..10], &days_ago(31));
+        assert_eq!(read(NOW + 15_000), (0, 0));
+        assert_eq!(read(NOW + HOUR_MS - 1), (0, 0));
+        assert_eq!(read(NOW + HOUR_MS), (10, 10));
+        assert_eq!(read(NOW + HOUR_MS + 5_000), (0, 0));
+
+        remove_all_at(&store, "m", &old[..10], &days_ago(33));
+        assert_eq!(read(NOW - DAY_MS), (10, 10), "the clock was set back");
+    }
+
+    /// 1000 removed keys beside ten records: every read of the map hands out
+    /// ten rows, and an init lists what it lists for the same map without
+    /// removed keys.
+    fn r08<K: EngineKind>() {
+        let fresh = K::fresh();
+        let rows = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RowCount(Arc::clone(&fresh.engine), Arc::clone(&rows)));
+        let store = open(&engine);
+        let twin_engine = Arc::new(MemKvEngine::new());
+        let twin = open(&twin_engine);
+        let live = numbered("live", 10);
+        let gone = numbered("gone", 1_000);
+        write_keys(&store, "m", &live);
+        write_keys(&twin, "m", &live);
+        let at = days_ago(0);
+        commit(
+            &store,
+            gone.iter()
+                .map(|key| remove_at("m", key, 0, Some(&at)))
+                .collect(),
+            vec![],
+        );
+        assert_eq!(removed_rows(&*fresh.engine).len(), 1_000);
+
+        let store: Arc<dyn MapDataStore> = Arc::new(store);
+        rows.store(0, Ordering::SeqCst);
+        let leaves = leaves_of(&*store);
+        assert_eq!(rows.swap(0, Ordering::SeqCst), 10, "an init");
+        assert_eq!(leaves, leaves_of(&twin));
+
+        // What a query's scan reads.
+        let scanned = batch_keys(&block_on(scan_batches(&*store, "m", false, 0)));
+        assert_eq!(rows.swap(0, Ordering::SeqCst), 10, "a scan");
+        assert_eq!(scanned, sorted_by_position(live.clone()));
+
+        // What a build of a search index and a count read.
+        let factory =
+            RecordStoreFactory::new(StorageConfig::default(), Arc::clone(&store), Vec::new());
+        let seen = Mutex::new(Vec::new());
+        block_on(factory.scan_merged_batches("m", |batch| {
+            seen.lock().extend(batch.into_iter().map(|(key, _)| key));
+            std::future::ready(Ok(()))
+        }))
+        .expect("scan");
+        assert_eq!(rows.swap(0, Ordering::SeqCst), 10, "a search build");
+        assert_eq!(sorted_by_position(seen.into_inner()), scanned);
+
+        assert!(block_on(store.load_all("m", &gone))
+            .expect("load_all")
+            .is_empty());
+    }
+
+    /// A store with removed keys opens; the next keyspace is still refused,
+    /// with nothing written.
+    fn r09<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        remove_all_at(&store, "m", &["k".to_string()], &days_ago(0));
+        drop(store);
+        let reopened = open(&engine);
+        assert_eq!(load_removed(&reopened, "m", "k"), Some(days_ago(0)));
+        drop(reopened);
+        for planted in [0x14, 0x1F] {
+            raw_put(&*engine, &[(vec![planted, 0x00], vec![0x01])]);
+            let before = dump(&*engine);
+            assert_eq!(
+                error_text(&EngineMapDataStore::open(Arc::clone(&engine))),
+                format!(
+                    "store format: refusing to open: a key in the reserved keyspace {planted:#04x}"
+                )
+            );
+            assert_eq!(dump(&*engine), before);
+            engine.delete(&[planted, 0x00], SYNC).expect("delete");
+        }
+    }
+
+    /// Dropping a tenant leaves none of its maps' rows and issues no id;
+    /// another tenant's rows stay.
+    fn r10<K: EngineKind>() {
+        let fresh = K::fresh();
+        let engine = Arc::clone(&fresh.engine);
+        let store = open(&engine);
+        let keys = numbered("k", 40);
+        for map in ["t1.a", "t1.b", "t2.a"] {
+            remove_all_at(&store, map, &keys, &days_ago(0));
+        }
+        let kept = id_of(&*engine, "t2.a").expect("id").to_be_bytes();
+        let next = next_map_id(&*engine);
+        let outcome = block_on(store.drop_tenant("t1")).expect("drop");
+        assert!(
+            matches!(outcome, DropOutcome::Done { ref dropped, ref failed }
+            if dropped.len() == 2 && failed.is_empty())
+        );
+        let after = removed_rows(&*engine);
+        assert_eq!(after.len(), 40);
+        assert!(after.iter().all(|(k, _)| k[5..9] == kept));
+        // A late remove of a dropped map brings nothing back.
+        let at = days_ago(0);
+        commit(&store, vec![remove_at("t1.a", "k0", 0, Some(&at))], vec![]);
+        assert_eq!(removed_rows(&*engine), after);
+        assert_eq!(next_map_id(&*engine), next);
+    }
+
+    /// Both series are there from the open, at zero; the gauge then says what
+    /// the last whole walk saw, the counter what was dropped.
+    #[test]
+    fn r11_the_metrics_are_zero_from_the_open_and_follow_the_walks() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = || {
+            let rendered = recorder.handle().render();
+            ["topgun_removed_keys", "topgun_removed_keys_dropped_total"].map(|name| {
+                rendered
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{name} ")))
+                    .and_then(|line| line.rsplit(' ').next())
+                    .map(str::to_string)
+            })
+        };
+        let says = |gauge: &str, counter: &str| [gauge, counter].map(|v| Some(v.to_string()));
+        metrics::with_local_recorder(&recorder, || {
+            let engine = Arc::new(MemKvEngine::new());
+            let store = open(&engine);
+            assert_eq!(scrape(), says("0", "0"));
+            remove_all_at(&store, "m", &numbered("old", 30), &days_ago(31));
+            remove_all_at(&store, "m", &numbered("new", 70), &days_ago(0));
+            let limits = RemovedLimits {
+                rows_per_call: 60,
+                ..RemovedLimits::PRODUCTION
+            };
+            store.reclaim_removed_within(NOW, &limits).expect("first");
+            assert_eq!(scrape()[0].as_deref(), Some("0"), "the walk has not ended");
+            store.reclaim_removed_within(NOW, &limits).expect("second");
+            assert_eq!(scrape(), says("100", "30"));
+            let later = NOW + 2 * HOUR_MS;
+            whole_walk(&store, later, &limits, 2);
+            assert_eq!(scrape(), says("70", "30"));
+        });
+    }
+
+    /// A call stops after the row that reaches its limit of bytes, and the
+    /// next one goes on after it, until every expired row is gone.
+    fn r12<K: EngineKind>() {
+        let fresh = K::fresh();
+        let rows = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RowCount(Arc::clone(&fresh.engine), Arc::clone(&rows)));
+        let store = open(&engine);
+        // 1000 bytes of user key, 9 before it, a stamp of 18.
+        let long: Vec<String> = (0..20).map(|i| format!("{i:01000}")).collect();
+        remove_all_at(&store, "m", &long, &days_ago(31));
+        let limits = RemovedLimits {
+            bytes_per_call: 6 * 1027 + 1,
+            ..RemovedLimits::PRODUCTION
+        };
+        let calls = [0; 3].map(|_| {
+            rows.store(0, Ordering::SeqCst);
+            let dropped = store.reclaim_removed_within(NOW, &limits).expect("reclaim");
+            (rows.load(Ordering::SeqCst), dropped)
+        });
+        assert_eq!(calls, [(7, 7), (7, 7), (6, 6)]);
+        assert!(removed_rows(&*fresh.engine).is_empty());
+    }
+
+    /// The rows of a batch that was written are counted, also when a later
+    /// batch of the call fails.
+    #[test]
+    fn r13_a_failed_batch_leaves_the_batches_before_it_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let counted = |n: u64| {
+            let line = format!("topgun_removed_keys_dropped_total {n}");
+            let rendered = recorder.handle().render();
+            assert!(rendered.lines().any(|l| l == line), "{line}: {rendered}");
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let engine = Arc::new(FailingWrites::new(Arc::new(MemKvEngine::new())));
+            let store = open(&engine);
+            remove_all_at(&store, "m", &numbered("k", 2_500), &days_ago(31));
+            engine.arm(2);
+            assert!(store.reclaim_removed(NOW).is_err());
+            assert_eq!(removed_rows(&*engine).len(), 1_500);
+            counted(1_000);
+            store.reclaim_removed(NOW).expect("the end of the walk");
+            assert_eq!(store.reclaim_removed(NOW + HOUR_MS).expect("again"), 1_500);
+            counted(2_500);
+        });
+    }
+
+    #[test]
+    fn r14_the_limits_the_server_runs_with() {
+        let limits = RemovedLimits::PRODUCTION;
+        assert_eq!(
+            (
+                limits.rows_per_map,
+                limits.rows_per_call,
+                limits.bytes_per_call
+            ),
+            (1_000_000, 50_000, 8 * 1024 * 1024)
+        );
+    }
+
+    macro_rules! removed_keys_suite {
+        ($arm:ident, $kind:ty) => {
+            mod $arm {
+                type K = $kind;
+
+                #[test]
+                fn r01_a_stamped_remove_leaves_its_row_and_no_other_remove_does() {
+                    super::r01::<K>();
+                }
+
+                #[test]
+                fn r03_a_stamped_remove_of_a_map_without_an_id_stores_nothing() {
+                    super::r03::<K>();
+                }
+
+                #[test]
+                fn r04_a_row_that_does_not_decode_is_an_error() {
+                    super::r04::<K>();
+                }
+
+                #[test]
+                fn r05_a_removed_key_is_remembered_for_30_days() {
+                    super::r05::<K>();
+                }
+
+                #[test]
+                fn r06_a_map_above_its_limit_loses_its_oldest_days() {
+                    super::r06::<K>();
+                }
+
+                #[test]
+                fn r07_a_call_is_bounded_and_a_walk_begins_at_most_once_an_hour() {
+                    super::r07::<K>();
+                }
+
+                #[test]
+                fn r08_no_read_of_a_map_meets_its_removed_keys() {
+                    super::r08::<K>();
+                }
+
+                #[test]
+                fn r09_removed_keys_open_and_0x14_is_still_refused() {
+                    super::r09::<K>();
+                }
+
+                #[test]
+                fn r10_a_tenant_drop_removes_the_removed_keys_of_its_maps() {
+                    super::r10::<K>();
+                }
+
+                #[test]
+                fn r12_a_call_is_bounded_in_bytes_and_the_next_goes_on() {
+                    super::r12::<K>();
+                }
+            }
+        };
+    }
+
+    removed_keys_suite!(mem, super::Mem);
+    #[cfg(feature = "rocksdb")]
+    removed_keys_suite!(rocksdb, super::Rocks);
 }

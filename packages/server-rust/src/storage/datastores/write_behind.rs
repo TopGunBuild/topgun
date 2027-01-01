@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use tokio::sync::{watch, Notify};
+use topgun_core::hlc::Timestamp;
 use topgun_core::types::tenant_owns;
 use topgun_core::PARTITION_COUNT;
 use tracing::{error, info, warn};
@@ -688,8 +689,9 @@ pub(crate) enum DelayedOp {
     /// Buffered in-place write: the flush persists the cell's value as it is
     /// at flush time.
     StoreCell { cell: Arc<SlotCell> },
-    /// Buffered remove (tombstone).
-    Remove,
+    /// Buffered remove (tombstone), with the server's stamp of the remove when
+    /// it has one, shared with the key's staging slot.
+    Remove { removed_at: Option<Arc<Timestamp>> },
 }
 
 // ---------------------------------------------------------------------------
@@ -1361,10 +1363,25 @@ struct StagingSlot {
     seq: u64,
     /// `Some(value)` = pending write, `None` = pending delete.
     value: Option<StagedValue>,
+    /// The server's stamp of a pending delete, when it has one; `None` for a
+    /// pending write.
+    removed_at: Option<Arc<Timestamp>>,
     /// The charge of the write that set this slot (0 for a delete): a copy
     /// the byte rule reads to tell a rewrite that does not grow the key's
     /// buffered charge, never a second counter.
     charge: u64,
+}
+
+impl StagingSlot {
+    /// The slot of a pending delete: no value, charged 0.
+    fn remove(seq: u64, removed_at: Option<Arc<Timestamp>>) -> Self {
+        Self {
+            seq,
+            value: None,
+            removed_at,
+            charge: 0,
+        }
+    }
 }
 
 /// A pending write's value in the staging overlay: an owned value (a plain
@@ -2895,7 +2912,7 @@ impl WriteBehindDataStore {
             .operation
         {
             DelayedOp::StoreCell { cell, .. } => Some(Arc::clone(cell)),
-            DelayedOp::Store { .. } | DelayedOp::Remove => None,
+            DelayedOp::Store { .. } | DelayedOp::Remove { .. } => None,
         }
     }
 
@@ -3472,9 +3489,9 @@ impl WriteBehindDataStore {
             .is_some()
     }
 
-    /// Stage the latest buffered `value` for `(map, key)` under sequence `seq`,
-    /// keeping monotonicity: a write only replaces the slot if its `seq` is at
-    /// least the slot's current `seq`. `seq` is from `assign_tracked_sequence()`,
+    /// Stage `slot`, the latest buffered write of `(map, key)`, keeping
+    /// monotonicity: it only replaces the staged slot if its `seq` is at least
+    /// that one's. `seq` is from `assign_tracked_sequence()`,
     /// strictly increasing per call, so a higher `seq` is always the later write.
     /// Two concurrent writers on the same key can otherwise interleave between
     /// the sequence assignment and this insert and let the older write clobber the
@@ -3487,18 +3504,42 @@ impl WriteBehindDataStore {
     /// of the insert. Staged first, the slot is there for whichever terminal
     /// persists the entry; with nothing able to suspend the writer in
     /// between, a slot is never left behind without an entry.
-    fn stage(&self, map: &str, key: &str, seq: u64, value: Option<StagedValue>, charge: u64) {
+    fn stage(&self, map: &str, key: &str, slot: StagingSlot) {
         use dashmap::mapref::entry::Entry;
         match self.staging.entry((map.to_string(), key.to_string())) {
             Entry::Occupied(mut e) => {
-                if seq >= e.get().seq {
-                    e.insert(StagingSlot { seq, value, charge });
+                if slot.seq >= e.get().seq {
+                    e.insert(slot);
                 }
             }
             Entry::Vacant(e) => {
-                e.insert(StagingSlot { seq, value, charge });
+                e.insert(slot);
             }
         }
+    }
+
+    /// The stamp a remove of `(map, key)` is buffered, framed and stored with:
+    /// its own, or, for one without, the stamp of the buffered remove it
+    /// replaces. That remove never reaches the store on its own, and its frame
+    /// may be collected before this one's, so a stamp dropped here is lost.
+    fn stamp_of_remove(
+        &self,
+        map: &str,
+        key: &str,
+        removed_at: Option<&Timestamp>,
+    ) -> Option<Arc<Timestamp>> {
+        match removed_at {
+            Some(at) => Some(Arc::new(at.clone())),
+            None => self.staged_stamp(map, key),
+        }
+    }
+
+    /// The stamp of the buffered remove of `(map, key)`, if there is one with
+    /// a stamp.
+    fn staged_stamp(&self, map: &str, key: &str) -> Option<Arc<Timestamp>> {
+        self.staging
+            .get(&(map.to_string(), key.to_string()))
+            .and_then(|slot| slot.removed_at.clone())
     }
 
     /// Returns the next WAL sequence number for ordering.
@@ -4455,7 +4496,7 @@ impl WriteBehindDataStore {
                 let guard = cell.lock();
                 Ok(Some(rmp_serde::to_vec_named(&guard.value)?))
             }
-            DelayedOp::Remove => Ok(None),
+            DelayedOp::Remove { .. } => Ok(None),
         }
     }
 
@@ -4602,12 +4643,13 @@ impl WriteBehindDataStore {
                 let (map, key, store_time) =
                     (entry.map.as_str(), entry.key.as_str(), entry.store_time);
                 let borrowed = match &entry.operation {
-                    DelayedOp::Remove => {
+                    DelayedOp::Remove { removed_at } => {
                         return StoreWrite::Remove {
                             map,
                             key,
                             store_time,
                             seq: version(entry),
+                            removed_at: removed_at.as_deref(),
                         }
                     }
                     DelayedOp::Store { value } => Some(value.as_ref()),
@@ -5564,7 +5606,16 @@ impl MapDataStore for WriteBehindDataStore {
         // the slot only if it finds it. From here to the queue insert there is
         // no await and no lock held, and it must stay that way (`TG-WB-007`).
         let (smap, skey) = staging_key;
-        self.stage(&smap, &skey, entry_seq, Some(staged), charge);
+        self.stage(
+            &smap,
+            &skey,
+            StagingSlot {
+                seq: entry_seq,
+                value: Some(staged),
+                removed_at: None,
+                charge,
+            },
+        );
         #[cfg(test)]
         TestParks::pass_keyed(&self.test_parks.between_stage_and_queue_insert, map, key).await;
         let (retired_seq, subsumed_wal_seqs) = self.enqueue(partition_id, entry, survivor_subsumes);
@@ -5614,16 +5665,18 @@ impl MapDataStore for WriteBehindDataStore {
     }
 
     async fn remove(&self, map: &str, key: &str, now: i64) -> anyhow::Result<()> {
-        self.remove_marked(map, key, now, None).await
+        self.remove_marked(map, key, now, None, None).await
     }
 
-    /// The one body of every buffered remove: `remove` is this with no mark.
-    /// A mark is written into the remove's frame (TG-WAL-016).
+    /// The one body of every buffered remove: `remove` is this with no stamp
+    /// and no mark. Both are written into the remove's frame (TG-ENG-004,
+    /// TG-WAL-016).
     async fn remove_marked(
         &self,
         map: &str,
         key: &str,
         now: i64,
+        removed_at: Option<&Timestamp>,
         mark: Option<OpMarkRef<'_>>,
     ) -> anyhow::Result<()> {
         // Reject once graceful drain begins or the store has failed — same
@@ -5652,16 +5705,17 @@ impl MapDataStore for WriteBehindDataStore {
         let wal_seq = self.assign_wal_sequence(partition_id);
 
         // Append to WAL before updating in-memory state so crash recovery can
-        // replay the tombstone if the process dies after ack but before flush. A
-        // Remove frame carries no timestamp: above its key's record version replay
-        // deletes unconditionally, exactly as this live path does, and at or below
-        // it the version gate discards the frame, so no stamp is needed (see
-        // `WalRecovery::prepare_entry`, TG-WAL-015).
+        // replay the tombstone if the process dies after ack but before flush. The
+        // frame carries the stamp for the store to keep, never to decide by: above
+        // its key's record version replay deletes unconditionally, exactly as this
+        // live path does, and at or below it the version gate discards the frame
+        // (see `WalRecovery::prepare_entry`, TG-WAL-015).
+        let removed_at = self.stamp_of_remove(map, key, removed_at);
         let mut wal_entry = WalEntry::new(
             map.to_string(),
             key.to_string(),
             WalOp::Remove,
-            None,
+            removed_at.as_deref().cloned(),
             wal_seq,
         );
         wal_entry.op_mark = mark.map(OpMark::from);
@@ -5680,7 +5734,9 @@ impl MapDataStore for WriteBehindDataStore {
         let entry = DelayedEntry::fresh(
             map,
             key,
-            DelayedOp::Remove,
+            DelayedOp::Remove {
+                removed_at: removed_at.clone(),
+            },
             0,
             now,
             entry_seq,
@@ -5695,7 +5751,7 @@ impl MapDataStore for WriteBehindDataStore {
         // queue insert there is no await and no lock held, and it must stay that
         // way (`TG-WB-007`).
         let (smap, skey) = staging_key;
-        self.stage(&smap, &skey, entry_seq, None, 0);
+        self.stage(&smap, &skey, StagingSlot::remove(entry_seq, removed_at));
         #[cfg(test)]
         TestParks::pass_keyed(&self.test_parks.between_stage_and_queue_insert, map, key).await;
         let (retired_seq, subsumed_wal_seqs) = self.enqueue(partition_id, entry, survivor_subsumes);
@@ -5743,6 +5799,16 @@ impl MapDataStore for WriteBehindDataStore {
 
         // Not in staging -- delegate to inner store
         self.inner.load(map, key).await
+    }
+
+    /// A buffered remove with a stamp answers it; everything else is the
+    /// store's to answer. The buffer is read first: a flush stores the row
+    /// before it clears the slot, so the stamp is in one of the two.
+    async fn load_removed(&self, map: &str, key: &str) -> anyhow::Result<Option<Timestamp>> {
+        match self.staged_stamp(map, key) {
+            Some(at) => Ok(Some(Timestamp::clone(&at))),
+            None => self.inner.load_removed(map, key).await,
+        }
     }
 
     /// Like [`Self::load`], but a staged in-place write answers its cell rather
@@ -5839,13 +5905,16 @@ impl MapDataStore for WriteBehindDataStore {
             let wal_seq = self.assign_wal_sequence(partition_id);
 
             // Append each tombstone to the WAL before queuing so crash recovery
-            // can replay every individual key deletion, not just the batch call. A
-            // Remove frame carries no timestamp: above its key's record version
-            // replay deletes unconditionally, as this live path does, and at or
-            // below it the version gate discards the frame (see
-            // `WalRecovery::prepare_entry`, TG-WAL-015).
-            let wal_entry =
-                WalEntry::new(map.to_string(), key.clone(), WalOp::Remove, None, wal_seq);
+            // can replay every individual key deletion, not just the batch call.
+            // The call has no stamp of its own; see `stamp_of_remove`.
+            let removed_at = self.stamp_of_remove(map, key, None);
+            let wal_entry = WalEntry::new(
+                map.to_string(),
+                key.clone(),
+                WalOp::Remove,
+                removed_at.as_deref().cloned(),
+                wal_seq,
+            );
             // Evaluated on the SURVIVOR — this key's write — never on what it
             // displaces in the queue.
             let survivor_subsumes = self.survivor_subsumes(&wal_entry.op);
@@ -5862,7 +5931,9 @@ impl MapDataStore for WriteBehindDataStore {
             let entry = DelayedEntry::fresh(
                 map,
                 key,
-                DelayedOp::Remove,
+                DelayedOp::Remove {
+                    removed_at: removed_at.clone(),
+                },
                 0,
                 now,
                 entry_seq,
@@ -5877,7 +5948,7 @@ impl MapDataStore for WriteBehindDataStore {
             // queue insert there is no await and no lock held, and it must stay that
             // way (`TG-WB-007`).
             let (smap, skey) = staging_key;
-            self.stage(&smap, &skey, entry_seq, None, 0);
+            self.stage(&smap, &skey, StagingSlot::remove(entry_seq, removed_at));
             #[cfg(test)]
             TestParks::pass_keyed(&self.test_parks.between_stage_and_queue_insert, map, key).await;
             let (retired_seq, subsumed_wal_seqs) =
@@ -8542,33 +8613,21 @@ mod tests {
     async fn stage_is_monotonic_by_seq() {
         let (store, _dir) = redb_backed_store();
 
-        store.stage(
-            "m",
-            "k",
-            10,
-            Some(StagedValue::Value(Arc::new(lww("v10", 10)))),
-            0,
-        );
+        let put = |seq: u64, text: &str| StagingSlot {
+            seq,
+            value: Some(StagedValue::Value(Arc::new(lww(text, seq)))),
+            removed_at: None,
+            charge: 0,
+        };
+        store.stage("m", "k", put(10, "v10"));
         // A higher seq replaces.
-        store.stage(
-            "m",
-            "k",
-            11,
-            Some(StagedValue::Value(Arc::new(lww("v11", 11)))),
-            0,
-        );
+        store.stage("m", "k", put(11, "v11"));
         assert_lww(&store.load("m", "k").await.unwrap().unwrap(), "v11", 11);
         // A late, lower seq is rejected (does not clobber the newer value).
-        store.stage(
-            "m",
-            "k",
-            10,
-            Some(StagedValue::Value(Arc::new(lww("v10", 10)))),
-            0,
-        );
+        store.stage("m", "k", put(10, "v10"));
         assert_lww(&store.load("m", "k").await.unwrap().unwrap(), "v11", 11);
         // Equal seq (same write, idempotent) is allowed.
-        store.stage("m", "k", 11, None, 0);
+        store.stage("m", "k", StagingSlot::remove(11, None));
         assert!(
             store.load("m", "k").await.unwrap().is_none(),
             "equal-seq restage applies (idempotent same-write update)"
@@ -14212,7 +14271,7 @@ mod tests {
                 .get(&partition_for(BYTES_MAP, "k"))
                 .and_then(|queue| match &queue.entries.get(&probe)?.operation {
                     DelayedOp::Store { value } => Some(Arc::clone(value)),
-                    DelayedOp::StoreCell { .. } | DelayedOp::Remove => None,
+                    DelayedOp::StoreCell { .. } | DelayedOp::Remove { .. } => None,
                 })
                 .expect("a queued value");
             let staged = match &store.staging.get(&probe).expect("a staging slot").value {
@@ -15304,7 +15363,7 @@ mod tests {
                 .await
                 .unwrap();
             store
-                .remove_marked("m", "b", 1, Some(mark_ref(2)))
+                .remove_marked("m", "b", 1, None, Some(mark_ref(2)))
                 .await
                 .unwrap();
             store.add("m", "c", &v, 1).await.unwrap();
@@ -15426,7 +15485,8 @@ mod tests {
         }
 
         fn entry(seq: u64, wal_seq: u64, holds_mark: bool) -> DelayedEntry {
-            DelayedEntry::fresh("m", "k", DelayedOp::Remove, 0, 1, seq, wal_seq, holds_mark)
+            let remove = DelayedOp::Remove { removed_at: None };
+            DelayedEntry::fresh("m", "k", remove, 0, 1, seq, wal_seq, holds_mark)
         }
 
         /// (d) A marked retry entry retired into an unmarked queued survivor
@@ -21062,6 +21122,7 @@ mod write_path_measure {
                                     key,
                                     store_time: 0,
                                     seq,
+                                    removed_at: None,
                                 }
                             } else {
                                 StoreWrite::Put {

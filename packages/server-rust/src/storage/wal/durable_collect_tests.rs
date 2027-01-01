@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use topgun_core::hlc::Timestamp;
 use topgun_core::PARTITION_COUNT;
 
 use super::store_mode_tests::{
@@ -33,7 +34,8 @@ use super::store_mode_tests::{
 };
 use super::{Wal, WalFsyncPolicy, WalRecovery, WalWriter, WAL_COLLECTED_FILE};
 use crate::storage::datastores::engine_store::{
-    EngineMapDataStore, KS_PARTITION_META, KS_PRIMARY, KS_RECORD_VERSION, MAX_VERSION_KEY,
+    EngineMapDataStore, KS_PARTITION_META, KS_PRIMARY, KS_RECORD_VERSION, KS_REMOVED,
+    MAX_VERSION_KEY,
 };
 #[cfg(feature = "rocksdb")]
 use crate::storage::datastores::kv_crash::RocksTarget;
@@ -1518,6 +1520,7 @@ async fn commit_versions(
             key,
             store_time: 0,
             seq: *seq,
+            removed_at: None,
         }))
         .collect();
     store
@@ -1890,4 +1893,169 @@ async fn ac14_a_reclaim_between_two_replay_batches_leaves_the_recovery_result_id
         without_dead_versions(plain_dump, row),
         "the recovery's result is the same with the reclaim between its batches"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The tick cleans up removed keys
+// ---------------------------------------------------------------------------
+
+/// Removes `keys` of [`MAP`] in one commit, each stamped `millis`.
+async fn commit_stamped_removes(store: &dyn MapDataStore, keys: &[String], millis: u64) {
+    let at = stamp_at(millis);
+    let writes = keys
+        .iter()
+        .map(|key| StoreWrite::Remove {
+            map: MAP,
+            key,
+            store_time: 0,
+            seq: 0,
+            removed_at: Some(&at),
+        })
+        .collect();
+    store
+        .commit(&FlushCommit {
+            writes,
+            applied: Vec::new(),
+        })
+        .await
+        .expect("commit");
+}
+
+fn stamp_at(millis: u64) -> Timestamp {
+    Timestamp {
+        millis,
+        counter: 0,
+        node_id: "server".to_string(),
+    }
+}
+
+fn wall_clock_ms() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    u64::try_from(since.as_millis()).expect("millis")
+}
+
+/// How many of `keys` of [`MAP`] the store remembers as removed.
+async fn remembered(store: &dyn MapDataStore, keys: &[String]) -> usize {
+    let mut n = 0;
+    for key in keys {
+        let removed = store.load_removed(MAP, key).await.expect("load_removed");
+        n += usize::from(removed.is_some());
+    }
+    n
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_forgets_the_removes_of_more_than_30_days_ago() {
+    let root = Root::new();
+    let node = Node::open(&root, false);
+    let store = node.store.as_ref();
+    let keys = keys_in(P, 3);
+    commit_versions(store, &[(&keys[0], &lww("v", 1), 3)], &[], &[]).await;
+    commit_stamped_removes(store, &keys[1..2], 1).await;
+    commit_stamped_removes(store, &keys[2..], wall_clock_ms()).await;
+
+    node.wal.collect().await;
+    assert_eq!(remembered(store, &keys[1..2]).await, 0);
+    assert_eq!(remembered(store, &keys[2..]).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_removed_again_between_the_read_and_the_lock_is_still_remembered() {
+    let root = Root::new();
+    let node = Node::open(&root, false);
+    let keys = keys_in(P, 3);
+    commit_versions(
+        node.store.as_ref(),
+        &[(&keys[0], &lww("v", 1), 3)],
+        &[],
+        &[],
+    )
+    .await;
+    commit_stamped_removes(node.store.as_ref(), &keys[1..], 1).await;
+
+    // Right after the clean-up took its snapshot, with both rows too old.
+    let handle = tokio::runtime::Handle::current();
+    let racer = Arc::clone(&node.store);
+    let again = keys[2..].to_vec();
+    let now = wall_clock_ms();
+    *node.engine.on_snapshot.lock() = Some(Box::new(move || {
+        handle.block_on(commit_stamped_removes(racer.as_ref(), &again, now));
+    }));
+    let store = Arc::clone(&node.store);
+    let dropped = tokio::task::spawn_blocking(move || store.reclaim_removed(now))
+        .await
+        .expect("join")
+        .expect("reclaim");
+    assert!(
+        node.engine.on_snapshot.lock().is_none(),
+        "the remove ran inside the clean-up"
+    );
+    assert_eq!(dropped, 1);
+    assert_eq!(remembered(node.store.as_ref(), &keys[1..2]).await, 0);
+    let stamp = node.store.load_removed(MAP, &keys[2]).await;
+    assert_eq!(stamp.expect("load_removed"), Some(stamp_at(now)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_lock_hold_forgets_more_than_1000_removed_keys() {
+    let root = Root::new();
+    let node = Node::open(&root, false);
+    let keys = keys_in(P, 2_501);
+    commit_versions(
+        node.store.as_ref(),
+        &[(&keys[0], &lww("v", 1), 3)],
+        &[],
+        &[],
+    )
+    .await;
+    commit_stamped_removes(node.store.as_ref(), &keys[1..], 1).await;
+    let mark = node.engine.inner.mark();
+    node.wal.collect().await;
+    let deletes: Vec<usize> = node
+        .engine
+        .inner
+        .writes_since(mark)
+        .iter()
+        .map(|w| {
+            w.ops
+                .iter()
+                .filter(
+                    |op| matches!(op, BatchOp::Delete { key } if key.first() == Some(&KS_REMOVED)),
+                )
+                .count()
+        })
+        .filter(|n| *n > 0)
+        .collect();
+    assert_eq!(deletes, vec![1_000, 1_000, 500]);
+}
+
+#[test]
+fn a_failed_clean_up_of_removed_keys_warns_once_and_the_tick_still_collects() {
+    let root = Root::new();
+    let warns = with_captured_warns(async {
+        let node = Node::open(&root, false);
+        let keys = keys_in(P, 2);
+        let v = lww("v", 1);
+        node.append(&keys[0], &v, 1).await;
+        node.commit(&[(keys[0].clone(), v)], 1).await;
+        commit_stamped_removes(node.store.as_ref(), &keys[1..], 1).await;
+
+        // The tick's next engine write is the clean-up's delete batch.
+        node.engine.inner.fail_write_in(1);
+        node.wal.test_advance_clock(SEAL_AGE);
+        assert!(node.wal.collect().await, "the tick task goes on");
+        assert!(
+            frames_on_disk(&root.wal_dir(), P).is_empty(),
+            "the tick's collection unlinked what the watermarks cover"
+        );
+        assert_eq!(remembered(node.store.as_ref(), &keys[1..]).await, 1);
+        node.wal.collect().await;
+    });
+    let failed: Vec<_> = warns
+        .iter()
+        .filter(|w| w.contains("clean-up of removed keys failed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "one WARN: {warns:?}");
 }
