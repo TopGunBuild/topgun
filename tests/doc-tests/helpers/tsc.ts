@@ -38,6 +38,7 @@ export const DRIFT_CODES = new Set<number>([
   2339, // Property 'x' does not exist on type 'Y'.          — method renamed/removed
   2551, // Property 'x' does not exist on type 'Y'. Did you mean 'z'?
   2345, // Argument of type 'A' is not assignable to parameter of type 'B'.
+  2322, // Type 'A' is not assignable to type 'B'.          — a wrong value for an option
   2554, // Expected N arguments, but got M.
   2555, // Expected at least N arguments, but got M.
   2353, // Object literal may only specify known properties.

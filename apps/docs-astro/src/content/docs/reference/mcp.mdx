@@ -217,8 +217,11 @@ Create, update, or remove a record.
 
 BM25 full-text search across a map.
 
-- **Parameters:** `{ map, query, limit?, minScore?, boost? }`
-- **Response:** `[{ _key, value, score, matchedTerms }]`
+- **Parameters:** `{ map, query, limit?, minScore?, methods? }`
+  - `limit` is 10 if you give none.
+  - `methods` is `["fullText"]` if you give none, and needs no other value: `"exact"` adds nothing, because the tool takes no predicate, and `"semantic"` is not offered by this tool. A call without `"fullText"` is refused. To find records by their fields use `topgun_query`.
+  - `minScore` is compared with a fused score, which is at most 0.0164 for each method.
+- **Response:** a text with one block for each hit: its score, its key, the score of each method and the record as JSON
 - **Note:** the server indexes every map for full-text search by default — no per-map opt-in needed
 
 ```text

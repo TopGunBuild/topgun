@@ -167,7 +167,7 @@ function TodoList() {
 
 ### Hybrid search (vector + full-text + exact)
 
-TopGun supports tri-hybrid search — exact key lookup, BM25 full-text, and semantic vector search — fused with RRF into a single ranked result. Subscriptions update in real time as data changes.
+Search a map by its words (BM25 full-text) and by its meaning (vectors), filtered by a condition on fields, and get one ranked list (fused with RRF). Live searches update as data changes.
 
 ```tsx
 import { useHybridSearch } from '@topgunbuild/react';
@@ -176,7 +176,6 @@ function DocSearch({ query }: { query: string }) {
   const { results, loading } = useHybridSearch('docs', query, {
     methods: ['fullText', 'semantic'],  // HybridSearchMethod: 'exact' | 'fullText' | 'semantic'
     k: 10,
-    minScore: 0.3,
   });
 
   if (loading) return <p>Searching…</p>;
@@ -185,10 +184,10 @@ function DocSearch({ query }: { query: string }) {
     <ul>
       {results.map((r) => (
         <li key={r.key}>
-          {r.key} — score {r.score.toFixed(3)}
+          {r.key} — score {r.score.toFixed(4)}
           <small>
-            {' '}(BM25: {r.methodScores?.fullText?.toFixed(3)},
-            semantic: {r.methodScores?.semantic?.toFixed(3)})
+            {' '}(BM25: {r.methodScores.fullText?.toFixed(3)},
+            distance: {r.methodScores.semantic?.toFixed(3)})
           </small>
         </li>
       ))}
@@ -197,7 +196,7 @@ function DocSearch({ query }: { query: string }) {
 }
 ```
 
-> **Semantic search** requires server-side embedding config (set `TOPGUN_EMBEDDING_PROVIDER`, `TOPGUN_EMBEDDING_MODEL` and `TOPGUN_EMBEDDING_DIMENSION` for your embedding provider, and `TOPGUN_VECTOR_MAPS` for the maps and fields to embed). `fullText` and `exact` work fully offline. See the [Vector & hybrid search guide](https://topgun.build/docs/guides/vector-and-hybrid-search).
+> **Semantic search** requires server-side embedding config (set `TOPGUN_EMBEDDING_PROVIDER`, `TOPGUN_EMBEDDING_MODEL` and `TOPGUN_EMBEDDING_DIMENSION` for your embedding provider, and `TOPGUN_VECTOR_MAPS` for the maps and fields to embed). `fullText` works on every map, and `exact` finds the records that match a `predicate`, a condition on fields. All methods run on the server. See the [Vector & hybrid search guide](https://topgun.build/docs/guides/vector-and-hybrid-search).
 
 ## Documentation
 

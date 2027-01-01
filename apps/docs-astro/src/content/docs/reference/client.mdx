@@ -620,7 +620,18 @@ public async hybridSearch(
 ): Promise<HybridSearchClientResult[]>
 ```
 
-Tri-hybrid search combining exact match, full-text, and semantic vector results via Reciprocal Rank Fusion. With a `predicate`, every result matches it, whatever the methods. `k` is the number you get, if that many match; a condition that almost no hit of the text or the vectors meets can give fewer, because at most 10,000 hits of each are looked at.
+Searches a map by its words (`'fullText'`, the default) and by its meaning (`'semantic'`), on the server, and returns one ranked list. With a `predicate`, every result matches it, whatever the methods. `k` is the number you get, if that many match.
+
+```typescript
+import { Predicates } from '@topgunbuild/client';
+
+const results = await client.hybridSearch('products', 'wireless headphones', {
+  k: 20,
+  predicate: Predicates.equal('inStock', true),
+});
+```
+
+The [Vector & hybrid search guide](/docs/guides/vector-and-hybrid-search) has the methods, all options, what the scores mean and what a `predicate` costs.
 
 ### `hybridSearchSubscribe(mapName, queryText, options?)`
 

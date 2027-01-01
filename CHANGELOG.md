@@ -144,6 +144,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a vector index, also beside other methods, `exact` alone without a `predicate`, no method, and a
   live one with `k` above 200. An embedding provider's own error text is in the server log only, and a
   search waits 4 seconds for a provider.
+- **Changed (client): `predicate` of a hybrid search is typed `PredicateNode`.** Build it with
+  `Predicates`. A function never worked; now it does not compile.
+- **Changed (mcp-server): `topgun_search` says what its `methods` do.** It refuses a call without
+  `fullText`, also `exact` alone, which finds nothing there, and names `topgun_query` for a search by
+  fields. It no longer says that the server has no semantic search: the tool does not offer it.
 - **Fixed (server): a live semantic search embeds its text once,** not again after every write to the map.
   A live search whose new options are refused no longer goes on with the old ones.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there

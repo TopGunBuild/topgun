@@ -74,6 +74,16 @@ describe('negative control — the gate fails on broken docs', () => {
     expect(d.drift.length).toBeGreaterThan(0);
   });
 
+  it('TYPECHECK catches a wrong value for an option (TS2322)', () => {
+    const diags = checkSnippets([
+      {
+        id: 'neg-option',
+        code: `await client.hybridSearch('m', 'x', { predicate: (r) => r.inStock });`,
+      },
+    ]);
+    expect(diags.get('neg-option')!.drift.join('\n')).toMatch(/TS2322.*PredicateNode/);
+  });
+
   it('a CORRECT snippet produces no drift (control for the controls)', () => {
     const d = checkSnippets(
       [
