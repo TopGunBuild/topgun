@@ -299,8 +299,9 @@ impl SyncService {
         let session_registry = Arc::new(SyncSessionRegistry::default());
         // Release a connection's sessions when it disconnects: the registry's
         // `remove()` is the single disconnect chokepoint the WebSocket handler
-        // funnels through at end-of-life (after draining all in-flight dispatch
-        // tasks), so a connection's sessions are always released and the cache is
+        // funnels through at end-of-life, and once more after the last request in
+        // flight has ended, so a connection's sessions are always released
+        // (TG-WS-005) and the cache is
         // bounded by (live connections × maps-per-connection) without a TTL/LRU.
         {
             let registry = Arc::clone(&session_registry);

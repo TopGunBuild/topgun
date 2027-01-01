@@ -4123,7 +4123,8 @@ weaker than a test.
     on the next connection.
   - (b) *Follow, then read.* The server makes the connection a follower of the map before it reads
     anything for the answer. A second init enters no second follower, an init without a connection and a
-    refused one (`TG-AUTHZ-001`) none. A follower ends with its connection.
+    refused one (`TG-AUTHZ-001`) none. A follower ends with its connection, at the latest when the last
+    request in flight has ended (`TG-WS-005`).
   - (c) *Every change.* Every change of a value that is applied after that is sent to the follower as a
     `SERVER_EVENT`, once however many queries of the map the connection has, or its connection ends
     (`TG-LIVE-003`, `TG-LIVE-004`); the writer's own change is covered by its acknowledgement.
@@ -4168,7 +4169,9 @@ weaker than a test.
   (`service/domain/sync.rs`); `a_maps_receivers_are_its_queries_owners_and_its_followers`,
   `a_map_with_followers_only_fans_out_writes_and_no_replay`,
   `the_removals_visit_no_map_of_other_connections`,
-  `a_follower_entered_during_a_removal_is_not_lost` (`service/domain/query.rs`); the simulation test
+  `a_follower_entered_during_a_removal_is_not_lost` (`service/domain/query.rs`);
+  `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower`
+  (`network/handlers/websocket.rs`); the simulation test
   `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`); on the client
   `packages/client/src/__tests__/openMapSync.test.ts` and `packages/react/src/__tests__/openMaps.test.tsx`;
   over a real server `tests/integration-rust/open-map.test.ts`. The table below names the mutants
@@ -4189,6 +4192,7 @@ weaker than a test.
 | `a_map_with_followers_only_fans_out_writes_and_no_replay` (`query.rs`) | the two enqueue decisions. Shown red on the tree whose write asks for a query and on the one whose replay asks for a receiver | CI (`cargo test`) |
 | `the_removals_visit_no_map_of_other_connections` (`query.rs`) | an unsubscribe and a disconnect beside 10,000 maps others follow visit only their connection's own. Shown red on the tree whose removals walk every entry | CI (`cargo test`) |
 | `a_follower_entered_during_a_removal_is_not_lost` (`query.rs`) | the race between `follow` and the removal of the emptied entry, 5,000 rounds. Shown red on the tree that enters the follower after it released the entry's guard | CI (`cargo test`) |
+| `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower` (`websocket.rs`) | (b): over a real socket, an LWW and an OR init whose handlers run after their connection was released, closed by the client or cancelled, leave no follower. Shown red on the tree without the second release | CI (`cargo test`) |
 | `a_disconnect_touches_no_other_connections_sessions` (`sync.rs`) | the end of a connection waits for no other connection's sessions. Shown red on the tree that walks all sessions | CI (`cargo test`) |
 | `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`) | (b), (c) on the in-memory trees: a map opened under a writer, with the other nodes partitioned, ends as stored; so does one on a node that was killed and started again. Its events are applied after the walk, so gap (iii) is not covered. Shown red on the tree without an OR follower | CI (`cargo test --test simulation`) |
 | `openMapSync.test.ts` (`packages/client/src/__tests__`) | (a): one init per map and connection, opened before, in the listeners of, during and after the admission, and again after a reconnect; an init not taken goes on the next connection; the epochs of `TG-MRK-002`. Shown red on the trees whose `registerMap` does not ask, without the mark, that clear the mark at the sync start, that keep the marks or the held maps over the loss | CI (`pnpm test`) |
@@ -9472,8 +9476,8 @@ weaker than a test.
 - **Scope:** the end of `handle_socket` (`network/handlers/websocket.rs`) after its read loop, on every
   way out of that loop (a close frame, the end or an error of the socket, a cancelled token, an
   expired or refused token, the server's shutdown). The session registries are those of
-  `release_session_state` (locks, topics, counters, live queries, journal, live searches and hybrid
-  searches, the frontier's per-connection state) and the owners behind the disconnect observers of
+  `release_session_state` (locks, topics, counters, live queries and the maps the connection follows
+  (`TG-SYNC-006`), journal, live searches and hybrid searches, the frontier's per-connection state) and the owners behind the disconnect observers of
   `ConnectionRegistry::remove` (the sync sessions).
 - **Statement:**
   - (a) What the connection holds is released, and the connection leaves the `ConnectionRegistry`,
@@ -9507,7 +9511,8 @@ weaker than a test.
   `nothing_is_left_of_a_cancelled_connection_with_requests_in_flight`,
   `nothing_is_left_of_a_dropped_connection_with_requests_in_flight`,
   `nothing_is_left_of_a_drained_connection_with_requests_in_flight`,
-  `nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight` (b);
+  `nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight`,
+  `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower` (b);
   `a_lock_is_released_while_every_request_slot_is_in_use` (a), (c);
   `a_connection_cancelled_while_it_waits_for_a_permit_releases_its_lock` (a);
   `the_second_release_leaves_another_owner_alone` (only entries of the given id);
