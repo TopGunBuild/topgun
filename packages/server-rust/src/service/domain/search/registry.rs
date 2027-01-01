@@ -239,6 +239,17 @@ impl<S: RegistryEntry> SubscriptionRegistry<S> {
         .is_some()
     }
 
+    /// Whether `sub` itself is registered: neither removed nor replaced by a later
+    /// registration of the same `(connection, id)`, on whichever map that is.
+    #[must_use]
+    pub fn is_registered(&self, sub: &Arc<S>) -> bool {
+        let key = (sub.connection_id(), sub.subscription_id().to_owned());
+        self.subscriptions.get(sub.map_name()).is_some_and(|subs| {
+            subs.get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.sub, sub))
+        })
+    }
+
     /// Removes the entry of `key` if `matches` accepts it, and returns it, so
     /// the caller drops its token with no shard held.
     fn remove_if(

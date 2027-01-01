@@ -384,8 +384,6 @@ function useHybridSearch(
 
 `loading` is `true` from the first render of a search until it is answered. A search made while the client is still connecting waits for the connection. Without a connection you get the error `Not connected to server`, and the search is made again once there is one. It is also made again on every later connection, so after a login the rows are those the new user may see: the old ones stay until the new answer or its error. `loading` does not come back for that. While another search of the same map is loading, the rows of the one before stay. After a change of the client or the map they are gone in the same render, and an error shows no rows.
 
-The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
-
 ### `useHybridSearchSubscribe<T>`
 
 Live tri-hybrid search subscription with ENTER/UPDATE/LEAVE deltas. Pair with optimistic UI for animated results.
@@ -400,7 +398,7 @@ function useHybridSearchSubscribe<T = unknown>(
 
 `loading`, `error`, an empty text and the options behave as in [`useSearch`](#usesearcht). `enabled: false` acts as an empty text, at once.
 
-The map needs an index on the server: name it in `TOPGUN_VECTOR_MAPS`, or create one with `POST /api/admin/indexes`. Without one `useHybridSearch` gives an error, and `useHybridSearchSubscribe` shows no rows until the next write to the map, and with `exact` none at all.
+A live search holds at most 200 results: a larger `k` is an error.
 
 ---
 

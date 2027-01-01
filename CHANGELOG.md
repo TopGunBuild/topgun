@@ -126,6 +126,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it can. It is tried again at the next write to the map.
 - **Fixed (server): a query whose store cannot be read is answered with `QUERY_FAILED`
   (`TG-READ-001`).** Before, it got only the records in memory, without an error.
+- **Fixed (server): the `predicate` of `hybridSearch` and `hybridSearchSubscribe` restricts every result
+  (`TG-SRCH-002`).** It only fed the `exact` method, so `fullText` and `semantic` returned records that
+  break it. A live search now also drops a record that stops matching. **If you used `exact` beside
+  `fullText` to add records, you get fewer now:** every one matches the predicate. A 2.x server still
+  does not restrict: upgrade the server first.
+- **Fixed (server): `k` of a hybrid search is the number you get, if that many match.** The text part
+  stopped at 10, and expired or deleted records took places. At most 10,000 hits of the text and of the
+  vectors are looked at, so a condition that almost no hit meets can give fewer; a `k` above 10,000
+  counts as 10,000.
+- **Fixed (server): a live hybrid search sends only the rows that changed.** One with many rows lost its
+  connection at every write. When more than 50 rows change at once it sends all rows in one answer.
+- **Fixed (server): hybrid search works on every map of a default server (`TG-SRCH-002`).** It failed with
+  `index registry not found for map`, and the MCP tool `topgun_search` with it; a live one stayed empty
+  until the next write, and with `exact` for ever. Only `semantic` needs an index, a vector index.
+- **Changed (server): hybrid searches that could never find anything are errors:** `semantic` on a map
+  without a vector index, also beside other methods, `exact` alone without a `predicate`, no method, and a
+  live one with `k` above 200. An embedding provider's own error text is in the server log only, and a
+  search waits 4 seconds for a provider.
+- **Fixed (server): a live semantic search embeds its text once,** not again after every write to the map.
+  A live search whose new options are refused no longer goes on with the old ones.
 - **Fixed (server): a search that is refused or cannot be read is answered with an error.** Before, there
   was no answer and `client.search` failed after 30 s.
 - **Fixed (server): a live search that was left right after it was opened could go on being served**
@@ -312,8 +332,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Use instead:** without a text, `client.query` or `useQuery` with the same `where`, `predicate`,
     `sort` and `limit`; a row is the record itself with `_key`, not `{ value, _key }`. With a text,
     `client.search` or `useSearch` with a `limit`, and a filter over `result.value`: see "Search and
-    filter together" in the guide on search. The `predicate` of `hybridSearch` does not do this: it does
-    not restrict the text results.
+    filter together" in the guide on search. With a 3.0 server `client.hybridSearch` with a `predicate`
+    does both in one call.
   - Gone from `@topgunbuild/client`: `HybridQueryHandle`, `HybridQueryFilter`, `HybridResultItem`,
     `HybridResultSource`, and `subscribeToHybridQuery`, `unsubscribeFromHybridQuery` and
     `runLocalHybridQuery` of `SyncEngine`. From `@topgunbuild/react`: `UseHybridQueryOptions` and

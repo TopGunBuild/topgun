@@ -11,10 +11,10 @@ pub mod rrf;
 
 pub use hybrid::{HybridSearchEngine, HybridSearchError, HybridSearchResult, SearchMethod};
 
-use hybrid::FullTextMode;
+use hybrid::{Condition, HybridSearchParams, Shared};
 pub use registry::{RegistryEntry, SubscriptionRegistry};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
@@ -30,7 +30,7 @@ use tantivy::schema::Value as TantivyValue;
 use tokio::sync::mpsc;
 use tower::Service;
 
-use topgun_core::messages::base::ChangeEventType;
+use topgun_core::messages::base::{ChangeEventType, PredicateNode};
 use topgun_core::messages::hybrid::SearchMethod as WireSearchMethod;
 use topgun_core::messages::hybrid::{
     HybridSearchPayload, HybridSearchRespPayload, HybridSearchResultEntry, HybridSearchSubPayload,
@@ -43,6 +43,7 @@ use tracing::Instrument;
 
 use crate::network::connection::{ConnectionId, ConnectionRegistry, OutboundMessage, OwedLoss};
 use crate::service::domain::crdt::panic_payload_message;
+use crate::service::domain::index::registry::IndexRegistry;
 use crate::service::domain::index::IndexObserverFactory;
 use crate::service::domain::predicate::{value_to_rmpv, QueryPatterns};
 use crate::service::operation::{
@@ -553,35 +554,52 @@ impl TantivyMapIndex {
     /// `options.min_score` (default 0.0).
     #[must_use]
     pub fn search(&self, query_str: &str, options: &SearchOptions) -> Vec<ScoredDoc> {
+        let limit = options.limit.unwrap_or(10).min(MAX_SEARCH_RESULTS) as usize;
+        let min_score = options.min_score.unwrap_or(0.0);
+        let Some((query, terms)) = self.text_query(query_str) else {
+            return Vec::new();
+        };
+        self.best(query.as_ref(), limit)
+            .into_iter()
+            .filter(|(_, score)| *score >= min_score)
+            .map(|(key, score)| {
+                #[cfg(test)]
+                WORD_LISTS.set(WORD_LISTS.get() + 1);
+                ScoredDoc {
+                    key,
+                    score,
+                    matched_terms: terms.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// The keys and scores of the best `limit` hits for `text`, best first, as
+    /// [`search`](Self::search) finds them, without the words of each.
+    fn rank(&self, text: &str, limit: usize) -> Vec<(String, f64)> {
+        self.text_query(text)
+            .map_or_else(Vec::new, |(query, _)| self.best(query.as_ref(), limit))
+    }
+
+    fn best(&self, query: &dyn tantivy::query::Query, limit: usize) -> Vec<(String, f64)> {
         use tantivy::collector::TopDocs;
 
-        let limit = options.limit.unwrap_or(10).min(MAX_SEARCH_RESULTS) as usize;
         if limit == 0 {
             // `TopDocs` panics on a limit of zero.
             return Vec::new();
         }
-        let min_score = options.min_score.unwrap_or(0.0);
-
+        #[cfg(test)]
+        RANKINGS.set(RANKINGS.get() + 1);
         let searcher = self.reader.searcher();
-        let Some((query, terms)) = self.text_query(query_str) else {
+        let Ok(top_docs) = searcher.search(query, &TopDocs::with_limit(limit)) else {
             return Vec::new();
         };
-
-        let Ok(top_docs) = searcher.search(&query, &TopDocs::with_limit(limit)) else {
-            return Vec::new();
-        };
-
         top_docs
             .into_iter()
-            .filter(|(score, _)| (f64::from(*score)) >= min_score)
             .filter_map(|(score, doc_addr)| {
                 let doc: tantivy::TantivyDocument = searcher.doc(doc_addr).ok()?;
                 let key = doc.get_first(self.key_field)?.as_str()?.to_owned();
-                Some(ScoredDoc {
-                    key,
-                    score: f64::from(score),
-                    matched_terms: terms.clone(),
-                })
+                Some((key, f64::from(score)))
             })
             .collect()
     }
@@ -1360,6 +1378,16 @@ thread_local! {
     static CONVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Encodings of a written value on this thread.
     static VALUE_ENCODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The keys `read_visible` has read on this thread.
+    static READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Rankings of a full-text index on this thread.
+    static RANKINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Lists of matched words made for the hits of a ranking on this thread.
+    static WORD_LISTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most record bodies one hybrid search has held on this thread.
+    static BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most bytes one pass has shared on this thread.
+    static SHARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Converts a `RecordValue` to `rmpv::Value` for tantivy indexing.
@@ -2273,28 +2301,47 @@ impl Drop for PopGuard {
 /// `(connection, id)` is left alone.
 struct RegistrationGuard<'a, S: RegistryEntry> {
     registry: &'a SubscriptionRegistry<S>,
-    sub: Option<Arc<S>>,
+    connection_id: ConnectionId,
+    subscription_id: String,
+    /// What the handler has registered. Until it has, the guard removes the older
+    /// subscription this one was to take the place of: its client is told that
+    /// it has none.
+    registered: Option<Arc<S>>,
+    armed: bool,
 }
 
 impl<'a, S: RegistryEntry> RegistrationGuard<'a, S> {
-    fn new(registry: &'a SubscriptionRegistry<S>, sub: &Arc<S>) -> Self {
+    fn new(
+        registry: &'a SubscriptionRegistry<S>,
+        connection_id: ConnectionId,
+        subscription_id: String,
+        registered: Option<Arc<S>>,
+    ) -> Self {
         Self {
             registry,
-            sub: Some(Arc::clone(sub)),
+            connection_id,
+            subscription_id,
+            registered,
+            armed: true,
         }
     }
 
     fn disarm(mut self) {
-        self.sub = None;
+        self.armed = false;
     }
 }
 
 impl<S: RegistryEntry> Drop for RegistrationGuard<'_, S> {
     fn drop(&mut self) {
-        if let Some(sub) = self.sub.take() {
-            let _ =
-                self.registry
-                    .unregister_if_same(sub.connection_id(), sub.subscription_id(), &sub);
+        if !self.armed {
+            return;
+        }
+        let (connection_id, id) = (self.connection_id, &self.subscription_id);
+        match &self.registered {
+            Some(sub) => {
+                self.registry.unregister_if_same(connection_id, id, sub);
+            }
+            None => drop(self.registry.unregister(connection_id, id)),
         }
     }
 }
@@ -2334,6 +2381,7 @@ pub struct SearchService {
     populations: Arc<Populations>,
     /// Set when the one hybrid notifier task has been spawned.
     notifier_started: AtomicBool,
+    waiting_answers: WaitingAnswers,
     /// Maps whose notifier pass has finished, its updates sent.
     #[cfg(test)]
     notifier_passes: AtomicU64,
@@ -2353,9 +2401,13 @@ pub struct SearchService {
     #[cfg(test)]
     rank_hold: crate::service::domain::query::DrainHold,
     /// Full-text subscribe: after the snapshot, before the close; hybrid
-    /// subscribe: after the snapshot, before the seeding.
+    /// subscribe: after the snapshot, before the seeding; the evaluation of a
+    /// hybrid subscription in a pass: at its start.
     #[cfg(test)]
     subscribe_hold: crate::service::domain::query::DrainHold,
+    /// Hybrid subscribe: after the seeding, before the return.
+    #[cfg(test)]
+    seeded_hold: crate::service::domain::query::DrainHold,
 }
 
 /// What a predicate of a live hybrid search may use of the scan it shares in a
@@ -2367,6 +2419,41 @@ const MAX_SCAN_TIME: Duration = Duration::from_secs(1);
 /// because a client may hold any number of them. With one predicate more, of 8 MiB at the
 /// most, and 20 for what matching keeps, a scan stays below 32 MiB.
 pub(super) const MAX_SCAN_PATTERN_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many changes of its rows a live hybrid search is sent one by one in a pass. The
+/// queue of its connection has room for 256 frames, and all its rows may change at once.
+const MAX_SINGLE_CHANGES: usize = 50;
+
+/// How many bytes of answers to live hybrid searches may wait for one connection when a
+/// pass adds another. The queue counts messages, and an answer can hold 200 large records.
+const MAX_WAITING_ANSWERS: usize = 16 * 1024 * 1024;
+
+/// How many bytes of these answers wait for each connection that has any.
+type WaitingAnswers = Arc<DashMap<ConnectionId, usize>>;
+
+/// The frame of an answer. It counts as waiting until the writer of its connection has
+/// written it, or it is dropped with the connection.
+struct WaitingAnswer {
+    frame: Vec<u8>,
+    connection: ConnectionId,
+    waiting: WaitingAnswers,
+}
+
+impl AsRef<[u8]> for WaitingAnswer {
+    fn as_ref(&self) -> &[u8] {
+        &self.frame
+    }
+}
+
+impl Drop for WaitingAnswer {
+    fn drop(&mut self) {
+        let left = |_: &ConnectionId, bytes: &mut usize| {
+            *bytes -= self.frame.len();
+            *bytes == 0
+        };
+        self.waiting.remove_if_mut(&self.connection, left);
+    }
+}
 
 /// How long the evaluation of one live hybrid search may take in a pass, as long as
 /// a search that is asked once. Its `fullText` part does not give way, but the
@@ -2397,6 +2484,8 @@ pub(crate) async fn read_visible(
     key: &str,
     now: u64,
 ) -> Option<RecordValue> {
+    #[cfg(test)]
+    READS.with_borrow_mut(|reads| reads.push(key.to_string()));
     let store = factory.get_or_create(map_name, topgun_core::hash_to_partition(key));
     match store.get(key, false).await {
         Ok(record) => record
@@ -2409,31 +2498,82 @@ pub(crate) async fn read_visible(
     }
 }
 
+/// The predicate that a scan of the map answers for `sub`, if it has the method `exact`.
+fn exact_condition(sub: &HybridSearchSubscription) -> Option<&PredicateNode> {
+    let exact = sub.methods.contains(&SearchMethod::Exact);
+    sub.predicate.as_ref().filter(|_| exact)
+}
+
+/// Notes a row as its client has it, or will have it with the answer to its subscribe.
+fn note(sub: &HybridSearchSubscription, row: &HybridSearchResult) {
+    let noted = CachedHybridResult {
+        score: row.score,
+        method_scores: row.method_scores.clone(),
+        value: row.value.clone(),
+    };
+    sub.current_results.insert(row.key.clone(), noted);
+}
+
 /// Results as an answer carries them.
 fn wire_entries(results: Vec<HybridSearchResult>) -> Vec<HybridSearchResultEntry> {
     results
         .into_iter()
-        .map(|r| {
-            let method_scores = r
-                .method_scores
-                .into_iter()
-                .map(|(method, score)| {
-                    let method = match method {
-                        SearchMethod::Exact => WireSearchMethod::Exact,
-                        SearchMethod::FullText => WireSearchMethod::FullText,
-                        SearchMethod::Semantic => WireSearchMethod::Semantic,
-                    };
-                    (method, score)
-                })
-                .collect();
-            HybridSearchResultEntry {
-                key: r.key,
-                score: r.score,
-                method_scores,
-                value: r.value,
-            }
+        .map(|r| HybridSearchResultEntry {
+            key: r.key,
+            score: r.score,
+            method_scores: wire_scores(&r.method_scores),
+            value: r.value,
         })
         .collect()
+}
+
+/// The frame of an answer to a live hybrid search, which nothing overtakes on its
+/// connection.
+fn encode_answer(
+    sub: &HybridSearchSubscription,
+    results: Vec<HybridSearchResultEntry>,
+    search_time_ms: u64,
+    error: Option<&str>,
+) -> Result<Vec<u8>, OwedLoss> {
+    // How a message begins whose type has 18 letters, as a short string and as a longer
+    // one, which every reader takes for the same.
+    const SHORT: &[u8] = b"\x82\xa4type\xb2";
+    const LONG: &[u8] = b"\x82\xa4type\xd9\x12";
+    let answer = Message::HybridSearchResp {
+        payload: HybridSearchRespPayload {
+            request_id: sub.subscription_id.clone(),
+            results,
+            search_time_ms,
+            error: error.map(str::to_string),
+        },
+    };
+    let mut frame = rmp_serde::to_vec_named(&answer).map_err(|error| {
+        tracing::error!(
+            map = %sub.map_name,
+            %error,
+            "the answer to a live hybrid search could not be encoded"
+        );
+        OwedLoss::EncodeFailed
+    })?;
+    // The writer of a connection lets small messages pass an answer whose type is written
+    // as a short string (`TG-WS-004` (a)). Here that would undo what they tell, or let the
+    // answer of a pass come before that of the subscribe.
+    if frame.starts_with(SHORT) {
+        frame.splice(..SHORT.len(), LONG.iter().copied());
+    }
+    Ok(frame)
+}
+
+fn wire_scores(scores: &HashMap<SearchMethod, f64>) -> HashMap<WireSearchMethod, f64> {
+    let scores = scores.iter().map(|(method, score)| {
+        let method = match method {
+            SearchMethod::Exact => WireSearchMethod::Exact,
+            SearchMethod::FullText => WireSearchMethod::FullText,
+            SearchMethod::Semantic => WireSearchMethod::Semantic,
+        };
+        (method, *score)
+    });
+    scores.collect()
 }
 
 /// Whether a hybrid search is refused for its text. A text that is only
@@ -2451,11 +2591,67 @@ async fn attempt<T>(part: impl Future<Output = Result<T, HybridSearchError>>) ->
         // It is not polled again after a panic, and a row is sent before it is
         // noted.
         match caught(|| part.as_mut().poll(cx)) {
-            Ok(poll) => poll.map_err(|error| error.to_string()),
+            Ok(poll) => poll.map_err(for_log),
             Err(panic) => Poll::Ready(Err(panic)),
         }
     })
     .await
+}
+
+/// `error` with all that caused it, cut: a provider answers what it likes.
+fn for_log(error: HybridSearchError) -> String {
+    let error = anyhow::Error::new(error);
+    format!("{error:#}").chars().take(1_000).collect()
+}
+
+/// The answer to a hybrid search. The client is told what failed, and the log why, if
+/// there is more to say.
+fn hybrid_answer(
+    request_id: &str,
+    map_name: &str,
+    start: std::time::Instant,
+    found: Result<Vec<HybridSearchResult>, HybridSearchError>,
+) -> OperationResponse {
+    let search_time_ms = elapsed_ms(start);
+    let (results, error) = match found {
+        Ok(results) => (wire_entries(results), None),
+        Err(error) => {
+            let text = error.to_string();
+            if std::error::Error::source(&error).is_some() {
+                tracing::warn!(map = ?map_name, error = ?for_log(error), "a hybrid search failed");
+            }
+            (Vec::new(), Some(text))
+        }
+    };
+    OperationResponse::Message(Box::new(Message::HybridSearchResp {
+        payload: HybridSearchRespPayload {
+            request_id: request_id.to_string(),
+            results,
+            search_time_ms,
+            error,
+        },
+    }))
+}
+
+/// The floats of a query vector as it comes over the wire: little-endian, four bytes
+/// each.
+fn decode_query_vector(bytes: &[u8]) -> Result<Vec<f32>, HybridSearchError> {
+    let (floats, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(HybridSearchError::VectorBytes);
+    }
+    Ok(floats.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+fn search_methods(methods: &[WireSearchMethod]) -> Vec<SearchMethod> {
+    methods
+        .iter()
+        .map(|method| match method {
+            WireSearchMethod::Exact => SearchMethod::Exact,
+            WireSearchMethod::FullText => SearchMethod::FullText,
+            WireSearchMethod::Semantic => SearchMethod::Semantic,
+        })
+        .collect()
 }
 
 /// Runs `part` and gives a panic in it as an error text. Unwind-safe for its
@@ -2527,6 +2723,7 @@ impl SearchService {
             shared,
             populations,
             notifier_started: AtomicBool::new(false),
+            waiting_answers: Arc::default(),
             #[cfg(test)]
             notifier_passes: AtomicU64::new(0),
             #[cfg(test)]
@@ -2539,6 +2736,8 @@ impl SearchService {
             rank_hold: crate::service::domain::query::DrainHold::default(),
             #[cfg(test)]
             subscribe_hold: crate::service::domain::query::DrainHold::default(),
+            #[cfg(test)]
+            seeded_hold: crate::service::domain::query::DrainHold::default(),
         }
     }
 
@@ -2602,9 +2801,8 @@ impl SearchService {
         query_str: &str,
         options: &SearchOptions,
     ) -> anyhow::Result<Vec<SearchResultEntry>> {
-        let scored_docs = self
-            .search_map(map_name, query_str, options, FullTextMode::Populate)
-            .await?;
+        self.populations.ensure(map_name, 0).await?;
+        let scored_docs = self.search_current_index(map_name, query_str, options);
         Ok(self.visible_entries(map_name, scored_docs).await)
     }
 
@@ -2687,30 +2885,6 @@ impl SearchService {
         }
     }
 
-    /// Executes a BM25 full-text search against the tantivy index for `map_name`.
-    ///
-    /// With `FullTextMode::Populate` a map that needs population is populated
-    /// first and the call waits for it (`TG-READ-001`); with
-    /// `FullTextMode::CurrentIndex` the current index is read as it is. Returns
-    /// raw `ScoredDoc` results so callers (e.g. `HybridSearchEngine`) can handle
-    /// value enrichment separately.
-    ///
-    /// # Errors
-    ///
-    /// The population this search waited for failed.
-    pub(crate) async fn search_map(
-        &self,
-        map_name: &str,
-        query_str: &str,
-        options: &SearchOptions,
-        mode: FullTextMode,
-    ) -> anyhow::Result<Vec<ScoredDoc>> {
-        if mode == FullTextMode::Populate {
-            self.populations.ensure(map_name, 0).await?;
-        }
-        Ok(self.search_current_index(map_name, query_str, options))
-    }
-
     /// Searches `map_name`'s current index as it is; no index: no hit.
     fn search_current_index(
         &self,
@@ -2776,7 +2950,12 @@ impl SearchService {
                 );
                 sub.capture = Mutex::new(Some(Capture::default()));
                 let sub = self.registry.register(sub);
-                let guard = RegistrationGuard::new(&self.registry, &sub);
+                let guard = RegistrationGuard::new(
+                    &self.registry,
+                    connection_id,
+                    payload.subscription_id.clone(),
+                    Some(Arc::clone(&sub)),
+                );
                 #[cfg(test)]
                 self.cover_hold.pass(&payload.subscription_id).await;
 
@@ -2831,191 +3010,97 @@ impl SearchService {
         }
     }
 
-    /// Handle a one-shot hybrid search request.
-    ///
-    /// Builds `HybridSearchParams` from the wire payload, delegates to
-    /// `HybridSearchEngine::hybrid_search()`, and converts results to
-    /// a `HybridSearchRespPayload`.
+    /// The indexes of `map_name`; none for a map that was given none. Only `semantic`
+    /// needs one.
+    fn index_registry(&self, map_name: &str) -> Arc<IndexRegistry> {
+        self.index_observer_factory
+            .get_registry(map_name)
+            .unwrap_or_default()
+    }
+
+    /// Serves a hybrid search that is asked once.
     async fn handle_hybrid_search(
         &self,
-        _ctx: &OperationContext,
         payload: &HybridSearchPayload,
-    ) -> Result<OperationResponse, OperationError> {
-        let start = std::time::Instant::now();
-
-        // Helper macro that returns an error HybridSearchRespPayload.
-        macro_rules! error_resp {
-            ($msg:expr) => {{
-                return Ok(OperationResponse::Message(Box::new(
-                    Message::HybridSearchResp {
-                        payload: HybridSearchRespPayload {
-                            request_id: payload.request_id.clone(),
-                            results: vec![],
-                            search_time_ms: elapsed_ms(start),
-                            error: Some($msg.to_string()),
-                        },
-                    },
-                )));
-            }};
-        }
-
+    ) -> Result<Vec<HybridSearchResult>, HybridSearchError> {
         if hybrid_text_too_long(&payload.methods, &payload.query_text) {
-            error_resp!(SEARCH_TEXT_TOO_LONG);
+            return Err(HybridSearchError::TextTooLong);
         }
-
-        // 1. Resolve IndexRegistry for the target map.
-        let Some(registry) = self.index_observer_factory.get_registry(&payload.map_name) else {
-            error_resp!("index registry not found for map");
-        };
-
-        // 2. Decode query_vector from little-endian f32 bytes (if present).
-        let query_vector_f32: Option<Vec<f32>> = if let Some(ref bytes) = payload.query_vector {
-            if bytes.len() % 4 != 0 {
-                error_resp!("query_vector length is not a multiple of 4");
-            }
-            let floats: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Some(floats)
-        } else {
-            None
-        };
-
-        // 3. Convert wire SearchMethod to server-side SearchMethod.
-        let methods: Vec<SearchMethod> = payload
-            .methods
-            .iter()
-            .map(|m| match m {
-                WireSearchMethod::Exact => SearchMethod::Exact,
-                WireSearchMethod::FullText => SearchMethod::FullText,
-                WireSearchMethod::Semantic => SearchMethod::Semantic,
+        let query_vector = payload.query_vector.as_ref();
+        let query_vector = query_vector
+            .map(|bytes| decode_query_vector(bytes))
+            .transpose()?;
+        let engine = self.hybrid_engine.get();
+        let engine = engine.ok_or(HybridSearchError::NoEngine)?;
+        let mut results = engine
+            .hybrid_search(HybridSearchParams {
+                map_name: &payload.map_name,
+                index_registry: &self.index_registry(&payload.map_name),
+                query_text: &payload.query_text,
+                query_vector: query_vector.as_deref(),
+                predicate: payload.predicate.as_ref(),
+                methods: &search_methods(&payload.methods),
+                k: payload.k as usize,
+                include_value: payload.include_value.unwrap_or(true),
             })
-            .collect();
-
-        // 4. Get the HybridSearchEngine (must be set before first hybrid search).
-        let Some(engine) = self.hybrid_engine.get() else {
-            error_resp!("hybrid search engine not configured");
-        };
-
-        let include_value = payload.include_value.unwrap_or(true);
-
-        // 5. Build HybridSearchParams and run hybrid_search.
-        let params = crate::service::domain::search::hybrid::HybridSearchParams {
-            map_name: &payload.map_name,
-            index_registry: &registry,
-            query_text: &payload.query_text,
-            query_vector: query_vector_f32.as_deref(),
-            predicate: payload.predicate.as_ref(),
-            methods: &methods,
-            k: payload.k as usize,
-            include_value,
-        };
-
-        let mut results = match engine.hybrid_search(params).await {
-            Ok(r) => r,
-            Err(e) => error_resp!(e),
-        };
-
-        // 9. Apply min_score post-filter AFTER hybrid_search() returns.
+            .await?;
         if let Some(min_score) = payload.min_score {
             results.retain(|r| r.score >= min_score);
         }
-
-        // 10. Return HybridSearchResp.
-        Ok(OperationResponse::Message(Box::new(
-            Message::HybridSearchResp {
-                payload: HybridSearchRespPayload {
-                    request_id: payload.request_id.clone(),
-                    results: wire_entries(results),
-                    search_time_ms: elapsed_ms(start),
-                    error: None,
-                },
-            },
-        )))
+        Ok(results)
     }
 
-    /// Handle a hybrid search subscription request.
+    /// Opens a live hybrid search and gives its first rows.
     ///
-    /// Registers the subscription unseeded, makes sure a fullText leg reads an
-    /// index that covers the registration, evaluates the snapshot, seeds the
-    /// subscription with it, and returns it as a `HybridSearchRespPayload`.
-    #[allow(clippy::too_many_lines)]
+    /// Embeds its text once, before it is registered, and keeps the vector in the
+    /// subscription, so no notifier pass asks the provider (`TG-SRCH-002`). Registers
+    /// the subscription unseeded, makes sure a fullText leg reads an index that covers
+    /// the registration, evaluates the snapshot and seeds the subscription with it.
+    ///
+    /// Queues the answer itself, before any pass may evaluate the subscription, so none
+    /// overtakes it (`TG-LIVE-002`), and gives `None`. Where the queue has no room it gives
+    /// the rows, to be answered as every other request: a subscribe neither waits here,
+    /// where it would hold every search of the node, nor ends its connection.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the error, no live search with this id is left on this connection: a
+    /// subscription seeded empty would look complete, and an older one with this id
+    /// would send its rows for a search the client has replaced.
     async fn handle_hybrid_search_subscribe(
         &self,
-        ctx: &OperationContext,
+        connection_id: ConnectionId,
         payload: &HybridSearchSubPayload,
-    ) -> Result<OperationResponse, OperationError> {
-        let connection_id = ctx.connection_id.ok_or_else(|| {
-            OperationError::Internal(anyhow::anyhow!(
-                "HybridSearchSubscribe requires connection_id in OperationContext"
-            ))
-        })?;
-
-        // Decode query vector.
-        let query_vector_f32: Option<Vec<f32>> = if let Some(ref bytes) = payload.query_vector {
-            if bytes.len() % 4 != 0 {
-                return Ok(OperationResponse::Message(Box::new(
-                    Message::HybridSearchResp {
-                        payload: HybridSearchRespPayload {
-                            request_id: payload.subscription_id.clone(),
-                            results: vec![],
-                            search_time_ms: 0,
-                            error: Some("query_vector length is not a multiple of 4".to_string()),
-                        },
-                    },
-                )));
-            }
-            Some(
-                bytes
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        let methods: Vec<SearchMethod> = payload
-            .methods
-            .iter()
-            .map(|m| match m {
-                WireSearchMethod::Exact => SearchMethod::Exact,
-                WireSearchMethod::FullText => SearchMethod::FullText,
-                WireSearchMethod::Semantic => SearchMethod::Semantic,
-            })
-            .collect();
-
-        let include_value = payload.include_value.unwrap_or(true);
+    ) -> Result<Option<Vec<HybridSearchResult>>, HybridSearchError> {
         let start = std::time::Instant::now();
-        // A failed population or evaluation is answered as an error and leaves
-        // no registration: a subscription seeded empty would look complete.
-        macro_rules! error_resp {
-            ($msg:expr) => {{
-                return Ok(OperationResponse::Message(Box::new(
-                    Message::HybridSearchResp {
-                        payload: HybridSearchRespPayload {
-                            request_id: payload.subscription_id.clone(),
-                            results: vec![],
-                            search_time_ms: elapsed_ms(start),
-                            error: Some($msg.to_string()),
-                        },
-                    },
-                )));
-            }};
-        }
-
+        let mut guard = RegistrationGuard::new(
+            &self.hybrid_registry,
+            connection_id,
+            payload.subscription_id.clone(),
+            None,
+        );
         if hybrid_text_too_long(&payload.methods, &payload.query_text) {
-            error_resp!(SEARCH_TEXT_TOO_LONG);
+            return Err(HybridSearchError::TextTooLong);
         }
-
-        let exact = match (&payload.predicate, methods.contains(&SearchMethod::Exact)) {
-            (Some(predicate), true) => match QueryPatterns::compile(predicate).await {
-                Some(patterns) => Some([(predicate, patterns)]),
-                None => error_resp!(HybridSearchError::Pattern),
-            },
-            _ => None,
+        let query_vector = payload.query_vector.as_ref();
+        let query_vector = query_vector
+            .map(|bytes| decode_query_vector(bytes))
+            .transpose()?;
+        let engine = self.hybrid_engine.get();
+        let engine = engine.ok_or(HybridSearchError::NoEngine)?;
+        let index_registry = self.index_registry(&payload.map_name);
+        let methods = search_methods(&payload.methods);
+        let params = HybridSearchParams {
+            map_name: &payload.map_name,
+            index_registry: &index_registry,
+            query_text: &payload.query_text,
+            query_vector: query_vector.as_deref(),
+            predicate: payload.predicate.as_ref(),
+            methods: &methods,
+            k: payload.k as usize,
+            include_value: payload.include_value.unwrap_or(true),
         };
+        let mut prepared = engine.prepare(&params, true).await?;
 
         // Registered before the snapshot and unseeded: notifier passes skip it
         // until it is seeded below, and a skipped pass is made up for by one
@@ -3025,16 +3110,16 @@ impl SearchService {
             connection_id,
             payload.map_name.clone(),
             payload.query_text.clone(),
-            methods,
-            payload.k as usize,
-            query_vector_f32,
+            methods.clone(),
+            params.k,
+            prepared.embedded.take().or_else(|| query_vector.clone()),
             payload.predicate.clone(),
-            include_value,
+            params.include_value,
             payload.min_score,
         );
         sub.seed = AtomicU8::new(UNSEEDED);
         let sub = self.hybrid_registry.register(sub);
-        let guard = RegistrationGuard::new(&self.hybrid_registry, &sub);
+        guard.registered = Some(Arc::clone(&sub));
 
         // The fullText leg reads an index that holds every write skipped
         // before the registration. An empty query reads no index.
@@ -3043,68 +3128,41 @@ impl SearchService {
                 &payload.map_name,
                 &self.shared.generation(&payload.map_name),
             );
-            if let Err(error) = self
-                .populations
+            self.populations
                 .ensure(&payload.map_name, covered_since)
                 .await
-            {
-                error_resp!(HybridSearchError::Store(error.to_string()));
-            }
+                .map_err(HybridSearchError::Store)?;
         }
 
-        let initial_resp = if let Some(engine) = self.hybrid_engine.get() {
-            if let Some(registry) = self.index_observer_factory.get_registry(&payload.map_name) {
-                let params = crate::service::domain::search::hybrid::HybridSearchParams {
-                    map_name: &payload.map_name,
-                    index_registry: &registry,
-                    query_text: &payload.query_text,
-                    query_vector: sub.query_vector.as_deref(),
-                    predicate: payload.predicate.as_ref(),
-                    methods: &sub.methods,
-                    k: payload.k as usize,
-                    include_value,
-                };
-                let found = async {
-                    let exact = match &exact {
-                        Some(exact) => engine
-                            .exact_matches(&payload.map_name, exact, Duration::MAX)
-                            .await?
-                            .pop()
-                            .flatten(),
-                        None => None,
-                    };
-                    engine
-                        .hybrid_search_with_exact(params, exact, FullTextMode::CurrentIndex)
-                        .await
-                };
-                match found.await {
-                    Ok(mut results) => {
-                        if let Some(min_score) = payload.min_score {
-                            results.retain(|r| r.score >= min_score);
-                        }
-                        results
-                    }
-                    Err(error) => error_resp!(error),
-                }
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
+        // An index can be made again while the provider is asked. From the registration on
+        // a pass follows each write, so the one that is there now misses none.
+        let index_registry = self.index_registry(&payload.map_name);
+        let params = HybridSearchParams {
+            index_registry: &index_registry,
+            query_vector: sub.query_vector.as_deref(),
+            ..params
         };
+        prepared.index = engine.check(&params, true)?;
+        let mut results = engine.search_prepared(params, prepared).await?;
+        if let Some(min_score) = payload.min_score {
+            results.retain(|r| r.score >= min_score);
+        }
 
         #[cfg(test)]
         self.subscribe_hold.pass(&payload.subscription_id).await;
-        for r in &initial_resp {
-            sub.current_results.insert(
-                r.key.clone(),
-                CachedHybridResult {
-                    score: r.score,
-                    method_scores: r.method_scores.clone(),
-                    value: r.value.clone(),
-                },
-            );
+        for r in &results {
+            note(&sub, r);
         }
+        let queued = self
+            .connection_registry
+            .get(connection_id)
+            .is_some_and(|handle| {
+                let results = wire_entries(results.clone());
+                let frame = encode_answer(&sub, results, elapsed_ms(start), None);
+                // Counted, but queued however many bytes wait: it would wait there all the
+                // same if it were returned, and an answer of a pass could pass it.
+                frame.is_ok_and(|frame| handle.try_send(self.counted(connection_id, frame)))
+            });
         // AcqRel: the seeding above happens-before a pass that reads SEEDED.
         if sub.seed.swap(SEEDED, Ordering::AcqRel) == MISSED {
             // A pass skipped the subscription, so a write it would have
@@ -3112,18 +3170,10 @@ impl SearchService {
             // no pass looked at it, and every later pass evaluates it.
             self.shared.mark_dirty(&payload.map_name);
         }
+        #[cfg(test)]
+        self.seeded_hold.pass(&payload.subscription_id).await;
         guard.disarm();
-
-        Ok(OperationResponse::Message(Box::new(
-            Message::HybridSearchResp {
-                payload: HybridSearchRespPayload {
-                    request_id: payload.subscription_id.clone(),
-                    results: wire_entries(initial_resp),
-                    search_time_ms: elapsed_ms(start),
-                    error: None,
-                },
-            },
-        )))
+        Ok((!queued).then_some(results))
     }
 
     /// Handle a hybrid search unsubscribe request.
@@ -3145,9 +3195,13 @@ impl SearchService {
     /// deltas to each subscriber's connection. Called by the hybrid notifier task
     /// spawned in `spawn_hybrid_notifier`.
     ///
-    /// The `exact` legs of all the map's subscriptions share one store scan.
-    /// The `fullText` legs read the current index and never start or join a
-    /// population.
+    /// A map without an index registry is searched with an empty one, and no pass asks
+    /// the embedding provider: a subscription keeps the vector of its text
+    /// (`TG-SRCH-002`).
+    ///
+    /// The `exact` legs of all the map's subscriptions share one store scan, and all of
+    /// them the records they read and the ranking of a text (`TG-SRCH-002` (g)). The
+    /// `fullText` legs read the current index and never start or join a population.
     ///
     /// The scan and the evaluation of each subscription end on their own,
     /// also by a panic (`TG-SRCH-003`): a subscription whose part fails or takes
@@ -3160,7 +3214,7 @@ impl SearchService {
         // An unseeded subscription is skipped and marked as missed; its
         // subscribe handler starts one more pass after seeding it
         // (`TG-LIVE-002`).
-        let subs: Vec<Arc<HybridSearchSubscription>> = self
+        let mut subs: Vec<Arc<HybridSearchSubscription>> = self
             .hybrid_registry
             .get_subscriptions_for_map(map_name)
             .into_iter()
@@ -3185,149 +3239,160 @@ impl SearchService {
         };
         let engine = Arc::clone(engine_ref);
 
-        // Looked up once, so the scan below and the per-subscription choice
-        // agree on which subscriptions take an exact list.
-        let map_registry = self.index_observer_factory.get_registry(map_name);
-        let empty_registry =
-            Arc::new(crate::service::domain::index::registry::IndexRegistry::new());
-
-        // Without a registry `exact` subscriptions are skipped below.
-        let exact_lists = match &map_registry {
-            Some(_) => self.exact_lists(&engine, map_name, &subs).await,
-            None => vec![None; subs.len()],
-        };
-
-        for (sub, exact) in subs.iter().zip(exact_lists) {
-            // Subscriptions that only use FullText or Semantic methods can use an
-            // empty registry, since no Exact predicate is evaluated against it.
-            let registry: &crate::service::domain::index::registry::IndexRegistry =
-                if let Some(reg) = map_registry.as_ref() {
-                    reg
-                } else if sub.methods.contains(&SearchMethod::Exact) {
-                    // Exact search without a registered index is skipped rather
-                    // than answered with empty deltas.
-                    continue;
-                } else {
-                    &empty_registry
-                };
-
+        let registry = self.index_registry(map_name);
+        // Those with one text follow each other, so only the rankings of one are held.
+        subs.sort_by(|a, b| a.query_text.cmp(&b.query_text));
+        let mut shared = engine.shared(subs.len());
+        let mut scanned = VecDeque::new();
+        for (at, sub) in subs.iter().enumerate() {
             let start = std::time::Instant::now();
-            let outcome = match exact.transpose() {
+            let exact = if exact_condition(sub).is_some() {
+                if scanned.is_empty() {
+                    scanned = self.exact_lists(&engine, map_name, &subs[at..]).await;
+                }
+                scanned.pop_front().transpose()
+            } else {
+                Ok(None)
+            };
+            let outcome = match exact {
                 Ok(exact) => {
                     let evaluation = tokio::time::timeout(
                         MAX_EVALUATION_TIME,
-                        self.evaluate_hybrid_subscription(&engine, registry, sub, exact),
+                        self.evaluate_hybrid_subscription(
+                            &engine,
+                            &registry,
+                            sub,
+                            exact,
+                            &mut shared,
+                        ),
                     );
                     attempt(async { evaluation.await.unwrap_or(Err(HybridSearchError::TooSlow)) })
                         .await
                 }
                 Err(error) => Err(error),
             };
-            match outcome {
-                Ok(results) => {
-                    if sub.failing.swap(false, Ordering::Relaxed) {
-                        self.send_answer(sub, wire_entries(results), elapsed_ms(start), None);
-                    }
-                }
-                Err(error) => {
-                    if !sub.failing.swap(true, Ordering::Relaxed) {
-                        self.send_answer(sub, vec![], elapsed_ms(start), Some(NOT_UP_TO_DATE));
-                        tracing::error!(
-                            map = ?map_name,
-                            ?error,
-                            "a live hybrid search could not be brought up to date; it keeps its \
-                             rows, and this is not logged again until it can"
-                        );
-                    }
+            if let Err(error) = outcome {
+                // The id of one that was left or replaced may be that of another search.
+                if self.hybrid_registry.is_registered(sub)
+                    && !sub.failing.swap(true, Ordering::Relaxed)
+                {
+                    self.send_answer(sub, vec![], elapsed_ms(start), Some(NOT_UP_TO_DATE));
+                    tracing::error!(
+                        map = ?map_name,
+                        ?error,
+                        "a live hybrid search could not be brought up to date; it keeps its \
+                         rows, and this is not logged again until it can"
+                    );
                 }
             }
+            tokio::task::yield_now().await;
         }
     }
 
-    /// The matches of each `exact` subscription of `subs` in a pass over `map_name`, or
-    /// why it has none; `None` for the other subscriptions.
+    /// The matches of the `exact` subscriptions of `subs`, in their order, each with the
+    /// compiled patterns of its predicate, or why it has none.
     ///
-    /// One scan of the map serves them all, or a few where their patterns are large.
-    /// Each list has the place of its subscription, so one that is left out of the
-    /// pass cannot shift the lists of those after it.
+    /// They are those of one scan of the map, which serves all of them, or the first
+    /// ones where the patterns are large: the pass asks again once it has served these,
+    /// so no more patterns are held than those of one scan.
     async fn exact_lists(
         &self,
         engine: &HybridSearchEngine,
         map_name: &str,
         subs: &[Arc<HybridSearchSubscription>],
-    ) -> Vec<Option<Result<Vec<String>, String>>> {
-        let mut exact_subs = (subs.iter().enumerate())
-            .filter(|(_, sub)| sub.methods.contains(&SearchMethod::Exact))
-            .filter_map(|(at, sub)| Some((at, sub.predicate.as_ref()?)));
-        let mut exact_lists: Vec<Option<Result<Vec<String>, String>>> = vec![None; subs.len()];
-        loop {
-            let (mut scanned, mut predicates, mut bytes) = (Vec::new(), Vec::new(), 0);
-            let budget = Arc::default();
-            for (at, predicate) in exact_subs.by_ref() {
-                let Some(patterns) = QueryPatterns::compile_with(predicate, &budget).await else {
-                    exact_lists[at] = Some(Err(HybridSearchError::Pattern.to_string()));
-                    continue;
-                };
-                bytes += patterns.bytes();
-                scanned.push(at);
-                predicates.push((predicate, patterns));
-                if bytes >= MAX_SCAN_PATTERN_BYTES {
-                    break;
-                }
-            }
-            if scanned.is_empty() {
+    ) -> VecDeque<Result<(Vec<String>, QueryPatterns), String>> {
+        let mut lists = VecDeque::new();
+        let (mut scanned, mut conditions, mut bytes) = (Vec::new(), Vec::new(), 0);
+        let budget = Arc::default();
+        for predicate in subs.iter().filter_map(|sub| exact_condition(sub)) {
+            let Some(patterns) = QueryPatterns::compile_with(predicate, &budget).await else {
+                lists.push_back(Err(HybridSearchError::Pattern.to_string()));
+                continue;
+            };
+            bytes += patterns.bytes();
+            scanned.push(lists.len());
+            conditions.push((predicate, patterns));
+            lists.push_back(Err(HybridSearchError::TooSlow.to_string()));
+            if bytes >= MAX_SCAN_PATTERN_BYTES {
                 break;
             }
-            let scan = attempt(async {
-                #[cfg(test)]
-                self.panic_if_asked(map_name);
-                engine
-                    .exact_matches(map_name, &predicates, MAX_SCAN_TIME)
-                    .await
-            })
-            .await;
-            match scan {
-                Ok(lists) => {
-                    for (at, list) in scanned.into_iter().zip(lists) {
-                        let list = list.ok_or_else(|| HybridSearchError::TooSlow.to_string());
-                        exact_lists[at] = Some(list);
+        }
+        if scanned.is_empty() {
+            return lists;
+        }
+        let scan = attempt(async {
+            #[cfg(test)]
+            self.panic_if_asked(map_name);
+            engine
+                .exact_matches(map_name, &conditions, MAX_SCAN_TIME)
+                .await
+        })
+        .await;
+        match scan {
+            Ok(found) => {
+                for ((at, list), (_, patterns)) in scanned.into_iter().zip(found).zip(conditions) {
+                    // Else those of the others leave this one no room when it matches.
+                    patterns.drop_caches();
+                    if let Some(list) = list {
+                        lists[at] = Ok((list, patterns));
                     }
                 }
-                Err(error) => {
-                    for at in scanned {
-                        exact_lists[at] = Some(Err(error.clone()));
-                    }
+            }
+            Err(error) => {
+                for at in scanned {
+                    lists[at] = Err(error.clone());
                 }
             }
         }
-        exact_lists
+        lists
     }
 
     /// Sends a live hybrid search an answer outside its subscribe, owed as its
-    /// updates are (`TG-LIVE-003`).
+    /// updates are (`TG-LIVE-003`). It is lost, too, if too many bytes of answers wait for
+    /// the connection. One alone may have any size.
     fn send_answer(
         &self,
-        sub: &HybridSearchSubscription,
+        sub: &Arc<HybridSearchSubscription>,
         results: Vec<HybridSearchResultEntry>,
         search_time_ms: u64,
         error: Option<&str>,
     ) {
-        let answer = Message::HybridSearchResp {
-            payload: HybridSearchRespPayload {
-                request_id: sub.subscription_id.clone(),
-                results,
-                search_time_ms,
-                error: error.map(str::to_string),
-            },
+        let connection = sub.connection_id;
+        let Some(handle) = self.connection_registry.get(connection) else {
+            return;
         };
-        send_to_connection(
-            &self.connection_registry,
-            sub.connection_id,
-            &sub.map_name,
-            "hybrid_search_resp",
-            "",
-            || rmp_serde::to_vec_named(&answer),
-        );
+        if handle.owed_closed() {
+            return;
+        }
+        let frame = encode_answer(sub, results, search_time_ms, error);
+        // Looked up after the encoding, which can take a while: a search that was left
+        // meanwhile is owed nothing, and its loss would end the others of the connection.
+        if !self.hybrid_registry.is_registered(sub) {
+            return;
+        }
+        let waiting = (self.waiting_answers.get(&connection)).map_or(0, |bytes| *bytes);
+        match frame {
+            Ok(frame) if waiting == 0 || waiting + frame.len() <= MAX_WAITING_ANSWERS => {
+                handle.try_send_owed(self.counted(connection, frame));
+            }
+            Ok(_) => {
+                handle.owed_event_lost(OwedLoss::ChannelFull);
+            }
+            Err(loss) => {
+                handle.owed_event_lost(loss);
+            }
+        }
+    }
+
+    /// The message of an encoded answer to a live hybrid search, which counts among those
+    /// that wait for `connection`.
+    fn counted(&self, connection: ConnectionId, frame: Vec<u8>) -> OutboundMessage {
+        *self.waiting_answers.entry(connection).or_default() += frame.len();
+        OutboundMessage::Shared(bytes::Bytes::from_owner(WaitingAnswer {
+            frame,
+            connection,
+            waiting: Arc::clone(&self.waiting_answers),
+        }))
     }
 
     #[cfg(test)]
@@ -3335,10 +3400,10 @@ impl SearchService {
         assert!(!self.panic_at.lock().contains(at), "injected");
     }
 
-    /// Evaluates one hybrid subscription in a notifier pass and sends what
-    /// changed since its last evaluation. `exact` is its list of the pass's
-    /// shared scan. Returns all its rows. Nothing is awaited once the first change is
-    /// sent, so a time limit cannot cut between two.
+    /// Evaluates one hybrid subscription in a notifier pass and sends the rows that
+    /// changed since its last evaluation (`TG-SRCH-002` (g)). `exact` is what
+    /// [`exact_lists`](Self::exact_lists) gave for it. Nothing is awaited once the first
+    /// change is sent, so a time limit cannot cut between two.
     ///
     /// # Errors
     ///
@@ -3346,13 +3411,17 @@ impl SearchService {
     async fn evaluate_hybrid_subscription(
         &self,
         engine: &HybridSearchEngine,
-        registry: &crate::service::domain::index::registry::IndexRegistry,
-        sub: &HybridSearchSubscription,
-        exact: Option<Vec<String>>,
-    ) -> Result<Vec<HybridSearchResult>, HybridSearchError> {
+        registry: &IndexRegistry,
+        sub: &Arc<HybridSearchSubscription>,
+        exact: Option<(Vec<String>, QueryPatterns)>,
+        shared: &mut Shared,
+    ) -> Result<(), HybridSearchError> {
+        let start = std::time::Instant::now();
         #[cfg(test)]
         self.panic_if_asked(&sub.subscription_id);
-        let params = crate::service::domain::search::hybrid::HybridSearchParams {
+        #[cfg(test)]
+        self.subscribe_hold.pass(&sub.subscription_id).await;
+        let params = HybridSearchParams {
             map_name: &sub.map_name,
             index_registry: registry,
             query_text: &sub.query_text,
@@ -3362,100 +3431,94 @@ impl SearchService {
             k: sub.k,
             include_value: sub.include_value,
         };
-        let mut new_results = engine
-            .hybrid_search_with_exact(params, exact, FullTextMode::CurrentIndex)
+        let index = engine.check(&params, true)?;
+        let (exact, patterns) = match (exact, params.predicate) {
+            (Some((exact, patterns)), _) => (Some(exact), Some(patterns)),
+            (None, Some(predicate)) => {
+                let patterns = QueryPatterns::compile(predicate).await;
+                (None, Some(patterns.ok_or(HybridSearchError::Pattern)?))
+            }
+            (None, None) => (None, None),
+        };
+        let condition: Option<Condition<'_>> = params.predicate.zip(patterns);
+        let mut results = engine
+            .search_parts(params, condition.as_ref(), exact, index.as_ref(), shared)
             .await?;
-
         if let Some(min_score) = sub.min_score {
-            new_results.retain(|r| r.score >= min_score);
+            results.retain(|r| r.score >= min_score);
+        }
+        if !self.hybrid_registry.is_registered(sub) {
+            // Its id may be that of another search by now, whose client would take these
+            // rows for its own.
+            return Ok(());
         }
 
-        // Compute deltas: ENTER, UPDATE, LEAVE.
-        let new_map: HashMap<String, &HybridSearchResult> =
-            new_results.iter().map(|r| (r.key.clone(), r)).collect();
-
-        // LEAVE: in cache but not in new results.
-        let leaves: Vec<String> = sub
-            .current_results
-            .iter()
-            .filter(|entry| !new_map.contains_key(entry.key()))
-            .map(|entry| entry.key().clone())
+        let keys: HashSet<&str> = results.iter().map(|r| r.key.as_str()).collect();
+        let left: Vec<String> = (sub.current_results.iter())
+            .filter(|row| !keys.contains(row.key().as_str()))
+            .map(|row| row.key().clone())
             .collect();
+        let changed: Vec<(&HybridSearchResult, ChangeEventType)> = (results.iter())
+            .filter_map(|result| match sub.current_results.get(&result.key) {
+                None => Some((result, ChangeEventType::ENTER)),
+                Some(row) => ((row.score, &row.method_scores, &row.value)
+                    != (result.score, &result.method_scores, &result.value))
+                    .then_some((result, ChangeEventType::UPDATE)),
+            })
+            .collect();
+        let many = left.len() + changed.len() > MAX_SINGLE_CHANGES;
 
-        for key in &leaves {
-            let method_scores = HashMap::new();
-            let msg = Message::HybridSearchUpdate {
-                payload: HybridSearchUpdatePayload {
-                    subscription_id: sub.subscription_id.clone(),
-                    key: key.clone(),
-                    score: 0.0,
-                    method_scores,
-                    value: None,
-                    change_type: ChangeEventType::LEAVE,
-                },
-            };
-            send_to_connection(
-                &self.connection_registry,
-                sub.connection_id,
-                &sub.map_name,
-                "hybrid_search_update",
-                key,
-                || rmp_serde::to_vec_named(&msg),
-            );
-            sub.current_results.remove(key);
+        // A row is noted only once it is sent, so a panic between the two sends it again.
+        for key in left {
+            self.send_update(sub, &key, None, ChangeEventType::LEAVE);
+            sub.current_results.remove(&key);
         }
-
-        // ENTER and UPDATE.
-        for result in &new_results {
-            let wire_scores: HashMap<WireSearchMethod, f64> = result
-                .method_scores
-                .iter()
-                .map(|(k, v)| {
-                    let wk = match k {
-                        SearchMethod::Exact => WireSearchMethod::Exact,
-                        SearchMethod::FullText => WireSearchMethod::FullText,
-                        SearchMethod::Semantic => WireSearchMethod::Semantic,
-                    };
-                    (wk, *v)
-                })
-                .collect();
-
-            let change_type = if sub.current_results.contains_key(&result.key) {
-                ChangeEventType::UPDATE
-            } else {
-                ChangeEventType::ENTER
-            };
-
-            let msg = Message::HybridSearchUpdate {
-                payload: HybridSearchUpdatePayload {
-                    subscription_id: sub.subscription_id.clone(),
-                    key: result.key.clone(),
-                    score: result.score,
-                    method_scores: wire_scores,
-                    value: result.value.clone(),
-                    change_type,
-                },
-            };
-            send_to_connection(
-                &self.connection_registry,
-                sub.connection_id,
-                &sub.map_name,
-                "hybrid_search_update",
-                &result.key,
-                || rmp_serde::to_vec_named(&msg),
-            );
-
-            // Update cache.
-            sub.current_results.insert(
-                result.key.clone(),
-                CachedHybridResult {
-                    score: result.score,
-                    method_scores: result.method_scores.clone(),
-                    value: result.value.clone(),
-                },
-            );
+        if !many {
+            for (result, change) in &changed {
+                self.send_update(sub, &result.key, Some(result), change.clone());
+                note(sub, result);
+            }
         }
-        Ok(new_results)
+        // An error ends with an answer of all rows, also where none changed.
+        if sub.failing.swap(false, Ordering::Relaxed) || many {
+            self.send_answer(sub, wire_entries(results.clone()), elapsed_ms(start), None);
+        }
+        if many {
+            for (result, _) in changed {
+                note(sub, result);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a live hybrid search the change of one row, `None` for one that left.
+    fn send_update(
+        &self,
+        sub: &HybridSearchSubscription,
+        key: &str,
+        row: Option<&HybridSearchResult>,
+        change_type: ChangeEventType,
+    ) {
+        let update = Message::HybridSearchUpdate {
+            payload: HybridSearchUpdatePayload {
+                subscription_id: sub.subscription_id.clone(),
+                key: key.to_string(),
+                score: row.map_or(0.0, |row| row.score),
+                method_scores: row
+                    .map(|row| wire_scores(&row.method_scores))
+                    .unwrap_or_default(),
+                value: row.and_then(|row| row.value.clone()),
+                change_type,
+            },
+        };
+        send_to_connection(
+            &self.connection_registry,
+            sub.connection_id,
+            &sub.map_name,
+            "hybrid_search_update",
+            key,
+            || rmp_serde::to_vec_named(&update),
+        );
     }
 
     /// Returns a clone of the inner `Arc<SearchRegistry>`.
@@ -3545,14 +3608,29 @@ impl Service<Operation> for Arc<SearchService> {
         Box::pin(
             async move {
                 match op {
-                    Operation::HybridSearch {
-                        ref ctx,
-                        ref payload,
-                    } => svc.handle_hybrid_search(ctx, payload).await,
+                    Operation::HybridSearch { ref payload, .. } => {
+                        let start = std::time::Instant::now();
+                        let found = svc.handle_hybrid_search(payload).await;
+                        let (id, map) = (&payload.request_id, &payload.map_name);
+                        Ok(hybrid_answer(id, map, start, found))
+                    }
                     Operation::HybridSearchSubscribe {
                         ref ctx,
                         ref payload,
-                    } => svc.handle_hybrid_search_subscribe(ctx, payload).await,
+                    } => {
+                        let connection_id = ctx.connection_id.ok_or_else(|| {
+                            OperationError::Internal(anyhow::anyhow!(
+                                "HybridSearchSubscribe requires connection_id in OperationContext"
+                            ))
+                        })?;
+                        let start = std::time::Instant::now();
+                        let found = svc.handle_hybrid_search_subscribe(connection_id, payload);
+                        let Some(found) = found.await.transpose() else {
+                            return Ok(OperationResponse::Empty);
+                        };
+                        let (id, map) = (&payload.subscription_id, &payload.map_name);
+                        Ok(hybrid_answer(id, map, start, found))
+                    }
                     Operation::HybridSearchUnsubscribe {
                         ref ctx,
                         ref payload,
@@ -3647,6 +3725,13 @@ mod tests {
             needs_population,
             index_factory,
         ))
+    }
+
+    fn make_service_with_engine() -> Arc<SearchService> {
+        let svc = make_service();
+        let engine = HybridSearchEngine::new(Arc::clone(&svc), make_factory(), None);
+        svc.set_hybrid_engine(Arc::new(engine));
+        svc
     }
 
     fn make_search_op(map_name: &str, query: &str) -> Operation {
@@ -4508,9 +4593,8 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_search_subscribe_registers_subscription_returns_resp() {
-        // Without engine, subscribe still registers the subscription and returns
-        // an empty-results HybridSearchResp (initial snapshot with no results).
-        let svc = make_service();
+        // Of a map without a record: registered, and answered with no rows.
+        let svc = make_service_with_engine();
         let op = make_hybrid_sub_op("my-map", "hello", "sub-h1");
         let resp = svc.clone().oneshot(op).await.unwrap();
 
@@ -4533,7 +4617,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_search_unsubscribe_removes_subscription_and_answers_with_no_frame() {
-        let svc = make_service();
+        let svc = make_service_with_engine();
 
         // Subscribe first.
         svc.clone()
@@ -4570,7 +4654,7 @@ mod tests {
     /// its own, and an unsubscribe removes only the caller's.
     #[tokio::test]
     async fn search_subscriptions_are_owned_by_the_connection_that_made_them() {
-        let svc = make_service();
+        let svc = make_service_with_engine();
         let (a, b) = (ConnectionId(1), ConnectionId(2));
         let as_connection = |op: Operation, connection: ConnectionId| match op {
             Operation::SearchSubscribe { mut ctx, payload } => {
@@ -4965,7 +5049,8 @@ mod tests {
         use super::*;
         use crate::network::config::ConnectionConfig;
         use crate::network::connection::ConnectionKind;
-        use crate::service::domain::index::IndexObserverFactory;
+        use crate::service::domain::index::vector_index::VectorIndex;
+        use crate::service::domain::index::{Index as _, IndexObserverFactory};
         use crate::storage::factory::test_store::TestStore;
         use crate::storage::factory::ObserverFactory;
         use crate::storage::key_writer::KeyWriteToken;
@@ -5011,13 +5096,52 @@ mod tests {
             }
         }
 
+        /// The outbound queue of the harness connection.
+        struct Inbox {
+            queue: Mutex<tokio::sync::mpsc::Receiver<OutboundMessage>>,
+            /// Frames passed over by `answer`, which come first.
+            passed: Mutex<std::collections::VecDeque<OutboundMessage>>,
+        }
+
+        impl Inbox {
+            fn new(queue: tokio::sync::mpsc::Receiver<OutboundMessage>) -> Self {
+                let (queue, passed) = (Mutex::new(queue), Mutex::default());
+                Self { queue, passed }
+            }
+
+            fn try_recv(&self) -> Result<OutboundMessage, tokio::sync::mpsc::error::TryRecvError> {
+                let passed = self.passed.lock().pop_front();
+                passed.map_or_else(|| self.queue.lock().try_recv(), Ok)
+            }
+
+            /// Takes the first answer for `id` out of the queue.
+            fn answer(&self, id: &str) -> HybridSearchRespPayload {
+                let mut passed = std::collections::VecDeque::new();
+                let answer = loop {
+                    let frame = self.try_recv().expect("an answer in the queue");
+                    let message = frame.payload().map(rmp_serde::from_slice::<Message>);
+                    match message {
+                        Some(Ok(Message::HybridSearchResp { payload }))
+                            if payload.request_id == id =>
+                        {
+                            break payload;
+                        }
+                        _ => passed.push_back(frame),
+                    }
+                };
+                passed.append(&mut self.passed.lock());
+                *self.passed.lock() = passed;
+                answer
+            }
+        }
+
         struct Harness {
             svc: Arc<SearchService>,
             factory: Arc<RecordStoreFactory>,
             store: Arc<TestStore>,
             index_factory: Arc<IndexObserverFactory>,
             observers: Arc<TestSearchObservers>,
-            rx: tokio::sync::mpsc::Receiver<OutboundMessage>,
+            rx: Inbox,
             conn: ConnectionId,
         }
 
@@ -5081,7 +5205,7 @@ mod tests {
                 store,
                 index_factory,
                 observers,
-                rx,
+                rx: Inbox::new(rx),
                 conn: handle.id,
             }
         }
@@ -5126,9 +5250,27 @@ mod tests {
 
         async fn call(svc: &Arc<SearchService>, op: Operation) -> Message {
             let mut svc = Arc::clone(svc);
+            let id = match &op {
+                Operation::HybridSearchSubscribe { payload, .. } => payload.subscription_id.clone(),
+                _ => String::new(),
+            };
             match svc.call(op).await.expect("the search service answers") {
                 OperationResponse::Message(msg) => *msg,
+                // Its answer is in the queue of the connection: see `opened`.
+                OperationResponse::Empty => Message::HybridSearchUnsub {
+                    payload: HybridSearchUnsubPayload {
+                        subscription_id: id,
+                    },
+                },
                 other => panic!("unexpected response: {other:?}"),
+            }
+        }
+
+        /// The first answer of a live hybrid search, returned or queued.
+        fn opened(h: &Harness, msg: Message) -> HybridSearchRespPayload {
+            match msg {
+                Message::HybridSearchUnsub { payload } => h.rx.answer(&payload.subscription_id),
+                msg => hybrid_resp(msg),
             }
         }
 
@@ -5377,7 +5519,7 @@ mod tests {
         /// population", and the healed store serves the next search.
         #[tokio::test(flavor = "multi_thread")]
         async fn tg_read_001_a_failed_population_answers_errors_and_registers_nothing() {
-            let mut h = harness();
+            let h = harness();
             store_rows(&h, 2);
             h.index_factory.register_map(M);
             h.store.fail_scans(M, true);
@@ -5482,7 +5624,7 @@ mod tests {
         /// population and no store scan, and still deliver fullText deltas.
         #[tokio::test(flavor = "multi_thread")]
         async fn tg_read_001_notifier_passes_run_no_population() {
-            let mut h = harness();
+            let h = harness();
             store_rows(&h, 2);
             h.index_factory.register_map(M);
 
@@ -5493,7 +5635,7 @@ mod tests {
             eventually("the registration's scan parks", || h.store.parked() == 1).await;
             write(&h, "w0", &format!("{TERM} overlapping")).await;
             h.store.open_gate();
-            let resp = hybrid_resp(registration.await.unwrap());
+            let resp = opened(&h, registration.await.unwrap());
             assert!(resp.error.is_none(), "{resp:?}");
             assert!(
                 !h.svc.populations.is_populated(M),
@@ -5640,7 +5782,7 @@ mod tests {
                     },
                 };
             }
-            hybrid_resp(call(&h.svc, op).await)
+            opened(h, call(&h.svc, op).await)
         }
 
         /// TG-PRED-001: `exact` compiles each pattern once for a search and once for
@@ -5797,8 +5939,8 @@ mod tests {
         /// its change and key, an answer as its error or its keys.
         fn told(h: &mut Harness, id: &str) -> Vec<String> {
             let mut told = Vec::new();
-            while let Ok(OutboundMessage::Binary(bytes)) = h.rx.try_recv() {
-                match rmp_serde::from_slice::<Message>(&bytes) {
+            while let Ok(frame) = h.rx.try_recv() {
+                match rmp_serde::from_slice::<Message>(frame.payload().expect("a message")) {
                     Ok(Message::HybridSearchUpdate { payload })
                         if payload.subscription_id == id =>
                     {
@@ -5867,12 +6009,10 @@ mod tests {
             let of = |id: &str, h: &mut Harness| {
                 let (tx, rx) = tokio::sync::mpsc::channel(1_000);
                 for frame in &frames {
-                    let OutboundMessage::Binary(bytes) = frame else {
-                        continue;
-                    };
-                    tx.try_send(OutboundMessage::Binary(bytes.clone())).unwrap();
+                    let bytes = frame.payload().expect("a message").to_vec();
+                    tx.try_send(OutboundMessage::Binary(bytes)).unwrap();
                 }
-                let own = std::mem::replace(&mut h.rx, rx);
+                let own = std::mem::replace(&mut h.rx, Inbox::new(rx));
                 let told = told(h, id);
                 h.rx = own;
                 told
@@ -5926,7 +6066,7 @@ mod tests {
         /// memory.
         #[tokio::test]
         async fn live_searches_with_large_patterns_share_several_scans() {
-            let mut h = harness();
+            let h = harness();
             h.index_factory.register_map(M);
             let names: Vec<_> = (0..5).map(|n| format!("name{n:02}")).collect();
             for name in &names {
@@ -5992,38 +6132,15 @@ mod tests {
             assert!(holding(48..64) > 8, "{} of the last", holding(48..64));
         }
 
-        /// An embedding that takes a minute for one text.
-        struct SlowProvider;
-
-        #[async_trait]
-        impl crate::service::domain::embedding::EmbeddingProvider for SlowProvider {
-            async fn embed(
-                &self,
-                text: &str,
-            ) -> Result<Vec<f32>, crate::service::domain::embedding::EmbeddingError> {
-                if text == "slow" {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                }
-                Ok(vec![0.0])
-            }
-            fn dimension(&self) -> u16 {
-                1
-            }
-            fn name(&self) -> &'static str {
-                "slow"
-            }
-        }
-
         /// TG-SRCH-003 (c): an evaluation ends after five seconds, for this pass and
         /// this subscription.
         #[tokio::test(start_paused = true)]
         async fn an_evaluation_that_takes_too_long_ends_its_own_turn() {
-            let clock = Arc::new(topgun_core::hlc::SystemClock);
-            let mut h = harness_with(clock, Some(Arc::new(SlowProvider)));
-            h.index_factory.register_map(M);
-            register_live(&h, M, "slow", SearchMethod::Semantic, "slow");
+            let mut h = harness();
+            register_live(&h, M, "slow", SearchMethod::Exact, "slow");
             register_live(&h, M, "one", SearchMethod::Exact, "one");
             h.store.put_row(M, "k", doc("one"));
+            let _held = h.svc.subscribe_hold.arm("slow");
             let started = tokio::time::Instant::now();
             pass(&h).await;
             assert_eq!(started.elapsed().as_secs(), 5);
@@ -6131,6 +6248,240 @@ mod tests {
             arrive(&mut h, &mut seen, &wanted).await;
         }
 
+        /// `op` as the harness connection's, with `change` made to its payload.
+        fn changed(
+            h: &Harness,
+            mut op: Operation,
+            change: impl FnOnce(&mut HybridSearchSubPayload),
+        ) -> Operation {
+            let Operation::HybridSearchSubscribe { ctx, payload } = &mut op else {
+                unreachable!()
+            };
+            ctx.connection_id = Some(h.conn);
+            change(payload);
+            op
+        }
+
+        /// The bytes of a query vector as they come over the wire.
+        fn wire_vector(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        /// TG-SRCH-002 (a): a map without an index registry is searched as any other,
+        /// once, live and in a pass.
+        #[tokio::test]
+        async fn a_map_without_an_index_registry_is_searched_as_any_other() {
+            use WireSearchMethod::{Exact, FullText};
+            let mut h = harness();
+            store_rows(&h, 3);
+            assert!(h.index_factory.get_registry(M).is_none());
+            for methods in [vec![FullText], vec![Exact], vec![Exact, FullText]] {
+                let id = format!("{methods:?}");
+                let sub = changed(&h, make_hybrid_sub_op(M, TERM, &id), |payload| {
+                    payload.methods.clone_from(&methods);
+                    payload.predicate = Some(status_open());
+                });
+                let mut once = make_hybrid_search_op(M, TERM);
+                if let Operation::HybridSearch { payload, .. } = &mut once {
+                    payload.methods.clone_from(&methods);
+                    payload.predicate = Some(status_open());
+                }
+                for op in [once, sub] {
+                    let answer = opened(&h, call(&h.svc, op).await);
+                    assert_eq!(answer.error, None);
+                    let mut keys = hybrid_keys(&answer);
+                    keys.sort();
+
+                    assert_eq!(keys, ["s0", "s1", "s2"], "{id}");
+                }
+            }
+            write(&h, "s0", &format!("{TERM} written")).await;
+            write(&h, "x", &format!("{TERM} new")).await;
+            let wanted = ["[FullText]", "[Exact]", "[Exact, FullText]"];
+            let wanted = wanted.map(|id| format!("{id} ENTER x"));
+            arrive(&mut h, &mut BTreeSet::new(), &wanted).await;
+        }
+
+        /// TG-SRCH-002 (d): a subscribe that ends with an error, or is ended, leaves
+        /// neither its own live search nor an older one with its id.
+        #[tokio::test]
+        async fn a_failed_subscribe_ends_the_older_live_search_with_its_id() {
+            type Change = fn(&mut HybridSearchSubPayload);
+            let clock = Arc::new(topgun_core::hlc::SystemClock);
+            let h = harness_with(clock, Some(Arc::new(SilentProvider)));
+            store_rows(&h, 2);
+            h.index_factory.register_map("vectors").add_vector_index(
+                "v",
+                2,
+                topgun_core::vector::DistanceMetric::Cosine,
+            );
+            let live = |h: &Harness| {
+                let subs = h.svc.hybrid_registry.get_subscriptions_for_map(M);
+                let mut ids: Vec<_> = subs.iter().map(|s| s.subscription_id.clone()).collect();
+                ids.sort();
+                ids
+            };
+            let older = async || {
+                for id in ["again", "other"] {
+                    let op = changed(&h, make_hybrid_sub_op(M, TERM, id), |_| {});
+                    assert_eq!(opened(&h, call(&h.svc, op).await).error, None);
+                }
+                assert_eq!(live(&h), ["again", "other"]);
+            };
+            let cases: [(&str, Change); 8] = [
+                ("the search text is too long", |p| {
+                    p.query_text = "a".repeat(4_097);
+                }),
+                ("query_vector length is not a multiple of 4", |p| {
+                    p.query_vector = Some(vec![0; 3]);
+                }),
+                (
+                    "a regular expression of the predicate is invalid, or its patterns are too \
+                     many or too large",
+                    |p| p.predicate = Some(on_text(PredicateOp::Regex, "(")),
+                ),
+                ("no search method given", |p| p.methods.clear()),
+                ("exact search needs a predicate", |p| {
+                    p.methods = vec![WireSearchMethod::Exact];
+                }),
+                ("a live hybrid search returns at most 200 results", |p| {
+                    p.k = 201;
+                }),
+                ("semantic search needs a vector index on this map", |p| {
+                    p.methods.push(WireSearchMethod::Semantic);
+                }),
+                ("store scan failed", |p| {
+                    p.map_name = "broken".to_string();
+                }),
+            ];
+            h.store.put_row("broken", "k", doc(TERM));
+            h.store.fail_scans("broken", true);
+            for (error, change) in cases {
+                older().await;
+                let op = changed(&h, make_hybrid_sub_op(M, TERM, "again"), change);
+                let answer = hybrid_resp(call(&h.svc, op).await);
+                assert_eq!(answer.error.as_deref(), Some(error));
+                assert!(answer.results.is_empty());
+                assert_eq!(live(&h), ["other"], "{error}");
+                assert!(!h.svc.hybrid_registry.has_subscriptions_for_map("broken"));
+            }
+            // The limit of the operation ends it while the provider is waited for.
+            older().await;
+            let op = changed(&h, make_hybrid_sub_op("vectors", TERM, "again"), |p| {
+                p.methods = vec![WireSearchMethod::Semantic];
+            });
+            let ended = tokio::time::timeout(Duration::from_millis(50), call(&h.svc, op)).await;
+            assert!(ended.is_err());
+            assert_eq!(live(&h), ["other"]);
+        }
+
+        /// TG-SRCH-002 (b): why a live search could not be brought up to date is in the
+        /// log, and its client gets fixed words.
+        #[tokio::test]
+        async fn a_failed_scan_in_a_pass_logs_its_cause_and_tells_no_client() {
+            let mut h = harness();
+            register_live(&h, M, "live", SearchMethod::Exact, "one");
+            h.store.put_row(M, "k", doc("one"));
+            h.store.fail_scans(M, true);
+            let log = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                tracing::Level::WARN,
+            );
+            pass(&h).await;
+            let line = log.one_line("a failed scan in a pass");
+            assert!(
+                line.contains("store scan failed: ") && line.contains("injected scan"),
+                "{line}"
+            );
+            let answer = ask_exact(&h, None, status_open()).await;
+            assert_eq!(answer.error.as_deref(), Some("store scan failed"));
+            let line = log.one_line("a failed scan of a search asked once");
+            assert!(
+                line.contains("WARN") && line.contains("map=\"m\"") && line.contains("injected"),
+                "{line}"
+            );
+            let told = told(&mut h, "live");
+            assert_eq!(told, ["the live search could not be brought up to date"]);
+        }
+
+        /// TG-SRCH-002 (b): a panic in the search of a vector index is an error of that
+        /// search, once and in a subscribe, and in a pass it ends one turn.
+        #[tokio::test]
+        async fn a_panic_in_the_search_of_a_vector_index_is_an_error_of_that_search() {
+            const ERROR: &str = "the search could not be served: internal";
+            let mut h = harness();
+            let registry = h.index_factory.register_map(M);
+            registry.add_vector_index("v", 2, topgun_core::vector::DistanceMetric::Cosine);
+            h.store.put_row(M, "k", doc("one"));
+            let semantic = |h: &Harness, id: &str| {
+                changed(h, make_hybrid_sub_op(M, "", id), |payload| {
+                    payload.methods = vec![WireSearchMethod::Semantic];
+                    payload.query_vector = Some(wire_vector(&[1.0, 0.0]));
+                })
+            };
+            let first = opened(&h, call(&h.svc, semantic(&h, "live")).await);
+            assert_eq!(first.error, None);
+            register_live(&h, M, "exact", SearchMethod::Exact, "one");
+
+            let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
+            engine.vector_panic.store(true, Ordering::Relaxed);
+            let answer = hybrid_resp(call(&h.svc, semantic(&h, "second")).await);
+            assert_eq!(answer.error.as_deref(), Some(ERROR));
+            let mut once = make_hybrid_search_op(M, "");
+            if let Operation::HybridSearch { payload, .. } = &mut once {
+                payload.methods = vec![WireSearchMethod::Semantic];
+                payload.query_vector = Some(wire_vector(&[1.0, 0.0]));
+            }
+            let answer = hybrid_resp(call(&h.svc, once).await);
+            assert_eq!(answer.error.as_deref(), Some(ERROR));
+
+            let log = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                tracing::Level::ERROR,
+            );
+            pass(&h).await;
+            let line = log.one_line("a panic on the blocking thread in a pass");
+            assert!(line.contains("injected") && line.contains(ERROR), "{line}");
+            let mut seen = BTreeSet::new();
+            let mut errors = Vec::new();
+            while let Ok(frame) = h.rx.try_recv() {
+                match rmp_serde::from_slice::<Message>(frame.payload().expect("a message")).unwrap()
+                {
+                    Message::HybridSearchResp { payload } => {
+                        errors.push((payload.request_id, payload.error.unwrap_or_default()));
+                    }
+                    Message::HybridSearchUpdate { payload } => {
+                        seen.insert((payload.subscription_id, payload.key));
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            let behind = "the live search could not be brought up to date";
+            assert_eq!(errors, [("live".to_string(), behind.to_string())]);
+            assert_eq!(seen, [("exact".to_string(), "k".to_string())].into());
+
+            engine.vector_panic.store(false, Ordering::Relaxed);
+            pass(&h).await;
+            assert_eq!(told(&mut h, "live"), ["all []"]);
+        }
+
+        /// An embedding provider that does not answer.
+        struct SilentProvider;
+
+        #[async_trait]
+        impl crate::service::domain::embedding::EmbeddingProvider for SilentProvider {
+            async fn embed(
+                &self,
+                _text: &str,
+            ) -> Result<Vec<f32>, crate::service::domain::embedding::EmbeddingError> {
+                std::future::pending().await
+            }
+            fn dimension(&self) -> u16 {
+                2
+            }
+            fn name(&self) -> &'static str {
+                "silent"
+            }
+        }
+
         // --- TG-LIVE-002: the subscribe window of a live search ---
 
         /// One update frame of a live search, as the connection received it.
@@ -6145,10 +6496,10 @@ mod tests {
         /// Moves every update frame queued on the harness connection to `log`.
         fn drain(h: &mut Harness, log: &mut Vec<Upd>) {
             while let Ok(msg) = h.rx.try_recv() {
-                let OutboundMessage::Binary(bytes) = msg else {
+                let Some(bytes) = msg.payload() else {
                     continue;
                 };
-                match rmp_serde::from_slice::<Message>(&bytes) {
+                match rmp_serde::from_slice::<Message>(bytes) {
                     Ok(Message::SearchUpdate { payload }) => log.push(Upd {
                         sub: payload.subscription_id,
                         key: payload.key,
@@ -6795,7 +7146,7 @@ mod tests {
                 store_rows(&h, 2);
                 h.index_factory.register_map(M);
                 let resp = text_resp(call(&h.svc, text_sub(&h, "t")).await);
-                let hybrid = hybrid_resp(call(&h.svc, hybrid_sub(&h, "h")).await);
+                let hybrid = opened(&h, call(&h.svc, hybrid_sub(&h, "h")).await);
                 let observer = attached_observer(&h, SearchConfig::default());
                 let mut log = Vec::new();
 
@@ -8216,7 +8567,7 @@ mod tests {
                 "no update of the subscription before its seeding: {log:?}"
             );
             hold.release();
-            let resp = hybrid_resp(task.await.unwrap());
+            let resp = opened(&h, task.await.unwrap());
             assert!(resp.error.is_none(), "{resp:?}");
             let response = hybrid_keys(&resp);
             let _ = within(|| {
@@ -8292,7 +8643,7 @@ mod tests {
             let mut h = harness();
             store_rows(&h, 2);
             h.index_factory.register_map(M);
-            let resp = hybrid_resp(call(&h.svc, hybrid_sub(&h, "lost")).await);
+            let resp = opened(&h, call(&h.svc, hybrid_sub(&h, "lost")).await);
             assert!(resp.error.is_none(), "{resp:?}");
             // The passes the subscribe started end first, so the pass counted
             // below is the write's, run against the full queue.
@@ -8346,7 +8697,7 @@ mod tests {
             );
             p1.wait_reached().await;
             p1.release();
-            let resp = hybrid_resp(task.await.unwrap());
+            let resp = opened(&h, task.await.unwrap());
             assert!(resp.error.is_none(), "{resp:?}");
             let response = hybrid_keys(&resp);
             let mut log = Vec::new();
@@ -8520,7 +8871,7 @@ mod tests {
             // The notifier task runs once an observer of the map exists.
             let _ = h.factory.get_or_create(M, 0);
             let before = passes(&h);
-            let resp = hybrid_resp(call(&h.svc, hybrid_sub(&h, "q1")).await);
+            let resp = opened(&h, call(&h.svc, hybrid_sub(&h, "q1")).await);
             assert!(resp.error.is_none() && !resp.results.is_empty(), "{resp:?}");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(passes(&h), before, "no notifier pass");
@@ -8633,6 +8984,788 @@ mod tests {
             let answer = search(&h.svc).await;
             assert!(answer.error.is_none(), "{answer:?}");
             assert_eq!(keys(&answer), vec!["s0", "s2"]);
+        }
+
+        // --- TG-SRCH-002: what restricts a hybrid search and what counts ---
+
+        /// A record whose text and status are these.
+        fn rec(text: &str, status: &str, millis: u64, ttl_ms: Option<u64>) -> RecordValue {
+            RecordValue::Lww {
+                value: Value::Map(BTreeMap::from([
+                    ("text".to_string(), Value::String(text.to_string())),
+                    ("status".to_string(), Value::String(status.to_string())),
+                ])),
+                timestamp: crate::storage::factory::ttl_fixture::ts(millis),
+                ttl_ms,
+            }
+        }
+
+        /// A text that holds the term and ranks behind every one with fewer `pads`.
+        fn padded(pads: usize) -> String {
+            format!("{TERM}{}", " pad".repeat(pads))
+        }
+
+        /// Stores `n` rows: every `each`th is open, the others are closed.
+        fn store_mixed(h: &Harness, n: usize, each: usize) {
+            for i in 0..n {
+                let status = if i % each == 0 { "open" } else { "closed" };
+                let text = format!("{TERM} {i}");
+                let row = rec(&text, status, 1_000, None);
+                h.store.put_row(M, &format!("k{i:05}"), row);
+            }
+        }
+
+        /// A hybrid search for the term, whose vector is that of the first record.
+        fn ask_op(
+            methods: &[WireSearchMethod],
+            k: u32,
+            predicate: Option<PredicateNode>,
+        ) -> Operation {
+            let mut op = make_hybrid_search_op(M, TERM);
+            if let Operation::HybridSearch { payload, .. } = &mut op {
+                payload.methods = methods.to_vec();
+                payload.k = k;
+                payload.predicate = predicate;
+                payload.query_vector = Some(wire_vector(&[1.0, 0.0]));
+            }
+            op
+        }
+
+        async fn ask(
+            h: &Harness,
+            methods: &[WireSearchMethod],
+            k: u32,
+            predicate: Option<PredicateNode>,
+        ) -> Vec<HybridSearchResultEntry> {
+            let answer = hybrid_resp(call(&h.svc, ask_op(methods, k, predicate)).await);
+            assert_eq!(answer.error, None);
+            answer.results
+        }
+
+        fn keys_in_order(results: &[HybridSearchResultEntry]) -> Vec<&str> {
+            results.iter().map(|r| r.key.as_str()).collect()
+        }
+
+        /// Gives the map a vector index with an entry for each of `keys`, ever farther
+        /// from the vector `ask` searches for.
+        fn index_vectors(h: &Harness, keys: &[String]) -> Arc<VectorIndex> {
+            let registry = h.index_factory.register_map(M);
+            registry.add_vector_index("v", 2, topgun_core::vector::DistanceMetric::Cosine);
+            let index = registry.get_vector_index("v").unwrap();
+            for (at, key) in keys.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let angle = at as f32 / keys.len() as f32;
+                let vector = topgun_core::vector::Vector::F32(vec![angle.cos(), angle.sin()]);
+                let bytes = rmp_serde::to_vec_named(&vector).unwrap();
+                let record = rmpv::Value::Map(vec![("v".into(), rmpv::Value::Binary(bytes))]);
+                index.insert(key, &record);
+            }
+            assert_eq!(index.commit_pending(), keys.len() as u64);
+            index
+        }
+
+        /// TG-SRCH-002 (f): an expired record, and one that cannot be read, takes no
+        /// place among the `k`, whatever the methods.
+        #[tokio::test]
+        async fn a_hit_that_is_no_result_takes_no_place() {
+            use crate::storage::expiry::ManualClock;
+            use crate::storage::factory::ttl_fixture::{expired_now, wall_stamp, TTL_MS};
+            use WireSearchMethod::{Exact, FullText, Semantic};
+
+            let w = wall_stamp();
+            let clock = Arc::new(ManualClock::new(w));
+            let h = harness_at(Arc::clone(&clock) as _);
+            let mut nearest = Vec::new();
+            for n in 0..12 {
+                let key = format!("gone{n:02}");
+                h.store.put_row(M, &key, rec(TERM, "open", w, Some(TTL_MS)));
+                nearest.push(key);
+            }
+            h.store.put_row(M, "broken", rec(TERM, "open", w, None));
+            nearest.push("broken".to_string());
+            for n in 0..30 {
+                let key = format!("kept{n:02}");
+                h.store
+                    .put_row(M, &key, rec(&padded(n + 1), "open", w, None));
+                nearest.push(key);
+            }
+            index_vectors(&h, &nearest);
+            // The text index is filled while all of them are visible.
+            assert_eq!(search(&h.svc).await.results.len(), 10);
+            h.factory
+                .get_or_create(M, hash_to_partition("broken"))
+                .evict("broken", false);
+            h.store.fail_loads(M, "broken");
+            clock.set(expired_now());
+
+            let wanted: Vec<_> = (0..10).map(|n| format!("kept{n:02}")).collect();
+            for predicate in [None, Some(status_open())] {
+                for methods in [
+                    &[FullText][..],
+                    &[Semantic],
+                    &[FullText, Semantic],
+                    &[Exact, FullText, Semantic],
+                ] {
+                    let found = ask(&h, methods, 10, predicate.clone()).await;
+                    let label = format!("{methods:?}, predicate: {}", predicate.is_some());
+                    assert_eq!(keys_in_order(&found), wanted, "{label}");
+                }
+            }
+        }
+
+        /// TG-SRCH-002 (e): one read of a key serves every method, the check and the
+        /// value, also where the index is asked twice.
+        #[tokio::test]
+        async fn a_hybrid_search_reads_each_key_once() {
+            use WireSearchMethod::{Exact, FullText, Semantic};
+            let h = harness();
+            store_mixed(&h, 200, 20);
+            let keys: Vec<_> = (0..200).map(|i| format!("k{i:05}")).collect();
+            index_vectors(&h, &keys);
+            READS.take();
+            let found = ask(&h, &[Exact, FullText, Semantic], 10, Some(status_open())).await;
+            let mut reads = READS.take();
+            assert_eq!(found.len(), 10);
+            for row in &found {
+                let value = row.value.as_ref().expect("the record");
+                assert_eq!(value["status"].as_str(), Some("open"), "{row:?}");
+                assert_eq!(row.method_scores.len(), 3, "{row:?}");
+            }
+            assert!(reads.len() > 40, "more than one round: {}", reads.len());
+            reads.sort();
+            let all = reads.len();
+            reads.dedup();
+            assert_eq!(reads.len(), all, "a key was read twice");
+        }
+
+        /// TG-SRCH-002 (e): a record is judged as it is read, not as it was ranked, and
+        /// the record that was judged is the one returned.
+        #[tokio::test]
+        async fn a_record_changed_after_the_ranking_is_judged_as_it_is_read() {
+            let h = harness();
+            for key in ["a", "b", "c", "d"] {
+                h.store.put_row(M, key, rec(TERM, "open", 1_000, None));
+            }
+            let mut hold = h.svc.rank_hold.arm(M);
+            let change = async {
+                hold.wait_reached().await;
+                let store = |key: &'static str, value| {
+                    let store = h.factory.get_or_create(M, hash_to_partition(key));
+                    let token = KeyWriteToken::for_test(M, key);
+                    async move {
+                        store
+                            .put(&token, key, value, CallerProvenance::Client)
+                            .await
+                            .unwrap();
+                    }
+                };
+                store("a", rec(TERM, "closed", 2_000, None)).await;
+                store("b", rec("changed", "open", 2_000, None)).await;
+                store("d", rec(TERM, "closed", 2_000, None)).await;
+                hold.release();
+            };
+            let methods = [WireSearchMethod::FullText];
+            let search = ask(&h, &methods, 10, Some(status_open()));
+            let (found, ()) = tokio::join!(search, change);
+            assert_eq!(keys_in_order(&found), ["b", "c"]);
+            let text = found[0].value.as_ref().map(|value| value["text"].as_str());
+            assert_eq!(text, Some(Some("changed")));
+        }
+
+        /// TG-SRCH-002 (e): the key of an OR-Map holds several values and no record, so
+        /// no predicate can match it.
+        #[tokio::test]
+        async fn a_key_of_an_or_map_is_a_result_without_a_predicate_only() {
+            let h = harness();
+            let entry = crate::storage::record::OrMapEntry {
+                value: Value::Map(BTreeMap::from([
+                    ("text".to_string(), Value::String(TERM.to_string())),
+                    ("status".to_string(), Value::String("open".to_string())),
+                ])),
+                tag: "t".to_string(),
+                timestamp: crate::storage::factory::ttl_fixture::ts(1_000),
+                ttl_ms: None,
+            };
+            let set = RecordValue::OrMap {
+                records: vec![entry],
+                tombstones: Vec::new(),
+            };
+            h.store.put_row(M, "set", set);
+            let methods = [WireSearchMethod::FullText];
+            let found = ask(&h, &methods, 10, None).await;
+            assert_eq!(keys_in_order(&found), ["set"]);
+            assert_eq!(found[0].value, None);
+            let not = PredicateNode {
+                op: PredicateOp::Not,
+                children: Some(vec![on_text(PredicateOp::Eq, "other")]),
+                ..PredicateNode::default()
+            };
+            for predicate in [status_open(), not] {
+                assert!(ask(&h, &methods, 10, Some(predicate)).await.is_empty());
+            }
+        }
+
+        /// TG-SRCH-002 (f): a text is ranked once if the index has no more hits, and
+        /// twice at the most. Ranks are counted among the hits that match.
+        #[tokio::test]
+        async fn a_text_is_ranked_twice_at_the_most() {
+            let methods = [WireSearchMethod::FullText];
+            let h = harness();
+            store_mixed(&h, 3, 1);
+            RANKINGS.set(0);
+            assert_eq!(ask(&h, &methods, 10, None).await.len(), 3);
+            assert_eq!(RANKINGS.get(), 1, "three hits");
+            for _ in 0..2 {
+                assert!(
+                    ask(&h, &methods, 10, Some(on_text(PredicateOp::Eq, "none")))
+                        .await
+                        .is_empty()
+                );
+            }
+            assert_eq!(RANKINGS.get(), 3, "three hits, none matches");
+
+            let h = harness();
+            for n in 0..2_995 {
+                let row = rec(TERM, "closed", 1_000, None);
+                h.store.put_row(M, &format!("k{n:04}"), row);
+            }
+            for n in 0..5 {
+                let row = rec(&padded(5 + n), "open", 1_000, None);
+                h.store.put_row(M, &format!("last{n}"), row);
+            }
+            RANKINGS.set(0);
+            WORD_LISTS.set(0);
+            let found = ask(&h, &methods, 10, Some(status_open())).await;
+            assert_eq!(
+                keys_in_order(&found),
+                ["last0", "last1", "last2", "last3", "last4"]
+            );
+            let scores: Vec<_> = found.iter().map(|row| row.score).collect();
+            assert_eq!(scores, [61.0, 62.0, 63.0, 64.0, 65.0].map(|n| 1.0 / n));
+            assert_eq!(RANKINGS.get(), 2, "the only matches rank last");
+            assert_eq!(
+                WORD_LISTS.get(),
+                0,
+                "nobody reads the words of a hybrid hit"
+            );
+        }
+
+        /// TG-SRCH-002 (f): at most 10,000 hits of the text are looked at, and the walk
+        /// lets others run at least every 256 reads.
+        #[tokio::test]
+        async fn a_search_looks_at_no_more_than_its_bound() {
+            let h = harness();
+            for n in 0..12_000 {
+                let row = rec(TERM, "closed", 1_000, None);
+                h.store.put_row(M, &format!("k{n:05}"), row);
+            }
+            h.store
+                .put_row(M, "last", rec(&padded(9), "open", 1_000, None));
+            assert_eq!(search(&h.svc).await.results.len(), 10);
+            READS.take();
+            let methods = [WireSearchMethod::FullText];
+            let search = ask(&h, &methods, 10, Some(status_open()));
+            let (found, turns) = crate::service::domain::predicate::turns_of_others(search).await;
+            assert_eq!(keys_in_order(&found), [""; 0]);
+            assert_eq!(READS.take().len(), 10_000);
+            assert!(turns >= 10_000 / 256, "{turns} turns of others");
+            // More than the bound is the bound, and no size of anything.
+            assert_eq!(ask(&h, &methods, u32::MAX, None).await.len(), 10_000);
+            assert!(ask(&h, &methods, 0, None).await.is_empty());
+        }
+
+        /// TG-SRCH-002 (f): a vector index leaves out removed keys after it has cut its
+        /// list, so the number of its hits does not say whether there are more.
+        #[tokio::test]
+        async fn a_semantic_search_goes_past_removed_keys() {
+            let h = harness();
+            store_mixed(&h, 1_000, 1);
+            let keys: Vec<_> = (0..1_000).map(|i| format!("k{i:05}")).collect();
+            let index = index_vectors(&h, &keys);
+            for key in &keys[..300] {
+                index.remove_key(key);
+            }
+            for predicate in [None, Some(status_open())] {
+                let found = ask(&h, &[WireSearchMethod::Semantic], 10, predicate).await;
+                assert_eq!(keys_in_order(&found), keys[300..310]);
+            }
+        }
+
+        /// TG-SRCH-002 (f): the text index is made ready once for a search, also if the
+        /// map is written between its rounds.
+        #[tokio::test]
+        async fn the_rounds_of_a_search_share_one_population() {
+            let h = harness();
+            store_mixed(&h, 200, 200);
+            let before = started(&h);
+            let mut hold = h.svc.rank_hold.arm(M);
+            let written = async {
+                hold.wait_reached().await;
+                write(&h, "new", TERM).await;
+                hold.release();
+            };
+            RANKINGS.set(0);
+            let methods = [WireSearchMethod::FullText];
+            let search = ask(&h, &methods, 10, Some(status_open()));
+            let (found, ()) = tokio::join!(search, written);
+            assert_eq!(keys_in_order(&found), ["k00000"]);
+            assert_eq!((RANKINGS.get(), started(&h) - before), (2, 1));
+        }
+
+        /// The rows of the live search `id` in the server's view of them.
+        fn rows_of(h: &Harness, id: &str) -> BTreeMap<String, Option<rmpv::Value>> {
+            let subs = h.svc.hybrid_registry.get_subscriptions_for_map(M);
+            let sub = subs.iter().find(|sub| sub.subscription_id == id).unwrap();
+            let rows = sub.current_results.iter();
+            rows.map(|row| (row.key().clone(), row.value().value.clone()))
+                .collect()
+        }
+
+        /// Registers a seeded live search of the map with its record in each row.
+        fn live(h: &Harness, id: &str, method: SearchMethod, k: usize, predicate: PredicateNode) {
+            let sub = HybridSearchSubscription::new(
+                id.to_string(),
+                h.conn,
+                M.to_string(),
+                TERM.to_string(),
+                vec![method],
+                k,
+                None,
+                Some(predicate),
+                true,
+                None,
+            );
+            h.svc.hybrid_registry.register(sub);
+        }
+
+        /// TG-SRCH-002 (g): the live searches of a map share the records a pass reads,
+        /// each judges them for itself, and those with one text share its ranking. What
+        /// does not fit is read again and gives the same rows.
+        #[tokio::test]
+        async fn a_pass_reads_and_ranks_once_for_all_its_searches() {
+            let mut views = Vec::new();
+            for room in [10_000, 2] {
+                let h = harness();
+                store_mixed(&h, 60, 2);
+                search(&h.svc).await;
+                let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
+                engine.shared_keys.store(room, Ordering::Relaxed);
+                let closed = PredicateNode {
+                    value: Some("closed".into()),
+                    ..status_open()
+                };
+                live(&h, "open", SearchMethod::FullText, 100, status_open());
+                live(&h, "closed", SearchMethod::FullText, 100, closed.clone());
+                live(&h, "exact", SearchMethod::Exact, 100, closed);
+                READS.take();
+                RANKINGS.set(0);
+                pass(&h).await;
+                let reads = READS.take();
+                assert_eq!(RANKINGS.get(), 1, "one text, one number of hits");
+                if room > 60 {
+                    assert_eq!(reads.len(), 60, "each key once");
+                } else {
+                    assert!(reads.len() > 140, "two keys are shared: {}", reads.len());
+                }
+                let rows = ["open", "closed", "exact"].map(|id| rows_of(&h, id));
+                for (rows, status) in rows.iter().zip(["open", "closed", "closed"]) {
+                    assert_eq!(rows.len(), 30);
+                    for row in rows.values() {
+                        assert_eq!(row.as_ref().unwrap()["status"].as_str(), Some(status));
+                    }
+                }
+                views.push(rows);
+            }
+            assert_eq!(views[0], views[1]);
+        }
+
+        /// TG-SRCH-002 (g): a pass tells of the rows that changed, one by one up to 50 of
+        /// them, `LEAVE`s included. Beyond that it sends the `LEAVE`s and one whole
+        /// answer, so 200 rows that all make way fit in the queue. An error that ends
+        /// adds no second one.
+        #[tokio::test]
+        async fn a_pass_sends_the_changed_rows_or_one_whole_answer() {
+            let mut h = harness();
+            live(&h, "live", SearchMethod::Exact, 200, status_open());
+            // An `exact` search orders its rows by their keys.
+            let put = |h: &Harness, name: &str, n: usize| {
+                for i in 0..n {
+                    let row = rec("x", "open", 1_000, None);
+                    h.store.put_row(M, &format!("{name}{i:03}"), row);
+                }
+            };
+            let count = |told: &[String], change: &str| {
+                let of = told.iter().filter(|frame| frame.starts_with(change));
+                of.count()
+            };
+            put(&h, "m", 50);
+            pass(&h).await;
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "ENTER"), all.len()), (50, 50));
+            pass(&h).await;
+            assert_eq!(told(&mut h, "live"), [""; 0], "no row changed");
+
+            put(&h, "n", 51);
+            pass(&h).await;
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "all"), all.len()), (1, 1), "{all:?}");
+            assert_eq!(rows_of(&h, "live").len(), 101);
+            pass(&h).await;
+            assert_eq!(told(&mut h, "live"), [""; 0], "the answer told all of it");
+
+            put(&h, "o", 99);
+            pass(&h).await;
+            told(&mut h, "live");
+            put(&h, "f", 25);
+            pass(&h).await;
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "LEAVE"), count(&all, "ENTER")), (25, 25));
+            assert_eq!(all.len(), 50);
+            put(&h, "e", 26);
+            pass(&h).await;
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "LEAVE"), count(&all, "all")), (26, 1));
+            assert_eq!(all.len(), 27);
+
+            put(&h, "a", 200);
+            pass(&h).await;
+            let conn = h.svc.connection_registry.get(h.conn).unwrap();
+            assert!(!conn.owed_closed(), "the frames fit in the queue");
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "LEAVE"), all.len()), (200, 201));
+            let wanted: Vec<_> = (0..200).map(|i| format!("a{i:03}")).collect();
+            assert_eq!(all[200], format!("all {wanted:?}"));
+
+            let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
+            let slow = HashMap::from([("open".to_string(), Duration::from_secs(1))]);
+            *engine.slowed.lock() = slow;
+            pass(&h).await;
+            assert_eq!(told(&mut h, "live").len(), 1, "the error");
+            engine.slowed.lock().clear();
+            put(&h, "0", 60);
+            pass(&h).await;
+            let all = told(&mut h, "live");
+            assert_eq!((count(&all, "LEAVE"), count(&all, "all")), (60, 1));
+            assert_eq!(all.len(), 61);
+        }
+
+        /// TG-SRCH-002 (g): the writer of a connection lets small messages pass a large
+        /// answer (`TG-WS-004`). One that a pass sends must not be passed by the updates
+        /// of the next pass, which it would undo, so its type is not written as the
+        /// writer looks for it.
+        #[tokio::test]
+        async fn no_update_passes_the_whole_answer_of_a_pass() {
+            const ORDERED: &[u8] = b"\x82\xa4type\xd9\x12HYBRID_SEARCH_RESP";
+            let h = harness();
+            live(&h, "live", SearchMethod::Exact, 200, status_open());
+            store_mixed(&h, 60, 1);
+            pass(&h).await;
+            let frame = h.rx.try_recv().expect("a frame");
+            let bytes = frame.payload().expect("a message");
+            assert!(bytes.starts_with(ORDERED), "{:x?}", &bytes[..24]);
+            let answer = hybrid_resp(rmp_serde::from_slice(bytes).unwrap());
+            assert_eq!(
+                (answer.request_id.as_str(), answer.results.len()),
+                ("live", 60)
+            );
+        }
+
+        /// A live search of the map for the term by `fullText`, opened over the wire.
+        fn text_live(h: &Harness, id: &str, k: u32, predicate: Option<PredicateNode>) -> Operation {
+            changed(h, make_hybrid_sub_op(M, TERM, id), |payload| {
+                payload.k = k;
+                payload.predicate = predicate;
+            })
+        }
+
+        /// TG-LIVE-002: no pass overtakes the first answer of a live hybrid search. The
+        /// handler queues it before a pass may look at the search, and as a message that
+        /// nothing passes, so also a whole answer of a pass comes after it.
+        #[tokio::test]
+        async fn the_first_answer_is_in_the_queue_before_a_pass_sends_one() {
+            let h = harness();
+            store_mixed(&h, 60, 1);
+            let mut hold = h.svc.seeded_hold.arm("live");
+            let subscribe = call(&h.svc, text_live(&h, "live", 100, None));
+            let written = async {
+                hold.wait_reached().await;
+                write_batch(&h, "new", doc(TERM)).await;
+                pass(&h).await;
+                hold.release();
+            };
+            let (returned, ()) = tokio::join!(subscribe, written);
+            let mut answers = Vec::new();
+            while let Ok(frame) = h.rx.try_recv() {
+                let bytes = frame.payload().unwrap();
+                assert!(bytes.starts_with(b"\x82\xa4type\xd9\x12HYBRID_SEARCH_RESP"));
+                answers.push(hybrid_resp(rmp_serde::from_slice(bytes).unwrap()));
+            }
+            if let Message::HybridSearchResp { payload } = returned {
+                answers.push(payload);
+            }
+            let has = |at: usize| hybrid_keys(&answers[at]).contains(&"new".to_string());
+            assert!(!has(0), "the first answer came after that of the pass");
+            assert!(has(answers.len() - 1));
+        }
+
+        /// TG-LIVE-002: with a full queue the first answer is returned, as every other
+        /// answer: a subscribe neither waits for the queue nor ends its connection.
+        #[tokio::test]
+        async fn a_subscribe_with_a_full_queue_returns_its_answer() {
+            let mut h = harness();
+            store_mixed(&h, 3, 1);
+            let handle = fill_queue(&mut h);
+            let answer = call(&h.svc, text_live(&h, "live", 10, None)).await;
+            assert_eq!(hybrid_resp(answer).results.len(), 3);
+            assert!(!handle.owed_closed());
+        }
+
+        /// TG-SRCH-002 (g): the whole answers that wait for one connection are bounded
+        /// by their bytes. A client that reads too slowly for them is disconnected. One
+        /// alone is sent whatever its size.
+        #[tokio::test]
+        async fn the_whole_answers_that_wait_for_a_connection_are_bounded() {
+            const MIB: usize = 1024 * 1024;
+            let body = |len: usize| format!("{TERM} {}", "x".repeat(len));
+            for (len, passes) in [(50_000, 12), (320_000, 1)] {
+                let h = harness();
+                for n in 0..60 {
+                    let row = rec(&body(len), "open", 1_000, None);
+                    h.store.put_row(M, &format!("k{n}"), row);
+                }
+                let answer = call(&h.svc, text_live(&h, "live", 100, None)).await;
+                assert_eq!(opened(&h, answer).results.len(), 60);
+                let conn = h.svc.connection_registry.get(h.conn).unwrap();
+                for n in 0..passes {
+                    write_batch(&h, &format!("new{n}"), doc(TERM)).await;
+                    pass(&h).await;
+                }
+                let mut waiting = 0;
+                while let Ok(frame) = h.rx.try_recv() {
+                    waiting += frame.payload().map_or(0, <[u8]>::len);
+                }
+                assert!(h.svc.waiting_answers.is_empty(), "none waits any more");
+                if passes == 1 {
+                    assert!(waiting > 17 * MIB && !conn.owed_closed(), "{waiting}");
+                } else {
+                    assert!(waiting <= 17 * MIB, "{waiting} bytes wait");
+                    assert!(conn.owed_closed(), "the loss was not acted on");
+                }
+            }
+        }
+
+        /// TG-SRCH-002 (g): a pass with one search shares nothing, and one with more
+        /// shares records up to a number of bytes. The rows are the same.
+        #[tokio::test]
+        async fn what_the_searches_of_a_pass_share_is_bounded() {
+            let mut views = Vec::new();
+            for (searches, bytes) in [(1, usize::MAX), (3, usize::MAX), (3, 5_000)] {
+                let h = harness();
+                store_mixed(&h, 60, 2);
+                search(&h.svc).await;
+                let engine = Arc::clone(h.svc.hybrid_engine.get().unwrap());
+                engine.shared_bytes.store(bytes, Ordering::Relaxed);
+                for n in 0..searches {
+                    let id = format!("live{n}");
+                    live(&h, &id, SearchMethod::FullText, 100, status_open());
+                }
+                SHARED_BYTES.set(0);
+                pass(&h).await;
+                let shared = SHARED_BYTES.get();
+                match (searches, bytes) {
+                    (1, _) => assert_eq!(shared, 0, "nobody to share with"),
+                    (_, 5_000) => assert!((1..=5_000).contains(&shared), "{shared}"),
+                    _ => assert!(shared > 5_000, "{shared}"),
+                }
+                let rows = rows_of(&h, "live0");
+                assert_eq!(rows.len(), 30);
+                views.push(rows);
+            }
+            assert!(views.iter().all(|view| *view == views[0]));
+        }
+
+        /// TG-SRCH-002 (e): a search that returns no values holds no records.
+        #[tokio::test]
+        async fn a_search_without_values_holds_no_record() {
+            let h = harness();
+            store_mixed(&h, 60, 1);
+            for (include_value, bodies) in [(true, 60), (false, 0)] {
+                let mut op = ask_op(&[WireSearchMethod::FullText], 100, Some(status_open()));
+                if let Operation::HybridSearch { payload, .. } = &mut op {
+                    payload.include_value = Some(include_value);
+                }
+                BODIES.set(0);
+                let found = hybrid_resp(call(&h.svc, op).await).results;
+                assert_eq!(found.len(), 60);
+                assert!(found.iter().all(|row| row.value.is_some() == include_value));
+                assert_eq!(BODIES.get(), bodies, "include_value: {include_value}");
+            }
+        }
+
+        /// TG-SRCH-002 (g): a pass that began before a live search was replaced sends it
+        /// neither rows nor an error under the id that is now another search.
+        #[tokio::test]
+        async fn a_pass_sends_a_replaced_live_search_nothing() {
+            let mut h = harness();
+            let registry = h.index_factory.register_map(M);
+            registry.add_vector_index("v", 2, topgun_core::vector::DistanceMetric::Cosine);
+            store_mixed(&h, 6, 2);
+            search(&h.svc).await;
+            let closed = PredicateNode {
+                value: Some("closed".into()),
+                ..status_open()
+            };
+            let log = crate::network::handlers::auth::refusal_log::LogCapture::start(
+                tracing::Level::ERROR,
+            );
+            for fails in [false, true] {
+                if fails {
+                    let mut sub = make_hybrid_sub_op(M, "", "live");
+                    sub = changed(&h, sub, |payload| {
+                        payload.methods = vec![WireSearchMethod::Semantic];
+                        payload.query_vector = Some(wire_vector(&[1.0, 0.0]));
+                    });
+                    opened(&h, call(&h.svc, sub).await);
+                } else {
+                    live(&h, "live", SearchMethod::FullText, 100, closed.clone());
+                }
+                // Who else holds the search does not say whether it is registered.
+                let _elsewhere = h.svc.hybrid_registry.get_subscriptions_for_map(M);
+                let mut hold = h.svc.subscribe_hold.arm("live");
+                let replaced = async {
+                    hold.wait_reached().await;
+                    let op = text_live(&h, "live", 100, Some(status_open()));
+                    let answer = opened(&h, call(&h.svc, op).await);
+                    assert_eq!(answer.results.len(), 3);
+                    let engine = h.svc.hybrid_engine.get().unwrap();
+                    engine.vector_panic.store(fails, Ordering::Relaxed);
+                    hold.release();
+                };
+                tokio::join!(pass(&h), replaced);
+                assert_eq!(told(&mut h, "live"), [""; 0], "fails: {fails}");
+                // Nor does the log name a failure of a search that nobody has.
+                tracing::error!("the line of the test");
+                assert!(log.one_line("no other").contains("the line of the test"));
+            }
+        }
+
+        /// Stores 60 rows that hold the term, of about 6 MB together.
+        fn store_large(h: &Harness) {
+            let body = format!("{TERM} {}", "x".repeat(100_000));
+            for n in 0..60 {
+                let row = rec(&body, "open", 1_000, None);
+                h.store.put_row(M, &format!("k{n:02}"), row);
+            }
+        }
+
+        /// Opens `ids` as live searches of these rows and leaves their answers in the queue.
+        async fn open_large(h: &Harness, ids: &[&str]) {
+            for id in ids {
+                let answer = call(&h.svc, text_live(h, id, 100, None)).await;
+                let queued = matches!(answer, Message::HybridSearchUnsub { .. });
+                assert!(queued, "{id}: the handler returned its answer");
+            }
+        }
+
+        /// TG-LIVE-002: a first answer is queued by its handler however many bytes wait. One
+        /// that is returned could be passed by the answer of a pass.
+        #[tokio::test]
+        async fn a_first_answer_is_queued_whatever_waits_before_it() {
+            let h = harness();
+            store_large(&h);
+            open_large(&h, &["one", "two", "three", "late"]).await;
+            let waiting = *h.svc.waiting_answers.get(&h.conn).expect("answers wait");
+            assert!(waiting > 20 * 1024 * 1024, "the last one counts: {waiting}");
+
+            for id in ["one", "two", "three"] {
+                assert_eq!(h.rx.answer(id).results.len(), 60);
+                assert!(h.svc.hybrid_registry.unregister(h.conn, id).is_some());
+            }
+            write_batch(&h, "new", doc(TERM)).await;
+            pass(&h).await;
+            let mut rows = Vec::new();
+            while let Ok(frame) = h.rx.try_recv() {
+                let bytes = frame.payload().unwrap();
+                assert!(bytes.starts_with(b"\x82\xa4type\xd9\x12HYBRID_SEARCH_RESP"));
+                let answer = hybrid_resp(rmp_serde::from_slice(bytes).unwrap());
+                assert_eq!(answer.request_id, "late");
+                rows.push(answer.results.len());
+            }
+            assert_eq!(rows.first(), Some(&60), "the first answer comes first");
+            assert_eq!(rows.last(), Some(&61));
+        }
+
+        /// TG-LIVE-003: a search that was left while its answer was encoded is owed nothing,
+        /// so an answer too large to wait does not end the connection for the others.
+        #[tokio::test]
+        async fn an_answer_to_a_search_that_was_left_ends_no_connection() {
+            let h = harness();
+            store_large(&h);
+            open_large(&h, &["one", "two", "left"]).await;
+            let conn = h.svc.connection_registry.get(h.conn).unwrap();
+            let subs = h.svc.hybrid_registry.get_subscriptions_for_map(M);
+            let sub = subs.iter().find(|sub| sub.subscription_id == "left");
+            let sub = sub.expect("it is registered");
+            let waiting = || *h.svc.waiting_answers.get(&h.conn).expect("answers wait");
+            let before = waiting();
+
+            assert!(h.svc.hybrid_registry.unregister(h.conn, "left").is_some());
+            h.svc.send_answer(sub, vec![], 0, None);
+            assert!(!conn.owed_closed(), "the connection ended");
+            assert_eq!(waiting(), before, "nothing was queued");
+            // One that is registered has lost an answer it was owed.
+            let one = subs
+                .iter()
+                .find(|sub| sub.subscription_id == "one")
+                .unwrap();
+            h.svc.send_answer(one, vec![], 0, None);
+            assert!(conn.owed_closed());
+        }
+
+        /// An embedding provider that answers once it is let go.
+        #[derive(Default)]
+        struct WaitingProvider {
+            asked: tokio::sync::Notify,
+            go: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl crate::service::domain::embedding::EmbeddingProvider for WaitingProvider {
+            async fn embed(
+                &self,
+                _text: &str,
+            ) -> Result<Vec<f32>, crate::service::domain::embedding::EmbeddingError> {
+                self.asked.notify_one();
+                self.go.notified().await;
+                Ok(vec![1.0, 0.0])
+            }
+            fn dimension(&self) -> u16 {
+                2
+            }
+            fn name(&self) -> &'static str {
+                "waiting"
+            }
+        }
+
+        /// TG-SRCH-002 (c): a vector index made again while the provider is asked is the
+        /// one the subscribe reads.
+        #[tokio::test]
+        async fn a_subscribe_reads_the_vector_index_that_is_there_after_its_embedding() {
+            let provider = Arc::new(WaitingProvider::default());
+            let clock = Arc::new(topgun_core::hlc::SystemClock);
+            let h = harness_with(clock, Some(Arc::clone(&provider) as _));
+            store_mixed(&h, 1, 1);
+            index_vectors(&h, &[]);
+            let op = changed(&h, make_hybrid_sub_op(M, TERM, "live"), |payload| {
+                payload.methods = vec![WireSearchMethod::Semantic];
+            });
+            let replaced = async {
+                provider.asked.notified().await;
+                index_vectors(&h, &["k00000".to_string()]);
+                provider.go.notify_one();
+            };
+            let (answer, ()) = tokio::join!(call(&h.svc, op), replaced);
+            assert_eq!(hybrid_keys(&opened(&h, answer)), ["k00000"]);
         }
     }
 }
