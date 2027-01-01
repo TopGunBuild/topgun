@@ -62,12 +62,15 @@ const kinds: Record<'LWW' | 'OR', Kind> = {
 class Link {
   port = 0;
   up = true;
+  /** The connections it let through. */
+  accepted = 0;
   readonly sockets = new Set<net.Socket>();
   private readonly relay: net.Server;
 
   constructor(target: number) {
     this.relay = net.createServer((inbound) => {
       if (!this.up) return void inbound.destroy();
+      this.accepted++;
       const outbound = net.connect(target, 'localhost');
       for (const socket of [inbound, outbound]) {
         this.sockets.add(socket);
@@ -280,6 +283,9 @@ describe.each(['null', 'rocksdb'])('Integration: an open map, store %s', (store)
         expect(inits()).toBe(2);
         await write((client) => put(client, map, 'c', 'live'));
         await expectRows(reader, map, { a: 'first', b: 'meanwhile', c: 'live' });
+        // `c` came as an event, not by the sync of a third connection.
+        expect(inits()).toBe(2);
+        expect(link.accepted).toBe(2);
       } finally {
         link.close();
       }
