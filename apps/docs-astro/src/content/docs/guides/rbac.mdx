@@ -53,6 +53,8 @@ Authorization runs on every client operation (`read`, `write`, `remove`):
 
 Every operation that names a map is checked against that map: queries, searches (full-text, hybrid and vector), sync, journal reads and subscriptions are reads; record writes, entry processors and conflict resolver registration and removal are writes. Pub/sub topics are matched by the same patterns: publishing to a topic is a write on its name, subscribing is a read. A journal read or subscription that names no map is allowed, and returns only the events of the maps the principal may read.
 
+Permissions are checked when a client opens a map, a query or another subscription. If you change a policy later, a connected client keeps getting the changes of what it already has open; for those the change takes effect at its next connection.
+
 ## Policy model
 
 A policy is a single rule binding a map pattern + action to an allow/deny effect, with an optional condition:

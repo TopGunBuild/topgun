@@ -503,11 +503,22 @@ export class SyncEngine {
   // `heldOrMapNames` (never a single map's own coverage) — the cross-map
   // covering-epoch ACK-inflation fix. Reset every connection in startMerkleSync.
   private orMapCoverage: Map<string, number> = new Map();
+  /**
+   * The maps this connection sent a sync init for: each open map gets one per connection
+   * (TG-SYNC-006). A map enters in the step that hands its init over. Cleared when the
+   * connection is lost, not by the sync start, which runs after a listener of the
+   * admission may have opened a map.
+   */
+  private readonly askedMaps = new Set<
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as in the registry of the maps
+    LWWMap<any, any> | ORMap<any, any>
+  >();
   // Consistent snapshot of every OR-Map this device holds locally (open
   // instances UNION persisted-but-not-yet-opened stores), taken ONCE per
   // connection in startMerkleSync BEFORE any covering-epoch ACK can fire. `null`
-  // before the first sync of a connection — applyMapCoverage treats that (and an
-  // empty snapshot) as "nothing to confirm coverage over" and never ACKs.
+  // from the loss of a connection until the next one has read it — applyMapCoverage
+  // treats that (and an empty snapshot) as "nothing to confirm coverage over" and
+  // never ACKs, and no OR-Map is asked for meanwhile.
   private heldOrMapNames: Set<string> | null = null;
   // Fail-closed marker: true when this connection's held-set enumeration FAILED
   // (storage adapter error). While set, applyMapCoverage never emits an ACK — a
@@ -935,6 +946,9 @@ export class SyncEngine {
     // A sync response still being handled must not be counted into, or send a
     // request ahead of, the Merkle walk the next connection opens.
     this.connectionGeneration += 1;
+    this.askedMaps.clear();
+    this.heldOrMapNames = null;
+    this.heldSetIncomplete = false;
     // A record held on the old connection may predate an apply of a pending op
     // that is acknowledged on the new one only as a replay (TG-LWW-002).
     this.lwwHeld.clear();
@@ -1358,7 +1372,8 @@ export class SyncEngine {
     }
     if (map instanceof ORMap && this.heldOrMapNames && !this.heldOrMapNames.has(mapName)) {
       // A map opened AFTER this connection's held-set snapshot joins the barrier
-      // with coverage 0 — it blocks further ACK advance until it syncs, but any
+      // with coverage 0, before its init goes out below — it blocks further ACK
+      // advance until it syncs, but any
       // PREVIOUSLY-emitted higher ACK deliberately stands unretracted. That is
       // sound because the only map this path can add is a GENUINELY-NEW one: it
       // is empty at open (no prior local state, no tombstones it could be
@@ -1379,13 +1394,18 @@ export class SyncEngine {
         this.orMapCoverage.set(mapName, 0);
       }
     }
+    if (!this.isAuthenticated()) return;
+    if (map instanceof LWWMap) this.syncLwwMap(mapName, map);
+    // Until the held maps are read the sync start has yet to come to this one.
+    else if (this.heldOrMapNames || this.heldSetIncomplete) {
+      void this.syncOrMap(mapName, this.connectionGeneration);
+    }
   }
 
   /**
-   * The consistent snapshot of every OR-Map this device holds locally: OR-Map
-   * instances already registered in `this.maps`, UNION the OR-Map stores the
-   * storage adapter has persisted from a prior session but this process has not
-   * (yet) instantiated via `getORMap()`. Enumerated from the reserved OR-Map
+   * The OR-Maps the storage adapter has persisted, of which this process may not
+   * (yet) have instantiated some via `getORMap()`. The caller adds the ones that are
+   * open in memory. Enumerated from the reserved OR-Map
    * meta-keys — the eager `:ormap` existence marker (written at the first durable
    * OR write, so add-only stores are included) OR the legacy `:tombstones` key.
    * Snapshot semantics are mandatory (see startMerkleSync): a racily/lazily
@@ -1410,11 +1430,7 @@ export class SyncEngine {
    */
   private async computeHeldOrMapNames(): Promise<Set<string>> {
     await this.backfillLegacyOrMapMarkers();
-    const held = storedOrMapNames(await this.storage.getAllMetaKeys());
-    for (const [mapName, map] of this.maps) {
-      if (map instanceof ORMap) held.add(mapName);
-    }
-    return held;
+    return storedOrMapNames(await this.storage.getAllMetaKeys());
   }
 
   /**
@@ -2095,9 +2111,8 @@ export class SyncEngine {
     // ACK can fire against a stale or partial snapshot. A map discovered later
     // (registerMap) joins with coverage 0 and can only narrow, never retroactively
     // widen, an already-computed barrier. LWW inits do not wait: they carry no epoch.
+    // The set and its fail-closed mark were cleared when the last connection was lost.
     this.orMapCoverage = new Map();
-    this.heldOrMapNames = null;
-    this.heldSetIncomplete = false;
     this.heldSetIncompleteWarned = false;
     // The connection this sync start belongs to. After each await below, a
     // different value means that connection was lost meanwhile: the next one
@@ -2105,13 +2120,14 @@ export class SyncEngine {
     // round for the map while that one's walk is in flight (TG-MRK-002).
     const connection = this.connectionGeneration;
     for (const [mapName, map] of this.maps) {
-      if (map instanceof LWWMap) {
-        this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
-      }
+      if (map instanceof LWWMap) this.syncLwwMap(mapName, map);
     }
     try {
       const held = await this.computeHeldOrMapNames();
       if (this.connectionGeneration !== connection) return;
+      // Read in the step that publishes the set: a map opened before it is in the set,
+      // one opened after it joins in registerMap.
+      for (const [mapName, map] of this.maps) if (map instanceof ORMap) held.add(mapName);
       this.heldOrMapNames = held;
     } catch (err) {
       if (this.connectionGeneration !== connection) return;
@@ -2144,6 +2160,17 @@ export class SyncEngine {
     }
   }
 
+  /** Sends the one sync init of an LWW map on this connection. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as in the registry of the maps
+  private syncLwwMap(mapName: string, map: LWWMap<any, any>): void {
+    if (this.askedMaps.has(map)) return;
+    const connection = this.connectionGeneration;
+    const sent = this.merkleSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
+    // A transport may report the loss of the connection before it returns: the mark would
+    // then belong to the next one, which has not asked.
+    if (sent && this.connectionGeneration === connection) this.askedMaps.add(map);
+  }
+
   /**
    * Sends the one sync init of an OR-Map on this connection, once the stored ops are read,
    * the map is loaded and no reset runs, each map for itself. Before the ops are read a
@@ -2156,9 +2183,13 @@ export class SyncEngine {
   private async syncOrMap(mapName: string, connection: number): Promise<void> {
     await this.opLogSettled;
     for (let busy; (busy = this.orMapStorage.busy(mapName)); ) await busy;
+    const map = this.maps.get(mapName);
+    if (this.connectionGeneration !== connection || !map || this.askedMaps.has(map)) return;
+    if (!this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp)) return;
+    // Lost while the init was handed over, as in syncLwwMap.
     if (this.connectionGeneration !== connection) return;
-    const sent = this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp);
-    if (sent && this.webSocketManager.getConnectionProvider().transport !== 'http') {
+    this.askedMaps.add(map);
+    if (this.webSocketManager.getConnectionProvider().transport !== 'http') {
       this.orMapStorage.beginNote(mapName);
     }
   }

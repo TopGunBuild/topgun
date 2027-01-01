@@ -53,7 +53,7 @@ pub const LANE_ENTRIES_BOUND: usize = 16_384;
 pub const LANE_BYTES_BOUND: u64 = 64 * 1024 * 1024;
 
 /// Pending entries of one key at which a write of that key is refused, whether
-/// or not its map holds a subscription.
+/// or not its map has a receiver.
 pub const KEY_PENDING_BOUND: u32 = 1024;
 
 /// The most lanes a registry has.
@@ -468,8 +468,8 @@ impl FanoutLanes {
 
     /// Admits `n` writes of `(map, key)` at once, before any of them is
     /// stamped or applied, and takes one ticket for each; or refuses all of
-    /// them, changing nothing. `subscribed` reads whether the map holds a
-    /// query subscription; it is read only when the key has no pending entry.
+    /// them, changing nothing. `subscribed` reads whether the map has a receiver,
+    /// a query or a follower; it is read only when the key has no pending entry.
     pub(crate) fn admit(
         &self,
         map: &str,
@@ -509,7 +509,8 @@ impl FanoutLanes {
     }
 
     /// Enqueues an applied write's fan-out when its key has a pending entry
-    /// (read first) or `subscribed` says its map holds a query subscription,
+    /// (read first) or `subscribed` says its map has a receiver (for a replay's
+    /// own-only entry: a query),
     /// consuming `ticket`; otherwise gives the ticket back. Never blocks and
     /// never refuses: admission already decided. Returns whether it enqueued.
     #[allow(clippy::too_many_arguments)]
@@ -666,7 +667,7 @@ fn describe_metrics() {
     );
     metrics::describe_counter!(
         LANE_PANICS_COUNTER,
-        "Fan-out entries whose delivery panicked; the map's query holders were disconnected"
+        "Fan-out entries whose delivery panicked; the map's receivers were disconnected"
     );
     metrics::describe_histogram!(
         LANE_FENCE_WAIT_HISTOGRAM,
@@ -762,7 +763,7 @@ fn deliver(shared: &Shared, lane: &Lane, registry: &QueryRegistry, entry: &LaneE
         tracing::error!(
             map = %payload.map_name,
             key = %payload.key,
-            "a fan-out entry's delivery panicked; disconnecting the map's query holders"
+            "a fan-out entry's delivery panicked; disconnecting the map's receivers"
         );
         for id in &registry.subscribers(&payload.map_name).connection_ids {
             if let Some(handle) = entry.connections.get(*id) {

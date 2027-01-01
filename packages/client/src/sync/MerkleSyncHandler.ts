@@ -138,11 +138,12 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
   /**
    * Send SYNC_INIT message to server to start sync.
    * Encapsulates sync init message construction.
+   * @returns whether an init was handed to the transport
    */
-  public sendSyncInit(mapName: string, lastSyncTimestamp: number): void {
+  public sendSyncInit(mapName: string, lastSyncTimestamp: number): boolean {
     this.lastSyncTimestamp = lastSyncTimestamp;
     logger.info({ mapName }, 'Starting Merkle sync for LWWMap');
-    this.config.sendMessage({
+    return this.config.sendMessage({
       type: 'SYNC_INIT',
       mapName,
       lastSyncTimestamp,

@@ -47,11 +47,11 @@ pub mod applied_ops;
 
 use applied_ops::{AppliedOps, ReplayCheck, ReplayEvidence, ReplayKey, ReplayScope};
 
-/// Serializes a `ServerEventPayload` as `MsgPack` and sends it only to connections
-/// with active query subscriptions for the affected map, never to the writer.
+/// Serializes a `ServerEventPayload` as `MsgPack` and sends it only to the affected
+/// map's receivers, the connections that query or follow it, never to the writer.
 ///
-/// Every live data event goes through here, so a connection that holds no
-/// subscription on a map — and so was never authorized to read it — receives
+/// Every live data event goes through here, so a connection that neither queries
+/// nor follows a map — and so was never authorized to read it — receives
 /// none of its events (TG-AUTHZ-001). The one `SERVER_EVENT` that does not is
 /// part of an answer: it names to the sender of an add the tag that add
 /// carries, when that tag is removed (TG-OR-009 (e)).
@@ -61,7 +61,7 @@ use applied_ops::{AppliedOps, ReplayCheck, ReplayEvidence, ReplayKey, ReplayScop
 /// An OR-Map event goes straight into the channel and its loss disconnects
 /// the target (TG-LIVE-003): an OR event is not folded.
 ///
-/// Skips serialization entirely when no subscribers exist, avoiding
+/// Skips serialization entirely when the map has no receiver, avoiding
 /// unnecessary `rmp_serde::to_vec_named` calls.
 pub(crate) fn broadcast_server_event(
     query_registry: &QueryRegistry,
@@ -18228,7 +18228,7 @@ mod tests {
         }
 
         /// A delivery that panics is contained: its ticket and counts are given
-        /// back, the map's query holders lose an owed event (`fanout_failed`),
+        /// back, the map's receivers lose an owed event (`fanout_failed`),
         /// and the lane delivers its next entry.
         #[tokio::test]
         async fn a_panicking_entry_is_contained_and_the_lane_goes_on() {

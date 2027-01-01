@@ -12652,8 +12652,8 @@ mod close_tests {
     use tokio::sync::watch;
     use topgun_core::messages::{
         AuthMessage, BatchMessage, CounterRequestPayload, JournalSubscribeData, LockRequestPayload,
-        MerkleReqBucketMessage, MerkleReqBucketPayload, Query, QuerySubMessage, QuerySubPayload,
-        SearchSubPayload, SyncInitMessage, TopicSubPayload,
+        MerkleReqBucketMessage, MerkleReqBucketPayload, ORMapSyncInit, Query, QuerySubMessage,
+        QuerySubPayload, SearchSubPayload, SyncInitMessage, TopicSubPayload,
     };
     use topgun_core::{SystemClock, Timestamp, HLC};
     use tower::{Service, ServiceExt};
@@ -13041,6 +13041,9 @@ mod close_tests {
                 self.journal.subscription_count_for_connection(conn) > 0,
             );
             check("query", self.queries.subscription_count() > 0);
+            let receives = |map| self.queries.subscribers(map).connection_ids.contains(&conn);
+            check("map follower", receives("m"));
+            check("OR-Map follower", receives("o"));
             check(
                 "search",
                 !self.searches.get_subscriptions_for_map("m").is_empty(),
@@ -13125,10 +13128,23 @@ mod close_tests {
         })
     }
 
-    /// One request per registry a request enters its connection into.
+    fn or_sync_init() -> TopGunMessage {
+        TopGunMessage::ORMapSyncInit(ORMapSyncInit {
+            map_name: "o".to_string(),
+            root_hash: 0,
+            bucket_hashes: HashMap::new(),
+            last_sync_timestamp: None,
+            claimed_epoch: None,
+        })
+    }
+
+    /// One request per registry a request enters its connection into. A sync
+    /// init enters it as a follower of its map beside the session, so both kinds
+    /// are here.
     fn one_of_each() -> Vec<TopGunMessage> {
         vec![
             sync_init(),
+            or_sync_init(),
             lock("late"),
             TopGunMessage::TopicSub {
                 payload: TopicSubPayload {
@@ -13239,6 +13255,43 @@ mod close_tests {
             Some(client)
         })
         .await;
+    }
+
+    /// TG-WS-005, TG-SYNC-006: a sync init whose handler runs only after its
+    /// connection was released enters a follower that the second release takes
+    /// out. Left in, every later write of the map would go through a lane for
+    /// nobody.
+    #[tokio::test]
+    async fn a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower() {
+        for is_closed in [false, true] {
+            let server = Server::start(ServerConfig::default()).await;
+            let (mut client, conn) = server.connect().await;
+            server
+                .hold(&mut client, &[sync_init(), or_sync_init()], 2)
+                .await;
+            if is_closed {
+                client.send(Message::Close(None)).await.expect("close");
+            } else {
+                server.registry.connections()[0].cancel();
+            }
+            until("the connection is released", || {
+                server.registry.get(conn).is_none()
+            })
+            .await;
+            assert_eq!(server.gate.served.load(Ordering::SeqCst), 0, "both held");
+
+            server.let_run(2).await;
+            server.teardown_over().await;
+            assert_eq!(server.gate.served.load(Ordering::SeqCst), 2, "both ran");
+            for map in ["m", "o"] {
+                let receivers = server.queries.subscribers(map);
+                assert!(
+                    receivers.connection_ids.is_empty(),
+                    "closed {is_closed}, {map}: {:?}",
+                    receivers.connection_ids
+                );
+            }
+        }
     }
 
     /// TG-WS-005, an envelope: its messages are handed on one after another, so
@@ -13435,7 +13488,7 @@ mod close_tests {
     }
 
     /// The second release is paid only by a connection that had requests in
-    /// flight: it walks every session of the node.
+    /// flight.
     #[tokio::test]
     async fn an_idle_connection_is_released_once() {
         let server = Server::start(ServerConfig::default()).await;

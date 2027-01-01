@@ -525,6 +525,13 @@ pub(crate) type ApplyHold = Arc<dyn Fn(&str, &[WindowDelta]) + Send + Sync>;
 /// windows, the buffers and the lanes.
 pub struct QueryRegistry {
     subscriptions: DashMap<String, Arc<MapIndex>>,
+    /// The maps each connection queries or follows, so that what ends a query or
+    /// a connection visits no other map. A map enters and leaves a list under the
+    /// outer guard of its entry, where the connection's place in it changes too.
+    maps_of: DashMap<ConnectionId, HashSet<String>>,
+    /// The entries the removals visited so far.
+    #[cfg(test)]
+    visited: std::sync::atomic::AtomicUsize,
     /// Query ids a live subscribe has reserved and not yet registered, by
     /// `(map, connection, query id)` (TG-LIVE-006). Taken before any index
     /// guard and any buffer lock by every path that touches both, so no
@@ -554,6 +561,9 @@ impl QueryRegistry {
     pub fn new() -> Self {
         Self {
             subscriptions: DashMap::new(),
+            maps_of: DashMap::new(),
+            #[cfg(test)]
+            visited: std::sync::atomic::AtomicUsize::default(),
             reservations: parking_lot::Mutex::default(),
             lanes: FanoutLanes::new(),
             #[cfg(test)]
@@ -570,6 +580,48 @@ impl QueryRegistry {
         self.subscriptions
             .get(map_name)
             .is_some_and(|index| index.len() > 0)
+    }
+
+    /// Whether `map_name` has a receiver of its `SERVER_EVENT`s: a query
+    /// subscription or a follower.
+    fn has_receiver(&self, map_name: &str) -> bool {
+        self.subscriptions
+            .get(map_name)
+            .is_some_and(|index| index.has_receiver())
+    }
+
+    /// Makes `connection_id` a follower of `map_name`: from now until its
+    /// connection ends it receives every `SERVER_EVENT` of the map
+    /// (TG-SYNC-006). A second call changes nothing.
+    ///
+    /// Call it before reading anything of the map for the connection. A write
+    /// asks for the map's receivers after its apply, so one that misses the
+    /// follower was applied before this call, and the read shows it.
+    pub(crate) fn follow(&self, map_name: &str, connection_id: ConnectionId) {
+        // Under the guard of the map's entry, as `register` does: a removal of the
+        // emptied entry runs before it or finds the follower.
+        let entry = self.subscriptions.entry(map_name.to_string()).or_default();
+        let outdated = entry.follow(connection_id);
+        self.list_map(connection_id, map_name);
+        drop(entry);
+        drop(outdated);
+    }
+
+    /// Puts `map_name` on `connection_id`'s list. The caller holds the outer
+    /// guard of the map's entry.
+    fn list_map(&self, connection_id: ConnectionId, map_name: &str) {
+        let mut maps = self.maps_of.entry(connection_id).or_default();
+        if !maps.contains(map_name) {
+            maps.insert(map_name.to_string());
+        }
+    }
+
+    /// The maps `connection_id` queries or follows.
+    fn listed_maps(&self, connection_id: ConnectionId) -> Vec<String> {
+        self.maps_of
+            .get(&connection_id)
+            .map(|maps| maps.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Admits one write of `(map_name, key)` to its fan-out lane and takes its
@@ -606,12 +658,12 @@ impl QueryRegistry {
         n: usize,
     ) -> Result<Vec<LaneTicket>, OperationError> {
         self.lanes
-            .admit(map_name, key, n, || self.holds_subscription(map_name))
+            .admit(map_name, key, n, || self.has_receiver(map_name))
     }
 
     /// Enqueues an applied write's fan-out on its lane, spending `ticket`, when
-    /// its key has a pending entry or its map holds a query subscription; else
-    /// gives the ticket back. The caller still holds the key's writer, so one
+    /// its key has a pending entry or its map has a receiver; else gives the
+    /// ticket back. The caller still holds the key's writer, so one
     /// key's entries are enqueued in apply order. `confirm` is the writing
     /// connection and the write's ack stamp, for a write its live queries
     /// confirm (TG-LIVE-008). Returns whether it enqueued.
@@ -634,13 +686,14 @@ impl QueryRegistry {
             false,
             connections,
             clock,
-            || self.holds_subscription(&map_name),
+            || self.has_receiver(&map_name),
         )
     }
 
     /// Enqueues a replayed op's own-only entry on its key's lane, spending
     /// `ticket`, as [`enqueue_fanout`](Self::enqueue_fanout) enqueues a write
-    /// (TG-LIVE-008 (c)): `payload` is the key's current record and `confirm`
+    /// (TG-LIVE-008 (c)), but not for a map that has only followers, since only a
+    /// live query is confirmed: `payload` is the key's current record and `confirm`
     /// the replaying connection and the replay's cover stamp. Its delivery
     /// sends no `SERVER_EVENT` and visits only `confirm`'s connection
     /// ([`deliver_own_confirm`](Self::deliver_own_confirm)). Returns whether it
@@ -731,11 +784,10 @@ impl QueryRegistry {
         // Reads the whole filter, which a client chose: no write of another map
         // waits for it.
         let placement = Placement::choose(&sub.query, self.index(&sub.map_name).as_deref());
-        let replaced = self
-            .subscriptions
-            .entry(sub.map_name.clone())
-            .or_default()
-            .register(&sub, placement, capturing);
+        let entry = self.subscriptions.entry(sub.map_name.clone()).or_default();
+        let replaced = entry.register(&sub, placement, capturing);
+        self.list_map(sub.connection_id, &sub.map_name);
+        drop(entry);
         replaced.detach();
         #[cfg(test)]
         if !capturing {
@@ -757,8 +809,12 @@ impl QueryRegistry {
         });
         let reserved = reservations.len() != before;
         let id = (connection_id, query_id.to_string());
-        let registered =
-            self.remove_everywhere(|index| index.holds(&id).then(|| index.remove(&id, |_| true)));
+        let mut registered = false;
+        for map_name in self.listed_maps(connection_id) {
+            registered |= self.remove_from(&map_name, connection_id, |index| {
+                index.holds(&id).then(|| index.remove(&id, |_| true))
+            });
+        }
         drop(reservations);
         reserved || registered
     }
@@ -849,7 +905,7 @@ impl QueryRegistry {
     /// it is still the registration that owns `buffer`, so a subscribe that
     /// gives up never removes a newer registration of the same id, nor one of
     /// the same id on another map. Returns whether it removed one; drops the
-    /// map's entry once it holds no subscription.
+    /// map's entry once it has no receiver.
     pub fn remove_if_same(
         &self,
         map_name: &str,
@@ -863,8 +919,8 @@ impl QueryRegistry {
     }
 
     /// Removes `connection_id`'s subscription `query_id` on `map_name` if
-    /// `which` holds for it; drops the map's entry once it holds no
-    /// subscription. Returns whether it removed one.
+    /// `which` holds for it; drops the map's entry once it has no receiver.
+    /// Returns whether it removed one.
     fn remove_where(
         &self,
         map_name: &str,
@@ -873,59 +929,64 @@ impl QueryRegistry {
         which: impl Fn(&QuerySubscription) -> bool,
     ) -> bool {
         let id = (connection_id, query_id.to_string());
-        // The outer read guard must be gone before the outer `remove_if` below,
-        // which takes the write lock of the same shard: DashMap shard locks are
-        // not reentrant.
-        let removed = match self.subscriptions.get(map_name) {
-            Some(index) => index.remove(&id, |sub| which(sub)),
-            None => return false,
-        };
-        // Dropped here, where no guard is held.
-        drop(
-            self.subscriptions
-                .remove_if(map_name, |_, index| index.len() == 0),
-        );
-        let any = removed.any();
-        removed.detach();
-        any
+        self.remove_from(map_name, connection_id, |index| {
+            Some(index.remove(&id, |sub| which(sub)))
+        })
     }
 
     /// Removes all subscriptions for a disconnected connection, registered or
-    /// only reserved.
+    /// only reserved, and everything it follows.
     pub fn unregister_by_connection(&self, conn_id: ConnectionId) {
         let mut reservations = self.reservations.lock();
         reservations.retain(|(_, connection, _), _| *connection != conn_id);
-        self.remove_everywhere(|index| {
-            index
-                .holds_connection(conn_id)
-                .then(|| index.remove_connection(conn_id))
-        });
+        for map_name in self.listed_maps(conn_id) {
+            self.remove_from(&map_name, conn_id, |index| {
+                Some(index.remove_connection(conn_id))
+            });
+        }
         drop(reservations);
     }
 
-    /// Runs `remove` on every map's index and drops the entries that hold no
-    /// subscription any more. Returns whether it removed one.
-    fn remove_everywhere(&self, remove: impl Fn(&MapIndex) -> Option<Removed>) -> bool {
-        let mut removed = Vec::new();
-        // Kept past the registry's guards, and dropped before the windows are
-        // detached: an emptied index takes its reverse index with it.
-        let mut emptied = Vec::new();
-        // The order is the outer shard guard, then the index's structure, then
-        // its connection set; `remove` must not call the registry's
-        // `subscribers()`, which would wait on the shard guard held here.
-        self.subscriptions.retain(|_, index| {
-            removed.extend(remove(index));
-            let stays = index.len() > 0;
-            if !stays {
-                emptied.push(Arc::clone(index));
+    /// Runs `remove`, which takes something of `connection_id` out, on the index
+    /// of `map_name`; takes the map off the connection's list once the connection
+    /// has nothing in it, and drops the map's entry once it has no receiver.
+    /// `None` of `remove` says that it found nothing to take. Returns whether a
+    /// subscription was removed.
+    fn remove_from(
+        &self,
+        map_name: &str,
+        connection_id: ConnectionId,
+        remove: impl FnOnce(&MapIndex) -> Option<Removed>,
+    ) -> bool {
+        // The outer read guard must be gone before the outer `remove_if` below,
+        // which takes the write lock of the same shard: DashMap shard locks are
+        // not reentrant.
+        let removed = {
+            let Some(index) = self.subscriptions.get(map_name) else {
+                return false;
+            };
+            #[cfg(test)]
+            self.visited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(removed) = remove(&index) else {
+                return false;
+            };
+            if !index.holds_connection(connection_id) {
+                self.maps_of.remove_if_mut(&connection_id, |_, maps| {
+                    maps.remove(map_name);
+                    maps.is_empty()
+                });
             }
-            stays
-        });
-        drop(emptied);
-        let any = removed.iter().any(Removed::any);
-        for removed in removed {
-            removed.detach();
-        }
+            removed
+        };
+        // Dropped here, where no guard is held, and before the windows are
+        // detached: an emptied index takes its reverse index with it.
+        drop(
+            self.subscriptions
+                .remove_if(map_name, |_, index| !index.has_receiver()),
+        );
+        let any = removed.any();
+        removed.detach();
         any
     }
 
@@ -954,10 +1015,11 @@ impl QueryRegistry {
         sub.live_window.reset();
     }
 
-    /// The connections that own a subscription of `map_name`, as one shared
-    /// handle; no registry guard is held once it returns. It carries the owner
-    /// of every subscription whose `register` returned before the call, and no
-    /// connection whose last one's removal did.
+    /// The receivers of `map_name`'s `SERVER_EVENT`s, the connections that own a
+    /// subscription of it or follow it, each once, as one shared handle; no
+    /// registry guard is held once it returns. It carries the connection of every
+    /// `register` and `follow` that returned before the call, and none whose
+    /// removal from both did.
     #[must_use]
     pub(crate) fn subscribers(&self, map_name: &str) -> Arc<Subscribers> {
         self.index(map_name)
@@ -9903,6 +9965,168 @@ mod tests {
                 HashSet::from([t.a]),
                 "{map}"
             );
+        }
+    }
+
+    // ---- The followers of a map (TG-SYNC-006) ----
+
+    /// Whether an event entry of `map` would be enqueued, and whether a replay's
+    /// own-only entry of it for `conn` would.
+    fn enqueues(t: &TwoConnections, map: &str, conn: ConnectionId) -> (bool, bool) {
+        let payload = |key: &str| {
+            Arc::new(ServerEventPayload {
+                map_name: map.to_string(),
+                event_type: topgun_core::messages::ServerEventType::REMOVE,
+                key: key.to_string(),
+                record: None,
+                or_record: None,
+                or_tag: None,
+            })
+        };
+        let clock = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::new(NullDataStore),
+            Vec::new(),
+        ));
+        let event = t.registry.enqueue_fanout(
+            t.registry.admit_fanout(map, "event").expect("admitted"),
+            payload("event"),
+            None,
+            None,
+            Arc::clone(&t.conns),
+            Arc::clone(&clock),
+        );
+        let own = t.registry.enqueue_own_confirm(
+            t.registry.admit_fanout(map, "own").expect("admitted"),
+            payload("own"),
+            (conn, make_timestamp()),
+            Arc::clone(&t.conns),
+            clock,
+        );
+        (event, own)
+    }
+
+    /// The receivers of a map are the owners of its queries and its followers,
+    /// each once; a map stays entered while it has either, and an unsubscribe
+    /// leaves the followers.
+    #[tokio::test]
+    async fn a_maps_receivers_are_its_queries_owners_and_its_followers() {
+        let mut t = TwoConnections::new();
+        let receivers = |t: &TwoConnections| {
+            let ids = t.warm("m").connection_ids.clone();
+            t.index("m").assert_consistent();
+            ids
+        };
+        t.registry.follow("m", t.a);
+        assert_eq!(receivers(&t), HashSet::from([t.a]));
+        t.registry.follow("m", t.a);
+        assert_eq!(t.index("m").len(), 0, "a follower is no query");
+
+        t.register(t.a, "qa", "m");
+        t.register(t.b, "qb", "m");
+        assert_eq!(receivers(&t), HashSet::from([t.a, t.b]));
+        assert_eq!(t.deliver("m"), (ids(["qa"]), ids(["qb"])));
+
+        assert!(t.registry.unregister(t.b, "qb"));
+        assert_eq!(receivers(&t), HashSet::from([t.a]));
+        assert!(t.registry.unregister(t.a, "qa"));
+        assert_eq!(receivers(&t), HashSet::from([t.a]), "still a follower");
+        assert!(!t.registry.holds_subscription("m"));
+        assert_eq!(t.deliver("m"), (ids([]), ids([])), "no query work");
+
+        t.registry.follow("m", t.b);
+        assert_eq!(receivers(&t), HashSet::from([t.a, t.b]));
+        t.register(t.b, "again", "m");
+        t.registry.unregister_by_connection(t.b);
+        assert_eq!(receivers(&t), HashSet::from([t.a]));
+        t.registry.unregister_by_connection(t.a);
+        assert!(t.registry.subscriptions.is_empty(), "no entry is left");
+        assert!(t.registry.maps_of.is_empty(), "no list is left");
+    }
+
+    /// A write of a map with followers only is fanned out; a replay, which is
+    /// owed to live queries alone, puts no entry on a lane for it.
+    #[tokio::test]
+    async fn a_map_with_followers_only_fans_out_writes_and_no_replay() {
+        let t = TwoConnections::new();
+        assert_eq!(enqueues(&t, "nobodys", t.a), (false, false));
+        t.registry.follow("followed", t.a);
+        assert_eq!(enqueues(&t, "followed", t.a), (true, false));
+        t.register(t.a, "q", "queried");
+        assert_eq!(enqueues(&t, "queried", t.a), (true, true));
+        t.registry.fence_lanes().await;
+    }
+
+    /// An unsubscribe and a disconnect visit the maps their connection queries or
+    /// follows, and none of the others the node holds.
+    #[tokio::test]
+    async fn the_removals_visit_no_map_of_other_connections() {
+        let t = TwoConnections::new();
+        let visits = |what: &str, most: usize, f: &dyn Fn()| {
+            let before = t
+                .registry
+                .visited
+                .load(std::sync::atomic::Ordering::Relaxed);
+            f();
+            let seen = t
+                .registry
+                .visited
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before;
+            assert!(seen <= most, "{what} visited {seen} maps, not {most}");
+        };
+        for n in 0..10_000 {
+            t.registry.follow(&format!("others-{n}"), t.a);
+        }
+        t.registry.follow("m", t.b);
+        t.register(t.b, "q", "m");
+        t.register(t.b, "q", "n");
+        visits("an unsubscribe", 2, &|| {
+            assert!(t.registry.unregister(t.b, "q"));
+        });
+        visits("a second unsubscribe", 1, &|| {
+            assert!(!t.registry.unregister(t.b, "q"));
+        });
+        visits("a disconnect", 1, &|| {
+            t.registry.unregister_by_connection(t.b);
+        });
+        assert_eq!(t.registry.subscriptions.len(), 10_000);
+        assert_eq!(
+            t.registry.maps_of.len(),
+            1,
+            "the ended connection has no list"
+        );
+    }
+
+    /// A follower entered while another connection takes the last receiver out,
+    /// and with it the map's entry, stays entered.
+    #[test]
+    fn a_follower_entered_during_a_removal_is_not_lost() {
+        let t = TwoConnections::new();
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for round in 0..5_000 {
+            assert!(
+                std::time::Instant::now() < bound,
+                "round {round} after 60 s"
+            );
+            t.registry.follow("m", t.a);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    barrier.wait();
+                    t.registry.unregister_by_connection(t.a);
+                });
+                barrier.wait();
+                t.registry.follow("m", t.b);
+            });
+            assert_eq!(
+                t.registry.subscribers("m").connection_ids,
+                HashSet::from([t.b]),
+                "round {round}"
+            );
+            t.registry.unregister_by_connection(t.b);
+            assert!(t.registry.subscriptions.is_empty(), "round {round}");
+            assert!(t.registry.maps_of.is_empty(), "round {round}");
         }
     }
 

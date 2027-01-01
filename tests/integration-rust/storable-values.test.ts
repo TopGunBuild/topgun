@@ -70,10 +70,6 @@ describe('Integration: a Date is the same for every client (TG-VAL-001)', () => 
     const live = b.query<Row>(MAP, filter);
     live.subscribe(() => undefined);
     await live.whenSettled();
-    // The server tells a client only of the maps it has a query on, from the time it has it.
-    const listQuery = b.query(LIST, {});
-    listQuery.subscribe(() => undefined);
-    await listQuery.whenSettled();
     const [mapOfB, listOfB] = [b.getMap<string, Row>(MAP), b.getORMap<string, Row>(LIST)];
 
     const [mapOfA, listOfA] = [a.getMap<string, Row>(MAP), a.getORMap<string, Row>(LIST)];

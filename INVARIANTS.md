@@ -3187,14 +3187,16 @@ weaker than a test.
   `ac2_untouched_legacy_ortombstones_never_prune_eligible` is the test that keeps the gap harmless.
 - **Statement (epoch vs snapshot):** every covering epoch conveyed or marked delivered in an OR sync
   round — root, bucket and leaf, durable path and fallback — is ≤ the round epoch fixed at that
-  round's `ORMapSyncInit`, and a root served from a session is ≤ that session's build epoch. A cached
-  session older than the live epoch is rebuilt on `ORMapSyncInit`, so the delivered cursor advances
+  round's `ORMapSyncInit`, and a root served from a session is ≤ that session's build epoch. Every
+  `ORMapSyncInit` builds a fresh session, as an LWW `SyncInit` does, so a root lacks nothing its
+  connection was sent as an event before the init, and the delivered cursor advances
   at least once per epoch advance; a bucket request never rebuilds, so a walk keeps its snapshot. A
   continuation request on a connection with no open round conveys no epoch and delivers nothing.
   `ORMAP_PUSH_DIFF` conveys no covering epoch and marks nothing delivered. **Precondition:** OR sync
   rounds on one (map, connection) do not overlap: no second ORMapSyncInit for a map is sent while
-  that map's walk on the same connection is in flight (first-party TS client: one init per map per
-  connection, SyncEngine.startMerkleSync on !wasAuthenticated; soak tracker: serial). **Known
+  that map's walk on the same connection is in flight (first-party TS client: one init per OR-Map and
+  connection, at admission (`SyncEngine.startMerkleSync` on `!wasAuthenticated`) or when the map is
+  opened (`SyncEngine.registerMap`), `TG-SYNC-006` (a); soak tracker: serial). **Known
   limit:** a client that overlaps rounds can have an old walk's leaf replies confirm the newer
   round's epoch; tracker TODO-730.
 - **Statement (drained walk):** a client confirms a map's covering epoch only when the walk that
@@ -3220,11 +3222,15 @@ weaker than a test.
   confirms nothing (fail closed). An epoch reported while the map loads, is being reset or owes a
   storage entry (`TG-SYNC-004` (g)) waits, the highest of them, and is confirmed once nothing is owed;
   a lost connection and a full resync drop it. **An OR-Map's sync init** is sent once per connection,
+  at admission or, for a map opened later, when the map is opened; in both cases
   after the held-map snapshot is taken or has failed, once the read of the stored ops has answered or
   failed (a full resync must know the pending ones, or it drops the tombstone that keeps an add of
   theirs removed) and once the map's load has ended, each map for itself; a map whose load never ends
   is not synced, nor is any OR-Map while that read has not ended, and the device then confirms no
-  epoch. A storage that does not open ends that read as a failed one (`TG-SYNC-004` (f)): the
+  epoch. A map opened after the snapshot joins the held maps with coverage 0 before its init goes
+  out, so no epoch is confirmed until its walk has drained too; one confirmed before stands, because
+  such a map is new and empty. The held maps of a lost connection are not used on the next. A storage
+  that does not open ends that read as a failed one (`TG-SYNC-004` (f)): the
   OR-Maps are synced and shown, but nothing is stored, so the device confirms no epoch then either;
   while the open runs, the read has not ended. **A full
   resync** drops what the map held before that init, in memory and on disk, and keeps what came after
@@ -3271,7 +3277,7 @@ weaker than a test.
   in-memory fallback (`MerkleSyncManager::aggregate_lww_root_hash` / `aggregate_ormap_root_hash` /
   `aggregate_lww_buckets` / `aggregate_ormap_buckets`, `merkle_sync.rs`); in `sync.rs`, the session
   registry's per-(map, connection) round epoch (`round_epoch` / `set_round_epoch`) and per-session
-  `epoch_at_build`, the stale check in `handle_ormap_sync_init`, the cap applied by
+  `epoch_at_build`, the forced build in `handle_ormap_sync_init`, the cap applied by
   `covering_epoch` to every continuation response of `handle_ormap_merkle_req_bucket`, and the leaf
   loops returning an error when a `store.get` fails; tag admissibility (`or_tag_refusal` /
   `admit_or_tags`, `crdt.rs`, and HLC node-id validation). Client: the per-map walk state and
@@ -3286,6 +3292,7 @@ weaker than a test.
   Rust, epoch vs snapshot (`service/domain/sync.rs`) —
   `ormap_sync_init_epoch_never_postdates_cached_session`,
   `repeated_ormap_sync_init_advances_delivered_per_epoch_advance`,
+  `a_second_or_sync_init_is_answered_from_a_fresh_snapshot`,
   `ormap_push_diff_neither_conveys_nor_delivers_an_epoch`,
   `ormap_leaf_request_fails_when_a_key_cannot_be_read`, and the simulation test
   `partial_walk_never_confirms_a_tombstone_in_a_skipped_subtree` (`sim/tombstone_gc_proof.rs`).
@@ -3323,6 +3330,10 @@ weaker than a test.
   `a diff response still being stored when the connection is lost pushes and confirms nothing`;
   and in `packages/client/src/__tests__/SyncEngine.test.ts`,
   `a sync start still enumerating held maps when the connection is lost sends no sync init afterwards`.
+  TS, a map opened late (`packages/client/src/__tests__/openMapSync.test.ts`, describe
+  `the confirmed epoch and an OR-Map opened late`; shown red with an init that goes out without its
+  map in the held ones, with the epoch of the map that drained last instead of the lowest, and with an
+  epoch confirmed before the walk has drained).
   TS, the waiting epoch, the init and the full resync
   (`packages/client/src/__tests__/orMapStoredState.test.ts`, describes
   `the covering epoch of a map that owes`, `the sync init and the full resync` and
@@ -4099,6 +4110,95 @@ weaker than a test.
   `QUERY_SUB`, answered `QUERY_FAILED` (`TG-LIVE-006`), and a refused search, answered with an
   error (`TG-SRCH-001`).
 
+### TG-SYNC-006: A map a client has open holds what the server has, and gets every change
+
+- **Scope:** the TS client (`SyncEngine`) on a WebSocket connection to a single (non-cluster) server,
+  for each map it has open, LWW or OR: one opened with `getMap` or `getORMap`, and every OR-Map the
+  device has stored, which the client opens itself at each connection. The server's followers
+  (`QueryRegistry::follow`) and its two sync init handlers.
+- **Statement:**
+  - (a) *One request.* The client sends one sync init for the map: at the admission of the connection,
+    or in the step that opens the map if that is later. An OR init still waits for the held-map
+    snapshot, the op log and the map's load (`TG-MRK-002`). An init the transport did not take is sent
+    on the next connection.
+  - (b) *Follow, then read.* The server makes the connection a follower of the map before it reads
+    anything for the answer. A second init enters no second follower, an init without a connection and a
+    refused one (`TG-AUTHZ-001`) none. A follower ends with its connection, at the latest when the last
+    request in flight has ended (`TG-WS-005`).
+  - (c) *Every change.* Every change of a value that is applied after that is sent to the follower as a
+    `SERVER_EVENT`, once however many queries of the map the connection has, or its connection ends
+    (`TG-LIVE-003`, `TG-LIVE-004`); the writer's own change is covered by its acknowledgement.
+
+  So once the walk has drained, the map holds the server's state. Why there is no gap: a write is
+  applied, also in the write buffer the snapshot reads, before it asks for the map's receivers
+  (`TG-FAN-001`). If it asks after the follower was entered, it is delivered. If it asks before, it was
+  applied before that, and so before the snapshot. A change that comes both ways is harmless: LWW
+  merges by stamp, OR by tag.
+- **Gaps, tracked by TODO-1274:**
+  - (i) a sync request that is refused (the transient 429 of a full inbox or of the op budget), times
+    out or fails is not sent again, and its part of the map is missing until the next connection;
+  - (ii) an LWW leaf leaves out a record that cannot be read;
+  - (iii) an LWW leaf read before a remove and delivered after its event brings the key back;
+  - (iv) a remove that a device hands back with `ORMAP_PUSH_DIFF` sends no event.
+- **Not claimed:**
+  - An LWW key the device has stored that was removed while the client was not connected, or before (b)
+    on this connection: it stays on the device (TODO-736; `TG-LWW-002`).
+  - A REMOVE of another client delivered after the device's own newer PUT of the key was acknowledged:
+    it takes the key off the device until the next connection (TODO-918; `TG-LWW-001`, Not claimed 5).
+  - The time between the opening and the end of the first walk, and any sign for it.
+  - The deletion of a tenant (`TG-TEN-002`) and the write-back of an embedding, which send no event: a
+    connected client keeps the deleted rows, and sees the written-back record at its next walk.
+  - HTTP `/sync`, which drops both inits and brings no changes of maps (`TG-LWW-001`, Not claimed 8).
+    A cluster: whether a change applied on another node reaches a follower.
+  - A server without followers (2.x) with this client: a map opened late gets its content, and changes
+    only while a live query is on it. A 2.x client with this server: a map opened before the connection
+    is followed; one opened later is not asked for.
+  - A policy that changes while a client follows a map (`TG-AUTHZ-001`, Stated limits), and a write
+    that was refused after it had changed memory (TODO-992).
+  - A way to close a map, or a limit on how many a connection follows.
+- **Maintaining code:** `service/domain/sync.rs` — `follow`, `handle_sync_init`,
+  `handle_ormap_sync_init`, `SyncSessionRegistry`; `service/domain/query.rs` — `QueryRegistry::follow`,
+  `has_receiver`, `subscribers`, `remove_from`, `unregister_by_connection`; `query/sub_index.rs` —
+  `MapIndex::follow`, `has_receiver`, `remove_connection`; `service/domain/crdt.rs` —
+  `broadcast_server_event`; `packages/client/src/SyncEngine.ts` — `registerMap`, `startMerkleSync`,
+  `syncLwwMap`, `syncOrMap`, `askedMaps`, `handleConnectionLost`.
+- **Enforcing test:** `a_write_around_a_sync_init_is_in_its_snapshot_or_delivered`,
+  `a_second_or_sync_init_is_answered_from_a_fresh_snapshot`,
+  `a_connection_that_sent_a_sync_init_receives_the_maps_events_once`,
+  `a_refused_sync_init_follows_nothing`, `a_disconnect_touches_no_other_connections_sessions`
+  (`service/domain/sync.rs`); `a_maps_receivers_are_its_queries_owners_and_its_followers`,
+  `a_map_with_followers_only_fans_out_writes_and_no_replay`,
+  `the_removals_visit_no_map_of_other_connections`,
+  `a_follower_entered_during_a_removal_is_not_lost` (`service/domain/query.rs`);
+  `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower`
+  (`network/handlers/websocket.rs`); the simulation test
+  `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`); on the client
+  `packages/client/src/__tests__/openMapSync.test.ts` and `packages/react/src/__tests__/openMaps.test.tsx`;
+  over a real server `tests/integration-rust/open-map.test.ts`. The table below names the mutants
+  each was shown red on.
+- **Violation consequence:** a map stands still or stays empty while the client reports `CONNECTED`; an
+  app that writes back what it read there overwrites newer values.
+- **Discovered by:** TODO-1272 (a map opened on an open connection was never asked for, and a map
+  without a live query got no changes); SPEC-485.
+- **Status:** decided, **enforced** within the gaps above.
+
+| Enforcer | What it covers | Where it runs |
+|----------|----------------|---------------|
+| `a_write_around_a_sync_init_is_in_its_snapshot_or_delivered` (`sync.rs`) | (b), (c), order forced with a hook on either side of the snapshot's build, LWW and OR: a write before the init, before the snapshot, before the answer and after it is in the snapshot or delivered. Shown red on the tree without followers and on the one that follows after the snapshot is built | CI (`cargo test`) |
+| `a_second_or_sync_init_is_answered_from_a_fresh_snapshot` (`sync.rs`) | (b): a second OR init at an unchanged epoch shows an add made since the first. Shown red on the tree that rebuilds a session only when the epoch moved | CI (`cargo test`) |
+| `a_connection_that_sent_a_sync_init_receives_the_maps_events_once` (`sync.rs`) | (c): the receivers of a write — a connection that only asked, once also after a second init and beside a query; not the writer; nobody for an init without a connection. Shown red on the trees where only the LWW init follows, that send to the queries' owners and then to the followers, and that send to the writer | CI (`cargo test`) |
+| `a_refused_sync_init_follows_nothing` (`sync.rs`) | (b): an init the policy refuses enters no follower. A guard: the check runs before the handler | CI (`cargo test`) |
+| `a_maps_receivers_are_its_queries_owners_and_its_followers` (`query.rs`) | the receivers through every order of `follow`, `register`, unsubscribe and disconnect; a follower is no query; nothing is left at the end. Shown red on the trees without the clean-up, that drop the entry with the last query, that keep a map on its connection's list, and whose `follow` leaves the cached set | CI (`cargo test`) |
+| `a_map_with_followers_only_fans_out_writes_and_no_replay` (`query.rs`) | the two enqueue decisions. Shown red on the tree whose write asks for a query and on the one whose replay asks for a receiver | CI (`cargo test`) |
+| `the_removals_visit_no_map_of_other_connections` (`query.rs`) | an unsubscribe and a disconnect beside 10,000 maps others follow visit only their connection's own. Shown red on the tree whose removals walk every entry | CI (`cargo test`) |
+| `a_follower_entered_during_a_removal_is_not_lost` (`query.rs`) | the race between `follow` and the removal of the emptied entry, 5,000 rounds. Shown red on the tree that enters the follower after it released the entry's guard | CI (`cargo test`) |
+| `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower` (`websocket.rs`) | (b): over a real socket, an LWW and an OR init whose handlers run after their connection was released, closed by the client or cancelled, leave no follower. Shown red on the tree without the second release | CI (`cargo test`) |
+| `a_disconnect_touches_no_other_connections_sessions` (`sync.rs`) | the end of a connection waits for no other connection's sessions. Shown red on the tree that walks all sessions | CI (`cargo test`) |
+| `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`) | (b), (c) on the in-memory trees: a map opened under a writer, with the other nodes partitioned, ends as stored; so does one on a node that was killed and started again. Its events are applied after the walk, so gap (iii) is not covered. Shown red on the tree without an OR follower | CI (`cargo test --test simulation`) |
+| `openMapSync.test.ts` (`packages/client/src/__tests__`) | (a): one init per map and connection, opened before, in the listeners of, during and after the admission, and again after a reconnect; an init not taken goes on the next connection; the epochs of `TG-MRK-002`. Shown red on the trees whose `registerMap` does not ask, without the mark, that clear the mark at the sync start, that keep the marks or the held maps over the loss | CI (`pnpm test`) |
+| `openMaps.test.tsx` (`packages/react/src/__tests__`) | a page mounted on an open connection, left and entered again. Shown red on the tree whose `registerMap` does not ask | CI (`pnpm test`) |
+| `open-map` (`tests/integration-rust`) | end to end, LWW and OR, over the in-memory store and RocksDB: no query, a late opening, a late query, a query closed and opened again, a writer that does not pause, a reconnect. Every case shown red on the build before followers | CI (`pnpm test:integration-rust`) |
+
 ### TG-AUTHZ-001: A client operation that names a map or a topic is authorized against it, and a journal event reaches a principal only for a map it may read
 
 - **Scope:** the server binary's operation pipeline (which always installs the authorization layer,
@@ -4131,9 +4231,10 @@ weaker than a test.
   subscription of that id — another connection's, or none, is a no-op with the same empty answer.
   (5) A lock is released only by the connection holding it, with its fencing token; another
   connection, or a caller with no connection, gets the same `success: false` as a wrong token.
-  (6) A live data event (`ServerEvent`) of a map reaches only the connections holding a query
-  subscription on that map — which was authorized as a read of it when made — and never the
-  connection that wrote it: the CRDT write path and the OR-Map push-diff path both send through
+  (6) A live data event (`ServerEvent`) of a map reaches only the map's receivers — the connections
+  holding a query subscription on that map and its followers (`TG-SYNC-006`), whose `QuerySubscribe`,
+  `SyncInit` or `ORMapSyncInit` was authorized as a read of it when made; a refused one enters
+  nobody — and never the connection that wrote it: the CRDT write path and the OR-Map push-diff path both send through
   `broadcast_server_event`. Not a live event, though the same frame: the `OR_REMOVE` that answers a
   connection's accepted add (`TG-OR-009` (e)). It goes to the sender of an admitted write only and
   carries nothing but the map, key and tag of that write; whether the principal may read the key is
@@ -4165,8 +4266,9 @@ weaker than a test.
   lock name would refuse clients whose policies name only maps. A connection that
   reconnects is a new holder: its old lock is freed by the disconnect cleanup or its TTL, not
   released by the new connection. A subscription that names a map (`QuerySubscribe`, `SearchSubscribe`,
-  `HybridSearchSubscribe`, `JournalSubscribe`, `TopicSubscribe`) is authorized when it is made; a
-  later policy change does not revoke it. Record-level policy conditions are evaluated against no
+  `HybridSearchSubscribe`, `JournalSubscribe`, `TopicSubscribe`, and the follower a `SyncInit` or an
+  `ORMapSyncInit` enters, `TG-SYNC-006`) is authorized when it is made; a later policy change does not
+  revoke it, so the connection keeps getting what it subscribed to until it ends (TODO-1283). Record-level policy conditions are evaluated against no
   record on every read path — `Search`, `VectorSearch` and the journal alike — so a comparison with
   `data` is unknown there (`TG-AUTHZ-003`): it filters nothing and opens nothing. The resolver list is always empty, so
   `ListResolvers` without a map has nothing to filter. The journal decides without waiting
@@ -4204,7 +4306,7 @@ weaker than a test.
 - **Violation consequence:** a client reads or changes data of a map the policy denies it — every
   mutation of every map through the journal, a denied map's vectors, its resolvers, a denied
   counter — or takes another client's lock away, or stops or takes over another client's live
-  subscription, or receives the records written to a map it holds no subscription on.
+  subscription, or receives the records written to a map it neither queries nor follows.
 - **Discovered by:** the TODO-859/861 research; TODO-876; TODO-879; TODO-882.
 - **Status:** decided, **enforced**.
 
@@ -5053,12 +5155,13 @@ weaker than a test.
   applied, a replay's own-only entry after every write of the key applied before the replay's check
   and before every later one. An applied write is enqueued for fan-out, under its key's writer, when
   after its apply its key has a pending lane entry (one enqueued whose delivery has not returned) or
-  its map holds a query subscription; the pending entry is read first; a replay's own-only entry is
-  enqueued on the same condition. No such write is left without fan-out, except by a lane-consumer
-  panic, which disconnects the map's query holders (`fanout_failed`). A write, or a replay due a
+  its map has a receiver: a query subscription or a follower (`TG-SYNC-006`); the pending entry is
+  read first. A replay's own-only entry, which serves live queries alone, is enqueued when its key has
+  a pending entry or its map holds a query subscription. No such write is left without fan-out, except by a lane-consumer
+  panic, which disconnects the map's receivers (`fanout_failed`). A write, or a replay due a
   cover stamp, is refused with the transient `429 Overloaded` before it changes anything when its
   key has at least 1024 pending entries, or when, at its admission, its key has a pending entry or
-  its map holds a query subscription and its lane is at its entries or bytes bound (16 384 entries,
+  its map has a receiver and its lane is at its entries or bytes bound (16 384 entries,
   64 MiB). Every client write and expiry removal takes a lane ticket under its key's writer before
   its stamp and its apply, and such a replay before its cover stamp, and gives it back when its
   entry is consumed or when it is not enqueued. `fence_lanes` resolves once every ticket taken
@@ -5071,22 +5174,27 @@ weaker than a test.
   enqueue reads the key's pending count under it before it reads the subscription registry, and the
   consumer lowers the count under it after the delivery's last read of the registry. A delivery
   takes its map's candidates (`TG-LIVE-005`) as shared handles and holds no guard after; a
-  `SERVER_EVENT`'s targets are the map's connections, kept as one shared set that a change clears
-  only when a connection's first query on the map comes or its last one goes. Both carry every
-  subscription whose `register` returned before the read and none whose removal did. Admission reads
-  one atomic, the map's count of subscriptions, and takes no lock of the map's index. **Lock
+  `SERVER_EVENT`'s targets are the map's receivers, each connection once, kept as one shared set
+  that a change clears only when a connection becomes a receiver of the map or ceases to be one. Both
+  carry every subscription whose `register`, and the set every follower whose `follow`, returned before
+  the read, and none whose removal did. Admission reads two atomics, the map's counts of subscriptions
+  and of followers, and takes no lock of the map's index. A map's entry goes with its last query and
+  last follower. The registry lists, per connection, the maps it queries or follows; an unsubscribe and
+  a disconnect go by that list and visit no other map. **Lock
   order**, of the lanes, the registry (`QueryRegistry`: the outer guard of its maps), a map's index
   (`s`, its structure; `conns`, its connection set; `tracking`, the shards of its reverse index),
   the windows and the snapshot buffers: `lane < buffer < outer guard < s < conns`, and `outer guard
   < window < tracking shard`. The `s`/`conns` branch and the `window`/`tracking` branch are never
-  held together. The registry's reservation lock (`TG-LIVE-006`) comes first: `reservation <
+  held together. A connection's list of maps is a leaf under `outer guard`: it is changed under the
+  outer guard of the map it gains or loses, and copied out before a removal visits its maps. The
+  registry's reservation lock (`TG-LIVE-006`) comes first: `reservation <
   buffer < outer guard < s < conns`; it is taken only by `reserve`, `register_reserved`,
   `unregister`, `unregister_by_connection` and a reservation guard's drop, none of them under
   another lock of this list or a lane or stage lock, and the public `register` does not take it.
-  Under a lane lock only an outer read guard and the load of the count are taken; a
+  Under a lane lock only an outer read guard and the loads of the two counts are taken; a
   delivery holds no lane lock. Under a buffer lock the close takes the fold's window and shard locks
-  and, after them, outer and `s`. `register` and the removals hold the outer guard across the change
-  of `s`; every other reader or change of an index clones its handle and releases the outer guard
+  and, after them, outer and `s`. `register`, `follow` and the removals hold the outer guard across the
+  change of `s`; every other reader or change of an index clones its handle and releases the outer guard
   first. `s` is never read-locked twice on one thread; a fill of the connection set holds `s` for
   reading from the read of the counts until the set is stored. The subscriptions a removal takes
   out, the connection set it clears and the index of a map it empties are dropped, and the windows
@@ -5119,11 +5227,11 @@ weaker than a test.
     window's staged deltas follow its applies (`TG-LIVE-001`(b)).
   - Entries queued when the process stops: they are discarded (the writes are durable; their
     subscribers reconnect).
-  - A per-map share of a lane: one subscribed map whose fan-out is slow can fill lane *i*, and
-    then every write on lane *i* to a map with a subscription, or to a key with a pending entry, is
-    refused — also on a map whose last subscription has just left.
+  - A per-map share of a lane: one map with receivers whose fan-out is slow can fill lane *i*, and
+    then every write on lane *i* to a map with a receiver, or to a key with a pending entry, is
+    refused — also on a map whose last receiver has just left.
     `topgun_fanout_lane_refusals_total{lane}` shows which lane refuses.
-  - That only matching writes take lane entries: every write of a map that holds a subscription is
+  - That only matching writes take lane entries: every write of a map that has a receiver is
     enqueued, so non-matching writes can fill a lane (a superset pre-check at admission is
     TODO-1062).
   - A subscribe's latency bounded by its own map's fan-out: `fence_lanes` waits on every lane,
@@ -5142,8 +5250,8 @@ weaker than a test.
     as for every transient refusal.
 - **Maintaining code:** `service/domain/fanout_lane.rs` (`FanoutLanes`, `LaneTicket`, the
   consumer, the fence); `service/domain/query.rs` — `QueryRegistry::admit_fanout`,
-  `admit_fanout_many`, `enqueue_fanout`, `enqueue_own_confirm`, `fence_lanes`, `holds_subscription`, `subscribers`,
-  `register`, `unregister`, `remove_if_same`, `unregister_by_connection`, and the fence in
+  `admit_fanout_many`, `enqueue_fanout`, `enqueue_own_confirm`, `fence_lanes`, `holds_subscription`, `has_receiver`, `subscribers`,
+  `register`, `follow`, `remove_from`, `unregister`, `remove_if_same`, `unregister_by_connection`, and the fence in
   `subscribe_tail`; `query/sub_index.rs` (`MapIndex`: the count, the connection set, the
   candidates, the removals);
   `service/domain/crdt.rs` — `apply_op_under_writer`, `cover_replay` and `handle_expire_record`;
@@ -5160,7 +5268,8 @@ weaker than a test.
   `the_lane_bounds_hold_for_a_pending_key_after_the_last_unsubscribe`,
   `the_lane_threads_end_once_the_registry_is_dropped`,
   `every_lane_series_is_registered_at_zero_and_a_fence_is_observed`,
-  `a_node_shed_runs_with_no_window_lock_held`. Each was shown red on the
+  `a_node_shed_runs_with_no_window_lock_held`; the receivers and the connections' lists, by the tests
+  `TG-SYNC-006` names. Each was shown red on the
   mutant the table below names.
 - **Violation consequence:** a subscriber receives one key's changes out of order and ends on an
   older value; a write is left without fan-out and its subscribers hold a stale row; a write
@@ -5673,14 +5782,15 @@ weaker than a test.
 ### TG-LIVE-003: A client connection that loses a live event it is owed is disconnected at that loss
 
 - **Scope:** the live events a client connection is owed on one node: an OR-Map `SERVER_EVENT`
-  (`OR_ADD`, `OR_REMOVE`) sent by `broadcast_server_event` (to the connections holding a query on
-  the map), a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by `search::send_to_connection`, and a
+  (`OR_ADD`, `OR_REMOVE`) sent by `broadcast_server_event` (to the map's receivers: the connections
+  that query it or follow it, `TG-SYNC-006`), a `SEARCH_UPDATE` / `HYBRID_SEARCH_UPDATE` sent by
+  `search::send_to_connection`, and a
   `HYBRID_SEARCH_RESP` of a notifier pass sent by `SearchService::send_answer` (not the first answer
   to a subscribe). A **loss** is an owed event that was not enqueued because the connection's outbound
   queue was full, because more than 16 MiB of answers to live hybrid searches would wait for the
   connection (`TG-SRCH-002` (g); its cause is `channel_full` too, although the queue has room),
   because it could not be encoded, or because the fan-out lane's delivery of its write panicked
-  (`TG-FAN-001`; every connection holding a query on the write's map loses it). A `QUERY_UPDATE` and
+  (`TG-FAN-001`; every receiver of the write's map loses it). A `QUERY_UPDATE` and
   an LWW `SERVER_EVENT` (`PUT`, `REMOVE`) are out of scope (`TG-LIVE-004`) but for these causes: a
   lane panic (`fanout_failed`), a `SERVER_EVENT` that cannot be encoded and a re-snapshot whose scan
   fails or whose frame cannot be encoded (`encode_failed`), which disconnect as a loss does; and an
@@ -5809,7 +5919,8 @@ weaker than a test.
 ### TG-LIVE-004: A live query's update owed to a slow client is folded or re-snapshotted, never lost silently and never a disconnect; an LWW map event is folded, or lost only with a disconnect
 
 - **Scope:** the `QUERY_UPDATE`s `QueryRegistry::deliver_mutation` owes a client connection on one
-  node, the LWW `SERVER_EVENT`s (`PUT`, `REMOVE`) `broadcast_server_event` owes it, the
+  node, the LWW `SERVER_EVENT`s (`PUT`, `REMOVE`) `broadcast_server_event` owes it as a receiver of
+  the map, by a query or as a follower (`TG-SYNC-006`), the
   connection's delta stage (`network/delta_stage.rs`), and the re-snapshots of its live queries.
   OR-Map `SERVER_EVENT`s and live-search updates stay under `TG-LIVE-003`.
 - **Statement:**
@@ -8807,7 +8918,7 @@ weaker than a test.
   (non-cluster) server; the server's REMOVE fan-out (`apply_single_op`, `handle_expire_record`,
   `broadcast_server_event`).
 - **Statement:** the server broadcasts an LWW REMOVE (a client's or the expiry sweep's) with no
-  record to every connection subscribed to the map except the writer. The client, unless the key
+  record to every connection that queries or follows the map (`TG-SYNC-006`) except the writer. The client, unless the key
   has a pending local PUT (an op-log PUT neither acknowledged nor refused, or a `recordOperation`
   that has not reached the op log), removes the key's record and Merkle leaf without writing a
   tombstone, notifies listeners once if it held a record, and removes the key from storage — also
@@ -8821,15 +8932,22 @@ weaker than a test.
   the key: the server orders LWW writes by arrival (`TG-KEY-001`) and that PUT has not arrived.
 - **Not claimed:**
   1. The writer itself: it keeps the tombstone of its own remove (TODO-736 (1)).
-  2. Offline or reconnecting clients: the Merkle walk does not remove keys the server lacks
-     (TODO-736).
-  3. A connection with no live query subscription on the map receives no event.
+  2. A key the device has stored that was removed while the client was not connected, or before the
+     server took up its request for the map on this connection (`TG-SYNC-006` (b)): the Merkle walk
+     does not remove keys the server lacks (TODO-736). A client that was connected all the time and
+     opens the map after the remove is such a case.
+  3. A connection that neither follows nor queries the map receives no event.
   4. Older SDKs ignore the event and keep the key.
   5. The acknowledgement race: when B's PUT of the key reached the server *before* the REMOVE but
      B receives the REMOVE before B's `OP_ACK`, B keeps its value while the server holds none;
      nothing heals it until the walk can remove keys (TODO-918). The window is not narrow:
      `OP_BATCH` is acked once, after every op in the batch is applied, and the client flushes all
      its pending ops in one batch, so it lasts as long as the server takes to apply B's batch.
+     The other order: A's REMOVE waits in its lane, B's later PUT of the key is applied and
+     acknowledged, and then the REMOVE reaches B. The PUT is no longer pending and the event carries
+     no stamp, so B forgets its newer value; B's own PUT is not sent to B. The server holds the
+     value, B does not until its next connection's walk. It concerns every map B follows or queries
+     (TODO-918).
   6. A pending PUT kept by this rule, or whose record the restore kept in memory instead of
      merging the stored record, and later permanently `OP_REJECTED` while no server record of the
      key was held during it: the rejection path keeps local values, so B holds a value the server
@@ -8946,6 +9064,10 @@ weaker than a test.
 
   So a record reported `synced` holds the server's value for the key, and after an online write is
   acknowledged the writer's LWW root for a puts-only map equals the server's (`TG-MRK-002`).
+  **Exception:** a key the server has removed (TODO-736). A record the device has stored stays when
+  the remove was applied while the client was not connected, and also when it was applied before the
+  server took up the client's request for the map on this connection — so on a client that was
+  connected all the time, if it opens the map only after the remove.
 - **Not claimed:**
   1. Cluster mode: stamps minted by different nodes and forwarded (`Verbatim`) operations; the
      entries carry a node id each, the behaviour is not claimed.
@@ -9355,8 +9477,8 @@ weaker than a test.
 - **Scope:** the end of `handle_socket` (`network/handlers/websocket.rs`) after its read loop, on every
   way out of that loop (a close frame, the end or an error of the socket, a cancelled token, an
   expired or refused token, the server's shutdown). The session registries are those of
-  `release_session_state` (locks, topics, counters, live queries, journal, live searches and hybrid
-  searches, the frontier's per-connection state) and the owners behind the disconnect observers of
+  `release_session_state` (locks, topics, counters, live queries and the maps the connection follows
+  (`TG-SYNC-006`), journal, live searches and hybrid searches, the frontier's per-connection state) and the owners behind the disconnect observers of
   `ConnectionRegistry::remove` (the sync sessions).
 - **Statement:**
   - (a) What the connection holds is released, and the connection leaves the `ConnectionRegistry`,
@@ -9390,7 +9512,8 @@ weaker than a test.
   `nothing_is_left_of_a_cancelled_connection_with_requests_in_flight`,
   `nothing_is_left_of_a_dropped_connection_with_requests_in_flight`,
   `nothing_is_left_of_a_drained_connection_with_requests_in_flight`,
-  `nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight` (b);
+  `nothing_is_left_of_a_cancelled_connection_with_an_envelope_in_flight`,
+  `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower` (b);
   `a_lock_is_released_while_every_request_slot_is_in_use` (a), (c);
   `a_connection_cancelled_while_it_waits_for_a_permit_releases_its_lock` (a);
   `the_second_release_leaves_another_owner_alone` (only entries of the given id);

@@ -125,22 +125,24 @@ pub(crate) fn value_to_rmpv(v: &Value) -> rmpv::Value {
 /// and returns a point-in-time snapshot. To keep the per-round cost to one
 /// enumeration pass (not one per handler call), each `SYNC_INIT` builds a
 /// fresh session and stores it in [`SyncSessionRegistry`], keyed by
-/// `(map_name, connection_id)`. Every subsequent `MerkleReqBucket` /
+/// connection, then map. Every subsequent `MerkleReqBucket` /
 /// `ORMapMerkleReqBucket` call from the SAME connection reuses that snapshot
 /// without touching storage again. Keying per connection means a peer's
 /// `SYNC_INIT` can only replace its OWN entry — it can never swap a slow
 /// client's in-progress walk snapshot out from under it. Entries are released
 /// when the connection disconnects (wired through
 /// [`ConnectionRegistry::on_disconnect`]), so the cache is bounded by
-/// (live connections × maps synced per connection) and fully drains as
+/// (live connections, and ended ones with a request still in flight, × maps
+/// synced per connection) and fully drains as
 /// connections close — no TTL/LRU that could evict an in-progress session.
 pub struct SyncService {
     merkle_manager: Arc<MerkleSyncManager>,
     record_store_factory: Arc<RecordStoreFactory>,
     connection_registry: Arc<ConnectionRegistry>,
-    /// Standing query subscriptions: a push diff's `OR_ADD` events go only to
-    /// connections subscribed to the map, as the CRDT write path's do. MUST be
-    /// the SAME `Arc` the `CrdtService` and `QueryService` hold.
+    /// The receivers of each map: a sync init enters its connection as a follower
+    /// (TG-SYNC-006), and a push diff's `OR_ADD` events go only to a map's
+    /// receivers, as the CRDT write path's do. MUST be the SAME `Arc` the
+    /// `CrdtService` and `QueryService` hold, and the one the disconnect cleans up.
     query_registry: Arc<QueryRegistry>,
     /// Durable Merkle index: when present, tree-walk handlers resolve
     /// root/buckets/leaf-keys from this index instead of the in-memory manager.
@@ -172,7 +174,7 @@ pub struct SyncService {
     refused_log: &'static RefusedPushLog,
 }
 
-/// Per-`(map_name, connection_id)` cache of materialised Merkle sync sessions.
+/// Cache of materialised Merkle sync sessions, keyed by connection, then map.
 ///
 /// SPEC-325b cached one `MerkleSession` per map so a sync round materialises the
 /// durable trie once. Keying by map name ALONE had two coupled defects: a second
@@ -181,28 +183,36 @@ pub struct SyncService {
 /// entries, so each synced map's full key set stayed resident forever, outside
 /// the eviction-cost accounting (TODO-545).
 ///
-/// Keying by `(map_name, ConnectionId)` isolates each connection's round (a peer
+/// Keying by connection and map isolates each connection's round (a peer
 /// can only replace its OWN entry), and [`Self::release_on_disconnect`] drops a
 /// connection's sessions when it disconnects. The cache is therefore bounded by
-/// (live connections × maps synced per connection) and drains fully as
+/// (live connections, and ended ones with a request still in flight, × maps
+/// synced per connection) and drains fully as
 /// connections close — not by live-connection count alone. No TTL/LRU: an
 /// eviction-based bound could drop an in-progress session under load and re-open
-/// a narrowed TODO-544. `release_on_disconnect` is O(total sessions) (a full
-/// `retain` scan); cheap at demo-tier connection counts — a per-connection
-/// reverse index is tracked as a scale follow-up (see `/sf:todo`).
+/// a narrowed TODO-544.
 ///
-/// Besides the sessions the registry keeps, per `(map_name, ConnectionId)`, the
+/// The outer key is the connection, so a disconnect visits nothing of any other
+/// connection.
+///
+/// Besides the sessions the registry keeps, per connection and map, the
 /// epoch the connection's current OR sync round was fixed at (TG-MRK-002). It is
 /// a SEPARATE map on purpose: the session entry is shared with the LWW kind, so
 /// an LWW `SYNC_INIT` that replaces the session mid-round must not be able to
 /// raise the bound the OR round's remaining responses are capped by.
 #[derive(Default)]
 struct SyncSessionRegistry {
-    sessions: DashMap<(String, ConnectionId), BuiltSession>,
-    /// The value conveyed by the most recent `ORMAP_SYNC_RESP_ROOT` per
-    /// `(map, connection)`. A recorded `None` (the root conveyed no epoch) is
-    /// distinct from an absent entry (no OR sync init ran on this connection).
-    round_epochs: DashMap<(String, ConnectionId), Option<u64>>,
+    connections: DashMap<ConnectionId, ConnectionSessions>,
+}
+
+/// What one connection's sync rounds keep, by map.
+#[derive(Default)]
+struct ConnectionSessions {
+    sessions: HashMap<String, BuiltSession>,
+    /// The value conveyed by the most recent `ORMAP_SYNC_RESP_ROOT` of each map.
+    /// A recorded `None` (the root conveyed no epoch) is distinct from an absent
+    /// entry (no OR sync init ran on this connection).
+    round_epochs: HashMap<String, Option<u64>>,
 }
 
 /// A materialised session together with the frontier epoch read immediately
@@ -225,14 +235,21 @@ impl SyncSessionRegistry {
     /// Returns the cached session for `(map_name, conn_id)` with the epoch it
     /// was built at, if any.
     fn built(&self, map_name: &str, conn_id: ConnectionId) -> Option<BuiltSession> {
-        self.sessions
-            .get(&(map_name.to_string(), conn_id))
-            .map(|entry| entry.value().clone())
+        self.connections
+            .get(&conn_id)?
+            .sessions
+            .get(map_name)
+            .cloned()
     }
 
     /// Inserts (replacing any prior entry) the session for `(map_name, conn_id)`.
     fn insert(&self, map_name: &str, conn_id: ConnectionId, built: BuiltSession) {
-        self.sessions.insert((map_name.to_string(), conn_id), built);
+        let mut connection = self.connections.entry(conn_id).or_default();
+        let replaced = connection.sessions.insert(map_name.to_string(), built);
+        // The replaced session may be the last handle of a large map's leaves:
+        // freed after the guard.
+        drop(connection);
+        drop(replaced);
     }
 
     /// The epoch the current OR sync round of `(map_name, conn_id)` was fixed
@@ -242,30 +259,31 @@ impl SyncSessionRegistry {
     // epoch) and the caller must tell them apart, so they are not flattened.
     #[allow(clippy::option_option)]
     fn round_epoch(&self, map_name: &str, conn_id: ConnectionId) -> Option<Option<u64>> {
-        self.round_epochs
-            .get(&(map_name.to_string(), conn_id))
-            .map(|entry| *entry.value())
+        let connection = self.connections.get(&conn_id)?;
+        connection.round_epochs.get(map_name).copied()
     }
 
     /// Fixes the OR sync round of `(map_name, conn_id)` at `epoch`, replacing
     /// the previous round's value.
     fn set_round_epoch(&self, map_name: &str, conn_id: ConnectionId, epoch: Option<u64>) {
-        self.round_epochs
-            .insert((map_name.to_string(), conn_id), epoch);
+        let mut connection = self.connections.entry(conn_id).or_default();
+        connection.round_epochs.insert(map_name.to_string(), epoch);
     }
 
     /// Drops every session and round epoch belonging to `conn_id`. Invoked on
     /// disconnect via the `ConnectionRegistry` observer so a connection's
     /// sessions do not outlive it.
     fn release_on_disconnect(&self, conn_id: ConnectionId) {
-        self.sessions.retain(|(_, c), _| *c != conn_id);
-        self.round_epochs.retain(|(_, c), _| *c != conn_id);
+        drop(self.connections.remove(&conn_id));
     }
 
     /// Number of cached sessions across all connections (test-only bound check).
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.sessions.len()
+        let connections = self.connections.iter();
+        connections
+            .map(|connection| connection.sessions.len())
+            .sum()
     }
 }
 
@@ -283,9 +301,11 @@ impl SyncService {
         let session_registry = Arc::new(SyncSessionRegistry::default());
         // Release a connection's sessions when it disconnects: the registry's
         // `remove()` is the single disconnect chokepoint the WebSocket handler
-        // funnels through at end-of-life (after draining all in-flight dispatch
-        // tasks), so a connection's sessions are always released and the cache is
-        // bounded by (live connections × maps-per-connection) without a TTL/LRU.
+        // funnels through at end-of-life, and once more after the last request in
+        // flight has ended, so a connection's sessions are always released
+        // (TG-WS-005) and the cache is bounded by the maps per connection, over the
+        // live connections and those that wait for their second release, without a
+        // TTL/LRU.
         {
             let registry = Arc::clone(&session_registry);
             connection_registry
@@ -543,11 +563,10 @@ impl SyncService {
     /// with the frontier epoch read immediately before it was built (on a cache
     /// hit: the value recorded when the cached session was built).
     ///
-    /// When called from `handle_sync_init` the caller passes `force_rebuild =
-    /// true` so a fresh session is always constructed for the start of a new
-    /// sync round. Subsequent bucket handler calls pass `force_rebuild = false`
-    /// and reuse the session built during `SYNC_INIT`, keeping the per-round
-    /// cost to one `enumerate_leaves` pass.
+    /// Both sync inits pass `force_rebuild = true`, so a fresh session is always
+    /// constructed for the start of a new sync round. Subsequent bucket handler
+    /// calls pass `force_rebuild = false` and reuse the session built by the
+    /// init, keeping the per-round cost to one `enumerate_leaves` pass.
     ///
     /// `build_session` uses `tokio::task::block_in_place` internally and MUST
     /// NOT be called from a single-threaded Tokio runtime. This service is
@@ -638,6 +657,19 @@ impl SyncService {
         }
     }
 
+    /// Makes the connection of a sync init a follower of the map (TG-SYNC-006).
+    ///
+    /// ORDERING IS LOAD-BEARING: both sync inits call this before they read
+    /// anything for the answer. A write asks for the map's receivers after its
+    /// apply, so it is delivered to the follower or was applied before it was
+    /// entered, and is then in the snapshot read after. Followed later, a write
+    /// between the two would be in neither.
+    fn follow(&self, map_name: &str, connection_id: Option<ConnectionId>) {
+        if let Some(conn) = connection_id {
+            self.query_registry.follow(map_name, conn);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // LWW handlers
     // -----------------------------------------------------------------------
@@ -659,6 +691,7 @@ impl SyncService {
         payload: messages::SyncInitMessage,
     ) -> Result<OperationResponse, OperationError> {
         let map_name = payload.map_name;
+        self.follow(&map_name, ctx.connection_id);
 
         // Build a fresh session at the start of each sync round so the snapshot
         // reflects the current durable state. force_rebuild=true replaces any
@@ -973,12 +1006,10 @@ impl SyncService {
     ///
     /// `ORMapSyncInit` is a FLAT message: `map_name` is directly on the struct.
     ///
-    /// When a durable index is wired, reuses the `MerkleSession` cached during
-    /// the preceding LWW `SYNC_INIT` (if any) — one `enumerate_leaves` pass covers
-    /// both LWW and OR-Map roots — as long as the frontier epoch has not advanced
-    /// since that session was built; a stale session is rebuilt, and a cache miss
-    /// builds a fresh one. Falls back to the in-memory `MerkleSyncManager`
-    /// aggregate when no durable index is configured.
+    /// When a durable index is wired, builds a fresh `MerkleSession` for the map
+    /// and caches it for the walk, as [`handle_sync_init`](Self::handle_sync_init)
+    /// does. Falls back to the in-memory `MerkleSyncManager` aggregate when no
+    /// durable index is configured.
     ///
     /// The epoch the root conveys opens the connection's OR sync round for the
     /// map: it bounds every later bucket and leaf response of that walk
@@ -989,6 +1020,7 @@ impl SyncService {
         payload: messages::ORMapSyncInit,
     ) -> Result<OperationResponse, OperationError> {
         let map_name = payload.map_name;
+        self.follow(&map_name, ctx.connection_id);
 
         // Forgotten/unknown/regressed detection (R6/R7): a gated client is routed
         // through an authoritative FULL-snapshot REPLACE resync (never an incremental
@@ -1035,32 +1067,23 @@ impl SyncService {
         // rides with (see `live_epoch` — ordering is load-bearing).
         let live = self.live_epoch();
 
-        // Reuse the session cached for this connection (by an LWW SYNC_INIT or an
-        // earlier OR round) unless the epoch moved since it was built. A stale
-        // session would cap this root at its own build epoch forever, so a client
-        // repeating OR rounds on one connection would never advance its delivered
-        // cursor and would pin the fleet low-water mark. Rebuilding only when
-        // stale bounds the cost at one enumeration per epoch advance; a repeat at
-        // an unchanged epoch stays a cache hit. `None` compares as epoch 0.
-        let force_rebuild = ctx
-            .connection_id
-            .and_then(|conn| self.session_registry.built(&map_name, conn))
-            .is_some_and(|cached| cached.epoch_at_build.unwrap_or(0) < live.unwrap_or(0));
-        let (root_hash, covering_epoch) = if let Some(built) =
-            self.get_or_build_session(&map_name, ctx.connection_id, force_rebuild)?
-        {
-            // The root is the session's, so the session's build epoch bounds it.
-            let conveyed =
-                self.covering_epoch(ctx.connection_id, gated, live, &[built.epoch_at_build]);
-            (built.session.ormap_root(), conveyed)
-        } else {
-            // The fallback root is computed live, after `live` was read.
-            let conveyed = self.covering_epoch(ctx.connection_id, gated, live, &[]);
-            (
-                self.merkle_manager.aggregate_ormap_root_hash(&map_name),
-                conveyed,
-            )
-        };
+        // Every round gets a fresh session. A cached one may lack what the client
+        // has already received as an event, which a full resync would then drop,
+        // and it would cap this root at its own build epoch.
+        let (root_hash, covering_epoch) =
+            if let Some(built) = self.get_or_build_session(&map_name, ctx.connection_id, true)? {
+                // The root is the session's, so the session's build epoch bounds it.
+                let conveyed =
+                    self.covering_epoch(ctx.connection_id, gated, live, &[built.epoch_at_build]);
+                (built.session.ormap_root(), conveyed)
+            } else {
+                // The fallback root is computed live, after `live` was read.
+                let conveyed = self.covering_epoch(ctx.connection_id, gated, live, &[]);
+                (
+                    self.merkle_manager.aggregate_ormap_root_hash(&map_name),
+                    conveyed,
+                )
+            };
 
         // This root opens the connection's round for the map: every later
         // bucket and leaf response of the walk is bounded by what it conveyed,
@@ -8347,8 +8370,8 @@ pub(crate) mod tests {
             );
         }
 
-        // (ii) The cached session was built by an OR init at e0. A repeat at
-        // the same epoch reuses it; a repeat after the epoch moved rebuilds.
+        // (ii) The cached session was built by an OR init at e0. Every repeat
+        // rebuilds it, at the same epoch and after the epoch moved.
         async fn case_ii() {
             let rig = round_rig_durable();
             let conn = ConnectionId(62);
@@ -8363,14 +8386,14 @@ pub(crate) mod tests {
                 .get(MAP, conn)
                 .expect("the init caches a session");
 
-            // (ii-a) unchanged epoch: a cache hit.
+            // (ii-a) unchanged epoch: a rebuild too.
             let repeat = round_init(&rig.svc, MAP, conn, None).await;
             assert!(
-                Arc::ptr_eq(
+                !Arc::ptr_eq(
                     &session_at_e0,
                     &rig.svc.session_registry.get(MAP, conn).expect("cached")
                 ),
-                "(ii-a) a repeat at an unchanged epoch reuses the cached session"
+                "(ii-a) a repeat at an unchanged epoch builds a fresh session"
             );
             assert_eq!(repeat.covering_epoch, Some(e0), "(ii-a) root conveys e0");
             assert_eq!(rig.frontier.delivered(conn), e0, "(ii-a) delivered is e0");
@@ -8611,7 +8634,8 @@ pub(crate) mod tests {
             "delivered grows strictly, once per epoch advance"
         );
 
-        // A repeat at an unchanged epoch is a cache hit.
+        // A repeat at an unchanged epoch builds a fresh session, which conveys
+        // the same epoch.
         let last = rig.frontier.current_epoch();
         let rebuilt = round_init(&rig.svc, MAP, conn, Some(last - 1)).await;
         assert_eq!(rebuilt.covering_epoch, Some(last));
@@ -8623,11 +8647,11 @@ pub(crate) mod tests {
             .expect("the init caches a session");
         let repeat = round_init(&rig.svc, MAP, conn, Some(last - 1)).await;
         assert!(
-            Arc::ptr_eq(
+            !Arc::ptr_eq(
                 &session,
                 &rig.svc.session_registry.get(MAP, conn).expect("cached")
             ),
-            "a repeat at an unchanged epoch reuses the cached session"
+            "a repeat at an unchanged epoch builds a fresh session"
         );
         assert_eq!(repeat.covering_epoch, Some(last));
         assert_eq!(
@@ -9198,5 +9222,404 @@ pub(crate) mod tests {
             }
             other => panic!("expected ORMapDiffResponse, got {other:?}"),
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // The followers of a map (TG-SYNC-006)
+    // -------------------------------------------------------------------------
+
+    /// The two kinds of map a client opens.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum MapKind {
+        Lww,
+        Or,
+    }
+
+    type IndexHook = Box<dyn Fn() + Send + Sync>;
+
+    /// The durable index with a hook on either side of each build, so a test can
+    /// place a write between a sync init's first step and its snapshot, and one
+    /// between the snapshot and the answer.
+    #[derive(Default)]
+    struct HookedIndex {
+        before: parking_lot::Mutex<Option<IndexHook>>,
+        after: parking_lot::Mutex<Option<IndexHook>>,
+    }
+
+    impl DurableMerkleIndex for HookedIndex {
+        fn build_session(
+            &self,
+            map: &str,
+            store: &dyn MapDataStore,
+        ) -> anyhow::Result<MerkleSession> {
+            let run = |hook: &parking_lot::Mutex<Option<IndexHook>>| {
+                if let Some(hook) = hook.lock().take() {
+                    hook();
+                }
+            };
+            run(&self.before);
+            let session = crate::storage::durable_merkle::DurableMerkle.build_session(map, store);
+            run(&self.after);
+            session
+        }
+    }
+
+    /// The CRDT and the sync service of one node, over one record store that
+    /// writes through to the store the durable index reads.
+    struct FollowRig {
+        sync: Arc<SyncService>,
+        crdt: Arc<crate::service::domain::CrdtService>,
+        conns: Arc<ConnectionRegistry>,
+        queries: Arc<QueryRegistry>,
+        index: Arc<HookedIndex>,
+        _dir: tempfile::TempDir,
+    }
+
+    const FOLLOWED: &str = "followed";
+
+    fn follow_rig() -> Arc<FollowRig> {
+        use crate::service::security::{SecurityConfig, WriteAdmission};
+        use crate::storage::datastores::RedbDataStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn MapDataStore> =
+            Arc::new(RedbDataStore::new(dir.path().join("follow.redb")).expect("redb open"));
+        let factory = Arc::new(RecordStoreFactory::new(
+            StorageConfig::default(),
+            Arc::clone(&store),
+            Vec::new(),
+        ));
+        let conns = Arc::new(ConnectionRegistry::new());
+        let queries = Arc::new(QueryRegistry::new());
+        let writers = Arc::new(KeyWriterRegistry::new());
+        let hlc = Arc::new(parking_lot::Mutex::new(HLC::new(
+            "node".to_string(),
+            Box::new(SystemClock),
+        )));
+        let crdt = Arc::new(
+            crate::service::domain::CrdtService::new(
+                Arc::clone(&factory),
+                Arc::clone(&conns),
+                Arc::new(WriteAdmission::new(
+                    Arc::new(SecurityConfig::default()),
+                    Arc::clone(&hlc),
+                )),
+                Arc::clone(&queries),
+                Arc::new(crate::service::domain::SchemaService::new()),
+            )
+            .with_key_writer(Arc::clone(&writers)),
+        );
+        let index = Arc::new(HookedIndex::default());
+        let sync = Arc::new(
+            SyncService::new(
+                Arc::new(MerkleSyncManager::default()),
+                factory,
+                Arc::clone(&conns),
+                Arc::clone(&queries),
+            )
+            .with_durable_index(Arc::clone(&index) as _, store)
+            .with_key_writer(writers)
+            .with_hlc(hlc),
+        );
+        Arc::new(FollowRig {
+            sync,
+            crdt,
+            conns,
+            queries,
+            index,
+            _dir: dir,
+        })
+    }
+
+    type Outbound = tokio::sync::mpsc::Receiver<crate::network::connection::OutboundMessage>;
+
+    impl FollowRig {
+        fn connect(&self) -> (ConnectionId, Outbound) {
+            let (handle, rx) = self
+                .conns
+                .register(ConnectionKind::Client, &ConnectionConfig::default());
+            (handle.id, rx)
+        }
+
+        /// Writes a new record of `key`, from `writer`'s connection if there is one.
+        async fn write(&self, kind: MapKind, key: &str, writer: Option<ConnectionId>) {
+            use topgun_core::messages::base::ClientOp;
+            let mut ctx = make_ctx(service_names::CRDT);
+            ctx.partition_id = Some(hash_to_partition(key));
+            ctx.connection_id = writer;
+            ctx.caller_origin = crate::service::operation::CallerOrigin::System;
+            let mut op = ClientOp {
+                map_name: FOLLOWED.to_string(),
+                key: key.to_string(),
+                ..ClientOp::default()
+            };
+            match kind {
+                MapKind::Lww => {
+                    op.record = Some(Some(LWWRecord {
+                        value: Some(rmpv::Value::from(1)),
+                        timestamp: make_timestamp(),
+                        ttl_ms: None,
+                    }));
+                }
+                MapKind::Or => {
+                    op.or_record = Some(Some(ORMapRecord {
+                        value: rmpv::Value::from(1),
+                        timestamp: make_timestamp(),
+                        tag: format!("tag-{key}"),
+                        ttl_ms: None,
+                    }));
+                }
+            }
+            Arc::clone(&self.crdt)
+                .oneshot(Operation::ClientOp {
+                    ctx,
+                    payload: messages::ClientOpMessage { payload: op },
+                })
+                .await
+                .expect("write");
+        }
+
+        /// Sends the sync init of a map of `kind` and returns the root's hash.
+        async fn init(&self, kind: MapKind, conn: Option<ConnectionId>) -> u32 {
+            let mut ctx = make_ctx(service_names::SYNC);
+            ctx.connection_id = conn;
+            let op = sync_init_of(kind, ctx, FOLLOWED);
+            let response = Arc::clone(&self.sync).oneshot(op).await.expect("init");
+            let OperationResponse::Message(message) = response else {
+                panic!("expected a root, got {response:?}");
+            };
+            match *message {
+                Message::SyncRespRoot(root) => root.payload.root_hash,
+                Message::ORMapSyncRespRoot(root) => root.payload.root_hash,
+                other => panic!("expected a root, got {other:?}"),
+            }
+        }
+
+        /// The keys of the snapshot `conn`'s walk descends by.
+        fn snapshot(&self, conn: ConnectionId) -> Vec<String> {
+            let session = self
+                .sync
+                .session_registry
+                .get(FOLLOWED, conn)
+                .expect("the init caches its session");
+            let mut keys: Vec<String> = (0..4096)
+                .flat_map(|bucket| session.leaf_keys(&format!("{bucket:03x}")))
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        /// The keys of the `SERVER_EVENT`s `conn` was sent, once every admitted
+        /// fan-out is delivered, in order and as often as they came.
+        async fn events(&self, conn: ConnectionId, rx: &mut Outbound) -> Vec<String> {
+            self.queries.fence_lanes().await;
+            let handle = self.conns.get(conn).expect("connected");
+            let mut keys = Vec::new();
+            while let Some(frame) = handle.recv_pumped(rx) {
+                let Some(bytes) = frame.payload() else {
+                    continue;
+                };
+                if let Message::ServerEvent { payload } =
+                    rmp_serde::from_slice(bytes).expect("decodes")
+                {
+                    keys.push(payload.key);
+                }
+            }
+            keys
+        }
+
+        /// A hook that writes `key` and returns once the write is applied and
+        /// has asked for the map's receivers.
+        fn write_hook(self: &Arc<Self>, kind: MapKind, key: &'static str) -> IndexHook {
+            let rig = Arc::downgrade(self);
+            Box::new(move || {
+                let rig = rig.upgrade().expect("the rig is alive");
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(rig.write(kind, key, None));
+                });
+            })
+        }
+    }
+
+    fn sync_init_of(kind: MapKind, ctx: OperationContext, map: &str) -> Operation {
+        match kind {
+            MapKind::Lww => Operation::SyncInit {
+                ctx,
+                payload: messages::SyncInitMessage {
+                    map_name: map.to_string(),
+                    last_sync_timestamp: None,
+                },
+            },
+            MapKind::Or => Operation::ORMapSyncInit {
+                ctx,
+                payload: messages::ORMapSyncInit {
+                    map_name: map.to_string(),
+                    root_hash: 0,
+                    bucket_hashes: HashMap::new(),
+                    last_sync_timestamp: None,
+                    claimed_epoch: None,
+                },
+            },
+        }
+    }
+
+    /// A write is in the snapshot a sync init is answered from, or is sent to its
+    /// connection as an event, wherever it falls: before the init, between the
+    /// init's first step and the snapshot, between the snapshot and the answer,
+    /// after the answer (TG-SYNC-006).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_around_a_sync_init_is_in_its_snapshot_or_delivered() {
+        for kind in [MapKind::Lww, MapKind::Or] {
+            let rig = follow_rig();
+            let (conn, mut rx) = rig.connect();
+            rig.write(kind, "before", None).await;
+            *rig.index.before.lock() = Some(rig.write_hook(kind, "until-snapshot"));
+            *rig.index.after.lock() = Some(rig.write_hook(kind, "until-answer"));
+            rig.init(kind, Some(conn)).await;
+            rig.write(kind, "after", None).await;
+
+            let snapshot = rig.snapshot(conn);
+            assert_eq!(
+                snapshot,
+                ["before", "until-snapshot"],
+                "{kind:?} fixture: the snapshot is taken between the two hooks"
+            );
+            let events = rig.events(conn, &mut rx).await;
+            for key in ["before", "until-snapshot", "until-answer", "after"] {
+                assert!(
+                    snapshot.iter().chain(&events).any(|had| had == key),
+                    "{kind:?}: {key} is neither in the snapshot nor delivered: {events:?}"
+                );
+            }
+        }
+    }
+
+    /// A second OR sync init on one connection, at an unchanged epoch, is
+    /// answered from a snapshot that holds an add made since the first: the
+    /// client has that add as an event, and a full resync against the older
+    /// snapshot would drop it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_or_sync_init_is_answered_from_a_fresh_snapshot() {
+        let rig = follow_rig();
+        let (conn, _rx) = rig.connect();
+        rig.write(MapKind::Or, "first", None).await;
+        let root = rig.init(MapKind::Or, Some(conn)).await;
+        rig.write(MapKind::Or, "second", None).await;
+        let again = rig.init(MapKind::Or, Some(conn)).await;
+        assert_eq!(rig.snapshot(conn), ["first", "second"]);
+        assert_ne!(again, root, "the second root holds the add");
+    }
+
+    /// Who receives a map's events: a connection that only sent its sync init
+    /// does, once also after a second one and beside a live query; the writer
+    /// does not receive its own; an init without a connection enters nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_that_sent_a_sync_init_receives_the_maps_events_once() {
+        for kind in [MapKind::Lww, MapKind::Or] {
+            let rig = follow_rig();
+            let (asked, mut asked_rx) = rig.connect();
+            let (both, mut both_rx) = rig.connect();
+            let (writer, mut writer_rx) = rig.connect();
+            let (idle, mut idle_rx) = rig.connect();
+            for conn in [asked, both, writer] {
+                rig.init(kind, Some(conn)).await;
+            }
+            rig.init(kind, Some(asked)).await;
+            rig.init(kind, None).await;
+            rig.queries
+                .register(crate::service::domain::query::QuerySubscription {
+                    query_id: "q".to_string(),
+                    connection_id: both,
+                    map_name: FOLLOWED.to_string(),
+                    query: topgun_core::messages::base::Query::default(),
+                    live_window: Arc::new(crate::query::window::LiveWindow::new(vec![], None)),
+                    fields: None,
+                    delta_buffer: Arc::new(crate::query::delta_buffer::DeltaBuffer::new(64)),
+                });
+
+            rig.write(kind, "k", Some(writer)).await;
+
+            assert_eq!(rig.events(asked, &mut asked_rx).await, ["k"], "{kind:?}");
+            assert_eq!(
+                rig.events(both, &mut both_rx).await,
+                ["k"],
+                "{kind:?}: once"
+            );
+            let own = rig.events(writer, &mut writer_rx).await;
+            assert!(own.is_empty(), "{kind:?}: the writer's own: {own:?}");
+            let other = rig.events(idle, &mut idle_rx).await;
+            assert!(other.is_empty(), "{kind:?}: asked for nothing: {other:?}");
+        }
+    }
+
+    /// A sync init the policy refuses enters no follower: its connection receives
+    /// no event of the map (TG-AUTHZ-001).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_sync_init_follows_nothing() {
+        use crate::service::middleware::authorization::AuthorizationLayer;
+        use crate::service::policy::{
+            InMemoryPolicyStore, PermissionAction, PermissionPolicy, PolicyEffect, PolicyEvaluator,
+            PolicyStore,
+        };
+        use tower::Layer;
+
+        for kind in [MapKind::Lww, MapKind::Or] {
+            let rig = follow_rig();
+            let (conn, mut rx) = rig.connect();
+            // Once a policy is configured, what none allows is denied.
+            let policies = Arc::new(InMemoryPolicyStore::new());
+            policies
+                .upsert_policy(PermissionPolicy {
+                    id: "other".to_string(),
+                    map_pattern: "other".to_string(),
+                    key_pattern: None,
+                    action: PermissionAction::Read,
+                    effect: PolicyEffect::Allow,
+                    condition: None,
+                })
+                .await
+                .expect("policy");
+            let evaluator = Arc::new(PolicyEvaluator::new(policies));
+            let svc = AuthorizationLayer::new(evaluator).layer(Arc::clone(&rig.sync));
+            let mut ctx = make_ctx(service_names::SYNC);
+            ctx.connection_id = Some(conn);
+            let result = svc.oneshot(sync_init_of(kind, ctx, FOLLOWED)).await;
+            assert!(
+                matches!(result, Err(OperationError::Forbidden { .. })),
+                "{kind:?} fixture: refused: {result:?}"
+            );
+            rig.write(kind, "k", None).await;
+            let events = rig.events(conn, &mut rx).await;
+            assert!(events.is_empty(), "{kind:?}: {events:?}");
+        }
+    }
+
+    /// The end of a connection waits for nothing of another connection's sync
+    /// rounds, so it does not walk the sessions of the node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disconnect_touches_no_other_connections_sessions() {
+        let registry = Arc::new(SyncSessionRegistry::default());
+        let other = ConnectionId(0);
+        for conn in (0..1_000).map(ConnectionId) {
+            registry.set_round_epoch("m", conn, Some(1));
+        }
+        let held = registry.connections.get_mut(&other).expect("entered");
+        // The map hashes with a seed of its own, so which ids share the held shard
+        // differs from run to run.
+        let ended = (1..1_000)
+            .map(ConnectionId)
+            .find(|conn| !registry.connections.try_get(conn).is_locked())
+            .expect("fixture: a connection in another shard than the held one");
+        let (done, ends) = std::sync::mpsc::channel();
+        let releasing = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            releasing.release_on_disconnect(ended);
+            let _ = done.send(());
+        });
+        ends.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the disconnect waits for another connection's entry");
+        drop(held);
+        assert_eq!(registry.round_epoch("m", ended), None);
+        assert_eq!(registry.round_epoch("m", other), Some(Some(1)));
     }
 }

@@ -12,6 +12,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
   dropping a query it cannot read.
+- **Fixed (client and server): a map you open holds what the server has, and gets every change
+  (`TG-SYNC-006`).** A map opened with `getMap`, `getORMap`, `useMap` or `useORMap` after the client had
+  connected stayed empty until the next connection, and a map without a live query on it got no changes
+  of other clients at all. Both now work without a query, until the client disconnects; after a reconnect
+  the map catches up. The advice of 2.2.2 to add `client.query(name, {})` for an OR-Map is no longer
+  needed. The exceptions, and what else changes:
+  - **A removed key can stay on a device.** A key of an LWW map (`getMap`, `useMap`) that the device has
+    stored stays there if it was removed while the device was not connected, or before the server took up
+    the device's request for the map on this connection. So a device that was connected all day can still
+    show a removed key, if the app opens the map only after the remove.
+  - **A device can lose sight of its own newer value** in an LWW map: if another client removes a key and
+    the news of it arrives late, after this device has written the key again and the server has
+    confirmed that write, the key disappears from this device until its next connection. The server and
+    the other devices have the value.
+  - **Part of a map can be missing or old for a while.** If the server refuses or fails a request of the
+    sync, as when very many clients connect at once, that part is asked for again only at the next
+    connection.
+  - **A remove that meets a running sync can be missed.** In an LWW map the key comes back and stays on
+    that device. In an OR-Map a remove that a returning device hands to the server shows on the connected
+    devices at their next connection.
+  - **Permissions are checked when a map, a query or another subscription is opened.** If you change a
+    policy later, a connected client keeps getting the changes of what it already has open; for those the
+    change takes effect at its next connection. This now holds for every map it has open, not only for
+    its queries.
+  - **More events reach a client:** it now gets every change of each map it has open, and of every OR-Map
+    the device has ever stored, because the client opens those at each connection. An app that keeps one
+    OR-Map per chat room follows every room the device has visited, not only the one on the screen. A
+    client too slow for the changes of an OR-Map is disconnected and catches up, as before with a query.
+  - **A map you open only to write,** such as with `useMutation`, the MCP tool `topgun_mutate` or the
+    better-auth adapter, is loaded and followed too.
+  - Over a WebSocket to one server, 3.0 on both sides. A 2.x client gets the changes of the maps it opened
+    before it connected. With a 2.x server a map opened late gets its content, but changes only while a
+    query on it is open.
 - **Security (server, breaking): `POST /sync` requires a token when the server has a `JWT_SECRET`
   (`TG-AUTH-003`).** Before, a request without a valid token was served as an anonymous caller and could
   read and write every map that no policy closed to it. This holds for every 2.x server before
