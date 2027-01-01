@@ -13,7 +13,7 @@ import type { SearchMethodType } from '@topgunbuild/core';
 import { ANSWERED, NOT_ANSWERED } from './SearchHandle';
 import type { SearchSnapshotMeta } from './SearchHandle';
 import type { SyncEngine } from './SyncEngine';
-import type { LiveSearchSubscription } from './sync/types';
+import type { HybridSearchClientOptions, LiveSearchSubscription } from './sync/types';
 import { logger } from './utils/logger';
 
 /**
@@ -22,6 +22,7 @@ import { logger } from './utils/logger';
 export interface HybridSearchHandleResult<T = unknown> {
   key: string;
   score: number;
+  /** As in the result of `hybridSearch`. */
   methodScores: Partial<Record<SearchMethodType, number>>;
   value?: T;
 }
@@ -34,19 +35,9 @@ export type HybridSearchResultsCallback<T> = (results: HybridSearchHandleResult<
 /**
  * Options for a live hybrid search subscription.
  */
-export interface HybridSearchSubscribeOptions {
-  /** Search methods to use. Default: ['fullText'] */
-  methods?: SearchMethodType[];
-  /** Number of top results to return. Default: 10 */
+export interface HybridSearchSubscribeOptions extends HybridSearchClientOptions {
+  /** Number of results to hold. Default: 10. More than 200 is an error. */
   k?: number;
-  /** Query vector for the semantic leg (Float32Array or number[]). */
-  queryVector?: Float32Array | number[];
-  /** Server-side predicate filter. */
-  predicate?: unknown;
-  /** Whether to include full document value in results. */
-  includeValue?: boolean;
-  /** Minimum score threshold. */
-  minScore?: number;
 }
 
 /**
