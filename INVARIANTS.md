@@ -4266,8 +4266,9 @@ weaker than a test.
   lock name would refuse clients whose policies name only maps. A connection that
   reconnects is a new holder: its old lock is freed by the disconnect cleanup or its TTL, not
   released by the new connection. A subscription that names a map (`QuerySubscribe`, `SearchSubscribe`,
-  `HybridSearchSubscribe`, `JournalSubscribe`, `TopicSubscribe`) is authorized when it is made; a
-  later policy change does not revoke it. Record-level policy conditions are evaluated against no
+  `HybridSearchSubscribe`, `JournalSubscribe`, `TopicSubscribe`, and the follower a `SyncInit` or an
+  `ORMapSyncInit` enters, `TG-SYNC-006`) is authorized when it is made; a later policy change does not
+  revoke it, so the connection keeps getting what it subscribed to until it ends (TODO-1283). Record-level policy conditions are evaluated against no
   record on every read path — `Search`, `VectorSearch` and the journal alike — so a comparison with
   `data` is unknown there (`TG-AUTHZ-003`): it filters nothing and opens nothing. The resolver list is always empty, so
   `ListResolvers` without a map has nothing to filter. The journal decides without waiting
@@ -4305,7 +4306,7 @@ weaker than a test.
 - **Violation consequence:** a client reads or changes data of a map the policy denies it — every
   mutation of every map through the journal, a denied map's vectors, its resolvers, a denied
   counter — or takes another client's lock away, or stops or takes over another client's live
-  subscription, or receives the records written to a map it holds no subscription on.
+  subscription, or receives the records written to a map it neither queries nor follows.
 - **Discovered by:** the TODO-859/861 research; TODO-876; TODO-879; TODO-882.
 - **Status:** decided, **enforced**.
 

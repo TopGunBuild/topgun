@@ -1487,6 +1487,8 @@ Authorization runs on every client operation (`read`, `write`, `remove`):
 
 Every operation that names a map is checked against that map: queries, searches (full-text, hybrid and vector), sync, journal reads and subscriptions are reads; record writes, entry processors and conflict resolver registration and removal are writes. Pub/sub topics are matched by the same patterns: publishing to a topic is a write on its name, subscribing is a read. A journal read or subscription that names no map is allowed, and returns only the events of the maps the principal may read.
 
+Permissions are checked when a client opens a map, a query or another subscription. If you change a policy later, a connected client keeps getting the changes of what it already has open; for those the change takes effect at its next connection.
+
 ## Policy model
 
 A policy is a single rule binding a map pattern + action to an allow/deny effect, with an optional condition:
@@ -1909,7 +1911,8 @@ Returns an `LWWMap` (last-write-wins CRDT) for the given name. Creates the map o
 **The map is live.** Over a WebSocket it gets what the server has and then every change, whenever you open it and without a query, until the client disconnects. After a reconnect it catches up. There is no way to close a map: open those your app needs. If the server refuses a request of the sync, as when very many clients connect at once, that part of the map is missing until the next connection.
 
 - **A removed key can stay on a device.** That happens if the device has the key stored, and the key was removed while the device was not connected, or before the server took up the device's request for this map on this connection. So a device that was connected all day can still show a removed key, if your app opens the map only after the remove. A query no longer lists such a key once [`settled`](#knowing-when-a-result-is-authoritative--subscribe--settled) is `true`.
-- **Your own newer value can disappear for a while.** If another device removes a key and you write it again before that remove reaches your device, the late remove takes your value out of this map until the next connection. The server and the other devices have it.
+- **Your own newer value can disappear for a while.** If another device removes a key, and that remove reaches your device only after the server has confirmed a newer write of yours to the key, the late remove takes your value out of this map until the next connection. The server and the other devices have it.
+- **A remove can be missed while the map is being synced.** The key then comes back and stays on this device.
 - **To change a value, read it from the server first.** Right after it is opened, the map shows what the device had. If you change such an old value and write it back, your write wins over the newer one on the server. Read with [`queryOnce`](#queryoncemapname-filter-opts), or with a live query once [`settled`](#knowing-when-a-result-is-authoritative--subscribe--settled) is `true`. `loading` of `useQuery` is not enough: it ends as soon as the device has rows.
 
 Name maps however your app reads best — `user-profiles`, `users/profiles` and `todo/<uuid>` are all accepted, as are names with `.` or `$`. There are four exceptions: a map name may not contain `:`, may not end in `__backup` (that suffix is reserved by the server), may not be empty, and may be at most 512 bytes long (bytes of UTF-8, not characters). Keys inside a map (e.g. `'post:123'`) may still contain `:` freely. Calling `getMap` or `getORMap` with a name that breaks one of these throws an `Error` immediately, before any storage access. `query`, `queryOnce`, `queryOncePaged` and `useQuery` apply the same exceptions except the one about `:`.

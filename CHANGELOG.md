@@ -23,14 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the device's request for the map on this connection. So a device that was connected all day can still
     show a removed key, if the app opens the map only after the remove.
   - **A device can lose sight of its own newer value** in an LWW map: if another client removes a key and
-    the news of it arrives late, after this device has written the key again, the key disappears from
-    this device until its next connection. The server and the other devices have the value.
+    the news of it arrives late, after this device has written the key again and the server has
+    confirmed that write, the key disappears from this device until its next connection. The server and
+    the other devices have the value.
   - **Part of a map can be missing or old for a while.** If the server refuses or fails a request of the
     sync, as when very many clients connect at once, that part is asked for again only at the next
     connection.
   - **A remove that meets a running sync can be missed.** In an LWW map the key comes back and stays on
     that device. In an OR-Map a remove that a returning device hands to the server shows on the connected
     devices at their next connection.
+  - **Permissions are checked when a map, a query or another subscription is opened.** If you change a
+    policy later, a connected client keeps getting the changes of what it already has open; for those the
+    change takes effect at its next connection. This now holds for every map it has open, not only for
+    its queries.
   - **More events reach a client:** it now gets every change of each map it has open, and of every OR-Map
     the device has ever stored, because the client opens those at each connection. An app that keeps one
     OR-Map per chat room follows every room the device has visited, not only the one on the screen. A
