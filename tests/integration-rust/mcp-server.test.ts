@@ -850,9 +850,9 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
     }
   }, 60_000);
 
-  // F6 — a semantic-only request must be rejected honestly (vector search is dark
-  // on the server), never silently routed to a dead leg.
-  test('search rejects a semantic-only request honestly (F6 semantic dark)', async () => {
+  // F6 — the tool does not offer semantic search, so a semantic-only request is
+  // refused with what to use instead.
+  test('search refuses a semantic-only request and says what to use (F6)', async () => {
     const server = await spawnRustServer();
     const mcpClient = makeClient(server.port, 'mcp-semantic');
     const mcp = new TopGunMCPServer({ client: mcpClient });
@@ -868,7 +868,7 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
       });
 
       expect(result.isError).toBe(true);
-      expect(text(result)).toMatch(/semantic.*not yet available/i);
+      expect(text(result)).toContain('"semantic" is not offered by this tool');
       expect(text(result)).toContain('methods: ["fullText"]');
     } finally {
       await mcpClient.close().catch(() => {});

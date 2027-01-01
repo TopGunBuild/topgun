@@ -1,6 +1,5 @@
 /**
- * topgun_search — Hybrid search (exact + full-text BM25) via RRF fusion.
- * Routes through the hybridSearch client method so the tool actually performs what it advertises.
+ * topgun_search — full-text (BM25) search, through the client's hybridSearch.
  *
  * Result bodies are read server-authoritatively (the same settled server read
  * topgun_query uses), NOT from the MCP process's local CRDT replica. That replica
@@ -8,25 +7,20 @@
  * record the agent did not write itself it is cold — a body read from it renders
  * "(not available)" even when the server holds the real record.
  *
- * The "semantic" (vector) leg is not yet functional on the server, so it is not
- * advertised and a semantic-only request is rejected honestly rather than silently
- * routed to a dead leg.
+ * The tool takes no predicate, so "exact" has nothing to match, and it does not offer
+ * "semantic". A request without "fullText" is refused with what to use instead.
  */
 
 import type { MCPTool, MCPToolResult, ToolContext } from '../types';
-import { SearchArgsSchema, toolSchemas, type SearchArgs } from '../schemas';
+import { SEARCH_METHODS_NOTE, SearchArgsSchema, toolSchemas, type SearchArgs } from '../schemas';
 import { fetchServerRecordsByKeys, ServerReadUnsettledError } from './serverRead';
 
 export const searchTool: MCPTool = {
   name: 'topgun_search',
   description:
-    'Search a TopGun map combining exact and full-text (BM25) methods, ' +
-    'fused with Reciprocal Rank Fusion. ' +
-    'Defaults to full-text only. ' +
-    'Pass methods: ["exact","fullText"] to combine both legs. ' +
+    'Full-text (BM25) search of a TopGun map, ranked by relevance, with the score of each method. ' +
     'Result bodies are read authoritatively from the server. ' +
-    'Returns results ranked by a fused relevance score with per-method score breakdown. ' +
-    '(Semantic / vector search is not yet available on the server.)',
+    SEARCH_METHODS_NOTE,
   inputSchema: toolSchemas.search as MCPTool['inputSchema'],
 };
 
@@ -64,20 +58,14 @@ export async function handleSearch(rawArgs: unknown, ctx: ToolContext): Promise<
   const requestedMethods = methods ?? ['fullText'];
   const effectiveMinScore = minScore ?? 0;
 
-  // The semantic (vector) leg is dark on the server: routing a request to it would
-  // silently contribute nothing or stall on a dead embedding path. Drop it and tell
-  // the agent honestly rather than pretending it ran. When the remaining methods are
-  // empty (a semantic-only request) there is nothing to run, so reject outright.
   const semanticRequested = requestedMethods.includes('semantic');
   const effectiveMethods = requestedMethods.filter((m) => m !== 'semantic');
-  if (effectiveMethods.length === 0) {
+  if (!effectiveMethods.includes('fullText')) {
     return {
       content: [
         {
           type: 'text',
-          text:
-            `Semantic (vector) search is not yet available on this server. ` +
-            `Retry with methods: ["fullText"] or methods: ["exact", "fullText"].`,
+          text: `Nothing to search with: ${SEARCH_METHODS_NOTE} For a text, retry with methods: ["fullText"].`,
         },
       ],
       isError: true,
@@ -155,10 +143,10 @@ export async function handleSearch(rawArgs: unknown, ctx: ToolContext): Promise<
       })
       .join('\n\n');
 
-    // When the agent asked for the semantic leg, tell it the leg was skipped so the
+    // When the agent asked for the semantic method, tell it that it was skipped so the
     // ranking is never silently narrower than requested.
     const semanticNote = semanticRequested
-      ? `\n\n(Note: the "semantic" method was skipped — vector search is not yet available on this server. ` +
+      ? `\n\n(Note: the "semantic" method was skipped — this tool does not offer it. ` +
         `Results above use only ${effectiveMethods.map((m) => `"${m}"`).join(', ')}.)`
       : '';
 

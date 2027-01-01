@@ -117,20 +117,19 @@ Example: "Create a task called 'Review PR #123'"
 ```
 
 ### topgun_search
-Tri-hybrid search combining exact, full-text (BM25), and semantic methods fused with Reciprocal Rank Fusion. Defaults to full-text only.
+Full-text (BM25) search of a map, ranked by relevance.
 
 **Parameters:**
 - `map` (required) — name of the map to search
 - `query` (required) — search query text
-- `methods` (optional, default `["fullText"]`) — array of methods to combine: `"exact"`, `"fullText"`, `"semantic"`. `"semantic"` requires server-side auto-embedding.
-- `limit` (optional, default 10) — maximum results to return (maps to `k` in the hybrid search engine internally)
-- `minScore` (optional, default 0) — minimum fused relevance score (0–1)
+- `limit` (optional, default 10) — maximum results to return
+- `minScore` (optional, default 0) — minimum fused score, which is at most 0.0164 for each method
+- `methods` (optional, default `["fullText"]`) — needs no other value: `"exact"` adds nothing, because the tool takes no predicate, and `"semantic"` is not offered by this tool. A call without `"fullText"` is refused; to find records by their fields use `topgun_query`
 
-Returns results ranked by fused score with per-method score breakdown.
+Returns a text with one block for each hit: its score, its key, the score of each method and the record as JSON.
 
 ```
 Example: "Find tasks about authentication"
-Example with methods: { map: "docs", query: "auth flow", methods: ["exact", "fullText"] }
 ```
 
 ### topgun_subscribe

@@ -12,7 +12,8 @@ import { handleSchema } from '../tools/schema';
 import { handleStats } from '../tools/stats';
 import { handleExplain } from '../tools/explain';
 import { handleListMaps } from '../tools/listMaps';
-import { handleSearch } from '../tools/search';
+import { handleSearch, searchTool } from '../tools/search';
+import { SearchArgsSchema, toolSchemas } from '../schemas';
 import { handleSubscribe } from '../tools/subscribe';
 
 // Mock TopGunClient
@@ -1023,22 +1024,43 @@ describe('MCP Tools', () => {
       expect(result.content[0].text).toContain('fullText:');
     });
 
-    it('should reject a semantic-only request honestly (vector search is dark on the server)', async () => {
-      const ctx = createTestContext();
-      const mockClient = ctx.client as unknown as MockTopGunClient;
-      // If the gate failed and the request reached hybridSearch, lastHybridSearchOptions
-      // would be populated — assert it stays null to prove the leg never ran.
-      const result = await handleSearch(
-        { map: 'docs', query: 'login', methods: ['semantic'] },
-        ctx,
-      );
+    it.each([[['semantic']], [['exact']], [['exact', 'semantic']], [[]]])(
+      'refuses %j, which finds nothing here, and names what to use instead',
+      async (methods) => {
+        const ctx = createTestContext();
+        const mockClient = ctx.client as unknown as MockTopGunClient;
 
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Semantic (vector) search is not yet available');
-      // The message must tell the agent how to retry without the semantic leg.
-      expect(result.content[0].text).toContain('methods: ["fullText"]');
-      // The dead leg was never invoked — no silent Noop round-trip.
-      expect(mockClient.lastHybridSearchOptions).toBeNull();
+        const result = await handleSearch({ map: 'docs', query: 'login', methods }, ctx);
+
+        expect(result.isError).toBe(true);
+        const text = result.content[0].text;
+        expect(text).toContain('"semantic" is not offered by this tool');
+        expect(text).toContain('"exact" adds nothing here, because this tool takes no predicate');
+        expect(text).toContain('methods: ["fullText"]');
+        expect(text).toContain('topgun_query');
+        // The server was not asked.
+        expect(mockClient.lastHybridSearchOptions).toBeNull();
+      },
+    );
+
+    it('describes its methods and minScore as they work, in each place an agent reads', () => {
+      const descriptions = [
+        [searchTool.description],
+        [SearchArgsSchema.shape.methods.description, SearchArgsSchema.shape.minScore.description],
+        [
+          toolSchemas.search.properties.methods.description,
+          toolSchemas.search.properties.minScore.description,
+        ],
+      ].map((texts) => texts.join(' '));
+
+      for (const text of descriptions) {
+        expect(text).toContain('"semantic" is not offered by this tool');
+        expect(text).toContain('"exact" adds nothing here');
+        expect(text).not.toMatch(/yet available|on the server/i);
+      }
+      for (const text of descriptions.slice(1)) {
+        expect(text).toContain('at most 0.0164 for each method');
+      }
     });
 
     it('should skip the semantic leg with a note when combined with a working method', async () => {
@@ -1059,6 +1081,7 @@ describe('MCP Tools', () => {
       expect(result.content[0].text).toContain('Login Guide');
       // ...and the agent is told the semantic leg was skipped — never silently dropped.
       expect(result.content[0].text).toContain('"semantic" method was skipped');
+      expect(result.content[0].text).not.toContain('yet available');
       // Only the non-semantic methods were forwarded to the server.
       const opts = mockClient.lastHybridSearchOptions as { methods: string[] };
       expect(opts.methods).toEqual(['fullText']);
