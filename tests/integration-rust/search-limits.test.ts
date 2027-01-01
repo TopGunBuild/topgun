@@ -17,7 +17,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { serialize } from '@topgunbuild/core';
+import { serialize, type PredicateNode } from '@topgunbuild/core';
 import { TopGunClient } from '@topgunbuild/client';
 
 import {
@@ -477,7 +477,7 @@ describe('Integration: a costly pattern holds up nobody else (Rust Server)', () 
     }).join('');
   };
   /** About a fifth of a second on a text of 16 KiB, and never found. */
-  const costly = { op: 'regex', attribute: 'title', value: '[01]*1[01]{3000}x' };
+  const costly: PredicateNode = { op: 'regex', attribute: 'title', value: '[01]*1[01]{3000}x' };
   const LONG = bits(16 * 1024);
 
   async function fill(
