@@ -132,7 +132,8 @@ pub(crate) fn value_to_rmpv(v: &Value) -> rmpv::Value {
 /// client's in-progress walk snapshot out from under it. Entries are released
 /// when the connection disconnects (wired through
 /// [`ConnectionRegistry::on_disconnect`]), so the cache is bounded by
-/// (live connections × maps synced per connection) and fully drains as
+/// (live connections, and ended ones with a request still in flight, × maps
+/// synced per connection) and fully drains as
 /// connections close — no TTL/LRU that could evict an in-progress session.
 pub struct SyncService {
     merkle_manager: Arc<MerkleSyncManager>,
@@ -185,7 +186,8 @@ pub struct SyncService {
 /// Keying by connection and map isolates each connection's round (a peer
 /// can only replace its OWN entry), and [`Self::release_on_disconnect`] drops a
 /// connection's sessions when it disconnects. The cache is therefore bounded by
-/// (live connections × maps synced per connection) and drains fully as
+/// (live connections, and ended ones with a request still in flight, × maps
+/// synced per connection) and drains fully as
 /// connections close — not by live-connection count alone. No TTL/LRU: an
 /// eviction-based bound could drop an in-progress session under load and re-open
 /// a narrowed TODO-544.
@@ -301,8 +303,9 @@ impl SyncService {
         // `remove()` is the single disconnect chokepoint the WebSocket handler
         // funnels through at end-of-life, and once more after the last request in
         // flight has ended, so a connection's sessions are always released
-        // (TG-WS-005) and the cache is
-        // bounded by (live connections × maps-per-connection) without a TTL/LRU.
+        // (TG-WS-005) and the cache is bounded by the maps per connection, over the
+        // live connections and those that wait for their second release, without a
+        // TTL/LRU.
         {
             let registry = Arc::clone(&session_registry);
             connection_registry
