@@ -393,10 +393,12 @@ pub struct WalEntry {
     /// The operation to replay on recovery.
     pub op: WalOp,
     /// HLC timestamp from the originating write; a legacy `WalOp::Store`
-    /// frame's bare value is stamped with it on replay. `WalOp::Remove` frames
-    /// carry `None`. Recovery orders and gates frames by `sequence`, never by
-    /// this stamp (`TG-WAL-015`): a caller's or a client's stamp need not
-    /// follow the key's arrival order.
+    /// frame's bare value is stamped with it on replay. A `WalOp::Remove`
+    /// frame carries the server's stamp of the remove, which replay hands to
+    /// the store with the delete, or `None` when the remove had none. Recovery
+    /// orders and gates frames by `sequence`, never by this stamp
+    /// (`TG-WAL-015`): a caller's or a client's stamp need not follow the
+    /// key's arrival order.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub timestamp: Option<Timestamp>,
     /// Monotonically increasing counter assigned at append time. Establishes
@@ -2789,7 +2791,8 @@ impl WalWriter {
         self.rotate_if_due().await;
         self.collect_covered(&mut collected, &durable_now, &from_store)
             .await;
-        Self::reclaim_record_versions(store, from_store).await;
+        Self::reclaim_record_versions(Arc::clone(&store), from_store).await;
+        Self::reclaim_removed(store).await;
         true
     }
 
@@ -2814,6 +2817,27 @@ impl WalWriter {
             target: "topgun_server::storage::wal_watermark",
             error,
             "record version reclamation failed; the next collection tick retries it"
+        );
+    }
+
+    /// One bounded step of the store's clean-up of removed keys
+    /// (`TG-ENG-004`). It has nothing to do with the log; the tick is where the
+    /// store's other rows are reclaimed.
+    ///
+    /// Runs on the blocking pool, as the call reads and deletes in the engine.
+    /// A failure logs, and the next tick goes on.
+    async fn reclaim_removed(store: Arc<dyn MapDataStore>) {
+        let now_ms = u64::try_from(current_millis()).unwrap_or(0);
+        let answer = tokio::task::spawn_blocking(move || store.reclaim_removed(now_ms)).await;
+        let error = match answer {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(join) => format!("the store call did not complete: {join}"),
+        };
+        tracing::warn!(
+            target: "topgun_server::storage::wal_watermark",
+            error,
+            "the clean-up of removed keys failed; a later tick goes on"
         );
     }
 
@@ -3419,7 +3443,7 @@ impl WalRecovery {
     ///
     /// Above the version a frame replays as the live write did. A
     /// `WalOp::Remove` deletes unconditionally, as the live remove does (it
-    /// compares no stamp, and `entry.timestamp` is not consulted); a stale
+    /// compares no stamp, and `entry.timestamp` decides nothing); a stale
     /// Remove below a later write of the key never reaches the delete, because
     /// the gate discarded it.
     ///
@@ -3926,6 +3950,7 @@ fn batch_writes<'a>(
                 key: &entry.key,
                 store_time: now,
                 seq: entry.sequence,
+                removed_at: entry.timestamp.as_ref(),
             },
             Prepared::Nothing | Prepared::Failed => continue,
         };

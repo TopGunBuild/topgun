@@ -545,6 +545,10 @@ impl MapDataStore for CommitSpy {
     fn reclaim_record_versions(&self, watermarks: &[u64]) -> anyhow::Result<u64> {
         self.inner.reclaim_record_versions(watermarks)
     }
+
+    async fn load_removed(&self, map: &str, key: &str) -> anyhow::Result<Option<Timestamp>> {
+        self.inner.load_removed(map, key).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1900,5 +1904,111 @@ async fn b20_a_key_commits_in_wal_order_across_passes_and_a_coalesced_survivor_s
         "the survivor's value holds the carried write's effect"
     );
 
+    stop(wb).await;
+}
+
+// ---------------------------------------------------------------------------
+// Removed keys in the buffer
+// ---------------------------------------------------------------------------
+
+fn stamp(millis: u64) -> Timestamp {
+    Timestamp {
+        millis,
+        counter: 3,
+        node_id: "server".to_string(),
+    }
+}
+
+/// While the store refuses, the stamp of a buffered remove is found in the
+/// buffer; a later remove without a stamp, single or of several keys, keeps
+/// it, in the buffer, in its own frame and in the store.
+#[tokio::test(start_paused = true)]
+async fn b21_a_buffered_remove_answers_its_stamp_and_an_unstamped_one_keeps_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = Node::open(dir.path());
+    let wb = node
+        .write_behind(WriteBehindConfig {
+            backoff_base_ms: 500,
+            backoff_cap_ms: 5_000,
+            ..config()
+        })
+        .await;
+    let keys = keys("k", 4);
+    fill(&wb, &keys, 1, |_| lww("v", 1)).await;
+    flush_until_idle(&wb).await;
+
+    node.engine.refuse_every_write(Some(Refusal::Unknown));
+    for key in &keys[..3] {
+        wb.remove_marked(MAP, key, 0, Some(&stamp(50)), None)
+            .await
+            .expect("remove");
+    }
+    one_pass(&wb).await;
+    wb.remove(MAP, &keys[1], 0).await.expect("remove");
+    wb.remove_all(MAP, &keys[2..]).await.expect("remove_all");
+    let read = |store: Arc<dyn MapDataStore>| {
+        let keys = keys.clone();
+        async move {
+            let mut stamps = Vec::new();
+            for key in &keys {
+                stamps.push(store.load_removed(MAP, key).await.expect("load_removed"));
+            }
+            stamps
+        }
+    };
+    let expected = vec![Some(stamp(50)), Some(stamp(50)), Some(stamp(50)), None];
+    assert_eq!(read(Arc::clone(&wb) as _).await, expected, "buffered");
+    assert_eq!(
+        read(Arc::clone(&node.spy) as _).await,
+        vec![None; 4],
+        "the store has refused them all"
+    );
+    for (key, expected) in keys.iter().zip(&expected) {
+        let frames = node.wal.unapplied(super::partition_for(MAP, key)).await;
+        let last = frames
+            .expect("unapplied")
+            .into_iter()
+            .rfind(|frame| &frame.key == key)
+            .expect("a frame");
+        assert_eq!(&last.timestamp, expected, "the last frame of {key}");
+    }
+
+    node.engine.refuse_every_write(None);
+    stop(wb).await;
+    assert_eq!(read(Arc::clone(&node.spy) as _).await, expected, "stored");
+    assert!(node.stored(&keys).await.is_empty());
+}
+
+/// A put over a buffered stamped remove becomes the key's one write: the
+/// store gets a record and no stamp. A stamp the store already holds is still
+/// answered beside a later buffered write of the key.
+#[tokio::test(start_paused = true)]
+async fn b22_a_put_over_a_buffered_stamped_remove_leaves_a_record_and_no_stamp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = Node::open(dir.path());
+    let wb = node.write_behind(config()).await;
+    let keys = keys("k", 2);
+    fill(&wb, &keys, 1, |_| lww("v", 1)).await;
+    flush_until_idle(&wb).await;
+
+    let removed = |key: String| {
+        let wb = Arc::clone(&wb);
+        async move { wb.load_removed(MAP, &key).await.expect("load_removed") }
+    };
+    wb.remove_marked(MAP, &keys[0], 0, Some(&stamp(50)), None)
+        .await
+        .expect("remove");
+    wb.add(MAP, &keys[0], &lww("w", 60), 0).await.expect("add");
+    assert_eq!(removed(keys[0].clone()).await, None);
+    wb.remove_marked(MAP, &keys[1], 0, Some(&stamp(50)), None)
+        .await
+        .expect("remove");
+    flush_until_idle(&wb).await;
+    assert_eq!(node.stored(&keys).await, BTreeSet::from([keys[0].clone()]));
+    assert_eq!(removed(keys[0].clone()).await, None);
+    assert_eq!(removed(keys[1].clone()).await, Some(stamp(50)));
+
+    wb.add(MAP, &keys[1], &lww("w", 60), 0).await.expect("add");
+    assert_eq!(removed(keys[1].clone()).await, Some(stamp(50)));
     stop(wb).await;
 }

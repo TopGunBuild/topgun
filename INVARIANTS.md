@@ -645,14 +645,14 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
 - **Maintaining code:** `storage/datastores/engine_store.rs` — `version_row_key`,
   `decode_version_value`, `RecordOp::Version`, `push_versions`, `write_ops`, the `max_version`
   row held with the watermarks under `applied`, `load_version`, `reclaim_record_versions`,
-  `read_store_metadata` (`0x12` admitted, `0x13..=0x1F` still refused), `drop_map` (`TG-TEN-002`);
+  `read_store_metadata` (`0x12` admitted), `drop_map` (`TG-TEN-002`);
   `storage/wal/mod.rs` — `prepare_entry` (the gate), `prepare_frame` / `held_below`, `HeldKeys`,
   `ReplayOverlay` (`subsuming`), `ReplayProgress::release`, `log_unreplayed`, `commit_batch`,
   `max_observed_sequence`, the collection tick's reclaim; `storage/datastores/write_behind.rs` — the
   flush's version (the highest WAL sequence an entry resolves, `0` with no WAL);
   `storage/map_data_store.rs` — `StoreWrite::{Put, Remove}` `seq`, `KeyVersion`, `load_version`,
   `reclaim_record_versions`, `AppliedWatermarks::max_version`, `WatermarkKeeping`.
-- **Enforcing test:** the engine rows — v01 and v03–v12 in
+- **Enforcing test:** the engine rows — v01 and v03–v13 in
   `engine_store_tests.rs::record_versions::{mem,rocksdb}`, over the in-memory and RocksDB engines;
   v02 in `engine_store_tests.rs::record_versions`, over the in-memory engine (crash image) —
   `v01_a_commit_stores_version_rows_in_the_r1_layout`,
@@ -664,8 +664,9 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
   `v08_a_version_regression_is_refused_and_writes_nothing`,
   `v09_max_version_is_lazy_and_a_malformed_one_refuses_the_open`,
   `v10_a_tenant_drop_removes_the_version_rows_of_its_maps`,
-  `v11_version_rows_open_and_0x13_is_still_refused`,
-  `v12_reclaim_drops_rows_at_or_below_the_watermark_only`, and
+  `v11_version_rows_open_and_0x14_is_still_refused`,
+  `v12_reclaim_drops_rows_at_or_below_the_watermark_only`,
+  `v13_a_malformed_version_key_does_not_stop_the_reclaim`, and
   `engine_store.rs::sealing_tests::seal_and_unseal_passes_leave_record_versions_byte_identical`;
   the gate per frame kind, `wal/mod.rs::tests::replay_version_gate_discards_a_frame_at_or_below_the_version_isolated`,
   `replay_version_gate_covers_or_crosskind_and_legacy_frames`,
@@ -727,9 +728,11 @@ CI check it lacks. Origin: extraction memo 2026-07-16 + SPEC-350/351 closures.
     row exists yet, so a retained older frame of a key can overwrite a newer value whose frame was
     never fsynced — within the `batched` loss contract. A stop of the older binary that logs
     `drained=true` before the upgrade leaves no frame above the watermark.
-  - An HLC stamp on Remove: Remove frames keep `timestamp: None`; a durable remove stamp belongs
-    to the tombstone horizon (TODO-634) and delete propagation (TODO-653). A removed key's row
-    lives only until the watermark passes it.
+  - Anything about the stamp of a remove. A Remove frame may carry one (`WalEntry.timestamp`), and
+    its replay stores it with the delete, in the `0x13` row of the key (`TG-ENG-004`), but the gate
+    never reads it: a stamped Remove is discarded at or below its key's version like any other
+    frame (`stale_stamped_remove_over_a_newer_value_is_discarded`). A removed key's version row
+    lives only until the watermark passes it; its `0x13` row lives by its own rules.
   - Versions across nodes: a version is comparable only within one node's WAL sequence space;
     moving or adopting a partition must ship its rows and seed above them (TODO-850). Cross-node
     LWW by HLC (TODO-1002).
@@ -4698,7 +4701,8 @@ weaker than a test.
   `lift`, `wait_in_flight`, `try_start_drop`), `InFlightWrite`, `OwnClose`, `DropRunning`,
   `drop_tenant`, `wal_frontier_snapshot`, `owned_writes_durable` and the `enter` call in each write
   entry; `storage/datastores/engine_store.rs` — `drop_tenant`, `owned_map_names`, `drop_map` (with the
-  map's record version ranges in `0x12`, one per WAL partition, in the batch of its records);
+  map's record version ranges in `0x12`, one per WAL partition, and its removed keys in `0x13`, one
+  range per partition, in the batch of its records);
   `storage/map_data_store.rs` — `check_tenant`, `DropOutcome`, `MapDataStore::drop_tenant`.
 - **Enforcing test:** `ac10a_a_drop_waits_for_a_write_parked_in_its_wal_append`,
   `ac10a_a_drop_waits_for_a_write_parked_before_its_queue_insert`,
@@ -4720,7 +4724,9 @@ weaker than a test.
   `a_registration_raced_by_a_switch_is_taken_back_once` and
   `the_close_is_lifted_before_the_drop_slot_is_freed` (`write_behind.rs`, module
   `tenant_drop_tests`); the store-level drop under `TG-ENG-005`; the version rows,
-  `engine_store_tests.rs::record_versions::{mem,rocksdb}::v10_a_tenant_drop_removes_the_version_rows_of_its_maps`.
+  `engine_store_tests.rs::record_versions::{mem,rocksdb}::v10_a_tenant_drop_removes_the_version_rows_of_its_maps`;
+  the removed keys,
+  `engine_store_tests.rs::removed_keys::{mem,rocksdb}::r10_a_tenant_drop_removes_the_removed_keys_of_its_maps`.
 - **Violation consequence:** a dropped tenant's map comes back — from a write that raced the drop,
   a buffered entry flushed after it, or a WAL frame replayed at the next start — or a drop that
   failed leaves a tenant refusing writes with nothing deleted, or lifts the permanent close of an
@@ -7773,8 +7779,23 @@ weaker than a test.
   The applied watermark of WAL partition `p` lives at `0x20 ‖ p ‖ "applied"` (`p` u32 BE), its
   value the sequence as u64 BE; an absent row means 0. That partition is the WAL partition
   `fnv1a("{map}:{key}") % 271`, which differs from the record partition above until TODO-843.
+  A **removed key** lives at `0x13 ‖ p(k) ‖ id(m) ‖ k`, with the record partition; its value is the
+  stamp of its remove, millis u64 BE ‖ counter u32 BE ‖ node id UTF-8. A `commit` puts it in the
+  batch that deletes the record, for a remove that carries a stamp and whose map has an id; every
+  other remove leaves the row as it is. A row says that the key was removed, never that it holds
+  no record now: a later put leaves it. Only `load_removed`, the clean-up and `drop_map` read or
+  delete these rows, so no scan, leaf listing or count meets them, and a row that does not decode is
+  an error, never "not removed". The clean-up (`reclaim_removed`, in the WAL collection tick) drops a
+  row more than 30 days after its stamp and, in a map where the last whole walk left more than
+  1 000 000 rows, the oldest days beyond that number, never those of today and yesterday. One call
+  walks at most 50 000 rows, or 8 MiB of them, and goes on where the last one stopped; a walk begins
+  at most once an hour, or when the clock was set back; each row is read again under the commit lock
+  before its delete, at most 1 000 per hold.
 - **Maintaining code:** `engine_store.rs` — `RecordKey::{encode, decode}`, `PARTITION_THEN_KEY`,
-  `partition_range`, `resume_partition`, `scan_from`, `enumerate_leaves`, `visit_records`.
+  `partition_range`, `resume_partition`, `scan_from`, `enumerate_leaves`, `visit_records`; for the
+  removed keys `removed_row_key`, `decode_removed_value`, `RecordOp::Removed`, `load_removed`,
+  `reclaim_removed_within`; `write_behind.rs` — `remove_marked`, `remove_all`, `load_removed` (the
+  stamp of a buffered remove); `wal/mod.rs` — `batch_writes`, `reclaim_removed`.
 - **Enforcing test:** `s01_record_key_golden_vectors`,
   `s02_record_key_encoding_is_injective_and_decodes_back`,
   `s03_a_record_key_prefix_holds_exactly_its_triple`,
@@ -7785,12 +7806,31 @@ weaker than a test.
   `s31_a_cursor_of_another_map_or_keyspace_fails_the_scan`,
   `s32_partition_then_key_positions_agree_with_engine_key_order` — in
   `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
-  engines (`mem`, `redb`, `rocksdb` arms).
+  engines (`mem`, `redb`, `rocksdb` arms). The removed keys: the module `removed_keys` there
+  (`r01_a_stamped_remove_leaves_its_row_and_no_other_remove_does` to `r14_…`), over the in-memory
+  and RocksDB engines, but for `r02`, `r11` and `r13` (in-memory only) and `r14` (the limits, no
+  engine); `b21_a_buffered_remove_answers_its_stamp_and_an_unstamped_one_keeps_it` and
+  `b22_a_put_over_a_buffered_stamped_remove_leaves_a_record_and_no_stamp`
+  (`write_behind_batch_tests.rs`); `a_replayed_remove_leaves_the_stamp_of_its_frame`
+  (`replay_idempotence_tests.rs`);
+  `a_stamped_remove_survives_sigkill_before_the_flush_and_before_the_collection`
+  (`batched_replay_tests.rs`); `a_tick_forgets_the_removes_of_more_than_30_days_ago`,
+  `a_key_removed_again_between_the_read_and_the_lock_is_still_remembered`,
+  `no_lock_hold_forgets_more_than_1000_removed_keys` and
+  `a_failed_clean_up_of_removed_keys_warns_once_and_the_tick_still_collects`
+  (`durable_collect_tests.rs`).
 - **Violation consequence:** a record would be read under the wrong partition or map, a scan
   would skip or repeat rows, or the write-behind overlay would place a buffered key in the wrong
-  batch.
+  batch; a removed key would show up as a record, or be forgotten too early or never.
 - **Not claimed:** that a record's engine partition and the WAL partition of its `0x20` row are
   the same number — the WAL partitions by `"{map}:{key}"`, so in general they differ (TODO-843).
+  That every remove leaves a stamp: only one whose caller hands a stamp over does, and no write path
+  of the server does so yet. A remove of a map without an id, a remove replaced in the write buffer
+  by a later put, and every remove with `STORAGE_BACKEND=null` leave none.
+  That a map is always brought under its limit: the first walk after a start drops by age and
+  counts, the second applies the limit, so a server restarted more often than hourly does not
+  enforce it. That the clean-up keeps up with any load: it
+  reads at most 50 000 rows per tick, about 10 000 per second.
 - **Discovered by:** SPEC-394b2.
 - **Status:** decided, **enforced**.
 
@@ -7851,7 +7891,7 @@ weaker than a test.
 - **Statement:** `open` formats an empty engine with `format = 1`, `next_map_id = 1` and
   `ack_mode = 0` (local) in one durable batch. A non-empty engine is opened only when `format` is
   1, `ack_mode` is 0, `next_map_id` is at least 1, the metadata keyspace holds no other name, no
-  key lies in a reserved keyspace (`0x03..=0x0F`, `0x12..=0x1F`, `0x21..=0xFF`) and no
+  key lies in a reserved keyspace (`0x03..=0x0F`, `0x14..=0x1F`, `0x21..=0xFF`) and no
   `migration` row is present; anything else is refused with an error starting
   `store format: refusing to open:` and nothing is written. Only `open_for_migration` admits a
   store with a migration mark; on an empty engine it writes the format rows and the mark in one
@@ -7867,7 +7907,9 @@ weaker than a test.
   refused. The prune boundary `prune_boundary` (u64 BE, `TG-OR-010`) is written only by
   `raise_prune_boundary`, in a synced batch of its own, and never lowered; a value that is not
   8 bytes, 0, or the highest u64, above which no recovery epoch fits, is refused at open. A binary built before that row refuses a store that holds
-  it as unknown metadata, which is wanted: it would prune without raising the boundary.
+  it as unknown metadata, which is wanted: it would prune without raising the boundary. A binary
+  built before the removed keys (`0x13`, `TG-ENG-004`) refuses a store that holds one as a key in a
+  reserved keyspace.
 - **Maintaining code:** `engine_store.rs` — `read_store_metadata`, `format_rows`, `open`,
   `open_for_migration`, `read_migration_mark`, `write_records` (the `SetMigrationMark(None)` and
   `MarkWatermarksImported` arms), `import_applied_watermarks`.
@@ -7879,8 +7921,9 @@ weaker than a test.
   `s21_a_key_in_a_reserved_keyspace_is_refused_at_open`,
   `s29_a_store_with_a_migration_mark_is_refused_by_open_and_admitted_by_open_for_migration`,
   `s30_a_migration_mark_is_written_in_the_batch_of_its_records`,
-  `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down` — in
-  `storage/datastores/engine_store_tests.rs`, each over the in-memory, redb and RocksDB
+  `s40_the_prune_boundary_is_a_durable_row_that_never_goes_down` and
+  `removed_keys::{mem,rocksdb}::r09_removed_keys_open_and_0x14_is_still_refused` — in
+  `storage/datastores/engine_store_tests.rs`, the `s` tests each over the in-memory, redb and RocksDB
   engines (`mem`, `redb`, `rocksdb` arms);
   `a15_the_engine_refuses_malformed_partition_metadata` and
   `a24_a_store_just_migrated_beside_a_used_wal_directory_imports_the_sidecars_once` — in

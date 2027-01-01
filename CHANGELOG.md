@@ -487,6 +487,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full resync.** It waited for an answer the server never gives and never confirmed that it was up to
   date, so every later connection was a full resync of all its OR-Maps, and what its syncs pushed was
   dropped. The same happened after a confirmation that was lost with its connection.
+- **Changed (on-disk format): the store can remember removed keys (`TG-ENG-004`, `TG-ENG-006`).** With
+  the delete of a record it can keep one small row, the key and the time of the remove, in the new
+  keyspace `0x13`; the write-ahead log's frame of such a remove carries the same time. This is the
+  ground for telling a device that was away which of its keys were removed. No write path stores such a
+  row yet. Nothing has to be done on an upgrade.
+  - The server forgets a removed key after 30 days, and sooner in a map with more than 1 000 000 of
+    them, but never one of today or yesterday. There is no setting.
+  - New metrics, at zero from the start: the gauge `topgun_removed_keys` and the counter
+    `topgun_removed_keys_dropped_total`.
+  - The rows are not sealed under encryption at rest: they hold keys, which are plain already.
+  - Every RocksDB server binary built before this change refuses a data directory that holds such a row
+    (`store format: refusing to open: …`, exit 1, changing no record). The text names the keyspace
+    `0x13` or, by the binary's age, `0x12` or `prune_boundary`.
 - **Changed (on-disk format): the store holds the prune boundary (`TG-OR-010`, `TG-ENG-006`).** One new
   metadata row, `prune_boundary`, is written once a device has confirmed an OR-Map epoch, and by a
   start that finds too many records of removed values. Nothing has to be done on an upgrade. A RocksDB server
