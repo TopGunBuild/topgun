@@ -25,6 +25,7 @@ import type {
   LWWRecord,
   PNCounterState,
   PNCounterStateObject,
+  PredicateNode,
   QueryRespPayload,
   QueryUpdatePayload,
   Timestamp,
@@ -1204,7 +1205,7 @@ export interface VectorSearchClientOptions {
   indexName?: string;
   /** HNSW efSearch parameter — controls recall vs. speed trade-off. */
   efSearch?: number;
-  /** Include the stored value in each result. Default: false */
+  /** Include the stored value in each result. Default: true */
   includeValue?: boolean;
   /** Include the stored vector in each result. Default: false */
   includeVectors?: boolean;
@@ -1364,15 +1365,25 @@ export interface HybridSearchClientConfig {
 export interface HybridSearchClientOptions {
   /** Which methods to combine via RRF. Defaults to ['fullText'] if omitted. */
   methods?: HybridSearchMethod[];
-  /** Number of fused results to return. Default: 10 */
+  /**
+   * Number of results to return, at most 10,000. Default: 10. You get that many if that many
+   * match, but at most 10,000 hits each of the text and of the vectors are looked at, so a
+   * `predicate` that almost none of them meets can give fewer.
+   */
   k?: number;
   /** Pre-computed embedding for the semantic leg. Required when 'semantic' is in methods and the server does not auto-embed. */
   queryVector?: Float32Array | number[];
-  /** Optional predicate tree to restrict the candidate set. */
-  predicate?: unknown;
-  /** Include the full value in each result entry. Default: false */
+  /**
+   * Only records that match it are returned, whatever the methods. Build it with `Predicates`.
+   * `exact` alone needs one.
+   */
+  predicate?: PredicateNode;
+  /** Include the record in each result. Default: true */
   includeValue?: boolean;
-  /** Minimum fused score to include in results. */
+  /**
+   * Minimum fused score. A fused score is at most 1/61 (0.0164) for each method, so a
+   * threshold such as 0.3 leaves no result.
+   */
   minScore?: number;
 }
 
@@ -1383,9 +1394,12 @@ export interface HybridSearchClientResult {
   key: string;
   /** Final RRF-fused score */
   score: number;
-  /** Per-method raw scores (only present for methods that matched this key) */
+  /**
+   * Raw score of each method that found this key. `fullText`: the BM25 score, higher is better.
+   * `semantic`: the distance to the query vector, lower is nearer. `exact`: always 1.
+   */
   methodScores: Partial<Record<HybridSearchMethod, number>>;
-  /** Document value when includeValue=true */
+  /** The record, unless `includeValue` is false. A key of an OR-Map has none. */
   value?: unknown;
 }
 

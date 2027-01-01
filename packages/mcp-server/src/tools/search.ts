@@ -1,32 +1,22 @@
 /**
- * topgun_search — Hybrid search (exact + full-text BM25) via RRF fusion.
- * Routes through the hybridSearch client method so the tool actually performs what it advertises.
+ * topgun_search — full-text (BM25) search, through the client's hybridSearch.
  *
- * Result bodies are read server-authoritatively (the same settled server read
- * topgun_query uses), NOT from the MCP process's local CRDT replica. That replica
- * is only ever populated by topgun_mutate writes made in this process, so for any
- * record the agent did not write itself it is cold — a body read from it renders
- * "(not available)" even when the server holds the real record.
+ * Each record shown is the one the server found and sent with the hit. The local replica of
+ * this process is not read: it holds only what topgun_mutate wrote here.
  *
- * The "semantic" (vector) leg is not yet functional on the server, so it is not
- * advertised and a semantic-only request is rejected honestly rather than silently
- * routed to a dead leg.
+ * The tool takes no predicate, so "exact" has nothing to match, and it does not offer
+ * "semantic". A request without "fullText" is refused with what to use instead.
  */
 
 import type { MCPTool, MCPToolResult, ToolContext } from '../types';
-import { SearchArgsSchema, toolSchemas, type SearchArgs } from '../schemas';
-import { fetchServerRecordsByKeys, ServerReadUnsettledError } from './serverRead';
+import { SEARCH_METHODS_NOTE, SearchArgsSchema, toolSchemas, type SearchArgs } from '../schemas';
 
 export const searchTool: MCPTool = {
   name: 'topgun_search',
   description:
-    'Search a TopGun map combining exact and full-text (BM25) methods, ' +
-    'fused with Reciprocal Rank Fusion. ' +
-    'Defaults to full-text only. ' +
-    'Pass methods: ["exact","fullText"] to combine both legs. ' +
-    'Result bodies are read authoritatively from the server. ' +
-    'Returns results ranked by a fused relevance score with per-method score breakdown. ' +
-    '(Semantic / vector search is not yet available on the server.)',
+    'Full-text (BM25) search of a TopGun map, ranked by relevance, with the score of each method. ' +
+    'Each result holds its record. ' +
+    SEARCH_METHODS_NOTE,
   inputSchema: toolSchemas.search as MCPTool['inputSchema'],
 };
 
@@ -64,25 +54,26 @@ export async function handleSearch(rawArgs: unknown, ctx: ToolContext): Promise<
   const requestedMethods = methods ?? ['fullText'];
   const effectiveMinScore = minScore ?? 0;
 
-  // The semantic (vector) leg is dark on the server: routing a request to it would
-  // silently contribute nothing or stall on a dead embedding path. Drop it and tell
-  // the agent honestly rather than pretending it ran. When the remaining methods are
-  // empty (a semantic-only request) there is nothing to run, so reject outright.
   const semanticRequested = requestedMethods.includes('semantic');
   const effectiveMethods = requestedMethods.filter((m) => m !== 'semantic');
-  if (effectiveMethods.length === 0) {
+  if (!effectiveMethods.includes('fullText')) {
     return {
       content: [
         {
           type: 'text',
-          text:
-            `Semantic (vector) search is not yet available on this server. ` +
-            `Retry with methods: ["fullText"] or methods: ["exact", "fullText"].`,
+          text: `Nothing to search with: ${SEARCH_METHODS_NOTE} For a text, retry with methods: ["fullText"].`,
         },
       ],
       isError: true,
     };
   }
+
+  // When the agent asked for the semantic method, tell it that it was skipped so the
+  // ranking is never silently narrower than requested.
+  const semanticNote = semanticRequested
+    ? `\n\n(Note: the "semantic" method was skipped — this tool does not offer it. ` +
+      `This search used only ${effectiveMethods.map((m) => `"${m}"`).join(', ')}.)`
+    : '';
 
   try {
     const results = await ctx.client.hybridSearch(map, query, {
@@ -96,48 +87,19 @@ export async function handleSearch(rawArgs: unknown, ctx: ToolContext): Promise<
         content: [
           {
             type: 'text',
-            text: `No results found in map '${map}' for query "${query}".`,
+            text: `No results found in map '${map}' for query "${query}".${semanticNote}`,
           },
         ],
       };
     }
 
-    // hybridSearch ranks keys but does not return record bodies. Hydrate them from a
-    // settled, server-authoritative read keyed by exactly the hit keys (a single
-    // `_key IN (...)` query), instead of the cold local replica, so each hit renders
-    // the real server body. Keying by the hits keeps this O(hits) and — unlike a
-    // first-page scan — never marks a real record "not available" just because its
-    // key sorted beyond a page boundary.
-    //
-    // A hydration failure must NOT be reclassified as a search/FTS error (ranking
-    // already succeeded): handle it here and degrade the bodies, rather than letting
-    // it fall through to the outer catch's FTS/index matcher.
-    let serverBodies = new Map<string, Record<string, unknown>>();
-    let hydrationFailure: 'unsettled' | 'failed' | null = null;
-    try {
-      serverBodies = await fetchServerRecordsByKeys(
-        ctx,
-        map,
-        results.map((r) => r.key),
-      );
-    } catch (hydrationError) {
-      hydrationFailure =
-        hydrationError instanceof ServerReadUnsettledError ? 'unsettled' : 'failed';
-    }
-
     const formatted = results
       .map((result, idx) => {
-        const body = serverBodies.get(result.key);
-        let dataLine: string;
-        if (body !== undefined) {
-          dataLine = `Data: ${JSON.stringify(body, null, 2).split('\n').join('\n   ')}`;
-        } else if (hydrationFailure === 'unsettled') {
-          dataLine = `Data: (record body not fetched — server read did not settle; retry)`;
-        } else if (hydrationFailure === 'failed') {
-          dataLine = `Data: (record body not fetched — server read failed; retry)`;
-        } else {
-          dataLine = `Data: (record body not available on the server)`;
-        }
+        // A key of an OR-Map holds several values and no record.
+        const dataLine =
+          result.value === undefined
+            ? `Data: (the server sent no record with this hit)`
+            : `Data: ${JSON.stringify(result.value, null, 2).split('\n').join('\n   ')}`;
 
         // Render per-method score breakdown so the calling agent can see which leg contributed.
         const methodScoreEntries = Object.entries(result.methodScores)
@@ -148,19 +110,12 @@ export async function handleSearch(rawArgs: unknown, ctx: ToolContext): Promise<
           : 'Method scores: (none)';
 
         return (
-          `${idx + 1}. [Score: ${result.score.toFixed(3)}] [${result.key}]\n` +
+          `${idx + 1}. [Score: ${result.score.toFixed(4)}] [${result.key}]\n` +
           `   ${methodLine}\n` +
           `   ${dataLine}`
         );
       })
       .join('\n\n');
-
-    // When the agent asked for the semantic leg, tell it the leg was skipped so the
-    // ranking is never silently narrower than requested.
-    const semanticNote = semanticRequested
-      ? `\n\n(Note: the "semantic" method was skipped — vector search is not yet available on this server. ` +
-        `Results above use only ${effectiveMethods.map((m) => `"${m}"`).join(', ')}.)`
-      : '';
 
     return {
       content: [

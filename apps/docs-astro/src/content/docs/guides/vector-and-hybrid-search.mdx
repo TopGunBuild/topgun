@@ -1,6 +1,6 @@
 ---
 title: Vector & hybrid search
-description: Run exact, full-text (BM25), and semantic (vector/HNSW) queries together — fused with RRF — with live subscriptions that update as your data changes.
+description: Search by text (BM25) and by meaning (vector/HNSW), filtered by a condition on fields — fused with RRF — with live subscriptions that update as your data changes.
 order: 15
 ---
 
@@ -20,7 +20,7 @@ import { AlertBox } from '../../../components/docs/AlertBox';
   <h1 className="text-4xl font-bold text-foreground">Vector & hybrid search</h1>
 </div>
 
-TopGun ships with tri-hybrid search built in: **exact** key lookup, **BM25 full-text** (via tantivy), and **semantic vector search** (HNSW ANN with embeddings), all combined with Reciprocal Rank Fusion (RRF) into a single ranked result. Subscriptions update in real time as records change — no polling, no separate search index to keep in sync.
+One call searches a map by its **words** (BM25 full-text, via tantivy) and by its **meaning** (vectors, HNSW), and returns one ranked list of records. A condition on fields, the `predicate`, filters it. Live searches update as records change — no polling, no separate search index to keep in sync.
 
 For BM25 search and `useQuery` live subscriptions without embeddings, see [Search & live queries](/docs/guides/search-and-live-queries). For exposing search to AI agents over MCP, see [MCP Server](/docs/guides/mcp-server).
 
@@ -28,19 +28,19 @@ For BM25 search and `useQuery` live subscriptions without embeddings, see [Searc
 
 ## Search methods
 
-The `HybridSearchMethod` type controls which search strategies run:
-
 ```ts
 type HybridSearchMethod = 'exact' | 'fullText' | 'semantic';
 ```
 
-| Method | When to use |
-|--------|-------------|
-| `'exact'` | Key-based lookup; zero latency, no index required |
-| `'fullText'` | BM25 ranked full-text search on string fields; works offline against local data |
-| `'semantic'` | HNSW approximate nearest-neighbour in embedding space; requires server-side embedding config |
+| Method | What it finds | What it needs |
+|--------|---------------|---------------|
+| `'fullText'` | Records that hold the words of the text, ranked by BM25 | Nothing: it works on every map |
+| `'semantic'` | Records closest in meaning | A vector index on the map, and an embedding provider or a `queryVector` of your own |
+| `'exact'` | Every record that matches the `predicate`, whether or not its text matches | A `predicate`; it reads the whole map |
 
-Pass one or more methods to run them together; RRF fuses the ranked lists into a single score per result.
+Pass several methods to get one list, fused from the ranking of each. All of them run on the server.
+
+**To filter, a `predicate` is enough.** Every result has to match it, whatever the methods, so `exact` beside `fullText` is no way to add records that break it. What `exact` adds are the matching records without the words, ranked after those that have them. Without a `predicate` it adds nothing beside other methods, and gives no error.
 
 ---
 
@@ -53,23 +53,23 @@ One-shot search that re-runs whenever `query` or `options` change:
 ```tsx
 import { useHybridSearch } from '@topgunbuild/react';
 
-function DocSearch({ query }: { query: string }) {
-  const { results, loading } = useHybridSearch('docs', query, {
+function ProductSearch({ query }: { query: string }) {
+  const { results, loading, error } = useHybridSearch('products', query, {
     methods: ['fullText', 'semantic'],
     k: 10,
-    minScore: 0.3,
   });
 
   if (loading) return <p>Searching…</p>;
+  if (error) return <p>{error.message}</p>;
 
   return (
     <ul>
       {results.map((r) => (
         <li key={r.key}>
-          {r.key} — score {r.score.toFixed(3)}
+          {r.key} — score {r.score.toFixed(4)}
           <small>
-            {' '}(BM25: {r.methodScores?.fullText?.toFixed(3)},
-            semantic: {r.methodScores?.semantic?.toFixed(3)})
+            {' '}(BM25: {r.methodScores.fullText?.toFixed(3)},
+            distance: {r.methodScores.semantic?.toFixed(3)})
           </small>
         </li>
       ))}
@@ -83,24 +83,24 @@ Each result is a `HybridSearchClientResult`:
 | Field | Type | Description |
 |-------|------|-------------|
 | `key` | `string` | Record key in the map |
-| `score` | `number` | RRF-fused score across all methods |
-| `methodScores` | `Record<string, number>` | Per-method score breakdown |
-| `value` | `T \| undefined` | Record value (present when `includeValue: true`) |
+| `score` | `number` | Fused score, [at most 0.0164 for each method](#rrf-score-fusion) |
+| `methodScores` | `Partial<Record<HybridSearchMethod, number>>` | The raw score of each method that found the record |
+| `value` | `unknown` | The record, unless `includeValue` is `false`. A key of an OR-Map has none |
 
 ### `useVectorSearch`
 
-Pure vector (HNSW ANN) search, bypassing BM25 and exact strategies:
+Vector search only, with an embedding of your own:
 
 ```tsx
 import { useVectorSearch } from '@topgunbuild/react';
 
 function SimilarProducts({ embedding }: { embedding: number[] }) {
-  const { results, loading } = useVectorSearch('products', embedding, {
+  const { results, loading, error } = useVectorSearch('products', embedding, {
     k: 5,
-    includeValue: true,
   });
 
   if (loading) return null;
+  if (error) return <p>{error.message}</p>;
   return <ul>{results.map((r) => <li key={r.key}>{r.key}</li>)}</ul>;
 }
 ```
@@ -113,20 +113,24 @@ Live subscription — results re-rank automatically as records are written:
 import { useHybridSearchSubscribe } from '@topgunbuild/react';
 
 function LiveResults({ query }: { query: string }) {
-  const { results } = useHybridSearchSubscribe('docs', query, {
+  const { results, error } = useHybridSearchSubscribe('products', query, {
     methods: ['semantic'],
     k: 5,
   });
 
+  if (error) return <p>{error.message}</p>;
+
   return (
     <ul>
       {results.map((r) => (
-        <li key={r.key}>{r.key} ({r.score.toFixed(3)})</li>
+        <li key={r.key}>{r.key} ({r.score.toFixed(4)})</li>
       ))}
     </ul>
   );
 }
 ```
+
+A live search holds at most 200 results: a larger `k` is an error. It embeds its text once, not again after every write.
 
 For the full hook option signatures see the [React reference](/docs/reference/react).
 
@@ -134,18 +138,47 @@ For the full hook option signatures see the [React reference](/docs/reference/re
 
 ## Client methods
 
-Use the client methods directly in non-React code (Node.js scripts, background jobs, MCP tools):
+Outside React, call the client. This finds headphones by their words and their meaning, and only those in stock. It needs the [server configuration](#server-configuration) below; without it, leave `'semantic'` out.
+
+{/* doctest run vector reason="every result matches the predicate, and the example fails if one does not" */}
+```ts
+import { Predicates, TopGunClient } from '@topgunbuild/client';
+import { IDBAdapter } from '@topgunbuild/adapters';
+
+interface Product {
+  title: string;
+  inStock: boolean;
+}
+
+const client = new TopGunClient({
+  serverUrl: 'ws://localhost:8080',
+  storage: new IDBAdapter(),
+});
+
+const products = client.getMap<string, Product>('products');
+products.set('over-ear', { title: 'Wireless headphones, over-ear', inStock: true });
+products.set('in-ear', { title: 'Wireless headphones, in-ear', inStock: false });
+for (const key of ['over-ear', 'in-ear']) {
+  const outcome = await client.confirmWrite('products', key);
+  if (outcome !== 'synced') throw new Error(`${key} is not on the server: ${outcome}`);
+}
+
+const results = await client.hybridSearch('products', 'wireless headphones', {
+  methods: ['fullText', 'semantic'],
+  k: 20,
+  predicate: Predicates.equal('inStock', true),
+});
+
+console.log(results[0].key); // 'over-ear'
+for (const { key, value } of results) {
+  // Never happens: the server returns only records that match the predicate.
+  if (!(value as Product).inStock) throw new Error(`${key} is sold out`);
+}
+```
+
+With an embedding of your own, `vectorSearch` looks for the nearest records only:
 
 ```ts
-// Full tri-hybrid search
-const results = await client.hybridSearch('products', 'wireless headphones', {
-  methods: ['exact', 'fullText', 'semantic'],
-  k: 20,
-  predicate: (item) => item.inStock === true,
-});
-// results: HybridSearchClientResult[] — key, score, methodScores
-
-// Pure vector search
 const similar = await client.vectorSearch('products', queryEmbedding, { k: 10 });
 ```
 
@@ -153,12 +186,14 @@ const similar = await client.vectorSearch('products', queryEmbedding, { k: 10 })
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `methods` | `HybridSearchMethod[]` | `['fullText']` | Which strategies to run |
-| `k` | `number` | `10` | Max results to return |
-| `queryVector` | `number[]` | — | Pre-computed embedding (skips auto-embed) |
-| `predicate` | `(value: T) => boolean` | — | Pre-filter applied before ranking |
-| `includeValue` | `boolean` | `false` | Include record value in results |
-| `minScore` | `number` | — | Discard results below this RRF score |
+| `methods` | `HybridSearchMethod[]` | `['fullText']` | Which methods to run |
+| `k` | `number` | `10` | How many results to return, if that many match; at most 10,000 |
+| `queryVector` | `Float32Array \| number[]` | — | An embedding of your own for `semantic`; the provider is not asked |
+| `predicate` | `PredicateNode` | — | Only records that match it are returned. Build it with `Predicates`; a function does not work |
+| `includeValue` | `boolean` | `true` | Include the record in each result |
+| `minScore` | `number` | — | Leave out results below this fused score. It is [at most 0.0164 for each method](#rrf-score-fusion), so set it by the scores you see |
+
+**What a `predicate` costs.** The server reads the best hits one by one until `k` of them match, so a condition that many records meet costs little. It looks at no more than 10,000 hits of the text and 10,000 of the vectors: with a condition that almost none of them meets you can get fewer than `k`. Use `client.queryOnce` for such a condition.
 
 The limits of [`regex` and `like` in a query](/docs/guides/search-and-live-queries) hold in the filter of a vector or hybrid search too: patterns that do not compile, are too many or too large are answered with an error, and a record whose text is too long for the pattern is left out, also inside `not`.
 
@@ -170,13 +205,15 @@ For the full client API see the [Client reference](/docs/reference/client).
 
 ## RRF score fusion
 
-When two or more methods run, TopGun uses **Reciprocal Rank Fusion** to merge the ranked lists:
+TopGun merges the ranked lists with **Reciprocal Rank Fusion**. Each method that found a record adds `1 / (60 + rank)` to its `score`, so the best hit of one method gets 1/61, about 0.0164, and no score is above 0.0492, the first place in all three. Compare scores within one search; they are no measure of how good a match is.
 
-```
-RRF score = Σ  1 / (k_rrf + rank_i)
-```
+`methodScores` holds the raw score of each method that found the record:
 
-where `k_rrf = 60` by default. This produces a single `score` per result plus a `methodScores` map so you can inspect each method's contribution. The fused score is always in `(0, 1]`.
+| Entry | Meaning |
+|-------|---------|
+| `fullText` | The BM25 score: higher is better |
+| `semantic` | The distance to the query vector: lower is nearer |
+| `exact` | Always 1: every record that matches the `predicate` ranks the same |
 
 ---
 
@@ -218,7 +255,7 @@ TOPGUN_VECTOR_MAPS='{"products":{"fields":["title","description"],"dimension":76
 
 On startup the server logs a single line showing the active provider, dimension, and the maps it will auto-embed, so you can confirm the configuration from the logs. For the full variable reference see the [Server reference](/docs/reference/server).
 
-<AlertBox variant="info" title="Semantic search requires an embedding provider" text="The 'exact' and 'fullText' methods work fully offline against local data. The 'semantic' method requires a running server with TOPGUN_EMBEDDING_PROVIDER configured. Without a provider, 'semantic' returns an explicit error rather than empty or meaningless results — it never silently fakes a ranking. Offline clients that include 'semantic' gracefully fall back to the remaining methods." />
+<AlertBox variant="info" title="Every method needs the server" text="Without a connection hybridSearch and useHybridSearch fail with 'Not connected to server'; a live search waits for the connection. These are errors, not empty lists: 'semantic' on a map without a vector index, or with neither an embedding provider nor a queryVector, also beside other methods; 'exact' alone without a predicate; an empty list of methods. If the embedding provider fails or does not answer within 4 seconds, the search fails as well." />
 
 ---
 
@@ -234,15 +271,13 @@ A vector index created through the admin API (`POST /api/admin/indexes/vector`) 
 
 ## Real-time deltas
 
-`useHybridSearchSubscribe` maintains a live WebSocket subscription. When any record in the map changes, the server re-ranks that record's neighbourhood and pushes deltas to subscribers. This means your search UI reflects fresh data without re-issuing queries.
-
-The subscription uses the same CRDT merge semantics as the rest of TopGun: offline writes are queued and the subscription reconciles when connectivity resumes.
+After a write to the map the server ranks each live search on it again and sends the rows that changed. A record that stops matching the `predicate` leaves the results, and one that begins to match enters if it ranks among the first `k`. On a WebSocket connection to a single server the search is asked again after a reconnect, and the fresh result replaces the rows.
 
 ---
 
 ## AI agents via MCP
 
-The bundled `topgun_search` MCP tool routes through the same tri-hybrid RRF pipeline. AI agents using Claude Desktop, Cursor, or any MCP-compatible client call it identically to `client.hybridSearch`. See the [MCP Server guide](/docs/guides/mcp-server) and the [MCP reference](/docs/reference/mcp).
+The bundled `topgun_search` MCP tool gives AI agents in Claude Desktop, Cursor, or any MCP-compatible client the full-text part of this search. It takes no `predicate` and does not offer `semantic`; to find records by their fields, agents use `topgun_query`. See the [MCP Server guide](/docs/guides/mcp-server) and the [MCP reference](/docs/reference/mcp).
 
 ---
 

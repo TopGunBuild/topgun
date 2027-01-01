@@ -12,7 +12,8 @@ import { handleSchema } from '../tools/schema';
 import { handleStats } from '../tools/stats';
 import { handleExplain } from '../tools/explain';
 import { handleListMaps } from '../tools/listMaps';
-import { handleSearch } from '../tools/search';
+import { handleSearch, searchTool } from '../tools/search';
+import { SearchArgsSchema, toolSchemas } from '../schemas';
 import { handleSubscribe } from '../tools/subscribe';
 
 // Mock TopGunClient
@@ -145,7 +146,6 @@ class MockTopGunClient {
     mapName: string,
     filter: {
       where?: Record<string, unknown>;
-      predicate?: { op: string; attribute: string; value: unknown };
       limit?: number;
       cursor?: string;
     } = {},
@@ -173,14 +173,6 @@ class MockTopGunClient {
     if (filter.where) {
       const where = filter.where as Record<string, unknown>;
       items = items.filter((item) => Object.entries(where).every(([k, v]) => item[k] === v));
-    }
-
-    // Mirror the server's `_key IN (...)` predicate so key-targeted hydration
-    // returns exactly the requested records (the real server injects `_key` as a
-    // filterable column on every row).
-    if (filter.predicate?.op === 'in' && filter.predicate.attribute === '_key') {
-      const allowed = new Set(filter.predicate.value as string[]);
-      items = items.filter((item) => allowed.has(item._key));
     }
 
     // Apply limit
@@ -852,119 +844,54 @@ describe('MCP Tools', () => {
   });
 
   describe('handleSearch', () => {
-    it('should return hydrated record body for a matched hit', async () => {
+    it('renders a fused score so that neighbouring ranks differ', async () => {
       const ctx = createTestContext();
       const mockClient = ctx.client as unknown as MockTopGunClient;
-      // Pre-populate the map so the local read-by-key finds the body.
-      mockClient.getMap('tasks').set('task1', { title: 'Test Task', status: 'todo' });
-      // Wire hybridSearch() to return a hit with the hybrid result shape (methodScores, no matchedTerms).
       mockClient.hybridSearchResults = [
-        { key: 'task1', score: 0.42, methodScores: { fullText: 0.42 } },
-      ];
-
-      const result = await handleSearch({ map: 'tasks', query: 'test' }, ctx);
-
-      expect(result.isError).toBeUndefined();
-      // Body fields must be present in the output.
-      expect(result.content[0].text).toContain('Test Task');
-      expect(result.content[0].text).toContain('todo');
-      // The old null placeholder must not appear.
-      expect(result.content[0].text).not.toContain('Data: null');
-    });
-
-    it('should preserve score with fixed-precision rendering and per-method score breakdown', async () => {
-      const ctx = createTestContext();
-      const mockClient = ctx.client as unknown as MockTopGunClient;
-      mockClient.getMap('tasks').set('task1', { title: 'Test Task', status: 'todo' });
-      mockClient.getMap('tasks').set('task2', { title: 'Smoke Task', status: 'done' });
-      // Two hits: one plain three-decimal score, one rounding-sensitive score matching
-      // the real smoke output (0.2876 → "0.288") to guard toFixed(3) against digit-dropping.
-      mockClient.hybridSearchResults = [
-        { key: 'task1', score: 0.42, methodScores: { fullText: 0.42 } },
-        { key: 'task2', score: 0.2876, methodScores: { fullText: 0.2876 } },
+        { key: 'task1', score: 1 / 61, methodScores: { fullText: 2.5 } },
+        { key: 'task2', score: 1 / 62, methodScores: { fullText: 2.4 } },
       ];
 
       const result = await handleSearch({ map: 'tasks', query: 'test smoke' }, ctx);
 
       expect(result.isError).toBeUndefined();
-      expect(result.content[0].text).toContain('[Score: 0.420]');
-      // Rounding-sensitive assertion: 0.2876 must render as 0.288, not 0.287.
-      expect(result.content[0].text).toContain('[Score: 0.288]');
-      // Per-method scores must appear in the output — the old matchedTerms line is gone.
-      expect(result.content[0].text).toContain('Method scores:');
-      expect(result.content[0].text).not.toContain('Matched:');
+      expect(result.content[0].text).toContain('[Score: 0.0164] [task1]');
+      expect(result.content[0].text).toContain('[Score: 0.0161] [task2]');
+      expect(result.content[0].text).toContain('Method scores: fullText: 2.500');
     });
 
-    it('should emit the not-available marker when the hit key is absent from the server read', async () => {
+    it('says so when the server sent no record, as for a key of an OR-Map', async () => {
       const ctx = createTestContext();
       const mockClient = ctx.client as unknown as MockTopGunClient;
-      // Intentionally do NOT pre-populate the map — the server-authoritative
-      // hydration read (queryOncePaged) returns no body for this key.
       mockClient.hybridSearchResults = [
-        { key: 'missing-key', score: 0.9, methodScores: { fullText: 0.9 } },
+        { key: 'tags', score: 0.0164, methodScores: { fullText: 0.9 } },
       ];
 
-      // Handler must not throw; the hit must still appear with the pinned fallback marker.
       const result = await handleSearch({ map: 'tasks', query: 'term' }, ctx);
 
       expect(result.isError).toBeUndefined();
-      expect(result.content[0].text).toContain('Data: (record body not available on the server)');
-      // The old cold-cache marker must be gone — hydration is now server-authoritative.
-      expect(result.content[0].text).not.toContain('not available locally');
+      expect(result.content[0].text).toContain('[tags]');
+      expect(result.content[0].text).toContain('the server sent no record with this hit');
     });
 
-    it('should hydrate bodies from the server read, not the local replica', async () => {
+    it('shows the record of the search answer and reads nothing a second time', async () => {
       const ctx = createTestContext();
       const mockClient = ctx.client as unknown as MockTopGunClient;
-      // Body lives only in the store the server read (queryOncePaged) sees.
-      mockClient.getMap('tasks').set('task1', { title: 'Server Body', status: 'open' });
+      mockClient.queryOnceRejection = new Error('a second read');
+      mockClient.getMap('tasks').set('task1', { title: 'Changed after the search' });
       mockClient.hybridSearchResults = [
-        { key: 'task1', score: 0.5, methodScores: { fullText: 0.5 } },
+        {
+          key: 'task1',
+          score: 0.0164,
+          methodScores: { fullText: 0.5 },
+          value: { title: 'As it was found' },
+        },
       ];
 
-      const result = await handleSearch({ map: 'tasks', query: 'server' }, ctx);
+      const result = await handleSearch({ map: 'tasks', query: 'found' }, ctx);
 
-      expect(result.isError).toBeUndefined();
-      expect(result.content[0].text).toContain('Server Body');
-      expect(result.content[0].text).toContain('open');
-      expect(result.content[0].text).not.toContain('not available');
-    });
-
-    it('should hydrate a hit whose key sorts beyond the first page (key-targeted, not first-page scan)', async () => {
-      const ctx = createTestContext();
-      const mockClient = ctx.client as unknown as MockTopGunClient;
-      // Populate well past the maxLimit page size; the single hit is the LAST key,
-      // so a first-page scan (limit=maxLimit) ordered by insertion would miss it.
-      for (let i = 0; i < 150; i++) {
-        mockClient.getMap('big').set(`task${i}`, { title: `Task ${i}`, n: i });
-      }
-      mockClient.hybridSearchResults = [
-        { key: 'task149', score: 0.99, methodScores: { fullText: 0.99 } },
-      ];
-
-      const result = await handleSearch({ map: 'big', query: 'task' }, ctx);
-
-      expect(result.isError).toBeUndefined();
-      // The body is hydrated by exact key, never marked "not available".
-      expect(result.content[0].text).toContain('Task 149');
-      expect(result.content[0].text).not.toContain('not available');
-    });
-
-    it('should still render ranked keys when the server hydration read does not settle', async () => {
-      const ctx = createTestContext();
-      const mockClient = ctx.client as unknown as MockTopGunClient;
-      mockClient.hybridSearchResults = [
-        { key: 'task1', score: 0.7, methodScores: { fullText: 0.7 } },
-      ];
-      // hybridSearch succeeds (ranking), but the body hydration read is offline.
-      mockClient.queryOnceRejection = new QueryOnceUnsettledError('offline', 'tasks');
-
-      const result = await handleSearch({ map: 'tasks', query: 'term' }, ctx);
-
-      // The hit is still surfaced (key + score), with the body honestly marked unfetched.
-      expect(result.isError).toBeUndefined();
-      expect(result.content[0].text).toContain('task1');
-      expect(result.content[0].text).toContain('did not settle');
+      expect(result.content[0].text).toContain('As it was found');
+      expect(result.content[0].text).not.toContain('Changed after the search');
     });
 
     it('should return the empty-results message when search returns no hits', async () => {
@@ -1023,30 +950,55 @@ describe('MCP Tools', () => {
       expect(result.content[0].text).toContain('fullText:');
     });
 
-    it('should reject a semantic-only request honestly (vector search is dark on the server)', async () => {
-      const ctx = createTestContext();
-      const mockClient = ctx.client as unknown as MockTopGunClient;
-      // If the gate failed and the request reached hybridSearch, lastHybridSearchOptions
-      // would be populated — assert it stays null to prove the leg never ran.
-      const result = await handleSearch(
-        { map: 'docs', query: 'login', methods: ['semantic'] },
-        ctx,
-      );
+    it.each([[['semantic']], [['exact']], [['exact', 'semantic']], [[]]])(
+      'refuses %j, which finds nothing here, and names what to use instead',
+      async (methods) => {
+        const ctx = createTestContext();
+        const mockClient = ctx.client as unknown as MockTopGunClient;
 
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Semantic (vector) search is not yet available');
-      // The message must tell the agent how to retry without the semantic leg.
-      expect(result.content[0].text).toContain('methods: ["fullText"]');
-      // The dead leg was never invoked — no silent Noop round-trip.
-      expect(mockClient.lastHybridSearchOptions).toBeNull();
+        const result = await handleSearch({ map: 'docs', query: 'login', methods }, ctx);
+
+        expect(result.isError).toBe(true);
+        const text = result.content[0].text;
+        expect(text).toContain('"semantic" is not offered by this tool');
+        expect(text).toContain('"exact" adds nothing here, because this tool takes no predicate');
+        expect(text).toContain('methods: ["fullText"]');
+        expect(text).toContain('topgun_query');
+        // The server was not asked.
+        expect(mockClient.lastHybridSearchOptions).toBeNull();
+      },
+    );
+
+    it('describes its methods and minScore as they work, in each place an agent reads', () => {
+      const descriptions = [
+        [searchTool.description],
+        [SearchArgsSchema.shape.methods.description, SearchArgsSchema.shape.minScore.description],
+        [
+          toolSchemas.search.properties.methods.description,
+          toolSchemas.search.properties.minScore.description,
+        ],
+      ].map((texts) => texts.join(' '));
+
+      for (const text of descriptions) {
+        expect(text).toContain('"semantic" is not offered by this tool');
+        expect(text).toContain('"exact" adds nothing here');
+        expect(text).not.toMatch(/yet available|on the server/i);
+      }
+      for (const text of descriptions.slice(1)) {
+        expect(text).toContain('at most 0.0164 for each method');
+      }
     });
 
     it('should skip the semantic leg with a note when combined with a working method', async () => {
       const ctx = createTestContext();
       const mockClient = ctx.client as unknown as MockTopGunClient;
-      mockClient.getMap('docs').set('doc1', { title: 'Login Guide' });
       mockClient.hybridSearchResults = [
-        { key: 'doc1', score: 0.6, methodScores: { fullText: 0.6 } },
+        {
+          key: 'doc1',
+          score: 0.6,
+          methodScores: { fullText: 0.6 },
+          value: { title: 'Login Guide' },
+        },
       ];
 
       const result = await handleSearch(
@@ -1059,9 +1011,22 @@ describe('MCP Tools', () => {
       expect(result.content[0].text).toContain('Login Guide');
       // ...and the agent is told the semantic leg was skipped — never silently dropped.
       expect(result.content[0].text).toContain('"semantic" method was skipped');
+      expect(result.content[0].text).not.toContain('yet available');
       // Only the non-semantic methods were forwarded to the server.
       const opts = mockClient.lastHybridSearchOptions as { methods: string[] };
       expect(opts.methods).toEqual(['fullText']);
+    });
+
+    it('says that semantic was skipped also when nothing is found', async () => {
+      const ctx = createTestContext();
+
+      const result = await handleSearch(
+        { map: 'docs', query: 'login', methods: ['fullText', 'semantic'] },
+        ctx,
+      );
+
+      expect(result.content[0].text).toContain('No results found');
+      expect(result.content[0].text).toContain('"semantic" method was skipped');
     });
 
     it('should point the agent at topgun_query when full-text search is not enabled for the map', async () => {

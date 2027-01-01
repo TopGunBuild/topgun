@@ -759,17 +759,14 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
     }
   }, 30_000);
 
-  // F6 — topgun_search must hydrate hit bodies SERVER-AUTHORITATIVELY. hybridSearch
-  // ranks keys on the server but returns no bodies; the MCP process's local CRDT
-  // replica is cold for any record it did not write itself. The pre-fix tool read
-  // the body from that cold replica, so every hit rendered "(record body not
-  // available locally)" against real server data. We seed FTS-indexable docs from a
-  // SEPARATE client over the wire, then search from a COLD MCP client and assert the
-  // real server body text appears — the only configuration that exposes the bug.
+  // F6 — topgun_search must show the records of the server. The local replica of the MCP
+  // process is cold for any record it did not write itself, so we seed docs from a SEPARATE
+  // client over the wire, search from a COLD MCP client and assert that the real body
+  // text appears.
   //
   // The map gets no index: the server of an ordinary user has none, and the tool has
   // to find a record there (TG-SRCH-002).
-  test('search hydrates hit bodies from the server, not the cold local replica (F6)', async () => {
+  test('search shows the records of the server, not of the cold local replica (F6)', async () => {
     const server = await spawnRustServer();
     const seeder = await createRustTestClient(server.port, {
       userId: 'mcp-seeder',
@@ -836,12 +833,10 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
       expect(result!.isError).toBeFalsy();
       const out = text(result!);
       expect(out).toMatch(/Found \d+ result/);
-      // The hit bodies are the REAL server bodies, hydrated server-authoritatively.
+      // The hit bodies are the REAL server bodies.
       expect(out).toContain('Machine Learning');
       expect(out).toMatch(/subset of artificial intelligence|machine learning algorithms/);
-      // Negative control: the pre-fix cold-cache markers must never appear.
-      expect(out).not.toContain('not available locally');
-      expect(out).not.toContain('not available on the server');
+      expect(out).not.toContain('sent no record');
     } finally {
       await mcp.stop().catch(() => {});
       await mcpClient.close().catch(() => {});
@@ -850,9 +845,9 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
     }
   }, 60_000);
 
-  // F6 — a semantic-only request must be rejected honestly (vector search is dark
-  // on the server), never silently routed to a dead leg.
-  test('search rejects a semantic-only request honestly (F6 semantic dark)', async () => {
+  // F6 — the tool does not offer semantic search, so a semantic-only request is
+  // refused with what to use instead.
+  test('search refuses a semantic-only request and says what to use (F6)', async () => {
     const server = await spawnRustServer();
     const mcpClient = makeClient(server.port, 'mcp-semantic');
     const mcp = new TopGunMCPServer({ client: mcpClient });
@@ -868,7 +863,7 @@ describe('Integration: MCP tools against a real Rust server (cold cache)', () =>
       });
 
       expect(result.isError).toBe(true);
-      expect(text(result)).toMatch(/semantic.*not yet available/i);
+      expect(text(result)).toContain('"semantic" is not offered by this tool');
       expect(text(result)).toContain('methods: ["fullText"]');
     } finally {
       await mcpClient.close().catch(() => {});

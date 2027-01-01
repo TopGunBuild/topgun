@@ -14,6 +14,19 @@ export const FILTER_DESCRIPTION =
   '{ "gt": 5 } is not read as an operator, and a null value matches nothing. A dot in a name is a step into ' +
   'an object, as in { "address.city": "Kyiv" }, and _key is the key of the record.';
 
+/** What the methods of `topgun_search` do, shared by its descriptions and its refusal. */
+export const SEARCH_METHODS_NOTE =
+  '"semantic" is not offered by this tool, and "exact" adds nothing here, because this tool ' +
+  'takes no predicate. To find records by the value of a field use topgun_query.';
+
+const SEARCH_METHODS_DESCRIPTION =
+  'Search methods, fused via Reciprocal Rank Fusion. Use ["fullText"] (BM25), the default. ' +
+  SEARCH_METHODS_NOTE;
+
+const MIN_SCORE_DESCRIPTION =
+  'Minimum fused score of a result. A fused score is at most 0.0164 for each method, ' +
+  'so leave it out unless you know the scores of this search.';
+
 const SUBSCRIBE_FILTER_DESCRIPTION =
   FILTER_DESCRIPTION +
   ' Only changes to matching records are reported; a record that stops matching is reported as a remove.';
@@ -74,19 +87,12 @@ export const SearchArgsSchema = z.object({
   map: z.string().describe("Name of the map to search (e.g., 'articles', 'documents', 'tasks')"),
   query: z.string().describe('Search query (keywords or phrases to find)'),
   limit: z.number().optional().default(10).describe('Maximum number of results to return'),
-  minScore: z.number().optional().default(0).describe('Minimum relevance score (0-1) for results'),
+  minScore: z.number().optional().default(0).describe(MIN_SCORE_DESCRIPTION),
   methods: z
     .array(z.enum(['exact', 'fullText', 'semantic']))
     .optional()
     .default(['fullText'])
-    .describe(
-      'Search methods to combine via Reciprocal Rank Fusion. ' +
-        '"exact" matches field values exactly; ' +
-        '"fullText" uses BM25 full-text search. ' +
-        '"semantic" (vector similarity) is NOT yet available on the server — ' +
-        'requesting it alone is rejected, and combined with other methods it is skipped with a note. ' +
-        'Defaults to ["fullText"] when omitted.',
-    ),
+    .describe(SEARCH_METHODS_DESCRIPTION),
 });
 
 export type SearchArgs = z.infer<typeof SearchArgsSchema>;
@@ -246,7 +252,7 @@ export const toolSchemas = {
       limit: { type: 'number', description: 'Maximum number of results to return', default: 10 },
       minScore: {
         type: 'number',
-        description: 'Minimum relevance score (0-1) for results',
+        description: MIN_SCORE_DESCRIPTION,
         default: 0,
       },
       methods: {
@@ -255,13 +261,7 @@ export const toolSchemas = {
           type: 'string',
           enum: ['exact', 'fullText', 'semantic'],
         },
-        description:
-          'Search methods to combine via Reciprocal Rank Fusion. ' +
-          '"exact" matches field values exactly; ' +
-          '"fullText" uses BM25 full-text search. ' +
-          '"semantic" (vector similarity) is NOT yet available on the server — ' +
-          'requesting it alone is rejected, and combined with other methods it is skipped with a note. ' +
-          'Defaults to ["fullText"] when omitted.',
+        description: SEARCH_METHODS_DESCRIPTION,
         default: ['fullText'],
       },
     },

@@ -7,8 +7,9 @@
  */
 
 import { HybridSearchClient } from '../HybridSearchClient';
-import { HybridSearchPayloadSchema } from '@topgunbuild/core';
-import type { HybridSearchClientResult } from '../types';
+import { HybridSearchPayloadSchema, Predicates } from '@topgunbuild/core';
+import type { HybridSearchSubscribeOptions } from '../../HybridSearchHandle';
+import type { HybridSearchClientOptions, HybridSearchClientResult } from '../types';
 
 // Helper to create a configured client with mock sendMessage
 function createClient(options?: {
@@ -104,17 +105,28 @@ describe('HybridSearchClient', () => {
       await searchPromise;
     });
 
+    it('takes a predicate node and no function, which could not be sent', () => {
+      const byNode: HybridSearchClientOptions = { predicate: Predicates.equal('inStock', true) };
+      const liveByNode: HybridSearchSubscribeOptions = byNode;
+      const inStock = (item: { inStock: boolean }) => item.inStock;
+      // @ts-expect-error a function is no predicate of a search
+      const byFunction: HybridSearchClientOptions = { predicate: inStock };
+      // @ts-expect-error nor of a live one
+      const liveByFunction: HybridSearchSubscribeOptions = { predicate: inStock };
+      expect([byNode, liveByNode, byFunction, liveByFunction]).toHaveLength(4);
+    });
+
     it('should include optional fields when provided', async () => {
       const { client, sendMessage } = createClient();
 
       const searchPromise = client.hybridSearch('notes', 'test', {
-        predicate: { field: 'status', value: 'active' },
+        predicate: Predicates.equal('status', 'active'),
         includeValue: true,
         minScore: 0.5,
       });
       const payload = sendMessage.mock.calls[0][0].payload;
 
-      expect(payload.predicate).toEqual({ field: 'status', value: 'active' });
+      expect(payload.predicate).toEqual({ op: 'eq', attribute: 'status', value: 'active' });
       expect(payload.includeValue).toBe(true);
       expect(payload.minScore).toBe(0.5);
 
