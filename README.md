@@ -172,13 +172,14 @@ Search a map by its words (BM25 full-text) and by its meaning (vectors), filtere
 ```tsx
 import { useHybridSearch } from '@topgunbuild/react';
 
-function DocSearch({ query }: { query: string }) {
-  const { results, loading } = useHybridSearch('docs', query, {
+function ProductSearch({ query }: { query: string }) {
+  const { results, loading, error } = useHybridSearch('products', query, {
     methods: ['fullText', 'semantic'],  // HybridSearchMethod: 'exact' | 'fullText' | 'semantic'
     k: 10,
   });
 
   if (loading) return <p>Searching…</p>;
+  if (error) return <p>{error.message}</p>;
 
   return (
     <ul>

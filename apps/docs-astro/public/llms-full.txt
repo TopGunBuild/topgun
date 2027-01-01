@@ -2335,7 +2335,7 @@ public async hybridSearch(
 ): Promise<HybridSearchClientResult[]>
 ```
 
-Searches a map by its words (`'fullText'`, the default) and by its meaning (`'semantic'`), on the server, and returns one ranked list. With a `predicate`, every result matches it, whatever the methods. `k` is the number you get, if that many match.
+Searches a map by its words (`'fullText'`, the default) and by its meaning (`'semantic'`), on the server, and returns one ranked list. With a `predicate`, every result matches it, whatever the methods. `k`, at most 10,000, is the number you get, if that many match; a `predicate` that almost no hit meets can give fewer.
 
 ```typescript
 

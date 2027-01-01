@@ -40,7 +40,7 @@ type HybridSearchMethod = 'exact' | 'fullText' | 'semantic';
 
 Pass several methods to get one list, fused from the ranking of each. All of them run on the server.
 
-**To filter, a `predicate` is enough.** Every result has to match it, whatever the methods, so `exact` beside `fullText` is no way to add records that break it. What `exact` adds are the matching records without the words, ranked after those that have them.
+**To filter, a `predicate` is enough.** Every result has to match it, whatever the methods, so `exact` beside `fullText` is no way to add records that break it. What `exact` adds are the matching records without the words, ranked after those that have them. Without a `predicate` it adds nothing beside other methods, and gives no error.
 
 ---
 
@@ -53,13 +53,14 @@ One-shot search that re-runs whenever `query` or `options` change:
 ```tsx
 import { useHybridSearch } from '@topgunbuild/react';
 
-function DocSearch({ query }: { query: string }) {
-  const { results, loading } = useHybridSearch('docs', query, {
+function ProductSearch({ query }: { query: string }) {
+  const { results, loading, error } = useHybridSearch('products', query, {
     methods: ['fullText', 'semantic'],
     k: 10,
   });
 
   if (loading) return <p>Searching…</p>;
+  if (error) return <p>{error.message}</p>;
 
   return (
     <ul>
@@ -94,11 +95,12 @@ Vector search only, with an embedding of your own:
 import { useVectorSearch } from '@topgunbuild/react';
 
 function SimilarProducts({ embedding }: { embedding: number[] }) {
-  const { results, loading } = useVectorSearch('products', embedding, {
+  const { results, loading, error } = useVectorSearch('products', embedding, {
     k: 5,
   });
 
   if (loading) return null;
+  if (error) return <p>{error.message}</p>;
   return <ul>{results.map((r) => <li key={r.key}>{r.key}</li>)}</ul>;
 }
 ```
@@ -111,10 +113,12 @@ Live subscription — results re-rank automatically as records are written:
 import { useHybridSearchSubscribe } from '@topgunbuild/react';
 
 function LiveResults({ query }: { query: string }) {
-  const { results } = useHybridSearchSubscribe('docs', query, {
+  const { results, error } = useHybridSearchSubscribe('products', query, {
     methods: ['semantic'],
     k: 5,
   });
+
+  if (error) return <p>{error.message}</p>;
 
   return (
     <ul>
@@ -134,7 +138,7 @@ For the full hook option signatures see the [React reference](/docs/reference/re
 
 ## Client methods
 
-Outside React, call the client. This finds headphones by their words and their meaning, and only those in stock:
+Outside React, call the client. This finds headphones by their words and their meaning, and only those in stock. It needs the [server configuration](#server-configuration) below; without it, leave `'semantic'` out.
 
 {/* doctest run vector reason="every result matches the predicate, and the example fails if one does not" */}
 ```ts
@@ -154,8 +158,10 @@ const client = new TopGunClient({
 const products = client.getMap<string, Product>('products');
 products.set('over-ear', { title: 'Wireless headphones, over-ear', inStock: true });
 products.set('in-ear', { title: 'Wireless headphones, in-ear', inStock: false });
-await client.confirmWrite('products', 'over-ear'); // the server has them now
-await client.confirmWrite('products', 'in-ear');
+for (const key of ['over-ear', 'in-ear']) {
+  const outcome = await client.confirmWrite('products', key);
+  if (outcome !== 'synced') throw new Error(`${key} is not on the server: ${outcome}`);
+}
 
 const results = await client.hybridSearch('products', 'wireless headphones', {
   methods: ['fullText', 'semantic'],
@@ -181,7 +187,7 @@ const similar = await client.vectorSearch('products', queryEmbedding, { k: 10 })
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `methods` | `HybridSearchMethod[]` | `['fullText']` | Which methods to run |
-| `k` | `number` | `10` | How many results to return, if that many match |
+| `k` | `number` | `10` | How many results to return, if that many match; at most 10,000 |
 | `queryVector` | `Float32Array \| number[]` | — | An embedding of your own for `semantic`; the provider is not asked |
 | `predicate` | `PredicateNode` | — | Only records that match it are returned. Build it with `Predicates`; a function does not work |
 | `includeValue` | `boolean` | `true` | Include the record in each result |
@@ -249,7 +255,7 @@ TOPGUN_VECTOR_MAPS='{"products":{"fields":["title","description"],"dimension":76
 
 On startup the server logs a single line showing the active provider, dimension, and the maps it will auto-embed, so you can confirm the configuration from the logs. For the full variable reference see the [Server reference](/docs/reference/server).
 
-<AlertBox variant="info" title="Every method needs the server" text="Without a connection a hybrid search fails with 'Not connected to server'. A search that could never find anything is an error too, not an empty list: 'semantic' on a map without a vector index, or with neither an embedding provider nor a queryVector, also beside other methods; 'exact' alone without a predicate; an empty list of methods. If the embedding provider fails or does not answer within 4 seconds, the search fails as well." />
+<AlertBox variant="info" title="Every method needs the server" text="Without a connection hybridSearch and useHybridSearch fail with 'Not connected to server'; a live search waits for the connection. These are errors, not empty lists: 'semantic' on a map without a vector index, or with neither an embedding provider nor a queryVector, also beside other methods; 'exact' alone without a predicate; an empty list of methods. If the embedding provider fails or does not answer within 4 seconds, the search fails as well." />
 
 ---
 
@@ -265,7 +271,7 @@ A vector index created through the admin API (`POST /api/admin/indexes/vector`) 
 
 ## Real-time deltas
 
-After a write to the map the server ranks each live search on it again and sends the rows that changed. A record that stops matching the `predicate` leaves the results, and one that begins to match enters. On a WebSocket connection to a single server the search is asked again after a reconnect, and the fresh result replaces the rows.
+After a write to the map the server ranks each live search on it again and sends the rows that changed. A record that stops matching the `predicate` leaves the results, and one that begins to match enters if it ranks among the first `k`. On a WebSocket connection to a single server the search is asked again after a reconnect, and the fresh result replaces the rows.
 
 ---
 
