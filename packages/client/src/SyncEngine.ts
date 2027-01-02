@@ -512,6 +512,12 @@ export class SyncEngine {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as in the registry of the maps
     LWWMap<any, any> | ORMap<any, any>
   >();
+  /** The sync requests the server named as failed on this connection, each with its repeat. */
+  private readonly failedSyncs = new Map<string, () => void>();
+  private syncRepeatTimer: ReturnType<typeof setTimeout> | undefined;
+  private syncRepeatMs = SYNC_REPEAT_MIN_MS;
+  /** The maps whose sync the server refused for good: each is reported once. */
+  private readonly refusedSyncMaps = new Set<string>();
   // Consistent snapshot of every OR-Map this device holds locally (open
   // instances UNION persisted-but-not-yet-opened stores), taken ONCE per
   // connection in startMerkleSync BEFORE any covering-epoch ACK can fire. `null`
@@ -956,6 +962,11 @@ export class SyncEngine {
     this.handshakeAuth = 'none';
     this.authOptionalOwed = false;
     this.handshakeToken = null;
+    clearTimeout(this.syncRepeatTimer);
+    this.syncRepeatTimer = undefined;
+    this.syncRepeatMs = SYNC_REPEAT_MIN_MS;
+    this.failedSyncs.clear();
+    this.merkleSyncHandler.onConnectionLost();
     this.orMapSyncHandler.onConnectionLost();
     this.orMapStorage.connectionLost();
     this.queryManager.onConnectionLost();
@@ -1393,9 +1404,12 @@ export class SyncEngine {
       }
     }
     if (!this.isAuthenticated()) return;
-    if (map instanceof LWWMap) this.syncLwwMap(mapName, map);
-    // Until the held maps are read the sync start has yet to come to this one.
-    else if (this.heldOrMapNames || this.heldSetIncomplete) {
+    if (map instanceof LWWMap) {
+      // One that is being loaded is asked for at the end of its load, whatever its outcome:
+      // the walk of an empty map would pull all that this device holds already.
+      if (!this.lwwRestoreForgotten.has(mapName)) this.syncLwwMap(mapName, map);
+    } else if (this.heldOrMapNames || this.heldSetIncomplete) {
+      // Until the held maps are read the sync start has yet to come to this one.
       void this.syncOrMap(mapName, this.connectionGeneration);
     }
   }
@@ -2176,13 +2190,15 @@ export class SyncEngine {
    * an add of an earlier session removed. The server's answer describes the map as it was
    * when the server handled the init, so from the step that hands it over the engine
    * notes what a full resync must keep (TG-MRK-002). Where no root can come, no note is
-   * begun: over HTTP, which drops the init, and when it could not be handed over.
+   * begun: over HTTP, which drops the init, and when it could not be handed over. The
+   * repeat of a failed init goes the same way: its walk and its note begin anew.
    */
-  private async syncOrMap(mapName: string, connection: number): Promise<void> {
+  private async syncOrMap(mapName: string, connection: number, isRepeat = false): Promise<void> {
     await this.opLogSettled;
     for (let busy; (busy = this.orMapStorage.busy(mapName)); ) await busy;
     const map = this.maps.get(mapName);
-    if (this.connectionGeneration !== connection || !map || this.askedMaps.has(map)) return;
+    if (this.connectionGeneration !== connection || !map) return;
+    if (this.askedMaps.has(map) && !isRepeat) return;
     if (!this.orMapSyncHandler.sendSyncInit(mapName, this.lastSyncTimestamp)) return;
     // Lost while the init was handed over, as in syncLwwMap.
     if (this.connectionGeneration !== connection) return;
@@ -2732,6 +2748,9 @@ export class SyncEngine {
       await this.handleBatch(message as BatchMessage);
       return;
     }
+
+    // The server serves sync requests again, so what fails next is repeated soon.
+    if (SYNC_ANSWER.test(message.type)) this.syncRepeatMs = SYNC_REPEAT_MIN_MS;
 
     // Route to registered handler
     await this.messageRouter.route(message);
@@ -3456,6 +3475,7 @@ export class SyncEngine {
     const localMap = this.maps.get(mapName);
     if (localMap) {
       if (localMap instanceof LWWMap && record) {
+        this.merkleSyncHandler.noteServerEvent(mapName, key, false);
         await this.applyServerLwwRecords(mapName, [{ key, record }]);
       } else if (localMap instanceof LWWMap && eventType === 'REMOVE') {
         // The server keeps no record for a removed LWW key, so the client drops
@@ -3466,6 +3486,7 @@ export class SyncEngine {
         //
         // The event has no stamp, so nothing held for a pending key can be
         // ordered against it: every held record is dropped (TG-LWW-002).
+        this.merkleSyncHandler.noteServerEvent(mapName, key, true);
         if (this.isLwwPending(mapName, key)) {
           this.lwwHeld.set(inFlightPutSlot(mapName, key), { removeSeen: true });
         }
@@ -3583,8 +3604,9 @@ export class SyncEngine {
 
   /**
    * Opens the set of keys a server REMOVE forgets while `mapName` is restored
-   * from storage. Call it synchronously right after `registerMap`, and end it
-   * with `endLwwMapRestore` whatever the restore's outcome.
+   * from storage. Call it right before `registerMap`, and end it with
+   * `endLwwMapRestore` whatever the restore's outcome: the sync of a map opened on an
+   * open connection waits for it.
    */
   public beginLwwMapRestore(mapName: string): void {
     this.lwwRestoreForgotten.set(mapName, new Set());
@@ -3592,6 +3614,8 @@ export class SyncEngine {
 
   public endLwwMapRestore(mapName: string): void {
     this.lwwRestoreForgotten.delete(mapName);
+    const map = this.maps.get(mapName);
+    if (map instanceof LWWMap && this.isAuthenticated()) this.syncLwwMap(mapName, map);
   }
 
   /**
@@ -4551,9 +4575,67 @@ export class SyncEngine {
    */
   private handleError(message: ErrorMessage): void {
     const { code, message: errorMessage, details } = message.payload;
+    if (this.syncRequestFailed(code, details)) return;
     logger.error({ code, message: errorMessage, details }, 'Server error received');
   }
+
+  /**
+   * Takes an error that names a request of a map's sync walk. The walk waits for that
+   * answer, so the request is sent again (TG-SYNC-006), together with the others that
+   * failed meanwhile and after a delay that grows while nothing is answered. A refusal
+   * that a repeat cannot change is reported once per map, and the map stays as it is.
+   * @returns whether the error names such a request
+   */
+  private syncRequestFailed(code: number, details: unknown): boolean {
+    const { type, mapName, path } = (details ?? {}) as Record<string, string>;
+    if (!SYNC_REQUEST.test(type)) return false;
+    if (PERMANENT_SYNC_CODES.includes(code)) {
+      if (!this.refusedSyncMaps.has(mapName)) {
+        this.refusedSyncMaps.add(mapName);
+        logger.error({ code, mapName }, 'Map sync refused');
+      }
+      return true;
+    }
+    // As it was, and not counted in the walk again. Only an OR init is built anew.
+    const lastSyncTimestamp = this.lastSyncTimestamp;
+    this.failedSyncs.set([type, mapName, path].join('\0'), () =>
+      type === 'ORMAP_SYNC_INIT'
+        ? void this.syncOrMap(mapName, this.connectionGeneration, true)
+        : void this.sendMessage(
+            path === undefined
+              ? { type, mapName, lastSyncTimestamp }
+              : { type, payload: { mapName, path } },
+          ),
+    );
+    this.syncRepeatTimer ??= unrefTimer(
+      setTimeout(
+        () => {
+          this.syncRepeatTimer = undefined;
+          this.syncRepeatMs = Math.min(this.syncRepeatMs * 2, SYNC_REPEAT_MAX_MS);
+          const repeats = [...this.failedSyncs.values()];
+          this.failedSyncs.clear();
+          logger.warn({ count: repeats.length }, 'Repeating failed sync requests');
+          for (const again of repeats) again();
+        },
+        this.syncRepeatMs * (0.5 + Math.random() / 2),
+      ),
+    );
+    return true;
+  }
 }
+
+/** The first and the longest delay before failed sync requests are sent again. */
+const SYNC_REPEAT_MIN_MS = 1000;
+const SYNC_REPEAT_MAX_MS = 30_000;
+
+/** The refusals of a sync request that sending it again cannot change. */
+const PERMANENT_SYNC_CODES = [400, 403, 413, 422, 501];
+
+/** The requests of a map's sync walk. */
+const SYNC_REQUEST = /^(ORMAP_)?(SYNC_INIT|MERKLE_REQ_BUCKET)$/;
+
+/** The answers to them. */
+const SYNC_ANSWER = /^(ORMAP_)?SYNC_RESP_/;
 
 /** Registry key of one map's key; NUL cannot occur in a map name. */
 function inFlightPutSlot(mapName: string, key: string): string {

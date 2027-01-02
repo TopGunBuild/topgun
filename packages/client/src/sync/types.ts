@@ -894,6 +894,15 @@ export interface IMerkleSyncHandler {
    * @returns Last sync timestamp
    */
   getLastSyncTimestamp(): number;
+
+  /** Called when the connection is lost: its walks get no more answers. */
+  onConnectionLost(): void;
+
+  /**
+   * Called for every server event of a key of an LWW map.
+   * @param isRemoved - Whether the event removed the key
+   */
+  noteServerEvent(mapName: string, key: string, isRemoved: boolean): void;
 }
 
 /**
