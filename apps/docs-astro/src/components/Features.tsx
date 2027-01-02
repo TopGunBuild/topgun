@@ -40,8 +40,7 @@ export const Features = () => {
           Standard.
         </h2>
         <p className="text-xl text-neutral-600 dark:text-neutral-300 max-w-3xl">
-          TopGun bridges the gap between In-Memory Data Grids and Offline-First Client
-          Databases.
+          TopGun bridges the gap between In-Memory Data Grids and Offline-First Client Databases.
         </p>
       </div>
 
