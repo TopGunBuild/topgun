@@ -80,8 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     change, such as a missing permission, is not repeated: the client logs it once for the map. Clients
     of version 2.x wait for their turn too, but do not send a failed request again. Many 2.x clients that
     open a large OR-Map for the first time at once may reconnect once.
-  - **A device no longer sends back what it has just received.** When an OR-Map is synced, only the keys
-    go to the server of which the device holds something the server did not list.
+  - **A device no longer sends back what it has just received** when an OR-Map is synced. It sends the
+    keys of which it holds something the server did not list.
   - **Permissions are checked when a map, a query or another subscription is opened.** If you change a
     policy later, a connected client keeps getting the changes of what it already has open; for those the
     change takes effect at its next connection. This now holds for every map it has open, not only for
@@ -2451,11 +2451,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients can no longer address it. No rename tool is provided. How a client sees the
   refusal depends on the request. A batched write (what the SDK sends) and an HTTP
   `/sync` operation are refused explicitly with `InvalidMapName` (code 400). A sync
-  request gets an error that names it. A query, a
-  subscription or a single un-batched operation on such a name gets
-  **no response**: the server refuses it and logs a warning, but sends nothing back, so
-  an older SDK keeps waiting. In particular `query('')` used to get an empty answer and
-  now gets none.
+  request gets an error that names it, a query, `query('')` included, the error
+  `QUERY_FAILED`, and a search an error too. A single un-batched write on such a name gets
+  **no response**: the server refuses it and logs a warning, but sends nothing back.
 - **Fixed (server, embedded backend):** names with `-`, `/`, `.` and other characters
   outside the identifier class (`^[a-zA-Z_][a-zA-Z0-9_]*$`) are now durable on the
   embedded (redb) backend. Before, a write to such a map was acknowledged and then

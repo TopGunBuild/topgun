@@ -2883,9 +2883,11 @@ weaker than a test.
     pushed one. For a tag the slot holds the push sends no event, as an op replay sends none; the slot
     is written again all the same, which stores one whose earlier write failed. A record whose
     first push was cut after its mutation is in the server's memory and in the leaves it answers, was
-    announced to nobody and is in no root. The TS client does not push it again while a leaf lists it.
-    So a subscriber finds it only at a sync after a later write of the key or, after a restart, once a
-    device that holds it has pushed it again. Entries stored before this rule keep their server tag
+    announced to nobody and is in no root; so it is with a tombstone. The next walk of the device
+    that pushed it finds a leaf that lists the same as the device holds, and then pushes the keys of
+    that leaf once more, which stores them. The other devices find it at their sync after that. If that
+    device never syncs again, they find it only after another write of the key, and a restart before
+    that loses the record or brings the removed value back. Entries stored before this rule keep their server tag
     beside a client tag a walk pushed; LWW ops, which are re-applied under a fresh stamp (TODO-1069).
 - **Maintaining code:** the tag decision at the head of the `OR_ADD` merge closure in
   `crdt.rs::apply_single_op`, `same_stored_value`, `or_tag_refusal`, `apply_or_delta`, and the
@@ -3248,7 +3250,10 @@ weaker than a test.
   (`TG-OR-009` (f)): all keys below a child the server does not list, at any depth; all keys of a
   leaf's path the leaf does not list; and all keys of the map when the server's root is 0. A key
   a leaf lists goes, whole, only if the client holds a live record or an attributed tombstone of it
-  that the leaf does not list; a 2.x client pushes every key a leaf lists. One response gives at most one push, in bounded messages, after what
+  that the leaf does not list. If there is no such key and the leaf changed nothing on the device, all
+  keys it lists go, with their tombstones: the walk came to a leaf that is the same on both sides, so
+  the server's index may lack what its memory has (`TG-OR-009`). A 2.x client pushes every key a leaf
+  lists. One response gives at most one push, in bounded messages, after what
   it brought is stored and only while its connection is the same. A key without a record to push goes
   only if the server serves live a tag this client holds as a tombstone. A record
   whose TTL has passed is never pushed: the server would stamp it anew and show it to everyone for
@@ -4125,9 +4130,9 @@ weaker than a test.
 - **Statement:**
   - (a) *One request.* The client sends one sync init for the map: at the admission of the connection,
     or in the step that opens the map if that is later. An OR init still waits for the held-map
-    snapshot, the op log and the map's load (`TG-MRK-002`), and the init of an LWW map opened on an open
-    connection for its load from the device; a load that fails ends the wait. An init the transport did
-    not take is sent on the next connection. A sync request that failed is named to the client and sent
+    snapshot, the op log and the map's load (`TG-MRK-002`). An LWW init waits for nothing, so the
+    client follows the map while it loads it; what waits for the load, for at most 5 s, is the comparison
+    of the roots. An init the transport did not take is sent on the next connection. A sync request that failed is named to the client and sent
     again, unless the refusal cannot change: see *No request is lost* below.
   - (b) *Follow, then read.* The server makes the connection a follower of the map before it reads
     anything for the answer. A second init enters no second follower, an init without a connection and a
@@ -4152,7 +4157,7 @@ weaker than a test.
   (`type`, `mapName`, `path`), or the end of the connection. A record that cannot be read fails its
   leaf, and a path the map does not have gets a leaf without records. The client sends the named
   requests again together, after 1 s, 2 s and so on up to 30 s, each time a random half to the whole of
-  that; an answered sync request makes the delay 1 s again. 400, 403, 413, 422 and 501 cannot change:
+  that; an answered sync request makes the next delay 1 s again. 400, 403, 413, 422 and 501 cannot change:
   the client logs one line for the map and does not repeat the request.
 - **Not claimed:**
   - An LWW key the device has stored that was removed while the client was not connected, or before (b)
@@ -4188,7 +4193,7 @@ weaker than a test.
   `broadcast_server_event`; `service/dispatch.rs` — `sync_turn`; `network/handlers/websocket.rs` —
   `SyncRequest`, `dispatch_one_message`; `service/domain/sync.rs` — `lww_leaf`, `merge_pushed_entries`;
   `packages/client/src/SyncEngine.ts` — `registerMap`, `startMerkleSync`,
-  `syncLwwMap`, `syncOrMap`, `askedMaps`, `syncRequestFailed`, `endLwwMapRestore`,
+  `syncLwwMap`, `syncOrMap`, `askedMaps`, `syncRequestFailed`, `lwwRestored`,
   `handleConnectionLost`; `packages/client/src/sync/MerkleSyncHandler.ts` — the count of open requests.
 - **Enforcing test:** `a_write_around_a_sync_init_is_in_its_snapshot_or_delivered`,
   `a_second_or_sync_init_is_answered_from_a_fresh_snapshot`,
@@ -4199,7 +4204,9 @@ weaker than a test.
   `the_removals_visit_no_map_of_other_connections`,
   `a_follower_entered_during_a_removal_is_not_lost` (`service/domain/query.rs`);
   `a_remove_handed_back_reaches_the_followers`,
+  `a_push_cut_after_it_changed_memory_is_in_the_root_once_it_is_repeated`,
   `an_lww_path_the_map_does_not_have_is_answered_with_an_empty_leaf`,
+  `an_or_path_the_map_does_not_have_is_answered_with_an_empty_leaf`,
   `an_lww_leaf_request_fails_when_a_record_cannot_be_read` (`service/domain/sync.rs`);
   `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower`,
   `every_failed_sync_request_is_named`, `a_sync_request_over_the_op_budget_is_named`,
@@ -4230,10 +4237,10 @@ weaker than a test.
 | `a_follower_entered_during_a_removal_is_not_lost` (`query.rs`) | the race between `follow` and the removal of the emptied entry, 5,000 rounds. Shown red on the tree that enters the follower after it released the entry's guard | CI (`cargo test`) |
 | `a_sync_init_in_flight_when_its_connection_ends_leaves_no_follower` (`websocket.rs`) | (b): over a real socket, an LWW and an OR init whose handlers run after their connection was released, closed by the client or cancelled, leave no follower. Shown red on the tree without the second release | CI (`cargo test`) |
 | `a_disconnect_touches_no_other_connections_sessions` (`sync.rs`) | the end of a connection waits for no other connection's sessions. Shown red on the tree that walks all sessions | CI (`cargo test`) |
-| `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`) | (b), (c) on the in-memory trees: a map opened under a writer, with the other nodes partitioned, ends as stored; so does one on a node that was killed and started again. Its events are applied after the walk, so gap (iii) is not covered. Shown red on the tree without an OR follower | CI (`cargo test --test simulation`) |
+| `a_map_opened_under_writes_and_faults_ends_as_stored` (`tests/simulation/open_map.rs`) | (b), (c) on the in-memory trees: a map opened under a writer, with the other nodes partitioned, ends as stored; so does one on a node that was killed and started again. Its events are applied after the walk, so a remove that overtakes a leaf is not covered. Shown red on the tree without an OR follower | CI (`cargo test --test simulation`) |
 | `openMapSync.test.ts` (`packages/client/src/__tests__`) | (a): one init per map and connection, opened before, in the listeners of, during and after the admission, and again after a reconnect; an init not taken goes on the next connection; the epochs of `TG-MRK-002`. Shown red on the trees whose `registerMap` does not ask, without the mark, that clear the mark at the sync start, that keep the marks or the held maps over the loss | CI (`pnpm test`) |
 | `openMaps.test.tsx` (`packages/react/src/__tests__`) | a page mounted on an open connection, left and entered again. Shown red on the tree whose `registerMap` does not ask | CI (`pnpm test`) |
-| `syncRetry.test.ts` (`packages/client/src/__tests__`) | the repeat of each kind of request and its delay, the codes that are not repeated, the end with the connection; a remove while a walk runs; an empty server root; a map opened late that waits for its load, also for one that fails. Each was shown red on a mutant | CI (`pnpm test`) |
+| `syncRetry.test.ts` (`packages/client/src/__tests__`) | the repeat of each kind of request and its delay, the codes that are not repeated, the end with the connection; a remove while a walk runs; an empty server root; a map opened late that is asked for at once and compared after its load, also one that fails or does not end. Each was shown red on a mutant | CI (`pnpm test`) |
 | `sync-storm` (`tests/integration-rust`) | 40 clients open a map of 2,000 rows at once, LWW and OR: all hold it, and the server sends no `ERROR` | CI (`pnpm test:integration-rust`) |
 | `open-map` (`tests/integration-rust`) | end to end, LWW and OR, over the in-memory store and RocksDB: no query, a late opening, a late query, a query closed and opened again, a writer that does not pause, a reconnect. Every case shown red on the build before followers | CI (`pnpm test:integration-rust`) |
 
