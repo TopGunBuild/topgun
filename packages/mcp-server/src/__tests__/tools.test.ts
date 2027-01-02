@@ -102,27 +102,11 @@ class MockTopGunClient {
     return 'mock-token';
   }
 
-  isCluster() {
-    return false;
-  }
-
   getPendingOpsCount() {
     return 0;
   }
 
   isBackpressurePaused() {
-    return false;
-  }
-
-  getConnectedNodes() {
-    return [];
-  }
-
-  getPartitionMapVersion() {
-    return 0;
-  }
-
-  isRoutingActive() {
     return false;
   }
 

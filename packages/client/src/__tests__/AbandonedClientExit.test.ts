@@ -124,6 +124,7 @@ describe("a client's background timers do not keep a Node process alive", () => 
     ['heartbeat', 'connected and idle, heartbeat armed'],
     ['device-credential-grace', 'waiting for the device credential'],
     ['closed-before-open', 'closed before the socket reported open'],
+    ['cluster', 'a cluster, seeds connected, no partition map'],
     ['http-closed', 'HTTP transport, closed after polling was armed'],
     ['http-refused-closed', 'HTTP transport, closed after its first connect was rejected'],
   ])('%s: %s', async (scenario) => {
@@ -132,11 +133,12 @@ describe("a client's background timers do not keep a Node process alive", () => 
     expectOutcome(outcome, { released: true, exitCode: 0 });
   });
 
-  // The cluster client's connect() waits up to 10 s for a partition map before
-  // it falls back; that wait is a one-shot, caller-awaited timeout and is
-  // deliberately ref'd. So the bound here is that wait, not EXIT_WITHIN_MS.
-  test('cluster: seeds connected, no partition map', async () => {
-    const outcome = await runScenario('cluster', 10_000 + EXIT_WITHIN_MS);
+  test.each([
+    ['cluster-closed-before-map', 'a cluster, closed before the first partition map'],
+    ['cluster-closed-refreshing', 'a cluster, closed while a request for a map is open'],
+    ['cluster-closed-opening', 'a cluster, closed while a connection does not open'],
+  ])('%s: %s', async (scenario) => {
+    const outcome = await runScenario(scenario, 1_000);
 
     expectOutcome(outcome, { released: true, exitCode: 0 });
   });

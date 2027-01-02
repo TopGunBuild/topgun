@@ -13,8 +13,10 @@
  *
  * Needs `pnpm -r build`.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
@@ -23,8 +25,8 @@ import { gzipSync } from 'node:zlib';
 process.env.LOG_LEVEL ??= 'error';
 const require = createRequire(import.meta.url);
 const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 'schema'];
-// The size when this was set (71,013) plus 2.1%. Raise it only for a feature that is worth its bytes.
-const BUNDLE_BUDGET_GZIP = 72_500;
+// The size when this was set (64,672) plus 2.1%. Raise it only for a feature that is worth its bytes.
+const BUNDLE_BUDGET_GZIP = 66_000;
 // An application that imports one small class of the client pays for that class.
 const SMALL_IMPORT_BUDGET_GZIP = 1_000;
 
@@ -92,12 +94,15 @@ const CORE_TYPES = names(`
   FTSTokenizerOptions TermInfo Posting BM25Options ScoredDocument FullTextIndexConfig
   FTSSearchOptions FTSSearchResult SerializedIndex
 `);
-// No server answers a hybrid query. A hybrid search is another call, which stays.
+// No server answers a hybrid query. A hybrid search is another call, which stays. Cluster mode has
+// an entry of its own, so that an application without it does not load it.
 const NOT_IN_CLIENT = names(`
   ConflictResolverClient ResolverInfo RegisterResult
   HybridQueryHandle HybridQueryFilter HybridResultItem HybridResultSource
+  ClusterClient ConnectionPool PartitionRouter DEFAULT_CLUSTER_CONFIG TopGunClusterConfig
 `);
 const CLIENT_VALUES = names('RecordSyncStateTracker QueryHandle SearchHandle HybridSearchHandle');
+const CLUSTER_TYPES = names('CircuitState ClusterClientConfig NodeHealth RoutingMetrics');
 const NOT_IN_REACT = names(`
   useMergeRejections UseMergeRejectionsOptions UseMergeRejectionsResult
   useHybridQuery UseHybridQueryOptions UseHybridQueryResult
@@ -108,6 +113,8 @@ const REACT_VALUES = names(`
 const NOT_ON_THE_CLIENT = names(`
   executeOnKey executeOnKeys getConflictResolvers getConflictResolverClient
   hybridQuery subscribeToHybridQuery unsubscribeFromHybridQuery runLocalHybridQuery
+  isCluster getConnectedNodes getPartitionMapVersion isRoutingActive getClusterHealth
+  refreshPartitionMap getClusterStats
 `);
 const NOT_ON_PREDICATES = names('match matchPhrase matchPrefix multiMatch');
 
@@ -235,9 +242,9 @@ const FORMATS = [
 const dist = (name) => fileURLToPath(new URL(`../packages/${name}/dist`, import.meta.url));
 
 /** What the declarations of a package export, read by the compiler: comments and aliases name more. */
-function declarations(name) {
+function declarations(name, entryPoint = 'index') {
   const ts = require('typescript');
-  return ['index.d.ts', 'index.d.mts'].map((entry) => {
+  return [`${entryPoint}.d.ts`, `${entryPoint}.d.mts`].map((entry) => {
     const program = ts.createProgram([join(dist(name), entry)], { skipLibCheck: true, types: [] });
     const checker = program.getTypeChecker();
     const file = program.getSourceFile(join(dist(name), entry));
@@ -266,21 +273,81 @@ async function packageExports(pkg, unwanted, values, types = []) {
   if (problems.length > 0) throw new Error(problems.join('\n     '));
 }
 
+/** Loaded from the files that `exports` names, as an application would. */
+async function clusterEntry() {
+  const manifest = new URL('../packages/client/package.json', import.meta.url);
+  const entry = JSON.parse(readFileSync(manifest, 'utf8')).exports['./cluster'];
+  if (!entry) throw new Error('the package exports no ./cluster');
+  const loaded = [
+    ['esm', await import(new URL(entry.import, manifest))],
+    ['cjs', require(fileURLToPath(new URL(entry.require, manifest)))],
+  ];
+  const problems = [];
+  if (entry.types !== './dist/cluster/index.d.ts') problems.push(`its types are ${entry.types}`);
+  const compare = (where, found, wanted) => {
+    const [is, should] = [found, wanted].map((list) => [...list].sort().join());
+    if (is !== should) problems.push(`${where} exports [${is}], expected [${should}]`);
+  };
+  for (const [format, module] of loaded) {
+    const values = Object.keys(module).filter(
+      (name) => name !== 'default' && name !== '__esModule',
+    );
+    compare(format, values, ['ClusterClient']);
+  }
+  for (const { entry: file, exported } of declarations('client', 'cluster/index'))
+    compare(file, exported.keys(), ['ClusterClient', ...CLUSTER_TYPES]);
+  if (problems.length > 0) throw new Error(problems.join('\n     '));
+}
+
+/** What an application compiles against is the packed package, under each way TypeScript looks it up. */
+async function packedTypes() {
+  const ts = require('typescript');
+  const root = mkdtempSync(join(tmpdir(), 'topgun-pack-'));
+  try {
+    const into = join(root, 'node_modules/@topgunbuild/client');
+    mkdirSync(into, { recursive: true });
+    const from = fileURLToPath(new URL('../packages/client', import.meta.url));
+    const packed = execFileSync(
+      'npm',
+      ['pack', '--json', '--ignore-scripts', '--pack-destination', root],
+      { cwd: from, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const [{ filename }] = JSON.parse(packed);
+    execFileSync('tar', ['-xzf', join(root, filename), '-C', into, '--strip-components=1']);
+    const problems = [];
+    for (const kind of ['Node10', 'Node16', 'NodeNext', 'Bundler']) {
+      for (const name of ['@topgunbuild/client', '@topgunbuild/client/cluster']) {
+        const { resolvedModule } = ts.resolveModuleName(
+          name,
+          join(root, 'app.ts'),
+          { moduleResolution: ts.ModuleResolutionKind[kind] },
+          ts.sys,
+        );
+        if (!/\.d\.m?ts$/.test(resolvedModule?.resolvedFileName ?? ''))
+          problems.push(`${kind} finds no types for ${name}`);
+      }
+    }
+    if (problems.length > 0) throw new Error(problems.join('\n     '));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 /**
- * The CommonJS file is built from `src/index.ts` alone, so its map names every
- * module the entry point reaches; the ES module is built file by file.
+ * The CommonJS file of an entry is built from that entry alone, so its map names every
+ * module the entry reaches; the ES module is built file by file.
  */
-async function packageFiles(pkg) {
+async function packageFiles(pkg, entries = ['index']) {
   const sources = (map) =>
     JSON.parse(readFileSync(map, 'utf8')).sources.map((source) => resolve(dirname(map), source));
-  const reached = new Set(sources(join(dist(pkg), 'index.js.map')));
+  const reached = new Set(entries.flatMap((entry) => sources(join(dist(pkg), `${entry}.js.map`))));
   const shipped = readdirSync(dist(pkg), { recursive: true })
     .filter((file) => file.endsWith('.mjs.map'))
     .flatMap((file) => sources(join(dist(pkg), file)));
   if (reached.size === 0 || shipped.length === 0) throw new Error('its source maps name no source');
   const extra = [...new Set(shipped)].filter((source) => !reached.has(source));
   if (extra.length > 0)
-    throw new Error(`it ships modules that src/index.ts does not reach: ${extra.join(', ')}`);
+    throw new Error(`it ships modules that no entry reaches: ${extra.join(', ')}`);
 }
 
 /** No query accepts a full-text predicate: a server refuses it, and offline its `not` matches every row. */
@@ -343,7 +410,9 @@ for (const [what, check] of [
   ['exports of client', () => packageExports('client', NOT_IN_CLIENT, CLIENT_VALUES)],
   ['exports of react', () => packageExports('react', NOT_IN_REACT, REACT_VALUES)],
   ['files of core', () => packageFiles('core')],
-  ['files of client', () => packageFiles('client')],
+  ['cluster entry of client', clusterEntry],
+  ['types of the packed client', packedTypes],
+  ['files of client', () => packageFiles('client', ['index', 'cluster/index'])],
   ['predicates of core', predicateMethods],
   ['methods of the client', clientMethods],
 ]) {

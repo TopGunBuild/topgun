@@ -61,6 +61,9 @@ export interface RoutingMetrics {
   totalRoutes: number;
 }
 
+/** One warning for each load of the module, however many clients are made. */
+let warned = false;
+
 export type ClusterRoutingMode = 'direct' | 'forward';
 
 /**
@@ -98,7 +101,14 @@ export class ClusterClient implements IConnectionProvider {
   private static readonly PARTITION_MAP_REQUEST_DEBOUNCE_MS = 500;
 
   constructor(config: ClusterClientConfig) {
-    this.config = config;
+    if (!config.seedNodes?.length) throw new Error('ClusterClient needs at least one seed node');
+    this.config = { ...config, routingMode: config.routingMode ?? 'direct' };
+    if (!warned) {
+      warned = true;
+      logger.warn(
+        'Cluster mode is experimental: see https://topgun.build/docs/reference/client#cluster-mode for what it does not do yet',
+      );
+    }
 
     // Initialize circuit breaker config
     this.circuitBreakerConfig = {
@@ -116,7 +126,7 @@ export class ClusterClient implements IConnectionProvider {
     // Initialize partition router
     const routerConfig: PartitionRouterConfig = {
       ...DEFAULT_PARTITION_ROUTER_CONFIG,
-      fallbackMode: config.routingMode === 'direct' ? 'error' : 'forward',
+      fallbackMode: this.config.routingMode === 'direct' ? 'error' : 'forward',
       ...config.routing,
     };
     this.partitionRouter = new PartitionRouter(this.connectionPool, routerConfig);
@@ -470,10 +480,11 @@ export class ClusterClient implements IConnectionProvider {
   // ============================================
 
   /**
-   * Initialize cluster connections
+   * Initialize cluster connections. `waits` puts the first back-off before them.
    */
-  public async start(): Promise<void> {
+  public async start(waits = false): Promise<void> {
     if (this.initialized) return;
+    this.initialized = true;
 
     logger.info({ seedNodes: this.config.seedNodes }, 'Starting cluster client');
 
@@ -481,7 +492,7 @@ export class ClusterClient implements IConnectionProvider {
     for (let i = 0; i < this.config.seedNodes.length; i++) {
       const endpoint = this.config.seedNodes[i];
       const nodeId = `seed-${i}`; // Temporary ID until we get real ID from handshake
-      await this.connectionPool.addNode(nodeId, endpoint);
+      void this.connectionPool.addNode(nodeId, endpoint, waits);
     }
 
     // Start health monitoring
@@ -490,17 +501,8 @@ export class ClusterClient implements IConnectionProvider {
     // Start periodic partition map refresh
     this.partitionRouter.startPeriodicRefresh();
 
-    this.initialized = true;
-
     // Wait for first partition map
     await this.waitForPartitionMap();
-  }
-
-  /**
-   * Set authentication token
-   */
-  public setAuthToken(token: string): void {
-    this.connectionPool.setAuthToken(token);
   }
 
   /**
@@ -690,13 +692,11 @@ export class ClusterClient implements IConnectionProvider {
   }
 
   /**
-   * Force reconnect all connections in the pool.
+   * Ends every connection and plans the seeds anew in one step, so that no `close()` can fall
+   * in between. They wait as after any loss: a server can cause this again and again.
    */
   public forceReconnect(): void {
-    this.connectionPool.close();
-    this.connect().catch((err) => {
-      logger.error({ err }, 'ClusterClient forceReconnect failed');
-    });
+    if (this.initialized) this.backToSeeds('Reconnecting');
   }
 
   /**
@@ -708,25 +708,27 @@ export class ClusterClient implements IConnectionProvider {
       this.partitionMapRequestTimer = null;
     }
     this.partitionRouter.close();
-    await this.connectionPool.close();
     this.initialized = false;
     this.routingActive = false;
+    await this.connectionPool.close();
     logger.info('Cluster client closed');
   }
 
   // ============================================
-  // Internal Access for TopGunClient
+  // Internal Access for Tests
   // ============================================
 
   /**
-   * Get the connection pool (for internal use)
+   * Get the connection pool
+   * @internal
    */
   public getConnectionPool(): ConnectionPool {
     return this.connectionPool;
   }
 
   /**
-   * Get the partition router (for internal use)
+   * Get the partition router
+   * @internal
    */
   public getPartitionRouter(): PartitionRouter {
     return this.partitionRouter;
@@ -856,6 +858,16 @@ export class ClusterClient implements IConnectionProvider {
   // Private Methods
   // ============================================
 
+  /**
+   * The nodes of the last map may all be gone for good, and then only a seed knows the others.
+   * The loss is told last, so that a listener can close or reset what was planned.
+   */
+  private backToSeeds(reason: string): void {
+    void this.close();
+    void this.start(true);
+    this.emit('disconnected', reason);
+  }
+
   private setupEventHandlers(): void {
     // Connection pool events
     this.connectionPool.on('node:connected', (nodeId: string) => {
@@ -872,9 +884,12 @@ export class ClusterClient implements IConnectionProvider {
 
     this.connectionPool.on('node:disconnected', (nodeId: string, reason: string) => {
       logger.debug({ nodeId, reason }, 'Node disconnected');
-      if (this.connectionPool.getConnectedNodes().length === 0) {
-        this.routingActive = false;
-        this.emit('disconnected', reason);
+      if (!this.isConnected()) this.backToSeeds(reason);
+    });
+
+    this.connectionPool.on('node:unreachable', () => {
+      if (!this.isConnected() && !this.connectionPool.isOpening()) {
+        this.emit('disconnected', 'No node can be reached');
       }
     });
 
@@ -902,6 +917,8 @@ export class ClusterClient implements IConnectionProvider {
       this.emit('partitionMap:ready', version);
       // Emit IConnectionProvider compatible event
       this.emit('partitionMapUpdated');
+      // The map may have replaced the last connected node, which the pool drops in silence.
+      if (!this.isConnected()) this.emit('disconnected', 'No node of the map is connected');
     });
 
     this.partitionRouter.on(
@@ -920,12 +937,14 @@ export class ClusterClient implements IConnectionProvider {
     }
 
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        this.partitionRouter.off('partitionMap:updated', onUpdate);
-        // Don't reject - fallback mode will be used
-        logger.warn('Partition map not received, using fallback routing');
-        resolve();
-      }, timeoutMs);
+      const timeout = unrefTimer(
+        setTimeout(() => {
+          this.partitionRouter.off('partitionMap:updated', onUpdate);
+          // Don't reject - fallback mode will be used
+          if (this.initialized) logger.warn('Partition map not received, using fallback routing');
+          resolve();
+        }, timeoutMs),
+      );
 
       const onUpdate = () => {
         clearTimeout(timeout);
@@ -934,7 +953,7 @@ export class ClusterClient implements IConnectionProvider {
         resolve();
       };
 
-      this.partitionRouter.once('partitionMap:updated', onUpdate);
+      this.partitionRouter.on('partitionMap:updated', onUpdate);
     });
   }
 }

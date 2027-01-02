@@ -1,6 +1,9 @@
-import { TopGunClient, DEFAULT_CLUSTER_CONFIG } from '../TopGunClient';
+import { TopGunClient } from '../TopGunClient';
+import type { TopGunClientConfig } from '../TopGunClient';
+import { ClusterClient } from '../cluster';
+import { HttpSyncProvider } from '../connection';
 import { IStorageAdapter, OpLogEntry } from '../IStorageAdapter';
-import { LWWRecord, ORMapRecord } from '@topgunbuild/core';
+import { HLC, LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import { QueryHandle } from '../QueryHandle';
 import { DistributedLock } from '../DistributedLock';
 import { TopicHandle } from '../TopicHandle';
@@ -477,190 +480,80 @@ describe('TopGunClient', () => {
   // Cluster Mode Configuration Tests
   // ============================================
 
-  describe('Cluster Mode Configuration', () => {
-    test('should reject both serverUrl and cluster config', () => {
+  describe('connection', () => {
+    test('the removed cluster option does not compile', () => {
+      const make = (...configs: TopGunClientConfig[]) => configs.length;
+      // @ts-expect-error -- removed
+      make({ storage, cluster: { seeds: ['ws://node1:8080'] } });
+      const old = { cluster: { seeds: ['ws://node1:8080'] } };
+      // @ts-expect-error -- removed, through a spread too
+      make({ storage, ...old });
+    });
+
+    test('serverUrl and connection together throw', () => {
+      const connection = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
       expect(
-        () =>
-          new TopGunClient({
-            serverUrl: 'ws://localhost:8080',
-            cluster: { seeds: ['ws://node1:8080'] },
-            storage,
-          }),
-      ).toThrow('Cannot specify both serverUrl and cluster config');
+        () => new TopGunClient({ serverUrl: 'ws://localhost:8080', connection, storage }),
+      ).toThrow('not both');
     });
-
-    test('should create client in local-only mode when no serverUrl or cluster provided', () => {
-      const localClient = new TopGunClient({
-        storage,
+    test('close() closes the connection given', async () => {
+      const connection = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
+      const close = jest.spyOn(connection, 'close');
+      const c = new TopGunClient({ connection, storage });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(c.getServerUrl()).toBeUndefined();
+      expect(connection.getConnectedNodes()).toEqual(['seed-0']);
+      await c.close();
+      expect(close).toHaveBeenCalled();
+      expect(connection.getConnectedNodes()).toEqual([]);
+    });
+    test('an HTTP provider throws', () => {
+      const connection = new HttpSyncProvider({
+        url: 'http://x',
+        clientId: 'c',
+        hlc: new HLC('c'),
       });
-      extraClients.push(localClient);
-
-      expect(localClient).toBeInstanceOf(TopGunClient);
-      expect(localClient.isCluster()).toBe(false);
+      expect(() => new TopGunClient({ connection, storage })).toThrow('HTTP');
+    });
+    test('a connection that is connected, or was given to a client, throws', async () => {
+      const own = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
+      void own.connect();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(() => new TopGunClient({ connection: own, storage })).toThrow('in use');
+      await own.close();
+      const connection = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
+      // A constructor that throws leaves the connection to the application.
+      expect(() => new TopGunClient({ connection, storage, nodeId: 'a:b' })).toThrow();
+      const c = new TopGunClient({ connection, storage });
+      expect(() => new TopGunClient({ connection, storage })).toThrow('in use');
+      await c.close();
+      expect(() => new TopGunClient({ connection, storage })).toThrow('in use');
     });
 
-    test('should require at least one seed in cluster config', () => {
-      expect(
-        () =>
-          new TopGunClient({
-            cluster: { seeds: [] },
-            storage,
-          }),
-      ).toThrow('Cluster config requires at least one seed node');
-    });
-
-    test('should create client in cluster mode with valid cluster config', () => {
-      const clusterClient = new TopGunClient({
-        cluster: { seeds: ['ws://node1:8080', 'ws://node2:8080'] },
-        storage,
-      });
-      extraClients.push(clusterClient);
-
-      expect(clusterClient).toBeInstanceOf(TopGunClient);
-      expect(clusterClient.isCluster()).toBe(true);
-    });
-
-    test('should create client in single-server mode with serverUrl', () => {
-      const singleClient = new TopGunClient({
-        serverUrl: 'ws://localhost:8080',
-        storage,
-      });
-      extraClients.push(singleClient);
-
-      expect(singleClient).toBeInstanceOf(TopGunClient);
-      expect(singleClient.isCluster()).toBe(false);
-    });
-
-    test('should use default cluster config values', () => {
-      expect(DEFAULT_CLUSTER_CONFIG.connectionsPerNode).toBe(1);
-      expect(DEFAULT_CLUSTER_CONFIG.smartRouting).toBe(true);
-      expect(DEFAULT_CLUSTER_CONFIG.partitionMapRefreshMs).toBe(30000);
-      expect(DEFAULT_CLUSTER_CONFIG.connectionTimeoutMs).toBe(5000);
-      expect(DEFAULT_CLUSTER_CONFIG.retryAttempts).toBe(3);
-    });
-
-    test('should accept custom cluster config values', () => {
-      const clusterClient = new TopGunClient({
-        cluster: {
-          seeds: ['ws://node1:8080'],
-          connectionsPerNode: 3,
-          smartRouting: false,
-          partitionMapRefreshMs: 60000,
-          connectionTimeoutMs: 10000,
-          retryAttempts: 5,
-        },
-        storage,
-      });
-      extraClients.push(clusterClient);
-
-      expect(clusterClient.isCluster()).toBe(true);
+    test('a client with a connection keeps its limit of pending writes', async () => {
+      const connection = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
+      const c = new TopGunClient({ connection, storage, backpressure: { maxPendingOps: 7 } });
+      expect(c.getBackpressureStatus().max).toBe(7);
+      await c.close();
     });
   });
 
-  describe('Cluster Mode API', () => {
-    let clusterClient: TopGunClient;
-    let singleClient: TopGunClient;
-
-    beforeEach(() => {
-      clusterClient = new TopGunClient({
-        cluster: { seeds: ['ws://node1:8080', 'ws://node2:8080'] },
-        storage,
-      });
-
-      singleClient = new TopGunClient({
-        serverUrl: 'ws://localhost:8080',
-        storage,
-      });
-    });
-
-    afterEach(async () => {
-      // Drain MockWebSocket's setTimeout(0)-fire-onopen first so
-      // SingleServerProvider's onopen wrapper can clear the 5s connection
-      // timeout before close() tears down. See top-level afterEach for the
-      // full rationale.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await clusterClient.close();
-      await singleClient.close();
-    });
-
-    test('isCluster() should return true for cluster mode', () => {
-      expect(clusterClient.isCluster()).toBe(true);
-    });
-
-    test('isCluster() should return false for single-server mode', () => {
-      expect(singleClient.isCluster()).toBe(false);
-    });
-
-    test('getConnectedNodes() should return empty array initially (cluster mode)', () => {
-      // Before connections are established
-      expect(clusterClient.getConnectedNodes()).toEqual([]);
-    });
-
-    test('getConnectedNodes() should return empty array in single-server mode', () => {
-      expect(singleClient.getConnectedNodes()).toEqual([]);
-    });
-
-    test('getPartitionMapVersion() should return 0 initially', () => {
-      expect(clusterClient.getPartitionMapVersion()).toBe(0);
-    });
-
-    test('getPartitionMapVersion() should return 0 in single-server mode', () => {
-      expect(singleClient.getPartitionMapVersion()).toBe(0);
-    });
-
-    test('isRoutingActive() should return false initially', () => {
-      expect(clusterClient.isRoutingActive()).toBe(false);
-    });
-
-    test('isRoutingActive() should return false in single-server mode', () => {
-      expect(singleClient.isRoutingActive()).toBe(false);
-    });
-
-    test('getClusterHealth() should return health map for seed nodes', () => {
-      // Seed nodes are added to health map on initialization
-      const health = clusterClient.getClusterHealth();
-      expect(health.size).toBeGreaterThanOrEqual(0);
-    });
-
-    test('getClusterHealth() should return empty map in single-server mode', () => {
-      expect(singleClient.getClusterHealth().size).toBe(0);
-    });
-
-    test('getClusterStats() should return null in single-server mode', () => {
-      expect(singleClient.getClusterStats()).toBeNull();
-    });
-
-    test('getClusterStats() should return stats object in cluster mode', () => {
-      const stats = clusterClient.getClusterStats();
-      expect(stats).not.toBeNull();
-      expect(stats).toHaveProperty('mapVersion');
-      expect(stats).toHaveProperty('partitionCount');
-      expect(stats).toHaveProperty('nodeCount');
-      expect(stats).toHaveProperty('lastRefresh');
-      expect(stats).toHaveProperty('isStale');
-    });
-
-    test('refreshPartitionMap() should reject when no connections available', async () => {
-      // Without connections established, should timeout or reject
-      await expect(clusterClient.refreshPartitionMap()).rejects.toThrow();
-    }, 10000);
-
-    test('refreshPartitionMap() should not throw in single-server mode', async () => {
-      await expect(singleClient.refreshPartitionMap()).resolves.not.toThrow();
-    });
-
-    test('close() should not throw in cluster mode', async () => {
-      const tempClient = new TopGunClient({
-        cluster: { seeds: ['ws://node1:8080'] },
-        storage,
-      });
-
-      // Drain MockWebSocket's setTimeout(0)-fire-onopen before close so the
-      // SUT's onopen wrapper clears its 5s connection-timeout — otherwise
-      // tempClient.close() returns before the timer is cleared and Jest's
-      // --detectOpenHandles flags it.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await expect(tempClient.close()).resolves.not.toThrow();
+  test('ClusterClient warns once for each load of the module, and needs a seed', () => {
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- a fresh load is the point
+      const { logger } = require('../utils/logger') as typeof import('../utils/logger');
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- a fresh load is the point
+      const fresh = require('../TopGunClient') as typeof import('../TopGunClient');
+      void new fresh.TopGunClient({ serverUrl: 'ws://localhost:8080', storage }).close();
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- a fresh load is the point
+      const cluster = require('../cluster') as typeof import('../cluster');
+      expect(warn).not.toHaveBeenCalled();
+      const seedNodes = ['ws://node1:8080'];
+      const made = [1, 2].map(() => new cluster.ClusterClient({ seedNodes }));
+      expect(made).toHaveLength(2);
+      expect(warn.mock.calls).toEqual([[expect.stringContaining('experimental')]]);
+      expect(() => new cluster.ClusterClient({ seedNodes: [] })).toThrow('at least one seed');
     });
   });
 

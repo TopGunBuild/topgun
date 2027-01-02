@@ -383,11 +383,11 @@ A redb file that cannot be opened for its migration is a different refusal, `sto
 
 import { AlertBox } from '../../../components/docs/AlertBox';
 
-<AlertBox variant="warning" title="Cluster mode is on the roadmap" text="Multi-node cluster discovery is on the roadmap. Single-node deployment is recommended pre-1.0. See /docs/roadmap for the cluster-safety status." />
+<AlertBox variant="warning" title="Cluster mode is experimental" text="For anything you depend on, run one server. What a client of several servers cannot do yet is in the client reference under Cluster mode (/docs/reference/client#cluster-mode), and the cluster-safety status is on the roadmap (/docs/roadmap)." />
 
 **Symptom:** Multiple server nodes are running but not forming a cluster. Each node operates independently.
 
-The following steps are forward-compatible troubleshooting guidance for when full cluster discovery ships:
+What to check:
 
 - Verify that all nodes are configured with the same cluster name/identifier
 - Ensure the cluster port (separate from the client-facing WebSocket port) is accessible between nodes. Check firewall rules

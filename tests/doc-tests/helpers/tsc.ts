@@ -111,6 +111,9 @@ function compilerOptions(): ts.CompilerOptions {
     baseUrl: REPO_ROOT,
     paths: {
       '@topgunbuild/client': [pkg('client')],
+      '@topgunbuild/client/cluster': [
+        join(REPO_ROOT, 'packages', 'client', 'src', 'cluster', 'index.ts'),
+      ],
       '@topgunbuild/core': [pkg('core')],
       '@topgunbuild/react': [pkg('react')],
       '@topgunbuild/adapters': [pkg('adapters')],

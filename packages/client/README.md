@@ -37,14 +37,16 @@ todos.set('todo-1', { text: 'Buy milk', done: false });
 new TopGunClient({
   storage: new IDBAdapter(),          // required
   serverUrl: 'ws://...',              // optional — single-server mode
-  // or
-  cluster: { seeds: ['ws://node1', 'ws://node2'] },  // optional — cluster mode
 });
 
 await client.close(); // graceful shutdown
 ```
 
-Omit `serverUrl` and `cluster` to run **local-only** (no network, IndexedDB only).
+Omit `serverUrl` to run **local-only** (no network, IndexedDB only).
+
+Several servers are experimental: pass `connection: new ClusterClient({ seedNodes })` from
+`@topgunbuild/client/cluster` in place of `serverUrl`, and read
+[what it does not do yet](https://topgun.build/docs/reference/client#cluster-mode) first.
 
 ### Reactive primitives
 

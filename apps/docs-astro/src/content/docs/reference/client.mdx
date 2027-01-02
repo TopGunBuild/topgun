@@ -43,8 +43,8 @@ new TopGunClient<TSchema>(config: TopGunClientConfig)
 | Field | Type | Description |
 |---|---|---|
 | `storage` | `IStorageAdapter` | Required. Local persistence (typically `new IDBAdapter()`). |
-| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `cluster`. An empty text throws, see [Single-server mode](#single-server-mode). |
-| `cluster` | `TopGunClusterConfig` | Optional. Cluster configuration. Mutually exclusive with `serverUrl`. |
+| `serverUrl` | `string` | Optional. WebSocket URL for single-server mode. Mutually exclusive with `connection`. An empty text throws, see [Single-server mode](#single-server-mode). |
+| `connection` | `ClusterClient` | Optional, experimental. Several servers in place of `serverUrl`, see [Cluster mode](#cluster-mode). |
 | `nodeId` | `string` | Optional. Auto-generated UUID if omitted — the generated id is always valid. If you set your own, it must not contain `:`, `\|` or `#`: the constructor throws an `Error` if it does. It must also be unique per live client instance — not shared by two tabs or two devices at once — because OR-Map entries are identified by tags built from it: two clients with one `nodeId` can make one tag for two different adds. |
 | `backoff` | `Partial<BackoffConfig>` | Optional. Reconnect backoff tuning (see [Reconnection & offline recovery](#reconnection--offline-recovery)). |
 | `backpressure` | `Partial<BackpressureConfig>` | Optional. Limit of pending writes and what happens at it (see [Backpressure](#backpressure)). Has no effect without a server. |
@@ -54,7 +54,7 @@ The constructor branches on three mutually exclusive modes:
 
 ### Local-only mode (default)
 
-When neither `serverUrl` nor `cluster` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. The [connection state](#connection-state) stays `INITIAL`, and what needs a server, such as `queryOnce` and `confirmWrite`, says at once that the client is offline. This is the default for offline demos, tests, and prototype apps. There is no limit of pending writes; what that costs, and what happens when you add a `serverUrl` later, is under [Backpressure](#backpressure).
+When neither `serverUrl` nor `connection` is supplied, the client uses `NullConnectionProvider`. Operations stay in memory and IndexedDB; no socket is opened. The [connection state](#connection-state) stays `INITIAL`, and what needs a server, such as `queryOnce` and `confirmWrite`, says at once that the client is offline. This is the default for offline demos, tests, and prototype apps. There is no limit of pending writes; what that costs, and what happens when you add a `serverUrl` later, is under [Backpressure](#backpressure).
 
 ```typescript
 import { TopGunClient } from '@topgunbuild/client';
@@ -91,27 +91,51 @@ const client = new TopGunClient({ serverUrl, storage: new IDBAdapter() });
 
 ### Cluster mode
 
-Supply `cluster.seeds` (one or more seed URLs) for partition-aware routing across multiple nodes.
+**Experimental.** For anything you depend on, run one server. To try several, make a `ClusterClient` and pass it as `connection`:
 
 ```typescript
-const client = new TopGunClient({
-  cluster: {
-    seeds: [
-      'ws://node1.example.com:8080',
-      'ws://node2.example.com:8080',
-      'ws://node3.example.com:8080',
-    ],
-    smartRouting: true,
-    connectionsPerNode: 2,
-    connectionTimeoutMs: 5000,
-  },
-  storage: new IDBAdapter(),
+import { TopGunClient } from '@topgunbuild/client';
+import { ClusterClient } from '@topgunbuild/client/cluster';
+import { IDBAdapter } from '@topgunbuild/adapters';
+
+const cluster = new ClusterClient({
+  seedNodes: ['ws://node1.example.com:8080', 'ws://node2.example.com:8080'],
 });
+const client = new TopGunClient({ connection: cluster, storage: new IDBAdapter() });
 ```
 
-`TopGunClusterConfig` fields: `seeds` (required), `connectionsPerNode` (default 1), `smartRouting` (default true), `partitionMapRefreshMs` (default 30000), `connectionTimeoutMs` (default 5000), `retryAttempts` (default 3).
+- **The client connects it and closes it.** Do neither yourself, and make a new `ClusterClient` for each client: one that is connected already, or that a client was given before, throws. So does `serverUrl` beside `connection`.
+- **Set the token on the client**, with `setAuthToken`, `setAuthTokenProvider` or `auth`.
+- **The client's `backoff` has no effect on it.** It waits 1 second after a lost connection, doubled up to 30 seconds, and tries without an end.
+- The first `ClusterClient` logs one warning that cluster mode is experimental.
 
-Supplying both `serverUrl` and `cluster` throws at construction.
+`ClusterClient` takes `seedNodes` (required, at least one) and these options:
+
+| Option | Default | What it does |
+|---|---|---|
+| `routingMode` | `'direct'` | `'direct'` sends a write to the node that owns its key, `'forward'` sends all writes to one node. |
+| `connectionPool.connectionTimeoutMs` | 5000 | How long an attempt to connect may take. |
+| `connectionPool.maxReconnectAttempts` | `Infinity` | After how many failed attempts a node is given up. |
+| `routing.mapRefreshIntervalMs` | 30000 | How often it checks whether its list of nodes and owners is out of date. |
+
+To look at the cluster, ask the `ClusterClient`: `getConnectedNodes()`, `isRoutingActive()`, `refreshPartitionMap()`, `getHealthStatus()` and `getRouterStats()`.
+
+#### Experimental: what it does not do yet
+
+| Limit | What it means |
+|---|---|
+| **Logging in works with one node only.** | With more nodes the client logs in at one of them. The others refuse its writes, which stay pending. Use several nodes only without authentication, in a closed network. |
+| **Reads can miss data.** | A query from another client can miss a write the cluster confirmed, or get no answer. |
+| **A node's data is on that node only.** | There are no copies and no failover: what a lost node held is not served until it is back. |
+| **One lost node of several goes unnoticed.** | Live queries, searches and maps are not asked for again when it comes back, and a node that falls silent while another answers is not given up. Changes made through another node may not arrive. |
+| **A change of the cluster can go unnoticed for 90 seconds or longer.** | When a node joins or leaves, the client can keep its old list of nodes that long. A write then goes to a node that does not own its key. That node confirms the write and keeps it, but does not pass it on, so clients at the other nodes do not get it. |
+| **Only the seeds are known after a lost connection.** | If all of them are gone, the client does not find the other nodes. Name more than one seed. |
+| **It can take up to 50 seconds to connect again** | after a longer outage, because the browser's `online` event is not used. Call [`resetConnection()`](#resetconnection) to connect at once. |
+| **Locks and counters** | are kept by each node for itself. |
+| **Clients must reach the `--host` of every node.** | A node announces that address, `127.0.0.1` by default, and the client moves from the seed to it. Start each node with an address your clients can reach, not with `0.0.0.0`, or the client stays disconnected. |
+| **No encrypted connection to the nodes.** | The servers announce only `ws://` addresses, also when the seeds are `wss://`, and there is no setting for it. The client then leaves the encrypted connection and sends the token over a plain one; a page on `https://` cannot connect at all. Use a cluster only in a closed network. |
+
+For anything you depend on, run one server.
 
 ### Advanced: HTTP-sync and auto-connection providers
 
@@ -510,7 +534,7 @@ Server-side atomic read-modify-write via user-defined functions requires a WASM 
 public async close(): Promise<void>
 ```
 
-Tears down the client. Awaits cluster reconnect-timer cleanup so the host process does not leak `setTimeout` handles.
+Tears down the client and resolves when its connection is closed, also that of a `ClusterClient` you passed as `connection`. After it the client makes no further attempt to connect and does not keep a Node process running.
 
 ## Search and SQL
 
@@ -545,7 +569,7 @@ public searchSubscribe<T>(
 ```
 
 Live BM25 subscription. The handle receives ENTER/UPDATE/LEAVE deltas as documents change: a write of a matching record sends its new record, also when neither its score nor its terms changed. Quick writes of one key may arrive as one update with the last record. `limit` holds for the first answer only; later matches are added to it, also with `limit: 0`. With `minScore` a record can be on the other side than in a fresh search, because scores move when other records are written.
-On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
+On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport does not restore it. A [cluster client](#cluster-mode) subscribes it again when it had lost all its nodes, not when it lost one of several.
 
 ```typescript
 const handle = client.searchSubscribe<Article>('articles', 'machine learning', {
@@ -653,7 +677,7 @@ public hybridSearchSubscribe<T = unknown>(
 ```
 
 Live tri-hybrid search subscription. It holds at most 200 results: a larger `k` is an error. A record that stops matching the `predicate` leaves the results.
-On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport and `ClusterClient` do not restore it.
+On a WebSocket connection to a single server the handle is subscribed again on every reconnect, and the server's fresh result then replaces its rows; the HTTP transport does not restore it. A [cluster client](#cluster-mode) subscribes it again when it had lost all its nodes, not when it lost one of several.
 
 ## Connection State
 
@@ -705,9 +729,9 @@ Returns the ring-buffered state-change history (useful for debugging reconnect s
 public resetConnection(): void
 ```
 
-Reset the connection and state machine. Use after fatal errors to start fresh. On a connection to a
-single server it keeps stored data and pending writes, and sends the pending writes again on the new
-connection. In cluster mode the client does not reconnect after it today.
+Reset the connection and state machine. Use after fatal errors to start fresh, or to connect at once
+instead of waiting for the next attempt. It keeps stored data and pending writes, and sends the pending
+writes again on the new connection.
 
 ## Reconnection & offline recovery
 
@@ -765,7 +789,7 @@ With a server, connected or not, `maxPendingOps` (1,000 by default) limits the w
 - `'throw'`: it is neither stored nor sent, and a `BackpressureError` is logged; the call itself does not throw. For an OR-Map this is not final: the value stays in memory, so the next stored write of its key or a sync with the server can still store or send it.
 - `'drop-oldest'`: it is stored, and the oldest pending write is given up: it may never reach the server.
 
-Without a server (neither `serverUrl` nor `cluster`) there is no limit, whatever the `backpressure` option says: no write waits, fails or is dropped, and no backpressure event fires. Each write, also a repeated one of the same key, is kept in storage and in memory until a server has accepted it, and all of them are read at every start: 100,000 small writes take about 50 MB of memory, or 25 MB if they are all of one key. So store a value that changes many times a second, such as a slider, only when it settles.
+Without a server (neither `serverUrl` nor `connection`) there is no limit, whatever the `backpressure` option says: no write waits, fails or is dropped, and no backpressure event fires. Each write, also a repeated one of the same key, is kept in storage and in memory until a server has accepted it, and all of them are read at every start: 100,000 small writes take about 50 MB of memory, or 25 MB if they are all of one key. So store a value that changes many times a second, such as a slider, only when it settles.
 
 When you open the same storage with a `serverUrl` later, the stored writes are sent, except a write above about 2 MB, which the client refuses and reports to [`onWriteRejected`](#onwriterejectedlistener). The limit applies from then on. While more writes than that are stored, new ones follow the strategy: with `'pause'` they are lost if the page closes before their turn, and with `'drop-oldest'` each gives up one stored write.
 
@@ -888,64 +912,6 @@ public getRecordSyncStateTracker(): RecordSyncStateTracker
 ```
 
 The tracker projects op-log mutations, connection state, and refused writes into a four-state tag per `(mapName, key)`. Used by React hooks (`useSyncState`, the `*WithSyncState` companions) and by advanced consumers reading sync state outside a query context.
-
-## Cluster Mode API
-
-### `isCluster()`
-
-```typescript
-public isCluster(): boolean
-```
-
-True when the client was constructed with `cluster` config.
-
-### `getConnectedNodes()`
-
-```typescript
-public getConnectedNodes(): string[]
-```
-
-List of currently connected node IDs (cluster mode); empty array otherwise.
-
-### `getPartitionMapVersion()`
-
-```typescript
-public getPartitionMapVersion(): number
-```
-
-Current partition-map version; 0 in single-server mode.
-
-### `isRoutingActive()`
-
-```typescript
-public isRoutingActive(): boolean
-```
-
-True when direct routing to partition owners is active.
-
-### `getClusterHealth()`
-
-```typescript
-public getClusterHealth(): Map<string, NodeHealth>
-```
-
-Per-node health map.
-
-### `refreshPartitionMap()`
-
-```typescript
-public async refreshPartitionMap(): Promise<void>
-```
-
-Force a partition-map refresh. Useful after detecting routing errors.
-
-### `getClusterStats()`
-
-```typescript
-public getClusterStats(): { mapVersion: number; partitionCount: number; nodeCount: number; lastRefresh: number; isStale: boolean } | null
-```
-
-Router statistics snapshot.
 
 ## Authentication
 

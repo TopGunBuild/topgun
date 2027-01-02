@@ -24,6 +24,7 @@ import { unrefTimer } from '../utils/unrefTimer';
 export type ConnectionPoolEventType =
   | 'node:connected'
   | 'node:disconnected'
+  | 'node:unreachable'
   | 'node:healthy'
   | 'node:unhealthy'
   | 'node:remapped'
@@ -33,6 +34,8 @@ export type ConnectionPoolEventType =
 export interface ConnectionPoolEvents {
   'node:connected': (nodeId: string) => void;
   'node:disconnected': (nodeId: string, reason: string) => void;
+  /** An attempt ended that had not opened. */
+  'node:unreachable': (nodeId: string) => void;
   'node:healthy': (nodeId: string) => void;
   'node:unhealthy': (nodeId: string, reason: string) => void;
   'node:remapped': (oldId: string, newId: string) => void;
@@ -50,7 +53,8 @@ interface NodeConnection {
   lastSeen: number;
   latencyMs: number;
   reconnectAttempts: number;
-  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  /** Ends the wait for the next attempt, or an attempt that does not open. */
+  timer: ReturnType<typeof setTimeout> | null;
   pendingMessages: Uint8Array[];
 }
 
@@ -61,7 +65,6 @@ export class ConnectionPool {
   private readonly connections: Map<string, NodeConnection> = new Map();
   private primaryNodeId: string | null = null;
   private healthCheckTimer: ReturnType<typeof setInterval> | null = null;
-  private authToken: string | null = null;
 
   constructor(config: Partial<ConnectionPoolConfig> = {}) {
     this.config = {
@@ -115,27 +118,14 @@ export class ConnectionPool {
   }
 
   /**
-   * Set authentication token for all connections
+   * Add a node to the connection pool. One that `waits` is tried after the first back-off.
    */
-  public setAuthToken(token: string): void {
-    this.authToken = token;
-    // Re-authenticate existing connections
-    for (const conn of this.connections.values()) {
-      if (conn.state === 'CONNECTED') {
-        this.sendAuth(conn);
-      }
-    }
-  }
-
-  /**
-   * Add a node to the connection pool
-   */
-  public async addNode(nodeId: string, endpoint: string): Promise<void> {
+  public async addNode(nodeId: string, endpoint: string, waits = false): Promise<void> {
     if (this.connections.has(nodeId)) {
       const existing = this.connections.get(nodeId)!;
       if (existing.endpoint !== endpoint) {
-        // Endpoint changed, reconnect
-        await this.removeNode(nodeId);
+        // Endpoint changed, reconnect. In this step: a close() in between would miss the new node.
+        void this.removeNode(nodeId);
       } else {
         return; // Already connected
       }
@@ -159,7 +149,7 @@ export class ConnectionPool {
       lastSeen: 0,
       latencyMs: 0,
       reconnectAttempts: 0,
-      reconnectTimer: null,
+      timer: null,
       pendingMessages: [],
     };
 
@@ -170,7 +160,8 @@ export class ConnectionPool {
       this.primaryNodeId = nodeId;
     }
 
-    await this.connect(nodeId);
+    if (waits) this.scheduleReconnect(connection);
+    else this.connect(connection);
   }
 
   /**
@@ -180,22 +171,7 @@ export class ConnectionPool {
     const connection = this.connections.get(nodeId);
     if (!connection) return;
 
-    // Clear reconnect timer
-    if (connection.reconnectTimer) {
-      clearTimeout(connection.reconnectTimer);
-      connection.reconnectTimer = null;
-    }
-
-    // Close socket
-    if (connection.socket) {
-      connection.socket.onclose = null; // Prevent reconnect
-      // A closing socket still delivers frames that were already in transit;
-      // nothing received on it from here on belongs to a live connection.
-      connection.socket.onmessage = null;
-      connection.socket.close();
-      connection.socket = null;
-    }
-
+    this.release(connection);
     this.connections.delete(nodeId);
 
     // Update primary if needed
@@ -306,7 +282,7 @@ export class ConnectionPool {
   }
 
   /**
-   * Send message to primary node
+   * Send message to primary node, or to a connected one while the primary is away
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- message shape varies by operation type; forwarded as-is to primary node before serialization
   public sendToPrimary(message: any): boolean {
@@ -314,7 +290,10 @@ export class ConnectionPool {
       logger.warn('No primary node available');
       return false;
     }
-    return this.send(this.primaryNodeId, message);
+    const nodeId = this.isNodeConnected(this.primaryNodeId)
+      ? this.primaryNodeId
+      : this.getConnectedNodes()[0];
+    return this.send(nodeId ?? this.primaryNodeId, message);
   }
 
   /**
@@ -348,6 +327,13 @@ export class ConnectionPool {
    */
   public getAllNodes(): string[] {
     return Array.from(this.connections.keys());
+  }
+
+  /**
+   * Check if an attempt to reach a node has not ended yet
+   */
+  public isOpening(): boolean {
+    return Array.from(this.connections.values()).some((conn) => conn.state === 'CONNECTING');
   }
 
   /**
@@ -391,118 +377,106 @@ export class ConnectionPool {
 
   /**
    * Close all connections and cleanup.
-   * Awaits all removeNode() Promises via Promise.all so that per-connection
-   * reconnect timers are fully cleared before the method resolves — without
-   * this, the fire-and-forget loop can leave a scheduleReconnect setTimeout
-   * queued on the next tick after close() returns.
+   * Every node is dropped before the first `await`, so that nodes added in the same step stay.
    */
   public async close(): Promise<void> {
     this.stopHealthCheck();
 
     const nodeIds = Array.from(this.connections.keys());
     await Promise.all(nodeIds.map((nodeId) => this.removeNode(nodeId)));
-
-    this.connections.clear();
-    this.primaryNodeId = null;
   }
 
   // ============================================
   // Private Methods
   // ============================================
 
-  private async connect(nodeId: string): Promise<void> {
-    const connection = this.connections.get(nodeId);
-    if (!connection) return;
-
-    if (connection.state === 'CONNECTING' || connection.state === 'CONNECTED') {
-      return;
-    }
-
+  /** Makes an attempt. Only `addNode` and `scheduleReconnect` call it. */
+  private connect(connection: NodeConnection): void {
     connection.state = 'CONNECTING';
-    logger.info({ nodeId, endpoint: connection.endpoint }, 'Connecting to node');
+    logger.info({ nodeId: connection.nodeId, endpoint: connection.endpoint }, 'Connecting to node');
+
+    let socket: WebSocket | null = null;
+
+    // Only the node's current socket speaks for it. A socket the pool has
+    // dropped keeps receiving until its closing handshake completes, and
+    // the node may by then be connected again under the same id. A late
+    // frame forwarded from here would be read as an answer on the new
+    // connection: an acknowledgement of a batch sent on the old one would
+    // be matched against batches the new one sent (TG-SYNC-004). Every path
+    // that drops a socket goes through `release`, which clears
+    // `connection.socket`, so comparing identities covers them all.
+    const isCurrent = () => connection.socket === socket;
+
+    // The end of the socket, opened or not. Not every client fires 'close' after an error
+    // before the open, and on a dead network neither comes.
+    const lose = () => {
+      if (!isCurrent()) return;
+      const wasOpen = connection.state !== 'CONNECTING';
+      this.release(connection);
+      if (wasOpen) this.emit('node:disconnected', connection.nodeId, 'Connection closed');
+      else this.emit('node:unreachable', connection.nodeId);
+      this.scheduleReconnect(connection);
+    };
 
     try {
-      const socket = new WebSocket(connection.endpoint);
+      connection.socket = socket = new WebSocket(connection.endpoint);
       socket.binaryType = 'arraybuffer';
-      connection.socket = socket;
-
-      socket.onopen = () => {
-        connection.state = 'CONNECTED';
-        connection.reconnectAttempts = 0;
-        connection.lastSeen = Date.now();
-        logger.info({ nodeId }, 'Connected to node');
-        this.emit('node:connected', nodeId);
-
-        if (this.authToken) {
-          // Auth path: AUTH frame goes out now; pending app frames stay queued
-          // until AUTH_ACK arrives (handled in handleMessage).
-          this.sendAuth(connection);
-        } else {
-          // No-auth path (e.g. TOPGUN_NO_AUTH=true server): no AUTH_ACK will
-          // ever arrive, so flush queued frames as soon as the socket is open.
-          this.flushPendingMessages(connection);
-        }
-      };
-
-      socket.onmessage = (event) => {
-        // Only the node's current socket speaks for it. A socket the pool has
-        // dropped keeps receiving until its closing handshake completes, and
-        // the node may by then be connected again under the same id. A late
-        // frame forwarded from here would be read as an answer on the new
-        // connection: an acknowledgement of a batch sent on the old one would
-        // be matched against batches the new one sent (TG-SYNC-004). Every path
-        // that drops or replaces a socket clears or reassigns
-        // `connection.socket`, so comparing identities covers them all,
-        // including a dispatch that was queued before the handler was detached.
-        if (connection.socket !== socket) return;
-        connection.lastSeen = Date.now();
-        // Use connection.nodeId (mutable) instead of captured nodeId parameter,
-        // so messages route correctly after remapNodeId() updates the ID
-        this.handleMessage(connection.nodeId, event);
-      };
-
-      socket.onerror = (error) => {
-        logger.error({ nodeId: connection.nodeId, error }, 'WebSocket error');
-        this.emit(
-          'error',
-          connection.nodeId,
-          error instanceof Error ? error : new Error('WebSocket error'),
-        );
-      };
-
-      socket.onclose = () => {
-        // Both AUTHENTICATED (auth-server path) and CONNECTED (no-auth-server
-        // path) count as "was connected" — without this, no-auth servers never
-        // emit node:disconnected because their state stays 'CONNECTED'.
-        const wasConnected =
-          connection.state === 'AUTHENTICATED' || connection.state === 'CONNECTED';
-        connection.state = 'DISCONNECTED';
-        connection.socket = null;
-        connection.cachedConnection = null;
-
-        if (wasConnected) {
-          this.emit('node:disconnected', connection.nodeId, 'Connection closed');
-        }
-
-        // Schedule reconnect
-        this.scheduleReconnect(connection.nodeId);
-      };
     } catch (error) {
-      connection.state = 'FAILED';
       logger.error({ nodeId: connection.nodeId, error }, 'Failed to connect');
-      this.scheduleReconnect(connection.nodeId);
+      // In a later step: told in this one, who connects again on each loss would call itself.
+      connection.timer = unrefTimer(setTimeout(lose, 0));
+      return;
     }
+    connection.timer = unrefTimer(setTimeout(lose, this.config.connectionTimeoutMs));
+
+    socket.onopen = () => {
+      if (!isCurrent()) return;
+      this.clearTimer(connection);
+      connection.state = 'CONNECTED';
+      connection.reconnectAttempts = 0;
+      connection.lastSeen = Date.now();
+      logger.info({ nodeId: connection.nodeId }, 'Connected to node');
+      this.emit('node:connected', connection.nodeId);
+      this.flushPendingMessages(connection);
+    };
+
+    socket.onmessage = (event) => {
+      if (!isCurrent()) return;
+      connection.lastSeen = Date.now();
+      this.handleMessage(connection.nodeId, event);
+    };
+
+    socket.onerror = (error) => {
+      if (!isCurrent()) return;
+      logger.error({ nodeId: connection.nodeId, error }, 'WebSocket error');
+      this.emit(
+        'error',
+        connection.nodeId,
+        error instanceof Error ? error : new Error('WebSocket error'),
+      );
+      if (connection.state === 'CONNECTING') lose();
+    };
+
+    socket.onclose = lose;
   }
 
-  private sendAuth(connection: NodeConnection): void {
-    if (!this.authToken || !connection.socket) return;
+  private clearTimer(connection: NodeConnection): void {
+    if (connection.timer) clearTimeout(connection.timer);
+    connection.timer = null;
+  }
 
-    connection.socket.send(
-      serialize({
-        type: 'AUTH',
-        token: this.authToken,
-      }),
-    );
+  /** Gives up the socket and the timer of a node; nothing the socket still tells is heard. */
+  private release(connection: NodeConnection): void {
+    this.clearTimer(connection);
+    const { socket } = connection;
+    connection.socket = null;
+    connection.cachedConnection = null;
+    connection.state = 'DISCONNECTED';
+    try {
+      socket?.close();
+    } catch {
+      // Closing a socket that is still connecting can throw.
+    }
   }
 
   private handleMessage(nodeId: string, event: MessageEvent): void {
@@ -530,37 +504,23 @@ export class ConnectionPool {
       this.flushPendingMessages(connection);
     }
 
-    if (message.type === 'AUTH_REQUIRED') {
-      if (this.authToken) {
-        this.sendAuth(connection);
-      }
-    }
-
     if (message.type === 'AUTH_FAIL') {
+      // The socket stays open until the server closes it.
       logger.error({ nodeId, error: message.error }, 'Authentication failed');
-      connection.state = 'FAILED';
     }
 
     if (message.type === 'PONG') {
       if (message.timestamp) {
         connection.latencyMs = Date.now() - message.timestamp;
       }
-      return;
     }
 
-    // Forward all messages (including auth messages) to listeners
+    // Forward all messages to listeners, PONG too: the engine's heartbeat waits for it
     this.emit('message', nodeId, message);
   }
 
   private flushPendingMessages(connection: NodeConnection): void {
     if (!connection.socket) return;
-    // Drain when AUTHENTICATED (post-AUTH_ACK on auth servers) or when CONNECTED
-    // on no-auth servers — same readiness condition as send() above.
-    const ready =
-      connection.state === 'AUTHENTICATED' ||
-      (connection.state === 'CONNECTED' && this.authToken === null);
-    if (!ready) return;
-
     const socket = connection.socket;
     const pending = connection.pendingMessages;
     connection.pendingMessages = [];
@@ -579,15 +539,11 @@ export class ConnectionPool {
     }
   }
 
-  private scheduleReconnect(nodeId: string): void {
-    const connection = this.connections.get(nodeId);
-    if (!connection) return;
-
-    // Clear existing timer
-    if (connection.reconnectTimer) {
-      clearTimeout(connection.reconnectTimer);
-      connection.reconnectTimer = null;
-    }
+  /** Plans the next attempt of a node, the one way to another attempt whatever ended the last. */
+  private scheduleReconnect(connection: NodeConnection): void {
+    // Who was told of the loss may have dropped the node, or opened it again.
+    if (this.connections.get(connection.nodeId) !== connection || connection.timer) return;
+    const { nodeId } = connection;
 
     // Check max attempts
     if (connection.reconnectAttempts >= this.config.maxReconnectAttempts) {
@@ -600,23 +556,17 @@ export class ConnectionPool {
       return;
     }
 
-    // Calculate backoff delay
-    const delay = Math.min(
-      this.config.reconnectDelayMs * Math.pow(2, connection.reconnectAttempts),
-      this.config.maxReconnectDelayMs,
-    );
+    // Calculate backoff delay, with jitter (0.5x to 1.5x) as for a single server
+    const { reconnectDelayMs, maxReconnectDelayMs } = this.config;
+    const backoff = reconnectDelayMs * Math.pow(2, connection.reconnectAttempts);
+    const delay = Math.min(backoff, maxReconnectDelayMs) * (0.5 + Math.random());
 
     connection.state = 'RECONNECTING';
     connection.reconnectAttempts++;
 
     logger.info({ nodeId, delay, attempt: connection.reconnectAttempts }, 'Scheduling reconnect');
 
-    connection.reconnectTimer = unrefTimer(
-      setTimeout(() => {
-        connection.reconnectTimer = null;
-        this.connect(nodeId);
-      }, delay),
-    );
+    connection.timer = unrefTimer(setTimeout(() => this.connect(connection), delay));
   }
 
   private performHealthCheck(): void {

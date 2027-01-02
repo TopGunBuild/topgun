@@ -29,7 +29,7 @@
 import * as child_process from 'child_process';
 import * as path from 'path';
 import * as readline from 'readline';
-import { ClusterClient } from '@topgunbuild/client';
+import { ClusterClient } from '../../../packages/client/src/cluster';
 
 /** Repository root — three levels up from tests/integration-rust/helpers/. */
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -213,7 +213,6 @@ export async function spawnCluster(options: { timeout?: number } = {}): Promise<
   ): Promise<void> {
     const observerSeed = `ws://localhost:${NODE_CONFIGS[observerIndex].wsPort}/ws`;
     const verifier = new ClusterClient({
-      enabled: true,
       seedNodes: [observerSeed],
       routingMode: 'direct',
     });

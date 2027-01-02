@@ -13,6 +13,7 @@
  */
 import { HLC, serialize } from '@topgunbuild/core';
 import { TopGunClient } from '../../TopGunClient';
+import { ClusterClient } from '../../cluster';
 import { HttpSyncProvider } from '../../connection/HttpSyncProvider';
 import { SyncState } from '../../SyncState';
 import type { IStorageAdapter, OpLogEntry, StorageMutation } from '../../IStorageAdapter';
@@ -48,6 +49,13 @@ class SilentWebSocket {
     this.readyState = SilentWebSocket.CLOSED;
     this.onclose?.({ code: 1000 });
   }
+}
+
+/** A connection that never opens and never fails. */
+class UnansweredWebSocket {
+  static readonly OPEN = 1;
+  readyState = 0;
+  close(): void {}
 }
 
 class MemoryStorage implements IStorageAdapter {
@@ -164,11 +172,32 @@ async function main(): Promise<void> {
     // Cluster mode: health check, periodic partition-map refresh, per-node reconnect.
     case 'cluster': {
       const client = new TopGunClient({
-        cluster: { seeds: ['ws://mock-a.invalid', 'ws://mock-b.invalid'] },
+        connection: new ClusterClient({
+          seedNodes: ['ws://mock-a.invalid', 'ws://mock-b.invalid'],
+        }),
         storage: new MemoryStorage(),
       });
       void client;
       await sleep(1500);
+      break;
+    }
+
+    // Closed while something is awaited that will not come: the first map, the answer to a
+    // request for a map, the opening of a connection.
+    case 'cluster-closed-before-map':
+    case 'cluster-closed-refreshing':
+    case 'cluster-closed-opening': {
+      if (scenario === 'cluster-closed-opening') {
+        (globalThis as unknown as { WebSocket: unknown }).WebSocket = UnansweredWebSocket;
+      }
+      const isRefreshing = scenario === 'cluster-closed-refreshing';
+      const connection = new ClusterClient({
+        seedNodes: ['ws://mock.invalid'],
+        routing: { mapRefreshIntervalMs: isRefreshing ? 100 : 30_000 },
+      });
+      const client = new TopGunClient({ connection, storage: new MemoryStorage() });
+      await sleep(300);
+      await client.close();
       break;
     }
 

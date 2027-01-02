@@ -40,8 +40,7 @@ export const Features = () => {
           Standard.
         </h2>
         <p className="text-xl text-neutral-600 dark:text-neutral-300 max-w-3xl">
-          TopGun bridges the gap between scalable In-Memory Data Grids and Offline-First Client
-          Databases.
+          TopGun bridges the gap between In-Memory Data Grids and Offline-First Client Databases.
         </p>
       </div>
 
@@ -71,8 +70,8 @@ export const Features = () => {
         <FeatureCard
           colSpan={2}
           icon={Database}
-          title="Scalable Backend"
-          description="A server-authoritative cluster that coordinates HLC (Hybrid Logical Clocks) and persists to an embedded store inside the server, with no database to run. You own your data."
+          title="One Server Binary"
+          description="An authoritative server that coordinates HLC (Hybrid Logical Clocks) and persists to an embedded store inside the server, with no database to run. You own your data."
         />
         <FeatureCard
           icon={Lock}

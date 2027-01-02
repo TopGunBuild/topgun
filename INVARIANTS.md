@@ -3205,8 +3205,8 @@ weaker than a test.
   response; this depends on server events carrying no epoch. **Premises of the walk generation:**
   (1) the generation is raised on every sync init AND at the moment the connection is lost or reset
   (`SyncEngine.handleConnectionLost`, which `resetConnection()` runs too →
-  `ORMapSyncHandler.onConnectionLost`; not when `ClusterClient.forceReconnect()` drops its
-  connections, which reports no loss, TODO-1158), and every handler
+  `ORMapSyncHandler.onConnectionLost`; `ClusterClient.forceReconnect()` reports the loss of its
+  connections as any provider does), and every handler
   reads it at entry and again after each await that precedes a request, a count change, a push or
   a confirm; the entries of a response are merged, and every storage entry they change is named to
   the storage, in one step before the first await, so a response resumed under a changed generation
@@ -9329,7 +9329,8 @@ weaker than a test.
     `idle_timeout` (TODO-973): this rule removes only the client-side false reconnect;
   - `getLastRoundTripTime` while a `PONG` waits behind `CHUNK`s: it reads the transfer time, not
     the link's RTT;
-  - cluster mode (`ConnectionPool` consumes `PONG`; TODO-1035).
+  - cluster mode, as far as several nodes go: all have one liveness, so a node that falls silent
+    while another answers is not given up (TODO-1035).
 - **Maintaining code:** see Scope.
 - **Enforcing test:** on the server, the `CHUNK` cadence the rule relies on:
   `chunk_builder_shapes_at_every_boundary` (`websocket.rs`); on the client,
@@ -9696,7 +9697,7 @@ weaker than a test.
   across a restart of the server or between the nodes of a cluster; and, for a client connected to
   several nodes, that the loss of one is noticed: `isLocked()` then ends only with the time, a
   waiting request with its timer, and a first lock on another node can be refused for one `ttl`
-  (TODO-1158). A client that was cut off notices it late, and a clock set back during the lease
+  (TODO-1027). A client that was cut off notices it late, and a clock set back during the lease
   lengthens it.
 - **Maintaining code:** `packages/client/src/sync/LockManager.ts`,
   `packages/client/src/DistributedLock.ts`; `SyncEngine.handleConnectionLost` and `closeConnection`.

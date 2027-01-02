@@ -86,16 +86,6 @@ export class PartitionRouter {
     return this;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- once wrapper accepts and forwards heterogeneous args; a per-event overload would add significant boilerplate without safety benefit here
-  public once(event: string, listener: (...args: any[]) => void): this {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- wrapper captures variadic args to forward to the underlying listener; type is erased at the event emitter layer
-    const wrapper = (...args: any[]) => {
-      this.off(event, wrapper);
-      listener(...args);
-    };
-    return this.on(event, wrapper);
-  }
-
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- emit spreads heterogeneous args per event type; rest param accepts any to allow forwarding without per-event overloads
   public emit(event: string, ...args: any[]): boolean {
     const eventListeners = this.listeners.get(event);
@@ -359,7 +349,8 @@ export class PartitionRouter {
 
     this.refreshTimer = unrefTimer(
       setInterval(() => {
-        if (this.isMapStale()) {
+        // Without a connection each request would wait in the queue of a node.
+        if (this.isMapStale() && this.connectionPool.getConnectedNodes().length > 0) {
           this.emit('partitionMap:stale', this.getMapVersion(), this.lastRefreshTime);
           this.refreshPartitionMap().catch((err) => {
             logger.error({ error: err }, 'Failed to refresh partition map');
@@ -553,10 +544,12 @@ export class PartitionRouter {
 
     // Wait for response (handled via message event)
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.removeListener('partitionMap:updated', onUpdate);
-        reject(new Error('Partition map refresh timeout'));
-      }, 5000);
+      const timeout = unrefTimer(
+        setTimeout(() => {
+          this.removeListener('partitionMap:updated', onUpdate);
+          reject(new Error('Partition map refresh timeout'));
+        }, 5000),
+      );
 
       const onUpdate = () => {
         clearTimeout(timeout);
@@ -564,7 +557,7 @@ export class PartitionRouter {
         resolve();
       };
 
-      this.once('partitionMap:updated', onUpdate);
+      this.on('partitionMap:updated', onUpdate);
     });
   }
 }

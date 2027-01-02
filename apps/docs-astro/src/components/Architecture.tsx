@@ -74,7 +74,7 @@ export const Architecture = () => {
             {/* Server Side */}
             <div className="flex flex-col gap-6 p-6 rounded-2xl border border-dashed border-neutral-300 dark:border-white/10 bg-neutral-100/50 dark:bg-white/[0.02]">
               <div className="text-xs font-mono text-neutral-500 uppercase tracking-widest text-center mb-2">
-                Server Cluster
+                Server
               </div>
               <div className="flex flex-col items-center gap-4">
                 <Node icon={Server} label="TopGun Gateway" sub="Partition Engine" />

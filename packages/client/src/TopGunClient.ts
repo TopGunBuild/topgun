@@ -49,49 +49,12 @@ import type {
   BackpressureThresholdEvent,
   OperationDroppedEvent,
 } from './BackpressureConfig';
-import { ClusterClient } from './cluster/ClusterClient';
 import { SingleServerProvider } from './connection/SingleServerProvider';
 import { NullConnectionProvider } from './connection/NullConnectionProvider';
-import type { NodeHealth } from '@topgunbuild/core';
+import type { IConnectionProvider } from './types';
 
-// ============================================
-// Cluster Configuration Types
-// ============================================
-
-/**
- * Cluster mode configuration for TopGunClient.
- * When provided, the client connects to multiple nodes with partition-aware routing.
- */
-export interface TopGunClusterConfig {
-  /** Initial seed nodes (at least one required) */
-  seeds: string[];
-
-  /** Connection pool size per node (default: 1) */
-  connectionsPerNode?: number;
-
-  /** Enable smart routing to partition owner (default: true) */
-  smartRouting?: boolean;
-
-  /** Partition map refresh interval in ms (default: 30000) */
-  partitionMapRefreshMs?: number;
-
-  /** Connection timeout per node in ms (default: 5000) */
-  connectionTimeoutMs?: number;
-
-  /** Retry attempts for failed operations (default: 3) */
-  retryAttempts?: number;
-}
-
-/**
- * Default values for cluster configuration
- */
-export const DEFAULT_CLUSTER_CONFIG: Required<Omit<TopGunClusterConfig, 'seeds'>> = {
-  connectionsPerNode: 1,
-  smartRouting: true,
-  partitionMapRefreshMs: 30000,
-  connectionTimeoutMs: 5000,
-  retryAttempts: 3,
-};
+/** The connections handed to a client. */
+const used = new WeakSet<IConnectionProvider>();
 
 /** Default settle-wait timeout for queryOnce, in milliseconds. Non-infinite so a
  * stuck/silent server can never hang the caller indefinitely. */
@@ -164,8 +127,15 @@ export interface TopGunClientConfig {
    */
   serverUrl?: string;
 
-  /** Cluster mode: Configuration for multi-node routing */
-  cluster?: TopGunClusterConfig;
+  /**
+   * Cluster mode, experimental: a `ClusterClient` from `@topgunbuild/client/cluster`, in
+   * place of `serverUrl`. Make a new one for each client, and do not connect it: the client
+   * connects it, and closes it. `backoff` has no effect on it.
+   */
+  connection?: IConnectionProvider;
+
+  /** @deprecated Removed in 3.0.0: pass `connection: new ClusterClient({ seedNodes })`. */
+  cluster?: never;
 
   /** Storage adapter for local persistence */
   storage: IStorageAdapter;
@@ -173,7 +143,7 @@ export interface TopGunClientConfig {
   /** Backoff configuration for reconnection */
   backoff?: Partial<BackoffConfig>;
 
-  /** Backpressure configuration. Without `serverUrl` and `cluster` no limit applies. */
+  /** Backpressure configuration. Without `serverUrl` and `connection` no limit applies. */
   backpressure?: Partial<BackpressureConfig>;
 
   /** Auth provider for automatic token management */
@@ -202,11 +172,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * a reload, loses counts.
    */
   private counterWriterId?: string;
-  private readonly clusterClient?: ClusterClient;
-  private readonly isClusterMode: boolean;
-  private readonly clusterConfig?: Required<Omit<TopGunClusterConfig, 'seeds'>> & {
-    seeds: string[];
-  };
   private readonly authProvider?: AuthProvider;
 
   /**
@@ -235,9 +200,19 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
         '`serverUrl` is empty: set it, or leave it out for a client without a server',
       );
     }
-    // Supplying both serverUrl and cluster is ambiguous — fail early
-    if (config.serverUrl && config.cluster) {
-      throw new Error('Cannot specify both serverUrl and cluster config');
+    // Ignored, it would leave a client without a server, which never syncs and says nothing.
+    if (config.cluster) {
+      throw new Error(
+        "`cluster` was removed in 3.0.0. Write: import { ClusterClient } from '@topgunbuild/client/cluster'; new TopGunClient({ connection: new ClusterClient({ seedNodes: [...] }), ... })",
+      );
+    }
+    if (config.serverUrl && config.connection) {
+      throw new Error('Set `serverUrl` or `connection`, not both');
+    }
+    if (config.connection?.transport === 'http') {
+      throw new Error(
+        '`connection` takes no HTTP provider: see https://topgun.build/docs/reference/client#advanced-http-sync-and-auto-connection-providers',
+      );
     }
 
     this.nodeId = config.nodeId || crypto.randomUUID();
@@ -248,94 +223,45 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     // client to close(), so those listeners would stay registered and reconnect
     // an unreachable provider on the next "online" event.
     HLC.assertValidNodeId(this.nodeId);
-    this.isClusterMode = !!config.cluster;
 
-    if (config.cluster) {
-      // Validate cluster seeds
-      if (!config.cluster.seeds || config.cluster.seeds.length === 0) {
-        throw new Error('Cluster config requires at least one seed node');
+    // The engine waits for the event of the connection's start, so one that started before,
+    // for the application or for another client, would leave this client waiting for ever.
+    if (config.connection) {
+      if (used.has(config.connection) || config.connection.isConnected()) {
+        throw new Error(
+          '`connection` is in use: make a new one for each client, and do not connect it yourself',
+        );
       }
-
-      // Merge with defaults
-      this.clusterConfig = {
-        seeds: config.cluster.seeds,
-        connectionsPerNode:
-          config.cluster.connectionsPerNode ?? DEFAULT_CLUSTER_CONFIG.connectionsPerNode,
-        smartRouting: config.cluster.smartRouting ?? DEFAULT_CLUSTER_CONFIG.smartRouting,
-        partitionMapRefreshMs:
-          config.cluster.partitionMapRefreshMs ?? DEFAULT_CLUSTER_CONFIG.partitionMapRefreshMs,
-        connectionTimeoutMs:
-          config.cluster.connectionTimeoutMs ?? DEFAULT_CLUSTER_CONFIG.connectionTimeoutMs,
-        retryAttempts: config.cluster.retryAttempts ?? DEFAULT_CLUSTER_CONFIG.retryAttempts,
-      };
-
-      // Initialize cluster mode
-      this.clusterClient = new ClusterClient({
-        enabled: true,
-        seedNodes: this.clusterConfig.seeds,
-        routingMode: this.clusterConfig.smartRouting ? 'direct' : 'forward',
-        connectionPool: {
-          maxConnectionsPerNode: this.clusterConfig.connectionsPerNode,
-          connectionTimeoutMs: this.clusterConfig.connectionTimeoutMs,
-        },
-        routing: {
-          mapRefreshIntervalMs: this.clusterConfig.partitionMapRefreshMs,
-        },
-      });
-
-      // SyncEngine uses ClusterClient as connectionProvider for partition-aware routing
-      this.syncEngine = new SyncEngine({
-        nodeId: this.nodeId,
-        connectionProvider: this.clusterClient,
-        storageAdapter: config.storage,
-        backoff: config.backoff,
-        backpressure: config.backpressure,
-        onAuthRequired: config.onAuthRequired,
-      });
-
-      logger.info({ seeds: this.clusterConfig.seeds }, 'TopGunClient initialized in cluster mode');
-    } else if (config.serverUrl) {
-      // Single-server mode: create SingleServerProvider from serverUrl
-      // Retain the URL so getServerUrl() can expose it without reaching into the
-      // connection provider.
-      this.serverUrl = config.serverUrl;
-      // Map BackoffConfig to SingleServerProviderConfig for unified retry behavior
-      const singleServerProvider = new SingleServerProvider({
-        url: config.serverUrl,
-        maxReconnectAttempts: config.backoff?.maxRetries,
-        reconnectDelayMs: config.backoff?.initialDelayMs,
-        backoffMultiplier: config.backoff?.multiplier,
-        maxReconnectDelayMs: config.backoff?.maxDelayMs,
-      });
-
-      this.syncEngine = new SyncEngine({
-        nodeId: this.nodeId,
-        connectionProvider: singleServerProvider,
-        storageAdapter: config.storage,
-        backoff: config.backoff,
-        backpressure: config.backpressure,
-        onAuthRequired: config.onAuthRequired,
-      });
-
-      logger.info(
-        { serverUrl: config.serverUrl },
-        'TopGunClient initialized in single-server mode',
-      );
-    } else {
-      // Local-only mode: no sync target — use NullConnectionProvider so SyncEngine
-      // is wired correctly but never opens a socket or enters reconnect loops
-      const nullProvider = new NullConnectionProvider();
-      this.syncEngine = new SyncEngine({
-        nodeId: this.nodeId,
-        connectionProvider: nullProvider,
-        storageAdapter: config.storage,
-        backoff: config.backoff,
-        // Only an acknowledgement makes room under a limit, and here none ever comes.
-        backpressure: { ...config.backpressure, maxPendingOps: Infinity },
-        onAuthRequired: config.onAuthRequired,
-      });
-      logger.info({}, 'TopGunClient initialized in local-only mode (no sync target)');
+      used.add(config.connection);
     }
+    this.serverUrl = config.serverUrl;
+    const connection =
+      config.connection ??
+      (config.serverUrl
+        ? new SingleServerProvider({
+            url: config.serverUrl,
+            maxReconnectAttempts: config.backoff?.maxRetries,
+            reconnectDelayMs: config.backoff?.initialDelayMs,
+            backoffMultiplier: config.backoff?.multiplier,
+            maxReconnectDelayMs: config.backoff?.maxDelayMs,
+          })
+        : undefined);
+    this.syncEngine = new SyncEngine({
+      nodeId: this.nodeId,
+      // Without a server the engine gets a provider that never opens a socket.
+      connectionProvider: connection ?? new NullConnectionProvider(),
+      storageAdapter: config.storage,
+      backoff: config.backoff,
+      // Only an acknowledgement makes room under a limit, and without a server none ever comes.
+      backpressure: connection
+        ? config.backpressure
+        : { ...config.backpressure, maxPendingOps: Infinity },
+      onAuthRequired: config.onAuthRequired,
+    });
+    logger.info(
+      { serverUrl: config.serverUrl, hasServer: !!connection },
+      'TopGunClient initialized',
+    );
 
     // Wire auth provider if supplied
     if (config.auth) {
@@ -810,13 +736,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    */
   public async close(): Promise<void> {
     this.authProvider?.destroy?.();
-    if (this.clusterClient) {
-      // Await cluster teardown so reconnect timers are cleared before the method
-      // returns — otherwise the process may keep dangling setTimeout handles alive
-      // from the WebSocket onclose → scheduleReconnect race that fires after
-      // close() returns.
-      await this.clusterClient.close();
-    }
     this.syncEngine.close();
     // WebSocketManager.close() fires provider.close() without await (void return).
     // Awaiting the provider directly here ensures all reconnect timers are cleared
@@ -828,77 +747,6 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
       .catch(() => {
         // Error already logged inside provider.close()
       });
-  }
-
-  // ============================================
-  // Cluster Mode API
-  // ============================================
-
-  /**
-   * Check if running in cluster mode
-   */
-  public isCluster(): boolean {
-    return this.isClusterMode;
-  }
-
-  /**
-   * Get list of connected cluster nodes (cluster mode only)
-   * @returns Array of connected node IDs, or empty array in single-server mode
-   */
-  public getConnectedNodes(): string[] {
-    if (!this.clusterClient) return [];
-    return this.clusterClient.getConnectedNodes();
-  }
-
-  /**
-   * Get the current partition map version (cluster mode only)
-   * @returns Partition map version, or 0 in single-server mode
-   */
-  public getPartitionMapVersion(): number {
-    if (!this.clusterClient) return 0;
-    return this.clusterClient.getRouterStats().mapVersion;
-  }
-
-  /**
-   * Check if direct routing is active (cluster mode only)
-   * Direct routing sends operations directly to partition owners.
-   * @returns true if routing is active, false otherwise
-   */
-  public isRoutingActive(): boolean {
-    if (!this.clusterClient) return false;
-    return this.clusterClient.isRoutingActive();
-  }
-
-  /**
-   * Get health status for all cluster nodes (cluster mode only)
-   * @returns Map of node IDs to their health status
-   */
-  public getClusterHealth(): Map<string, NodeHealth> {
-    if (!this.clusterClient) return new Map();
-    return this.clusterClient.getHealthStatus();
-  }
-
-  /**
-   * Force refresh of partition map (cluster mode only)
-   * Use this after detecting routing errors.
-   */
-  public async refreshPartitionMap(): Promise<void> {
-    if (!this.clusterClient) return;
-    await this.clusterClient.refreshPartitionMap();
-  }
-
-  /**
-   * Get cluster router statistics (cluster mode only)
-   */
-  public getClusterStats(): {
-    mapVersion: number;
-    partitionCount: number;
-    nodeCount: number;
-    lastRefresh: number;
-    isStale: boolean;
-  } | null {
-    if (!this.clusterClient) return null;
-    return this.clusterClient.getRouterStats();
   }
 
   // ============================================

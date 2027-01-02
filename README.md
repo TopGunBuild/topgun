@@ -209,7 +209,7 @@ Full docs: [topgun.build/docs](https://topgun.build/docs)
 |---------|-------------|
 | `@topgunbuild/core` | CRDTs, Hybrid Logical Clock, Merkle trees, message schemas |
 | `@topgunbuild/client` | Browser/Node.js SDK with IndexedDB persistence |
-| `server-rust` | Rust WebSocket server (axum), clustering, embedded RocksDB storage |
+| `server-rust` | Rust WebSocket server (axum), embedded RocksDB storage, experimental clustering |
 | `core-rust` | Rust port of CRDT primitives, depended on by `server-rust` (internal) |
 | `@topgunbuild/react` | React hooks: `useQuery`, `useMap`, `useMutation`, `useTopic` |
 | `@topgunbuild/adapters` | Storage adapters: IndexedDB |

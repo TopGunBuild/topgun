@@ -1,5 +1,5 @@
 import { SyncEngine } from './SyncEngine';
-import { TopGunClient, DEFAULT_CLUSTER_CONFIG } from './TopGunClient';
+import { TopGunClient } from './TopGunClient';
 export * from './adapters/EncryptedStorageAdapter';
 import { QueryHandle } from './QueryHandle';
 import { ChangeTracker } from './ChangeTracker';
@@ -10,9 +10,6 @@ import { SyncStateMachine } from './SyncStateMachine';
 import { BackpressureError } from './errors/BackpressureError';
 import { AuthRequiredError } from './errors/AuthRequiredError';
 import { DEFAULT_BACKPRESSURE_CONFIG } from './BackpressureConfig';
-
-// Cluster imports
-import { ConnectionPool, PartitionRouter, ClusterClient } from './cluster';
 
 // Connection provider imports
 import {
@@ -59,12 +56,7 @@ import type {
 // Value exports
 export { SyncEngine, TopGunClient, QueryHandle, LWWMap, Predicates, TopicHandle };
 export { SyncState, VALID_TRANSITIONS, isValidTransition, SyncStateMachine };
-export {
-  BackpressureError,
-  AuthRequiredError,
-  DEFAULT_BACKPRESSURE_CONFIG,
-  DEFAULT_CLUSTER_CONFIG,
-};
+export { BackpressureError, AuthRequiredError, DEFAULT_BACKPRESSURE_CONFIG };
 export { logger } from './utils/logger';
 export type { Logger, LogLevel, LogFn } from '@topgunbuild/core';
 
@@ -115,18 +107,6 @@ export type {
   HybridSearchSubscribeOptions,
 } from './HybridSearchHandle';
 
-// Cluster exports
-export { ConnectionPool, PartitionRouter, ClusterClient };
-export type {
-  ConnectionPoolEvents,
-  RoutingResult,
-  PartitionRouterEvents,
-  ClusterClientEvents,
-  ClusterRoutingMode,
-  RoutingMetrics,
-  CircuitState,
-} from './cluster';
-
 // Connection provider exports
 export {
   SingleServerProvider,
@@ -146,9 +126,8 @@ export type {
 export type { HttpSyncProviderConfig } from './connection/HttpSyncProvider';
 export type { AutoConnectionProviderConfig } from './connection/AutoConnectionProvider';
 
-// TopGunClient cluster config types
+// TopGunClient config types
 export type {
-  TopGunClusterConfig,
   TopGunClientConfig,
   QueryOnceOptions,
   QueryOncePagedResult,

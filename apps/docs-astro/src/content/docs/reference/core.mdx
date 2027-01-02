@@ -383,7 +383,7 @@ Leaf keys grouped under the given path.
 - **`Predicates`** — composable filter builders (`equal`, `greaterThan`, `lessThan`, `contains`, `and`, `or`, `not`). Used by `client.query` and the React hooks.
 - **`SearchOptions`** — shared FTS options shape used by `client.search`/`searchSubscribe` and `useSearch`.
 - **`WriteRejection`** — event shape for a write the server refused, with its `cause` and `reason`. Observed via `useWriteRejections` (React) or `client.onWriteRejected()`.
-- **`WriteConcern`** / **`ConsistencyLevel`** — durability and consistency knobs for cluster writes.
+- **`WriteConcern`** / **`ConsistencyLevel`** — types for how far a write has to get before it is acknowledged. Nodes of a cluster do not copy writes to each other yet.
 - **Full-Text Search** — `FTSTokenizer`, `FTSInvertedIndex`, `BM25Scorer`, `FullTextIndex` for embedding FTS directly.
 - **Deterministic Simulation Testing** — `VirtualClock`, `SeededRNG`, `VirtualNetwork`, `InvariantChecker`, `ScenarioRunner` for property-based distributed tests.
 

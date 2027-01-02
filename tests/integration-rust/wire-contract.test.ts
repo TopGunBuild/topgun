@@ -12,6 +12,7 @@ import * as path from 'path';
 
 import { deserialize, MessageSchema } from '@topgunbuild/core';
 import { TopGunClient } from '@topgunbuild/client';
+import { ClusterClient } from '../../packages/client/src/cluster';
 
 import { createTestToken, MemoryStorageAdapter, spawnRustServer, SpawnedServer } from './helpers';
 
@@ -120,7 +121,7 @@ describe('Integration: the frames of the client against the schema', () => {
   async function connect(user: string | null, cluster = false): Promise<TopGunClient> {
     const url = `ws://localhost:${server.port}/ws`;
     const client = new TopGunClient({
-      ...(cluster ? { cluster: { seeds: [url] } } : { serverUrl: url }),
+      ...(cluster ? { connection: new ClusterClient({ seedNodes: [url] }) } : { serverUrl: url }),
       storage: new MemoryStorageAdapter(),
     });
     clients.push(client);

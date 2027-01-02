@@ -7,7 +7,8 @@
  * Timeout: 30 s per test (cluster formation is slow).
  */
 
-import { TopGunClient, ClusterClient } from '@topgunbuild/client';
+import { TopGunClient } from '@topgunbuild/client';
+import { ClusterClient } from '../../packages/client/src/cluster';
 import { PARTITION_COUNT, hashString, LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import type { IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
 import { spawnCluster, ClusterSetup } from './helpers/cluster-setup';
@@ -139,7 +140,6 @@ describe('Integration: 3-node cluster smart routing', () => {
   // ----------------------------------------------------------------
   test('acquires partition map from cluster within 10 s', async () => {
     const client = new ClusterClient({
-      enabled: true,
       seedNodes: cluster.seedAddresses,
       routingMode: 'direct',
     });
@@ -172,21 +172,16 @@ describe('Integration: 3-node cluster smart routing', () => {
   // Test 2: Direct routing correctness
   // ----------------------------------------------------------------
   test('routes 100 write operations with directRoutes > 0 and partitionMisses === 0', async () => {
+    const connection = new ClusterClient({ seedNodes: cluster.seedAddresses });
     const topgun = new TopGunClient({
-      cluster: {
-        seeds: cluster.seedAddresses,
-        smartRouting: true,
-      },
+      connection,
       storage: new MemoryStorageAdapter(),
     });
 
     try {
-      // Wait for the TopGunClient's internal ClusterClient to become routing-active
-      await waitUntil(() => topgun.isRoutingActive(), 10_000);
-
-      // Access the internal ClusterClient for metrics
-      const internalCluster = (topgun as any).clusterClient as ClusterClient;
-      internalCluster.resetRoutingMetrics();
+      // Wait for the client's ClusterClient to become routing-active
+      await waitUntil(() => connection.isRoutingActive(), 10_000);
+      connection.resetRoutingMetrics();
 
       // Use the topgun client to write 100 keys
       const map = topgun.getMap<string, string>('test-routing');
@@ -200,7 +195,7 @@ describe('Integration: 3-node cluster smart routing', () => {
       // Give the sync engine a moment to flush ops
       await waitMs(500);
 
-      const metrics = internalCluster.getRoutingMetrics();
+      const metrics = connection.getRoutingMetrics();
       expect(metrics.directRoutes).toBeGreaterThan(0);
       expect(metrics.partitionMisses).toBe(0);
     } finally {
@@ -213,16 +208,13 @@ describe('Integration: 3-node cluster smart routing', () => {
   // ----------------------------------------------------------------
   test('read-after-write returns the same value', async () => {
     const clusterClient = new ClusterClient({
-      enabled: true,
       seedNodes: cluster.seedAddresses,
       routingMode: 'direct',
     });
 
+    const connection = new ClusterClient({ seedNodes: cluster.seedAddresses });
     const topgun = new TopGunClient({
-      cluster: {
-        seeds: cluster.seedAddresses,
-        smartRouting: true,
-      },
+      connection,
       storage: new MemoryStorageAdapter(),
     });
 
@@ -253,18 +245,16 @@ describe('Integration: 3-node cluster smart routing', () => {
   // ----------------------------------------------------------------
   test('write succeeds via fallback routing when owning node is stopped', async () => {
     // Connect with only nodes 0 and 2 as seeds (node 1 will be stopped)
+    const connection = new ClusterClient({
+      seedNodes: cluster.seedAddresses.filter((_, i) => i !== 1),
+    });
     const topgun = new TopGunClient({
-      cluster: {
-        seeds: cluster.seedAddresses.filter((_, i) => i !== 1),
-        smartRouting: true,
-      },
+      connection,
       storage: new MemoryStorageAdapter(),
     });
 
     try {
-      await waitUntil(() => topgun.isRoutingActive(), 10_000);
-
-      const internalCluster = (topgun as any).clusterClient as ClusterClient;
+      await waitUntil(() => connection.isRoutingActive(), 10_000);
 
       // Stop node 1 — the node owning some partitions
       await cluster.stopNode(1);
@@ -272,7 +262,7 @@ describe('Integration: 3-node cluster smart routing', () => {
       // Give the cluster a moment to detect the failure
       await waitMs(2_000);
 
-      internalCluster.resetRoutingMetrics();
+      connection.resetRoutingMetrics();
 
       // Write to a key; if it was owned by node-1, routing falls back to a healthy node
       const map = topgun.getMap<string, string>('test-failover');
@@ -280,7 +270,7 @@ describe('Integration: 3-node cluster smart routing', () => {
 
       await waitMs(1_000);
 
-      const metrics = internalCluster.getRoutingMetrics();
+      const metrics = connection.getRoutingMetrics();
       // The write was routed (direct to live owner or fallback if owner was node-1)
       const totalRouted = metrics.directRoutes + metrics.fallbackRoutes;
       expect(totalRouted).toBeGreaterThan(0);
@@ -298,7 +288,6 @@ describe('Integration: 3-node cluster smart routing', () => {
   // ----------------------------------------------------------------
   test('partition map version increments and stopped node removed after failover', async () => {
     const clusterClient = new ClusterClient({
-      enabled: true,
       seedNodes: cluster.seedAddresses,
       routingMode: 'direct',
     });
@@ -331,21 +320,20 @@ describe('Integration: 3-node cluster smart routing', () => {
       // A write after rebalance should route to the new owner (direct, no misses)
       clusterClient.resetRoutingMetrics();
 
+      const connection = new ClusterClient({
+        seedNodes: cluster.seedAddresses.filter((_, i) => i !== 1),
+      });
       const topgun = new TopGunClient({
-        cluster: {
-          seeds: cluster.seedAddresses.filter((_, i) => i !== 1),
-          smartRouting: true,
-        },
+        connection,
         storage: new MemoryStorageAdapter(),
       });
       try {
-        await waitUntil(() => topgun.isRoutingActive(), 10_000);
+        await waitUntil(() => connection.isRoutingActive(), 10_000);
         const map = topgun.getMap<string, string>('test-rebalance');
         map.set('post-rebalance-key', 'rebalanced-value');
         await waitMs(1_000);
 
-        const internalCluster = (topgun as any).clusterClient as ClusterClient;
-        const metrics = internalCluster.getRoutingMetrics();
+        const metrics = connection.getRoutingMetrics();
         expect(metrics.directRoutes).toBeGreaterThan(0);
         expect(metrics.partitionMisses).toBe(0);
       } finally {
@@ -365,7 +353,6 @@ describe('Integration: 3-node cluster smart routing', () => {
   test('circuit breaker opens after threshold failures and resets after timeout', async () => {
     // Use short reset timeout so the test doesn't wait 30 s
     const clusterClient = new ClusterClient({
-      enabled: true,
       seedNodes: cluster.seedAddresses,
       routingMode: 'direct',
       circuitBreaker: {
@@ -403,7 +390,6 @@ describe('Integration: 3-node cluster smart routing', () => {
   // ----------------------------------------------------------------
   test('R4: TS hashString produces same partition assignment as server routing', async () => {
     const clusterClient = new ClusterClient({
-      enabled: true,
       seedNodes: cluster.seedAddresses,
       routingMode: 'direct',
     });
@@ -424,11 +410,9 @@ describe('Integration: 3-node cluster smart routing', () => {
       }
 
       // Write the key via the cluster so it routes through the partition owner
+      const connection = new ClusterClient({ seedNodes: cluster.seedAddresses });
       const topgun = new TopGunClient({
-        cluster: {
-          seeds: cluster.seedAddresses,
-          smartRouting: true,
-        },
+        connection,
         storage: new MemoryStorageAdapter(),
       });
 
@@ -437,12 +421,9 @@ describe('Integration: 3-node cluster smart routing', () => {
       // exists but is never called), so this assertion trivially passes. It serves
       // as a forward-compatibility guard for when server-side ownership checks are added.
       let notOwnerReceived = false;
-      const internalCluster = (topgun as any).clusterClient;
-      if (internalCluster) {
-        internalCluster.on('routing:miss', () => {
-          notOwnerReceived = true;
-        });
-      }
+      connection.on('routing:miss', () => {
+        notOwnerReceived = true;
+      });
 
       try {
         const map = topgun.getMap<string, string>('test-hash-compat');

@@ -8,7 +8,7 @@ import type {
 /**
  * NullConnectionProvider implements IConnectionProvider for local-only mode.
  *
- * Used when neither serverUrl nor cluster is provided — the application
+ * Used when neither serverUrl nor connection is provided — the application
  * wants local persistence with no network sync target. All methods are
  * no-ops or explicit throws to fail loud rather than silently hang
  * when code paths that require a real connection are reached.
