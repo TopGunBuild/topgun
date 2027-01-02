@@ -128,6 +128,7 @@ To look at the cluster, ask the `ClusterClient`: `getConnectedNodes()`, `isRouti
 | **Reads can miss data.** | A query from another client can miss a write the cluster confirmed, or get no answer. |
 | **A node's data is on that node only.** | There are no copies and no failover: what a lost node held is not served until it is back. |
 | **One lost node of several goes unnoticed.** | Live queries, searches and maps are not asked for again when it comes back, and a node that falls silent while another answers is not given up. Changes made through another node may not arrive. |
+| **A change of the cluster can go unnoticed for up to 90 seconds.** | When a node joins or leaves, the client can keep its old list of nodes that long. A write then goes to a node that does not own its key. That node confirms the write and keeps it, but does not pass it on, so clients at the other nodes do not get it. |
 | **Only the seeds are known after a lost connection.** | If all of them are gone, the client does not find the other nodes. Name more than one seed. |
 | **It can take up to 50 seconds to connect again** | after a longer outage, because the browser's `online` event is not used. Call [`resetConnection()`](#resetconnection) to connect at once. |
 | **Locks and counters** | are kept by each node for itself. |
