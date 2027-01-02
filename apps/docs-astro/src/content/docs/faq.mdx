@@ -15,7 +15,7 @@ TopGun takes a fundamentally different approach:
 - **Self-hosted and open source** (Apache 2.0). You own your data and infrastructure. No vendor lock-in
 - **True offline-first with CRDTs.** Firebase and Supabase offer client-side caching, but TopGun uses conflict-free replicated data types (CRDTs) with Hybrid Logical Clocks for automatic conflict resolution. Writes never wait for the network
 - **Rust server performance.** The TopGun server is built in Rust with tokio, delivering 480,000+ ops/sec fire-and-forget, ~37,000 ops/sec fire-and-wait at 1.5ms p50 on M1 Max. Firebase and Supabase rely on managed cloud infrastructure with different operational profiles — direct throughput comparisons are not apples-to-apples. See [benchmarks](/docs/benchmarks) for methodology
-- **Built-in clustering.** TopGun supports multi-node clusters with 271-partition data distribution, similar to enterprise data grids like Hazelcast
+- **One server is enough to start, and it is one binary.** Running several as a cluster is experimental: there are no copies of the data and no failover. See [the limits](/docs/reference/client#cluster-mode)
 
 Firebase and Supabase are better choices if you want a fully managed backend with minimal ops. TopGun is better if you need true offline capability, CRDT conflict resolution, or self-hosted infrastructure.
 
@@ -35,7 +35,7 @@ Run a server locally with `pnpm start:server` (embedded storage, zero-config) wh
 
 PowerSync and ElectricSQL are sync layers that sit between your existing database and clients. TopGun is an integrated data platform:
 
-- **Integrated server.** TopGun includes its own Rust server with storage, clustering, search, and pub/sub -- not just a sync proxy
+- **Integrated server.** TopGun includes its own Rust server with storage, search, and pub/sub -- not just a sync proxy
 - **CRDT conflict resolution.** PowerSync and ElectricSQL use SQL-based conflict resolution (last-write-wins at the row level, or custom SQL rules). TopGun uses purpose-built CRDTs (LWWMap, ORMap) ordered by Hybrid Logical Clocks, resolved per key: an LWWMap keeps the write that reached the server last, an ORMap keeps concurrent adds side by side
 - **Pub/Sub and search built-in.** TopGun includes real-time topics and full-text search (via Tantivy) as core features, not add-ons
 - **No existing database required.** TopGun keeps its data in an embedded store inside the server (RocksDB, zero-config), or in memory only with the null backend for testing. There is no database to set up or run. See [storage backends](/docs/deploy/storage-backends)
@@ -79,7 +79,7 @@ It depends on the layer:
 - **Client (browser):** Limited by browser memory and IndexedDB storage quota. Comfortable range is 50-100MB. Browsers may evict IndexedDB data under storage pressure unless persistent storage is requested. Use selective sync and query pagination to keep the client dataset manageable
 - **Client (Node.js):** Limited by available RAM. Node.js has no IndexedDB quota restrictions, so the practical limit is your server's memory
 - **Server (single node):** Limited by RAM for in-memory data and the configured storage backend for durable storage. The Rust server is designed for high throughput — 480,000+ ops/sec fire-and-forget, ~37,000 ops/sec fire-and-wait at 1.5ms p50 on M1 Max. See [benchmarks](/docs/benchmarks) for measurement details
-- **Server (cluster):** Data is partitioned across nodes using 271 partitions. Adding nodes increases both storage capacity and throughput. Each node handles a subset of partitions
+- **Server (cluster):** Experimental. Data is partitioned across nodes, and each node holds its part alone, without copies. See [the limits](/docs/reference/client#cluster-mode) before you plan for more than one node
 
 For most applications (task managers, collaboration tools, dashboards), a single server node with the default embedded RocksDB store is sufficient.
 

@@ -12,6 +12,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Upgrade the server first, then the clients.** A 3.0 client works with a 2.x server, which goes on
   dropping a query it cannot read.
+- **Changed (breaking, client): cluster mode is experimental and has its own entry,
+  `@topgunbuild/client/cluster`.** An app without a cluster changes nothing and loads 6 KB less, gzipped.
+  With a cluster, make the connection yourself and pass it in place of `cluster`:
+
+  ```typescript
+  // before
+  const client = new TopGunClient({ cluster: { seeds: ['ws://node1:8080'] }, storage });
+
+  // after
+  import { ClusterClient } from '@topgunbuild/client/cluster';
+  const cluster = new ClusterClient({ seedNodes: ['ws://node1:8080'] });
+  const client = new TopGunClient({ connection: cluster, storage });
+  ```
+
+  The client connects it and closes it, and each client needs one of its own. `cluster: { ... }` now
+  throws and says what to write. The first `ClusterClient` logs one warning;
+  [what cluster mode does not do yet](https://topgun.build/docs/reference/client#cluster-mode) is in the
+  client reference.
+
+  | Before | After |
+  |---|---|
+  | `cluster: { seeds }` | `connection: new ClusterClient({ seedNodes: seeds })` |
+  | `smartRouting: false` | `routingMode: 'forward'` (the default is `'direct'`, which `ClusterClient` itself had not) |
+  | `partitionMapRefreshMs: n` | `routing: { mapRefreshIntervalMs: n }` |
+  | `connectionTimeoutMs: n` | `connectionPool: { connectionTimeoutMs: n }` |
+  | `connectionsPerNode`, `retryAttempts`, and `enabled` and `maxConnectionsPerNode` of `ClusterClient` | gone; no code read them |
+  | `import { ClusterClient } from '@topgunbuild/client'` | from `@topgunbuild/client/cluster` |
+  | `ConnectionPool`, `PartitionRouter` and their types, `ClusterClientEvents`, `ClusterRoutingMode`, `TopGunClusterConfig`, `DEFAULT_CLUSTER_CONFIG` | no longer exported |
+  | `client.isCluster()` | gone; your app made the connection |
+  | `client.getConnectedNodes()`, `isRoutingActive()`, `refreshPartitionMap()` | the same methods of `cluster` |
+  | `client.getPartitionMapVersion()` | `cluster.getRouterStats().mapVersion` |
+  | `client.getClusterStats()`, `getClusterHealth()` | `cluster.getRouterStats()`, `cluster.getHealthStatus()` |
+
+- **Removed (breaking, client): `ClusterClient.setAuthToken`.** Set the token on the client:
+  `client.setAuthToken(token)`, `setAuthTokenProvider` or `auth`. The cluster connection sent a token of
+  its own beside the client's on the same socket, and a server refuses the second user there, again and
+  again.
+- **Fixed (client): a cluster client connects again, as a single-server client does,** after an idle
+  time, a silent network, an outage of any length, a refused or a new login and `resetConnection()`.
+  Before, it stayed without a connection and mostly said `CONNECTED`. `connectionTimeoutMs` has an effect.
+- **Changed (mcp-server): `topgun_stats` no longer shows `Mode: Single Server`** and has no cluster
+  block. The MCP server is given one address.
 - **Fixed (client and server): a map you open holds what the server has, and gets every change
   (`TG-SYNC-006`).** A map opened with `getMap`, `getORMap`, `useMap` or `useORMap` after the client had
   connected stayed empty until the next connection, and a map without a live query on it got no changes
@@ -646,10 +688,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the failure was an unhandled rejection. Where there is no IndexedDB (a server-side render,
   Node) it is a warning. A storage that opens slowly holds back the login for at most 2 s.
   `confirmWrite` answers `'timeout'` after its timeout also when the storage does not answer.
-- **Changed (core, client): the client adds 50% less to a browser bundle.** `TopGunClient` with
-  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 71.0 KB: a bundler now leaves out
-  zod and the message schemas, which a client never runs, and the parts of the client that your app does
-  not import. `pino`, `sorted-btree` and a second `idb` are no longer installed with core and client.
+- **Changed (core, client): the client adds 54% less to a browser bundle.** `TopGunClient` with
+  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 64.7 KB. A bundler now leaves
+  out zod and the message schemas, which a client never runs, and the parts of the client that your app
+  does not import, and cluster mode has its own entry (above). `pino`, `sorted-btree` and a second `idb` are no longer installed with core and client.
   Nothing to change in your app, unless it uses `logger` (next entry); a bundle made from the CommonJS
   build (`require`) still carries the schemas. The client also loads again on Node 18 before 18.19.
 - **Changed (breaking, core and client): `logger` is a small logger of TopGun's own, not pino.** Core and
@@ -767,7 +809,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (client): an app without a server keeps every write.** After 1 000 writes it stored nothing
   more: new values showed up but were gone after a reload, because the limit of pending writes
   (`maxPendingOps`) waits for a server's answer. With `throw` new writes failed, with `drop-oldest` the
-  oldest were left out when a server was added later. A client made without `serverUrl` and `cluster`
+  oldest were left out when a server was added later. A client made without `serverUrl` and `connection`
   now has no limit, whatever its `backpressure` option says, and `getBackpressureStatus()` gives
   `max: Infinity`. Every write stays in storage and in memory until a server has accepted it, so store
   a value that changes many times a second only when it settles. Once you add a `serverUrl`, the stored
@@ -812,7 +854,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waited up to 10 s, and a server record older than a pending write no longer replaces it after the
   reset, in memory and in storage (`TG-LWW-002`). `onWriteRejected` listeners stay registered, and
   the sync state of records (`useSyncState`) goes on, where every record read `synced` after a reset.
-  In cluster mode the client does not reconnect after `resetConnection()` (TODO-1158).
 - **Fixed (client): a key removed while its map is being restored from local storage stays removed**,
   also when the stored record carries a later timestamp than the remove (`TG-LWW-001`).
 - **Fixed (adapter-better-auth): signing in and sessions work.** With better-auth 1.4.17 and later,
@@ -1192,8 +1233,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one; without a provider it drops the token and calls `onAuthRequired`, as before. After `4409`
   it reconnects at once and asks the provider again. With a provider the handshake sends exactly
   what the provider returns: a `null` no longer falls back to an earlier token, and
-  `setAuthTokenProvider` drops a static token set before it. `ClusterClient` and the MCP server are
-  unchanged.
+  `setAuthTokenProvider` drops a static token set before it. The MCP server is unchanged.
 - **Fixed (client): the browser's `online` event reconnects again after `resetConnection()`.**
   `SingleServerProvider.connect()` after `close()` now restores the provider's `online` / `offline`
   listeners; before, `resetConnection()` removed them for good, so after it an offline browser did
@@ -1209,8 +1249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set of roles moves the deadline and is acknowledged; any other token gets `AUTH_FAIL` (`4409`
   another principal, `4401` expired, no code otherwise) and the close, whether or not the closing
   is on. Before, such an `AUTH` was ignored. `4401` and `4409` are `AUTH_FAIL` codes, not WebSocket
-  close codes. The MCP server and `ClusterClient` hold one token and do not refresh: with the
-  closing on, give them tokens that outlive their sessions.
+  close codes. The MCP server holds one token and does not refresh: with the closing on, give it a
+  token that outlives its session.
 - **Security (server): the admin API refuses guest tokens.** With `TOPGUN_GUEST_CLAIM` set, a token
   whose guest claim is `true` is refused with 403 whatever its roles, and one whose guest claim is
   not a boolean with 401. Before, a guest token carrying the `admin` role was admitted.
@@ -1399,7 +1439,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every reconnect, as live queries and topics already were, and the server's fresh result then
   replaces their rows, so a row removed while the client was disconnected leaves them. Before, they
   received nothing after the first disconnect, and a handle created before the client was
-  authenticated never received anything. The HTTP transport and `ClusterClient` do not restore them.
+  authenticated never received anything. The HTTP transport does not restore them, and a cluster
+  client does when it had lost all its nodes, not when it lost one of several.
   Also fixed: after `setAuthToken` during a disconnect, or after `resetConnection`, every later
   connection sent two `AUTH` frames and delivered each server message twice.
 - **Fixed: a live subscriber that misses an update is disconnected and resyncs.** When the server
