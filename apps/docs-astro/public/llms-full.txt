@@ -1856,6 +1856,7 @@ To look at the cluster, ask the `ClusterClient`: `getConnectedNodes()`, `isRouti
 | **Only the seeds are known after a lost connection.** | If all of them are gone, the client does not find the other nodes. Name more than one seed. |
 | **It can take up to 50 seconds to connect again** | after a longer outage, because the browser's `online` event is not used. Call [`resetConnection()`](#resetconnection) to connect at once. |
 | **Locks and counters** | are kept by each node for itself. |
+| **Clients must reach the `--host` of every node.** | A node announces that address, `127.0.0.1` by default, and the client moves from the seed to it. Start each node with an address your clients can reach, not with `0.0.0.0`, or the client stays disconnected. |
 | **No encrypted connection to the nodes.** | The servers announce only `ws://` addresses, also when the seeds are `wss://`, and there is no setting for it. The client then leaves the encrypted connection and sends the token over a plain one; a page on `https://` cannot connect at all. Use a cluster only in a closed network. |
 
 For anything you depend on, run one server.
