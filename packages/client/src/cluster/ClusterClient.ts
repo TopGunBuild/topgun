@@ -696,10 +696,7 @@ export class ClusterClient implements IConnectionProvider {
    * in between. They wait as after any loss: a server can cause this again and again.
    */
   public forceReconnect(): void {
-    if (!this.initialized) return;
-    void this.close();
-    void this.start(true);
-    this.emit('disconnected', 'Reconnecting');
+    if (this.initialized) this.backToSeeds('Reconnecting');
   }
 
   /**
@@ -861,6 +858,16 @@ export class ClusterClient implements IConnectionProvider {
   // Private Methods
   // ============================================
 
+  /**
+   * The nodes of the last map may all be gone for good, and then only a seed knows the others.
+   * The loss is told last, so that a listener can close or reset what was planned.
+   */
+  private backToSeeds(reason: string): void {
+    void this.close();
+    void this.start(true);
+    this.emit('disconnected', reason);
+  }
+
   private setupEventHandlers(): void {
     // Connection pool events
     this.connectionPool.on('node:connected', (nodeId: string) => {
@@ -877,9 +884,12 @@ export class ClusterClient implements IConnectionProvider {
 
     this.connectionPool.on('node:disconnected', (nodeId: string, reason: string) => {
       logger.debug({ nodeId, reason }, 'Node disconnected');
-      if (this.connectionPool.getConnectedNodes().length === 0) {
-        this.routingActive = false;
-        this.emit('disconnected', reason);
+      if (!this.isConnected()) this.backToSeeds(reason);
+    });
+
+    this.connectionPool.on('node:unreachable', () => {
+      if (!this.isConnected() && !this.connectionPool.isOpening()) {
+        this.emit('disconnected', 'No node can be reached');
       }
     });
 

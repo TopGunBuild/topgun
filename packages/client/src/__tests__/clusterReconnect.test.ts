@@ -34,6 +34,8 @@ class Node {
   isMute = false;
   /** How many more `new WebSocket()` throw. */
   throws = 0;
+  /** `close()` of a connection that is not open yet throws. */
+  isCloseThrowing = false;
   onAuth?: (socket: Socket) => void;
   onOpen?: (socket: Socket) => void;
 
@@ -110,6 +112,10 @@ class Socket {
   /** The client ends it, and is told so later, as in a browser. */
   close(): void {
     if (this.readyState === Socket.CLOSED) return;
+    if (this.readyState === Socket.CONNECTING && this.node.isCloseThrowing) {
+      this.shut();
+      throw new Error('not open yet');
+    }
     this.shut();
     setTimeout(() => this.onclose?.({ code: 1006 }), 1);
   }
@@ -409,13 +415,13 @@ describe('a login in a cluster client', () => {
     await expectWorking(world, [node], 'two');
   });
 
-  it('while the node takes no connection: CONNECTING until it does', async () => {
+  it('while the node takes no connection: DISCONNECTED once the attempt failed', async () => {
     const { node, world } = await loggedIn();
     node.mode = 'away';
     world.client.setAuthToken('two');
     world.states.clear();
     await pass(8_000);
-    expect([...world.states]).toEqual(['CONNECTING']);
+    expect([...world.states]).toEqual(['CONNECTING', 'DISCONNECTED']);
     node.mode = 'up';
     await connects(world);
     await expectWorking(world, [node], 'two');
@@ -550,6 +556,24 @@ describe('close() of a cluster client leaves no socket and no attempt', () => {
     await pass(0);
     await expectOver();
   });
+
+  it('resetConnection() by a listener of the loss leaves one socket', async () => {
+    const { node, world } = await loggedIn();
+    node.say(mapOf(1, { a: node }));
+    let isDone = false;
+    world.client.onConnectionStateChange(({ to }) => {
+      if (to !== 'DISCONNECTED' || isDone) return;
+      isDone = true;
+      world.client.resetConnection();
+    });
+    node.cut();
+    expect(node.tries).toHaveLength(2);
+    await pass(60_000);
+    expect(node.tries).toHaveLength(2);
+    await expectWorking(world, [node], 'one');
+    await world.client.close();
+    await expectOver();
+  });
 });
 
 describe('an outage of all nodes', () => {
@@ -618,6 +642,108 @@ describe('an outage of all nodes', () => {
     node.mode = 'up';
     world.client.resetConnection();
     expect(await connects(world)).toBeLessThanOrEqual(1_000);
+    await expectWorking(world, nodes);
+  });
+
+  // The seed is a stable name; the nodes behind it are replaced, as containers are.
+  it('a cluster that comes back under other addresses is found through its seed', async () => {
+    jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    const { node: seed, world } = await connected();
+    const [old, next] = nodesOf(2);
+    seed.say(mapOf(5, { old }));
+    await pass(1_000);
+    expect(world.cluster!.getConnectedNodes()).toEqual(['old']);
+
+    const lost = jest.fn();
+    world.cluster!.on('disconnected', lost);
+    seed.mode = 'away';
+    const from = Date.now();
+    old.leave();
+    expect(lost).toHaveBeenCalledTimes(1);
+    await pass(100_000);
+    // No rhythm of its own: the waits at the seed grow as in any outage.
+    const tries = seed.tries.slice(1).map((at) => Math.round((at - from) / 1_000));
+    expect(tries).toEqual([1, 3, 7, 15, 31, 61, 91]);
+    expect(old.tries).toHaveLength(1);
+
+    seed.mode = 'up';
+    seed.onOpen = (socket) => socket.say(mapOf(1, { next }));
+    await connects(world);
+    await pass(1_000);
+    expect(world.cluster!.getConnectedNodes()).toEqual(['next']);
+    await expectWorking(world, [next]);
+  });
+
+  it.each<[string, Failure, number]>([
+    ['refuses', ['error', 'close'], 0],
+    ['does not answer', [], 0],
+    ['cannot even be tried', ['error', 'close'], Infinity],
+  ])('that lasts at the start: as with a single server when it %s', async (_name, failure, n) => {
+    jest.spyOn(Math, 'random').mockReturnValue(0.5);
+    Node.failure = failure;
+    const start = async (isCluster: boolean, seeds: number) => {
+      Node.all = [];
+      const nodes = nodesOf(seeds);
+      for (const node of nodes) {
+        node.leave();
+        node.throws = n;
+      }
+      const { client } = build(nodes, {}, isCluster);
+      const states: string[] = [client.getConnectionState()];
+      client.onConnectionStateChange(({ to }) => states.push(to));
+      await pass(20_000);
+      return states;
+    };
+    const single = await start(false, 1);
+    expect(single).toEqual(['CONNECTING', 'DISCONNECTED']);
+    expect(await start(true, 1)).toEqual(single);
+    expect(await start(true, 3)).toEqual(single);
+  });
+
+  it('one seed that refuses is no outage while another is being opened', async () => {
+    const nodes = nodesOf(2);
+    nodes[0].leave();
+    const world = build(nodes);
+    await pass(2_500);
+    expect([...world.states]).not.toContain('DISCONNECTED');
+    expect(world.client.getConnectionState()).toBe('CONNECTED');
+  });
+
+  it('a node that was away for long is tried again soon after the next loss', async () => {
+    const { nodes, node } = await connected(2);
+    node.leave();
+    await pass(90_000);
+    node.mode = 'up';
+    await pass(50_000);
+    expect(node.live).toHaveLength(1);
+    node.cut();
+    await pass(1_600);
+    expect(nodes.map((each) => each.live.length)).toEqual([1, 1]);
+  });
+
+  it('an attempt that was given up and opens late is not a connection', async () => {
+    Node.failure = [];
+    const { node, world } = await connected();
+    node.leave();
+    await pass(6_600);
+    const [, late] = node.sockets;
+    expect(late.closedAt).toBeDefined();
+    late.onopen?.();
+    await pass(1_000);
+    expect(world.client.getConnectionState()).toBe('DISCONNECTED');
+    expect(world.cluster!.getConnectedNodes()).toEqual([]);
+    node.mode = 'up';
+    await connects(world);
+  });
+
+  it('a socket whose close() throws before it is open does not end the attempts', async () => {
+    Node.failure = [];
+    const { nodes, node, world } = await connected();
+    node.isCloseThrowing = true;
+    node.leave();
+    await pass(30_000);
+    node.mode = 'up';
+    await connects(world);
     await expectWorking(world, nodes);
   });
 

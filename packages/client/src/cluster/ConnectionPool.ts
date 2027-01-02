@@ -24,6 +24,7 @@ import { unrefTimer } from '../utils/unrefTimer';
 export type ConnectionPoolEventType =
   | 'node:connected'
   | 'node:disconnected'
+  | 'node:unreachable'
   | 'node:healthy'
   | 'node:unhealthy'
   | 'node:remapped'
@@ -33,6 +34,8 @@ export type ConnectionPoolEventType =
 export interface ConnectionPoolEvents {
   'node:connected': (nodeId: string) => void;
   'node:disconnected': (nodeId: string, reason: string) => void;
+  /** An attempt ended that had not opened. */
+  'node:unreachable': (nodeId: string) => void;
   'node:healthy': (nodeId: string) => void;
   'node:unhealthy': (nodeId: string, reason: string) => void;
   'node:remapped': (oldId: string, newId: string) => void;
@@ -327,6 +330,13 @@ export class ConnectionPool {
   }
 
   /**
+   * Check if an attempt to reach a node has not ended yet
+   */
+  public isOpening(): boolean {
+    return Array.from(this.connections.values()).some((conn) => conn.state === 'CONNECTING');
+  }
+
+  /**
    * Check if node has an open WebSocket connection
    */
   public isNodeConnected(nodeId: string): boolean {
@@ -382,21 +392,10 @@ export class ConnectionPool {
 
   /** Makes an attempt. Only `addNode` and `scheduleReconnect` call it. */
   private connect(connection: NodeConnection): void {
-    // The timer that brought us here: left in its field, it would forbid planning the next one.
-    this.clearTimer(connection);
     connection.state = 'CONNECTING';
     logger.info({ nodeId: connection.nodeId, endpoint: connection.endpoint }, 'Connecting to node');
 
     let socket: WebSocket | null = null;
-    try {
-      socket = new WebSocket(connection.endpoint);
-      socket.binaryType = 'arraybuffer';
-    } catch (error) {
-      logger.error({ nodeId: connection.nodeId, error }, 'Failed to connect');
-      this.scheduleReconnect(connection);
-      return;
-    }
-    connection.socket = socket;
 
     // Only the node's current socket speaks for it. A socket the pool has
     // dropped keeps receiving until its closing handshake completes, and
@@ -415,8 +414,20 @@ export class ConnectionPool {
       const wasOpen = connection.state !== 'CONNECTING';
       this.release(connection);
       if (wasOpen) this.emit('node:disconnected', connection.nodeId, 'Connection closed');
+      else this.emit('node:unreachable', connection.nodeId);
       this.scheduleReconnect(connection);
     };
+
+    try {
+      socket = new WebSocket(connection.endpoint);
+      socket.binaryType = 'arraybuffer';
+    } catch (error) {
+      logger.error({ nodeId: connection.nodeId, error }, 'Failed to connect');
+      // In a later step: told in this one, who connects again on each loss would call itself.
+      connection.timer = unrefTimer(setTimeout(lose, 0));
+      return;
+    }
+    connection.socket = socket;
     connection.timer = unrefTimer(setTimeout(lose, this.config.connectionTimeoutMs));
 
     socket.onopen = () => {
@@ -462,7 +473,11 @@ export class ConnectionPool {
     connection.socket = null;
     connection.cachedConnection = null;
     connection.state = 'DISCONNECTED';
-    socket?.close();
+    try {
+      socket?.close();
+    } catch {
+      // Closing a socket that is still connecting can throw.
+    }
   }
 
   private handleMessage(nodeId: string, event: MessageEvent): void {
