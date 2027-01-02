@@ -18,7 +18,6 @@ describe('ClientMessageHandlers', () => {
         handleQueryUpdate: jest.fn(),
         handleServerEvent: jest.fn(),
         handleServerBatchEvent: jest.fn(),
-        handleGcPrune: jest.fn(),
         handleOpRejected: jest.fn(),
         handleError: jest.fn(),
       };
@@ -73,7 +72,6 @@ describe('ClientMessageHandlers', () => {
         handleQueryUpdate: jest.fn(),
         handleServerEvent: jest.fn(),
         handleServerBatchEvent: jest.fn(),
-        handleGcPrune: jest.fn(),
         handleOpRejected: jest.fn(),
         handleError: jest.fn(),
       };
@@ -122,7 +120,6 @@ describe('ClientMessageHandlers', () => {
         handleQueryUpdate: jest.fn(),
         handleServerEvent: jest.fn(),
         handleServerBatchEvent: jest.fn(),
-        handleGcPrune: jest.fn(),
         handleOpRejected: jest.fn(),
         handleError: jest.fn(),
       };
@@ -170,7 +167,6 @@ describe('ClientMessageHandlers', () => {
         handleQueryUpdate: jest.fn(),
         handleServerEvent: jest.fn(),
         handleServerBatchEvent: jest.fn(),
-        handleGcPrune: jest.fn(),
         handleOpRejected: jest.fn(),
         handleError: jest.fn(),
       };
@@ -215,8 +211,8 @@ describe('ClientMessageHandlers', () => {
   });
 
   describe('CLIENT_MESSAGE_TYPES', () => {
-    it('should contain 32 message types', () => {
-      expect(CLIENT_MESSAGE_TYPES.length).toBe(32);
+    it('should contain 31 message types', () => {
+      expect(CLIENT_MESSAGE_TYPES.length).toBe(31);
     });
 
     it('should include DEVICE_ACK', () => {

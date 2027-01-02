@@ -20,7 +20,6 @@ import type {
   QueryUpdateMessage,
   ServerEventMessage,
   ServerBatchEventMessage,
-  GcPruneMessage,
   BatchMessage,
 } from '@topgunbuild/core';
 import type { IStorageAdapter, StorageMutation } from './IStorageAdapter';
@@ -832,7 +831,6 @@ export class SyncEngine {
         handleQueryUpdate: (msg) => this.handleQueryUpdate(msg),
         handleServerEvent: (msg) => this.handleServerEvent(msg),
         handleServerBatchEvent: (msg) => this.handleServerBatchEvent(msg),
-        handleGcPrune: (msg) => this.handleGcPrune(msg),
         handleOpRejected: (msg) => this.handleOpRejected(msg),
         handleError: (msg) => this.handleError(msg),
       },
@@ -3374,31 +3372,6 @@ export class SyncEngine {
     // server's cursor stuck. A later applied epoch will re-attempt the ACK.
     if (this.sendMessage({ type: 'CLIENT_APPLY_ACK', cursor: appliedEpoch })) {
       this.lastAckedEpoch = appliedEpoch;
-    }
-  }
-
-  private async handleGcPrune(message: GcPruneMessage): Promise<void> {
-    const { olderThan } = message.payload;
-    logger.info({ olderThan: olderThan.millis }, 'Received GC_PRUNE request');
-
-    for (const [name, map] of this.maps) {
-      if (map instanceof LWWMap) {
-        const removedKeys = map.prune(olderThan);
-        for (const key of removedKeys) {
-          await this.storage.remove(`${name}:${key}`);
-        }
-        if (removedKeys.length > 0) {
-          logger.info(
-            { mapName: name, count: removedKeys.length },
-            'Pruned tombstones from LWWMap',
-          );
-        }
-      } else if (map instanceof ORMap) {
-        const removedTags = map.prune(olderThan);
-        if (removedTags.length > 0) {
-          logger.info({ mapName: name, count: removedTags.length }, 'Pruned tombstones from ORMap');
-        }
-      }
     }
   }
 
