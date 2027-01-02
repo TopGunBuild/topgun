@@ -2884,8 +2884,9 @@ weaker than a test.
     is written again all the same, which stores one whose earlier write failed. A record whose
     first push was cut after its mutation is in the server's memory and in the leaves it answers, was
     announced to nobody and is in no root; so it is with a tombstone. The next walk of the device
-    that pushed it finds a leaf that lists the same as the device holds, and then pushes the keys of
-    that leaf once more, which stores them. The other devices find it at their sync after that. If that
+    that pushed it first sends the keys of that leaf the server lacks, if the cut left any. The walk
+    that then finds a leaf that lists the same as the device holds, so the next one or the one after
+    it, pushes the keys of that leaf once more, which stores them. The other devices find it at their sync after that. If that
     device never syncs again, they find it only after another write of the key, and a restart before
     that loses the record or brings the removed value back. Entries stored before this rule keep their server tag
     beside a client tag a walk pushed; LWW ops, which are re-applied under a fresh stamp (TODO-1069).
