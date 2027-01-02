@@ -86,16 +86,6 @@ export class PartitionRouter {
     return this;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- once wrapper accepts and forwards heterogeneous args; a per-event overload would add significant boilerplate without safety benefit here
-  public once(event: string, listener: (...args: any[]) => void): this {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- wrapper captures variadic args to forward to the underlying listener; type is erased at the event emitter layer
-    const wrapper = (...args: any[]) => {
-      this.off(event, wrapper);
-      listener(...args);
-    };
-    return this.on(event, wrapper);
-  }
-
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- emit spreads heterogeneous args per event type; rest param accepts any to allow forwarding without per-event overloads
   public emit(event: string, ...args: any[]): boolean {
     const eventListeners = this.listeners.get(event);
@@ -567,7 +557,7 @@ export class PartitionRouter {
         resolve();
       };
 
-      this.once('partitionMap:updated', onUpdate);
+      this.on('partitionMap:updated', onUpdate);
     });
   }
 }

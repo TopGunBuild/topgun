@@ -419,7 +419,7 @@ export class ConnectionPool {
     };
 
     try {
-      socket = new WebSocket(connection.endpoint);
+      connection.socket = socket = new WebSocket(connection.endpoint);
       socket.binaryType = 'arraybuffer';
     } catch (error) {
       logger.error({ nodeId: connection.nodeId, error }, 'Failed to connect');
@@ -427,7 +427,6 @@ export class ConnectionPool {
       connection.timer = unrefTimer(setTimeout(lose, 0));
       return;
     }
-    connection.socket = socket;
     connection.timer = unrefTimer(setTimeout(lose, this.config.connectionTimeoutMs));
 
     socket.onopen = () => {

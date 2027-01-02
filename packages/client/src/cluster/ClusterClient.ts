@@ -953,7 +953,7 @@ export class ClusterClient implements IConnectionProvider {
         resolve();
       };
 
-      this.partitionRouter.once('partitionMap:updated', onUpdate);
+      this.partitionRouter.on('partitionMap:updated', onUpdate);
     });
   }
 }

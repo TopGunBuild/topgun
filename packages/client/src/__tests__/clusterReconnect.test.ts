@@ -765,6 +765,21 @@ describe('an outage of all nodes', () => {
     await expectWorking(world, [node]);
   });
 
+  it('a wait for the nodes that no map ends leaves no listener behind', async () => {
+    const { node, world } = await connected();
+    const router = world.cluster!.getPartitionRouter() as unknown as {
+      listeners: Map<string, Set<unknown>>;
+    };
+    const waiting = () => router.listeners.get('partitionMap:updated')!.size;
+    await pass(15_000);
+    const before = waiting();
+    for (let i = 0; i < 5; i++) {
+      node.cut();
+      await pass(15_000);
+    }
+    expect(waiting()).toBe(before);
+  });
+
   it('`maxReconnectAttempts` ends the attempts, `connectionTimeoutMs` one of them', async () => {
     Node.failure = [];
     const connectionPool = { maxReconnectAttempts: 2, connectionTimeoutMs: 1_000 };
