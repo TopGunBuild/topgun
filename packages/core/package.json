@@ -27,13 +27,12 @@
   },
   "devDependencies": {
     "fast-check": "^4.4.0",
+    "sorted-btree": "^2.1.0",
     "typescript": "^5.0.0",
     "vitest": "^4.0.16"
   },
   "dependencies": {
     "msgpackr": "^1.11.8",
-    "pino": "^9.5.0",
-    "sorted-btree": "^2.1.0",
     "zod": "^4.1.13"
   },
   "engines": {

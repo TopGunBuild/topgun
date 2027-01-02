@@ -24,12 +24,9 @@
     "test:coverage": "jest --coverage"
   },
   "dependencies": {
-    "@topgunbuild/core": "workspace:^",
-    "idb": "^8.0.3",
-    "pino": "^9.5.0"
+    "@topgunbuild/core": "workspace:^"
   },
   "devDependencies": {
-    "pino-pretty": "^13.1.2",
     "typescript": "^5.0.0"
   },
   "engines": {
