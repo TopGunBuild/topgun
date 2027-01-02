@@ -1223,14 +1223,15 @@ fifth method is needed: the `EPHEMERAL_WRITE` dispatcher maps a singleton's erro
     `storage_class_mismatch`; a subscription request (`SEARCH_SUB`, `HYBRID_SEARCH_SUB`) is answered the way its handler
     answers any refused subscription today, which 959-5b re-verifies and cites;
   - the admin API's HTTP 409 `ErrorResponse` for a vector-index registration;
-  - **no frame** for a `CLIENT_OP` and the six `SyncService` operations: today a non-batch operation's error other than
-    429 is logged and answered with nothing (`network/handlers/websocket.rs:947-967`), a 403 on `SYNC_INIT` included.
+  - **no frame** for a `CLIENT_OP`, `ORMAP_DIFF_REQUEST` and `ORMAP_PUSH_DIFF`: today a non-batch operation's error other
+    than 429 is logged and answered with nothing. The other four `SyncService` operations, the two sync inits and the two
+    bucket requests, are answered with an `ERROR` that names the request (`TG-SYNC-006`), a 403 on `SYNC_INIT` included;
+    the client repeats such a request unless its code is 400, 403, 413, 422 or 501, so 409 has to join that list.
     The 409 still protects the map (nothing is merged or read) and is counted on `topgun_operation_errors_total`; the
     client-visible signal for a durable handle on an ephemeral map is the 409 its `OP_BATCH` writes get (D7).
     Answering every non-batch refusal with a frame is a change to all non-batch operations and is outside this design;
-    it is tracked by **TODO-680**, which is a **precondition of 959-9** (enablement). Edge case that decides it: a
-    durable client whose `SYNC_INIT` meets a map that has become ephemeral would wait for a sync of that map that never
-    completes, with no failure signal on the client. Before 959-9 reads `TOPGUN_EPHEMERAL_MAPS` no map resolves
+    it is tracked by **TODO-680**, which is a **precondition of 959-9** (enablement). Edge case that decided it: a
+    durable client whose `SYNC_INIT` meets a map that has become ephemeral; it is now told so by the named `ERROR`. Before 959-9 reads `TOPGUN_EPHEMERAL_MAPS` no map resolves
     ephemeral (959-2 passes `EphemeralConfig::default()`), so neither the `CLIENT_OP` 409 of 959-5a nor the
     `SyncService` 409s of 959-5b can be silent in a shipped build; the precondition sits on the step that makes them
     reachable.

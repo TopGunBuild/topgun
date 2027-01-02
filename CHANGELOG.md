@@ -74,12 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the news of it arrives late, after this device has written the key again and the server has
     confirmed that write, the key disappears from this device until its next connection. The server and
     the other devices have the value.
-  - **Part of a map can be missing or old for a while.** If the server refuses or fails a request of the
-    sync, as when very many clients connect at once, that part is asked for again only at the next
-    connection.
-  - **A remove that meets a running sync can be missed.** In an LWW map the key comes back and stays on
-    that device. In an OR-Map a remove that a returning device hands to the server shows on the connected
-    devices at their next connection.
+  - **Many clients can connect at once.** The sync requests of a client now wait for their turn on the
+    server, where a busy server used to refuse them and part of a map stayed missing. One that fails all
+    the same is sent again, after 1 second at first and up to 30 seconds later. Only a refusal that cannot
+    change, such as a missing permission, is not repeated: the client logs it once for the map. Clients
+    of version 2.x wait for their turn too, but do not send a failed request again. Many 2.x clients that
+    open a large OR-Map for the first time at once may reconnect once.
+  - **A device no longer sends back what it has just received.** When an OR-Map is synced, only the keys
+    go to the server of which the device holds something the server did not list.
   - **Permissions are checked when a map, a query or another subscription is opened.** If you change a
     policy later, a connected client keeps getting the changes of what it already has open; for those the
     change takes effect at its next connection. This now holds for every map it has open, not only for
@@ -2448,8 +2450,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Data already stored under such a name is not deleted: it stays in the store, but
   clients can no longer address it. No rename tool is provided. How a client sees the
   refusal depends on the request. A batched write (what the SDK sends) and an HTTP
-  `/sync` operation are refused explicitly with `InvalidMapName` (code 400). A query, a
-  subscription, a sync request or a single un-batched operation on such a name gets
+  `/sync` operation are refused explicitly with `InvalidMapName` (code 400). A sync
+  request gets an error that names it. A query, a
+  subscription or a single un-batched operation on such a name gets
   **no response**: the server refuses it and logs a warning, but sends nothing back, so
   an older SDK keeps waiting. In particular `query('')` used to get an empty answer and
   now gets none.
