@@ -111,7 +111,7 @@ describe('logger', () => {
     ]);
   });
 
-  test('an error under any key keeps all its own fields', () => {
+  test('an error under any key keeps its fields, its cause and its errors', () => {
     const cause = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
     const failure = Object.assign(new Error('failed'), { code: 'E_FAILED' });
     // As the constructor does it with the option of ES2022: not enumerable.
@@ -138,6 +138,123 @@ describe('logger', () => {
     ]);
   });
 
+  test('the text of a field named msg is used when no message is given', () => {
+    const logger = load();
+    logger.warn({ msg: 'the text', a: 1 });
+    logger.error({ msg: 'the text', err: new Error('the reason') });
+    expect(lines()).toMatchObject([
+      { a: 1, level: 40, msg: 'the text' },
+      { level: 50, msg: 'the text', err: { message: 'the reason' } },
+    ]);
+  });
+
+  test('of an error, a field that is not enumerable stays hidden', () => {
+    const error = Object.assign(new Error('failed'), { code: 'E_FAILED' });
+    Object.defineProperty(error, 'token', { value: 'hidden', enumerable: false });
+    load().error(error);
+    expect(lines()[0].err).toEqual({
+      type: 'Error',
+      message: 'failed',
+      stack: error.stack,
+      code: 'E_FAILED',
+    });
+  });
+
+  test('an error that refers to itself keeps its stack and the message, under any key', () => {
+    const logger = load();
+    const error: Error & { request?: unknown } = new Error('the reason');
+    error.request = { error };
+    logger.error({ mapName: 'notes', err: error }, 'the text');
+    logger.error({ reason: error, other: null }, 'the text');
+    logger.error(error);
+    const line = { level: 50, time: expect.any(Number) };
+    expect(lines()).toEqual([
+      { ...line, msg: 'the text', err: error.stack },
+      { ...line, msg: 'the text', reason: error.stack },
+      { ...line, msg: 'the reason', err: error.stack },
+    ]);
+  });
+
+  describe('a call does not throw', () => {
+    const throws = () => {
+      throw new Error('thrown while it was read');
+    };
+    const revoked = () => {
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+      return proxy;
+    };
+
+    test.each<[string, () => object]>([
+      [
+        'a field whose getter throws',
+        () => Object.defineProperty({}, 'a', { get: throws, enumerable: true }),
+      ],
+      ['a msg whose getter throws', () => Object.defineProperty({}, 'msg', { get: throws })],
+      ['a revoked proxy', revoked],
+      ['a field that is a revoked proxy', () => ({ a: revoked() })],
+      ['a field whose toJSON throws', () => ({ a: { toJSON: throws } })],
+      [
+        'an error whose stack throws',
+        () => Object.defineProperty(new Error(), 'stack', { get: throws }),
+      ],
+    ])('and keeps the message: %s', (_what, fields) => {
+      const logger = load();
+      expect(() => logger.warn(fields(), 'the text')).not.toThrow();
+      expect(lines()).toEqual([{ level: 40, time: expect.any(Number), msg: 'the text' }]);
+    });
+
+    test('and keeps the stack: an error whose message throws', () => {
+      const error = new Error('the reason');
+      const { stack } = error; // V8 reads the message when the stack is first asked for
+      Object.defineProperty(error, 'message', { get: throws });
+      const logger = load();
+      expect(() => logger.error(error)).not.toThrow();
+      expect(lines()).toEqual([{ level: 50, time: expect.any(Number), err: stack }]);
+    });
+
+    describe('whatever stands for stderr', () => {
+      const real = Object.getOwnPropertyDescriptor(process, 'stderr')!;
+      const stderr = (descriptor: PropertyDescriptor) =>
+        Object.defineProperty(process, 'stderr', { ...descriptor, configurable: true });
+      afterEach(() => void Object.defineProperty(process, 'stderr', real));
+
+      test('a stream without listeners still gets every line', () => {
+        const written = jest.fn();
+        stderr({ value: { write: written } });
+        const logger = load();
+        logger.warn('first');
+        logger.warn('second');
+        expect(written.mock.calls.map(([text]) => JSON.parse(text).msg)).toEqual([
+          'first',
+          'second',
+        ]);
+      });
+
+      test('a stream that takes the listener only later is guarded then', () => {
+        const on = jest.fn().mockImplementationOnce(throws).mockImplementationOnce(throws);
+        on.mockImplementationOnce(throws);
+        const stream = { on, write: jest.fn() };
+        stderr({ value: stream });
+        const logger = load();
+        logger.warn('first');
+        expect(stream.write).not.toHaveBeenCalled();
+        logger.warn('second');
+        expect(on).toHaveBeenCalledTimes(4);
+        expect(stream.write).toHaveBeenCalledTimes(1);
+      });
+
+      test.each<[string, PropertyDescriptor]>([
+        ['a getter that throws', { get: throws }],
+        ['a stream whose write throws', { value: { on: () => {}, write: throws } }],
+      ])('%s', (_what, descriptor) => {
+        stderr(descriptor);
+        const logger = load();
+        expect(() => logger.error(new Error('the reason'), 'the text')).not.toThrow();
+      });
+    });
+  });
+
   test('a BigInt is written as text, and a cycle still writes the message', () => {
     const logger = load();
     const cycle: Record<string, unknown> = { n: 1 };
@@ -148,6 +265,19 @@ describe('logger', () => {
       { big: '12345678901234567890', msg: 'big' },
       { level: 30, time: expect.any(Number), msg: 'cycle' },
     ]);
+  });
+
+  test('a process that is not Node has its lines on the console, stderr or not', () => {
+    const release = Object.getOwnPropertyDescriptor(process, 'release')!;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    Object.defineProperty(process, 'release', { value: { name: 'workerd' }, configurable: true });
+    try {
+      load().warn({ n: 1 }, 'the message');
+    } finally {
+      Object.defineProperty(process, 'release', release);
+    }
+    expect(warn.mock.calls).toEqual([['[topgun]', 'the message', { n: 1 }]]);
+    expect(write).not.toHaveBeenCalled();
   });
 
   test('several copies of the logger listen once to the errors of stderr', () => {
