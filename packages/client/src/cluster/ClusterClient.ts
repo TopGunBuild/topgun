@@ -480,10 +480,11 @@ export class ClusterClient implements IConnectionProvider {
   // ============================================
 
   /**
-   * Initialize cluster connections
+   * Initialize cluster connections. `waits` puts the first back-off before them.
    */
-  public async start(): Promise<void> {
+  public async start(waits = false): Promise<void> {
     if (this.initialized) return;
+    this.initialized = true;
 
     logger.info({ seedNodes: this.config.seedNodes }, 'Starting cluster client');
 
@@ -491,7 +492,7 @@ export class ClusterClient implements IConnectionProvider {
     for (let i = 0; i < this.config.seedNodes.length; i++) {
       const endpoint = this.config.seedNodes[i];
       const nodeId = `seed-${i}`; // Temporary ID until we get real ID from handshake
-      await this.connectionPool.addNode(nodeId, endpoint);
+      void this.connectionPool.addNode(nodeId, endpoint, waits);
     }
 
     // Start health monitoring
@@ -500,17 +501,8 @@ export class ClusterClient implements IConnectionProvider {
     // Start periodic partition map refresh
     this.partitionRouter.startPeriodicRefresh();
 
-    this.initialized = true;
-
     // Wait for first partition map
     await this.waitForPartitionMap();
-  }
-
-  /**
-   * Set authentication token
-   */
-  public setAuthToken(token: string): void {
-    this.connectionPool.setAuthToken(token);
   }
 
   /**
@@ -700,13 +692,14 @@ export class ClusterClient implements IConnectionProvider {
   }
 
   /**
-   * Force reconnect all connections in the pool.
+   * Ends every connection and plans the seeds anew in one step, so that no `close()` can fall
+   * in between. They wait as after any loss: a server can cause this again and again.
    */
   public forceReconnect(): void {
-    this.connectionPool.close();
-    this.connect().catch((err) => {
-      logger.error({ err }, 'ClusterClient forceReconnect failed');
-    });
+    if (!this.initialized) return;
+    void this.close();
+    void this.start(true);
+    this.emit('disconnected', 'Reconnecting');
   }
 
   /**
@@ -718,9 +711,9 @@ export class ClusterClient implements IConnectionProvider {
       this.partitionMapRequestTimer = null;
     }
     this.partitionRouter.close();
-    await this.connectionPool.close();
     this.initialized = false;
     this.routingActive = false;
+    await this.connectionPool.close();
     logger.info('Cluster client closed');
   }
 
@@ -914,6 +907,8 @@ export class ClusterClient implements IConnectionProvider {
       this.emit('partitionMap:ready', version);
       // Emit IConnectionProvider compatible event
       this.emit('partitionMapUpdated');
+      // The map may have replaced the last connected node, which the pool drops in silence.
+      if (!this.isConnected()) this.emit('disconnected', 'No node of the map is connected');
     });
 
     this.partitionRouter.on(
@@ -932,12 +927,14 @@ export class ClusterClient implements IConnectionProvider {
     }
 
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        this.partitionRouter.off('partitionMap:updated', onUpdate);
-        // Don't reject - fallback mode will be used
-        logger.warn('Partition map not received, using fallback routing');
-        resolve();
-      }, timeoutMs);
+      const timeout = unrefTimer(
+        setTimeout(() => {
+          this.partitionRouter.off('partitionMap:updated', onUpdate);
+          // Don't reject - fallback mode will be used
+          if (this.initialized) logger.warn('Partition map not received, using fallback routing');
+          resolve();
+        }, timeoutMs),
+      );
 
       const onUpdate = () => {
         clearTimeout(timeout);

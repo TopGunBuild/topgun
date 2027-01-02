@@ -95,7 +95,7 @@ export type RoutingError = NotOwnerError | StaleMapError;
 // ============================================
 
 export interface ConnectionPoolConfig {
-  /** Connection timeout in ms (default: 5000) */
+  /** How long an attempt may take to open, in ms (default: 5000) */
   connectionTimeoutMs: number;
   /** Health check interval in ms (default: 10000) */
   healthCheckIntervalMs: number;
@@ -103,7 +103,7 @@ export interface ConnectionPoolConfig {
   reconnectDelayMs: number;
   /** Maximum reconnect delay in ms (default: 30000) */
   maxReconnectDelayMs: number;
-  /** Maximum reconnect attempts before marking unhealthy (default: 5) */
+  /** Maximum reconnect attempts before marking unhealthy (default: Infinity, never) */
   maxReconnectAttempts: number;
 }
 
@@ -112,7 +112,7 @@ export const DEFAULT_CONNECTION_POOL_CONFIG: ConnectionPoolConfig = {
   healthCheckIntervalMs: 10000,
   reconnectDelayMs: 1000,
   maxReconnectDelayMs: 30000,
-  maxReconnectAttempts: 5,
+  maxReconnectAttempts: Infinity,
 };
 
 // ============================================

@@ -388,8 +388,7 @@ describe('a login the server never answers', () => {
     expect(forceReconnect).not.toHaveBeenCalled();
   });
 
-  // Its pool does not connect again after a forced reconnect.
-  it('does not end the connections of a cluster', async () => {
+  it('ends the connections of a cluster too', async () => {
     const wire = new Wire();
     const forceReconnect = jest.fn();
     Object.assign(wire, { forceReconnect, sendBatch: () => new Map() });
@@ -398,7 +397,7 @@ describe('a login the server never answers', () => {
     wire.openSocket();
     await pass(60_000);
     expect(wire.of('AUTH')).toHaveLength(1);
-    expect(forceReconnect).not.toHaveBeenCalled();
+    expect(forceReconnect).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -51,6 +51,13 @@ class SilentWebSocket {
   }
 }
 
+/** A connection that never opens and never fails. */
+class UnansweredWebSocket {
+  static readonly OPEN = 1;
+  readyState = 0;
+  close(): void {}
+}
+
 class MemoryStorage implements IStorageAdapter {
   private readonly kv = new Map<string, unknown>();
   private readonly meta = new Map<string, unknown>();
@@ -172,6 +179,25 @@ async function main(): Promise<void> {
       });
       void client;
       await sleep(1500);
+      break;
+    }
+
+    // Closed while something is awaited that will not come: the first map, the answer to a
+    // request for a map, the opening of a connection.
+    case 'cluster-closed-before-map':
+    case 'cluster-closed-refreshing':
+    case 'cluster-closed-opening': {
+      if (scenario === 'cluster-closed-opening') {
+        (globalThis as unknown as { WebSocket: unknown }).WebSocket = UnansweredWebSocket;
+      }
+      const isRefreshing = scenario === 'cluster-closed-refreshing';
+      const connection = new ClusterClient({
+        seedNodes: ['ws://mock.invalid'],
+        routing: { mapRefreshIntervalMs: isRefreshing ? 100 : 30_000 },
+      });
+      const client = new TopGunClient({ connection, storage: new MemoryStorage() });
+      await sleep(300);
+      await client.close();
       break;
     }
 

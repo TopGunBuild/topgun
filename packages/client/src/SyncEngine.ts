@@ -2377,15 +2377,13 @@ export class SyncEngine {
 
   /**
    * Gives a connection up whose server does not answer the AUTH. The heartbeat starts only
-   * after that answer, so on a dead link nothing else would. Two cases are not covered.
-   * Over HTTP nothing answers an AUTH, so the limit would reconnect again and again. The
-   * pool of a cluster does not connect again after a forced reconnect, so the limit would
-   * end its connections for good.
+   * after that answer, so on a dead link nothing else would. Not over HTTP: nothing answers
+   * an AUTH there, so the limit would reconnect again and again.
    */
   private watchAuthAnswer(): void {
     clearTimeout(this.authAnswerTimer);
     const provider = this.webSocketManager.getConnectionProvider();
-    if (provider.transport === 'http' || provider.sendBatch) return;
+    if (provider.transport === 'http') return;
     this.authAnswerTimer = unrefTimer(
       setTimeout(() => {
         logger.warn('The server did not answer the login. Reconnecting.');

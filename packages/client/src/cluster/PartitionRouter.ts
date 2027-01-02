@@ -359,7 +359,8 @@ export class PartitionRouter {
 
     this.refreshTimer = unrefTimer(
       setInterval(() => {
-        if (this.isMapStale()) {
+        // Without a connection each request would wait in the queue of a node.
+        if (this.isMapStale() && this.connectionPool.getConnectedNodes().length > 0) {
           this.emit('partitionMap:stale', this.getMapVersion(), this.lastRefreshTime);
           this.refreshPartitionMap().catch((err) => {
             logger.error({ error: err }, 'Failed to refresh partition map');
@@ -553,10 +554,12 @@ export class PartitionRouter {
 
     // Wait for response (handled via message event)
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.removeListener('partitionMap:updated', onUpdate);
-        reject(new Error('Partition map refresh timeout'));
-      }, 5000);
+      const timeout = unrefTimer(
+        setTimeout(() => {
+          this.removeListener('partitionMap:updated', onUpdate);
+          reject(new Error('Partition map refresh timeout'));
+        }, 5000),
+      );
 
       const onUpdate = () => {
         clearTimeout(timeout);
