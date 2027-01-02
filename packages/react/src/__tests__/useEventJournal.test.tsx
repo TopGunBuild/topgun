@@ -19,7 +19,6 @@ const createMockJournalReader = () => {
       };
     }),
     readFrom: jest.fn().mockResolvedValue([]),
-    getLatestSequence: jest.fn().mockResolvedValue(0n),
     // Test helpers
     _triggerEvent: (event: JournalEvent) => {
       listeners.forEach((cb) => cb(event));
@@ -182,15 +181,6 @@ describe('useEventJournal', () => {
         expect.objectContaining({ types: ['PUT', 'DELETE'] }),
       );
     });
-
-    it('should pass fromSequence filter to subscribe', () => {
-      renderHook(() => useEventJournal({ fromSequence: 100n }), { wrapper });
-
-      expect(mockJournalReader.subscribe).toHaveBeenCalledWith(
-        expect.any(Function),
-        expect.objectContaining({ fromSequence: 100n }),
-      );
-    });
   });
 
   describe('paused option', () => {
@@ -280,22 +270,6 @@ describe('useEventJournal', () => {
       });
 
       expect(mockJournalReader.readFrom).toHaveBeenCalledWith(10n, undefined);
-    });
-  });
-
-  describe('getLatestSequence', () => {
-    it('should call getLatestSequence on the journal reader', async () => {
-      mockJournalReader.getLatestSequence.mockResolvedValue(42n);
-
-      const { result } = renderHook(() => useEventJournal(), { wrapper });
-
-      let sequence: bigint = 0n;
-      await act(async () => {
-        sequence = await result.current.getLatestSequence();
-      });
-
-      expect(mockJournalReader.getLatestSequence).toHaveBeenCalled();
-      expect(sequence).toBe(42n);
     });
   });
 

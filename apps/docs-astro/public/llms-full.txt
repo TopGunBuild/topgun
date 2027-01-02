@@ -2583,7 +2583,7 @@ journal.subscribe(
 const events = await journal.readFrom(0n, 100);
 ```
 
-`EventJournalReader` methods: `readFrom(sequence, limit)`, `readMapEvents(...)`, `getLatestSequence()`, `subscribe(listener, options?)`.
+`EventJournalReader` methods: `readFrom(sequence, limit)`, `readMapEvents(...)`, `subscribe(listener, options?)`.
 
 The server records every applied mutation (`PUT`/`OR_ADD` → `PUT`, `REMOVE`/`OR_REMOVE` → `DELETE`) into an in-memory ring buffer and pushes it to active subscribers. Notes on current behavior:
 
@@ -3015,7 +3015,6 @@ Subscribe to the [journal of map-change events](/docs/reference/client#event-jou
 function useEventJournal(options?: {
   mapName?: string;
   types?: JournalEventType[];
-  fromSequence?: bigint;
   maxEvents?: number;
   onEvent?: (event: JournalEvent) => void;
   paused?: boolean;
@@ -3024,7 +3023,6 @@ function useEventJournal(options?: {
   lastEvent: JournalEvent | null;
   clearEvents: () => void;
   readFrom: (sequence: bigint, limit?: number) => Promise<JournalEvent[]>;
-  getLatestSequence: () => Promise<bigint>;
   isSubscribed: boolean;
 }
 ```

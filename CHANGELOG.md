@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not come; [the client reference](https://topgun.build/docs/reference/client#event-journal) says how to
   see and read what is missing. A listener that ends itself and subscribes again is no longer called for
   ever for one event.
+- **Removed (breaking, client, react): `fromSequence` of a journal subscription and
+  `getLatestSequence()`,** from `getEventJournal()` and `useEventJournal`. Neither did what its name says:
+  no server since 0.12 reads `fromSequence`, and `getLatestSequence()` gave the oldest number the server
+  still held. For events from now on, subscribe. For those you missed, call `readFrom(last.sequence, limit)`
+  with the last event you saw, or `readMapEvents` for one map. If the answer begins with that event, the
+  rest is what you missed, of all types; if not, the gap cannot be closed.
+  [The client reference](https://topgun.build/docs/reference/client#after-a-reconnect) has the code.
 - **Fixed (client and server): a map you open holds what the server has, and gets every change
   (`TG-SYNC-006`).** A map opened with `getMap`, `getORMap`, `useMap` or `useORMap` after the client had
   connected stayed empty until the next connection, and a map without a live query on it got no changes

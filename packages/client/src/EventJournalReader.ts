@@ -26,8 +26,6 @@ export interface JournalEventData {
  * Options for journal subscription.
  */
 export interface JournalSubscribeOptions {
-  /** Start from specific sequence */
-  fromSequence?: bigint;
   /** Filter by map name */
   mapName?: string;
   /** Filter by event types */
@@ -144,11 +142,10 @@ export class EventJournalReader {
   }
 
   private sendSubscribe(requestId: string): void {
-    const { fromSequence, mapName, types } = this.subscriptions.get(requestId)!.options;
+    const { mapName, types } = this.subscriptions.get(requestId)!.options;
     this.sendIfAdmitted({
       type: 'JOURNAL_SUBSCRIBE',
       requestId,
-      fromSequence: fromSequence?.toString(),
       mapName,
       types,
     });
@@ -177,16 +174,6 @@ export class EventJournalReader {
         logger.error({ err: e }, 'Journal listener error');
       }
     }
-  }
-
-  /**
-   * Get the latest sequence number from server.
-   */
-  async getLatestSequence(): Promise<bigint> {
-    // Read one event from the end to get latest sequence
-    const events = await this.readFrom(0n, 1);
-    if (events.length === 0) return 0n;
-    return events[events.length - 1].sequence;
   }
 
   /**
