@@ -8,7 +8,7 @@ import type { LWWRecord } from '@topgunbuild/core';
 import { TopGunClient } from '../TopGunClient';
 import { logger } from '../utils/logger';
 import { Disk, ServerModel, Storage, Wire, settle } from './helpers/orMapHarness';
-import type { Frame } from './helpers/orMapHarness';
+import type { Frame, StorageCall } from './helpers/orMapHarness';
 
 jest.mock('../connection/SingleServerProvider', () => ({
   get SingleServerProvider() {
@@ -254,6 +254,33 @@ describe('a request of a walk that failed', () => {
     },
   );
 
+  test('a refusal for good in the middle of a walk ends it: no remove is remembered after it', async () => {
+    const session = filled(start());
+    session.client.getMap('m');
+    await settle(8);
+    const { run } = serve(session, (frame) => (frame.type === LWW_BUCKET ? 403 : undefined));
+    session.wire.admit();
+    await run();
+    expect(sentOf(session, LWW_BUCKET)).toHaveLength(1);
+    expect(walkOf(session)).toBeUndefined();
+    event(session, 'k1');
+    await settle();
+    expect(walkOf(session)).toBeUndefined();
+  });
+
+  test('a closed client repeats nothing and says nothing of it', async () => {
+    const session = filled(start());
+    session.client.getMap('m');
+    await settle(8);
+    const { run } = serve(session, () => 429);
+    session.wire.admit();
+    await run();
+    await session.client.close();
+    const lines = jest.mocked(logger.warn).mock.calls.length;
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(jest.mocked(logger.warn).mock.calls.slice(lines)).toEqual([]);
+  });
+
   test('the loss of the connection ends the repeats and their delay', async () => {
     const session = filled(start());
     session.client.getMap('m');
@@ -388,36 +415,82 @@ describe('a remove while the walk of an LWW map runs', () => {
 });
 
 describe('an LWW map opened on an open connection', () => {
-  const load = (call: { op: string; key: string }) => call.op === 'get' && call.key === 'm:k';
+  const KEYS = ['a', 'k', 'z'];
 
-  async function opened(finish: 'open' | 'fail') {
+  /** The map of a device that has `KEYS` stored, as the server has them, opened while `held` waits. */
+  async function opened(held: (call: StorageCall) => boolean) {
     const disk = new Disk();
-    const record = { value: 1, timestamp: clock.now() };
-    disk.kv.set('m:k', record);
     const session = start(disk);
-    session.lww.merge('k', record);
-    const { run } = serve(session);
+    for (const key of KEYS) {
+      const record = { value: key, timestamp: clock.now() };
+      disk.kv.set(`m:${key}`, record);
+      session.lww.merge(key, record);
+    }
+    const server = serve(session);
     session.wire.admit();
-    await run();
-    const hold = session.storage.hold(load);
-    session.client.getMap('m');
+    await server.run();
+    const hold = session.storage.hold(held);
+    const map = session.client.getMap<string, unknown>('m');
     await hold.reached;
-    await run();
-    expect(sentOf(session, 'SYNC_INIT')).toEqual([]);
-    hold[finish](new Error('unreadable'));
-    await run();
-    return session;
-  }
-
-  test('is asked for once it is loaded, and what the device holds is not pulled', async () => {
-    const session = await opened('open');
+    await server.run();
     expect(sentOf(session, 'SYNC_INIT')).toHaveLength(1);
     expect(sentOf(session, LWW_BUCKET)).toEqual([]);
+    return { session, server, hold, map, disk };
+  }
+  const firstRow = (call: StorageCall) => call.op === 'get' && call.key === 'm:a';
+
+  test('is asked for at once and compared when it is loaded: what the device holds is not pulled', async () => {
+    const { session, server, hold, map } = await opened(firstRow);
+    hold.open();
+    await server.run();
+    expect(map.size).toBe(3);
+    expect(sentOf(session, LWW_BUCKET)).toEqual([]);
+    expect(walkOf(session)).toBeUndefined();
   });
 
-  test('is asked for after a load that failed', async () => {
-    const session = await opened('fail');
-    expect(sentOf(session, 'SYNC_INIT')).toHaveLength(1);
-    expect(session.client.getMap('m').get('k')).toBe(1);
+  test('a key removed by another client while it is loaded does not stay on the device', async () => {
+    const { session, server, hold, map, disk } = await opened(firstRow);
+    const without = new LWWMap<string, unknown>(clock);
+    for (const key of ['a', 'z']) without.merge(key, session.lww.getRecord(key)!);
+    session.lww = without;
+    // The server tells those that follow the map, which an init makes of this device.
+    if (sentOf(session, 'SYNC_INIT').length > 0) event(session, 'k');
+    await server.run();
+    hold.open();
+    await server.run();
+    expect([map.get('a'), map.get('k')]).toEqual(['a', undefined]);
+    expect(disk.kv.has('m:k')).toBe(false);
+  });
+
+  test('is compared after a load that failed', async () => {
+    const { server, hold, map } = await opened(firstRow);
+    hold.fail(new Error('unreadable'));
+    await server.run();
+    expect(KEYS.map((key) => map.get(key))).toEqual(KEYS);
+  });
+
+  test('is compared after 5 s of a load that does not end', async () => {
+    const { session, server, map } = await opened((call) => call.op === 'getAllKeys');
+    await jest.advanceTimersByTimeAsync(4_999);
+    await server.run();
+    expect(sentOf(session, LWW_BUCKET)).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1);
+    await server.run();
+    expect(KEYS.map((key) => map.get(key))).toEqual(KEYS);
+  });
+
+  test('a connection lost during the load ends its walk: the next one sends an init and asks once', async () => {
+    const { session, server, hold, map } = await opened(firstRow);
+    session.lww.set('more', 1);
+    session.wire.lose();
+    session.wire.admit();
+    await server.run();
+    expect(sentOf(session, 'SYNC_INIT')).toHaveLength(2);
+    hold.open();
+    await server.run();
+    expect(map.get('more')).toBe(1);
+    const requests = sentOf(session, LWW_BUCKET);
+    expect(new Set(requests).size).toBe(requests.length);
+    expect(walkOf(session)).toBeUndefined();
   });
 });

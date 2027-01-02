@@ -479,6 +479,8 @@ export class SyncEngine {
    * entry exists only for the duration of that restore (TG-LWW-001).
    */
   private readonly lwwRestoreForgotten: Map<string, Set<string>> = new Map();
+  /** The end of each restore that runs, whatever its outcome. */
+  private readonly lwwRestores = new Map<string, { ended: Promise<void>; end: () => void }>();
   /**
    * The read of the stored ops has answered or failed. Until then no op is sent:
    * the server orders writes by arrival, so an op of this session sent before an
@@ -778,6 +780,7 @@ export class SyncEngine {
       },
       resetMap: (name) => this.resetMap(name),
       pruneExpired: (name) => this.enqueueExpiryPrune(name),
+      restored: (name) => this.lwwRestored(name),
     });
 
     // Initialize ORMapSyncHandler for ORMap sync protocol
@@ -962,15 +965,19 @@ export class SyncEngine {
     this.handshakeAuth = 'none';
     this.authOptionalOwed = false;
     this.handshakeToken = null;
-    clearTimeout(this.syncRepeatTimer);
-    this.syncRepeatTimer = undefined;
-    this.syncRepeatMs = SYNC_REPEAT_MIN_MS;
-    this.failedSyncs.clear();
+    this.forgetFailedSyncs();
     this.merkleSyncHandler.onConnectionLost();
     this.orMapSyncHandler.onConnectionLost();
     this.orMapStorage.connectionLost();
     this.queryManager.onConnectionLost();
     this.lockManager.onConnectionLost();
+  }
+
+  private forgetFailedSyncs(): void {
+    clearTimeout(this.syncRepeatTimer);
+    this.syncRepeatTimer = undefined;
+    this.syncRepeatMs = SYNC_REPEAT_MIN_MS;
+    this.failedSyncs.clear();
   }
 
   /**
@@ -1404,12 +1411,10 @@ export class SyncEngine {
       }
     }
     if (!this.isAuthenticated()) return;
-    if (map instanceof LWWMap) {
-      // One that is being loaded is asked for at the end of its load, whatever its outcome:
-      // the walk of an empty map would pull all that this device holds already.
-      if (!this.lwwRestoreForgotten.has(mapName)) this.syncLwwMap(mapName, map);
-    } else if (this.heldOrMapNames || this.heldSetIncomplete) {
-      // Until the held maps are read the sync start has yet to come to this one.
+    // At once, also while the map is being loaded: only a follower hears of a remove.
+    if (map instanceof LWWMap) this.syncLwwMap(mapName, map);
+    // Until the held maps are read the sync start has yet to come to this one.
+    else if (this.heldOrMapNames || this.heldSetIncomplete) {
       void this.syncOrMap(mapName, this.connectionGeneration);
     }
   }
@@ -3604,18 +3609,31 @@ export class SyncEngine {
 
   /**
    * Opens the set of keys a server REMOVE forgets while `mapName` is restored
-   * from storage. Call it right before `registerMap`, and end it with
-   * `endLwwMapRestore` whatever the restore's outcome: the sync of a map opened on an
-   * open connection waits for it.
+   * from storage. Call it synchronously right after `registerMap`, and end it
+   * with `endLwwMapRestore` whatever the restore's outcome.
    */
   public beginLwwMapRestore(mapName: string): void {
     this.lwwRestoreForgotten.set(mapName, new Set());
+    let end!: () => void;
+    this.lwwRestores.set(mapName, { ended: new Promise((done) => (end = done)), end });
   }
 
   public endLwwMapRestore(mapName: string): void {
     this.lwwRestoreForgotten.delete(mapName);
-    const map = this.maps.get(mapName);
-    if (map instanceof LWWMap && this.isAuthenticated()) this.syncLwwMap(mapName, map);
+    this.lwwRestores.get(mapName)?.end();
+    this.lwwRestores.delete(mapName);
+  }
+
+  /**
+   * Resolves when `mapName` is restored or its restore has failed. A storage may also never
+   * answer: after a few seconds the walk begins with what the map holds, and pulls more.
+   */
+  private async lwwRestored(mapName: string): Promise<void> {
+    const restore = this.lwwRestores.get(mapName);
+    if (!restore) return;
+    const timer = unrefTimer(setTimeout(restore.end, LWW_RESTORE_WAIT_MS));
+    await restore.ended;
+    clearTimeout(timer);
   }
 
   /**
@@ -3781,6 +3799,7 @@ export class SyncEngine {
   private closeConnection(): void {
     this.closed = true;
     clearTimeout(this.authAnswerTimer);
+    this.forgetFailedSyncs();
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
@@ -4590,6 +4609,7 @@ export class SyncEngine {
     const { type, mapName, path } = (details ?? {}) as Record<string, string>;
     if (!SYNC_REQUEST.test(type)) return false;
     if (PERMANENT_SYNC_CODES.includes(code)) {
+      if (!type.startsWith('OR')) this.merkleSyncHandler.requestRefused(mapName);
       if (!this.refusedSyncMaps.has(mapName)) {
         this.refusedSyncMaps.add(mapName);
         logger.error({ code, mapName }, 'Map sync refused');
@@ -4623,6 +4643,9 @@ export class SyncEngine {
     return true;
   }
 }
+
+/** The longest the walk of an LWW map waits for the map's restore from storage. */
+const LWW_RESTORE_WAIT_MS = 5000;
 
 /** The first and the longest delay before failed sync requests are sent again. */
 const SYNC_REPEAT_MIN_MS = 1000;

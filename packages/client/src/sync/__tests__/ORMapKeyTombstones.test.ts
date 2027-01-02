@@ -1112,15 +1112,20 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
       },
     );
 
-    test('the same records and tombstones on both sides send nothing', async () => {
+    test('beside a key the leaf brings something of, a key that is the same on both sides is not pushed', async () => {
       const { map, handler, sent } = makeHarness();
       const kept = map.add('K', 'kept');
       const removed = addThenRemove(map, 'K', 'removed');
+      const news = { ...kept, value: 'news', tag: 'a-tag-of-the-server' };
       await handler.handleORMapSyncRespLeaf({
         mapName: MAP_NAME,
         path: leafPathOf(map, 'K'),
-        entries: [{ key: 'K', records: [kept], tombstones: [removed] }],
+        entries: [
+          { key: 'K', records: [kept], tombstones: [removed] },
+          { key: 'new', records: [news], tombstones: [] },
+        ],
       });
+      expect(map.get('new')).toEqual(['news']);
       expect(sent).toEqual([]);
     });
   });

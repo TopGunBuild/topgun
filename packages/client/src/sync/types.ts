@@ -903,6 +903,9 @@ export interface IMerkleSyncHandler {
    * @param isRemoved - Whether the event removed the key
    */
   noteServerEvent(mapName: string, key: string, isRemoved: boolean): void;
+
+  /** Called when the server refused a request of the map's walk for good: no answer comes. */
+  requestRefused(mapName: string): void;
 }
 
 /**
@@ -963,6 +966,9 @@ export interface MerkleSyncHandlerConfig {
    * @param mapName - Map name to prune
    */
   pruneExpired: (mapName: string) => Promise<void>;
+
+  /** Resolves when the map's restore from storage is over, or has taken too long. */
+  restored?: (mapName: string) => Promise<void>;
 }
 
 // ============================================

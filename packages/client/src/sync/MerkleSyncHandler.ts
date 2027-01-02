@@ -38,6 +38,11 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
     else removed?.delete(key);
   }
 
+  /** The refused request ends like an answered one. */
+  public requestRefused(mapName: string): void {
+    this.answered(mapName, this.walks.get(mapName));
+  }
+
   /** Sends a request of the map's walk and counts it until its answer is applied. */
   private ask(mapName: string, message: object): boolean {
     const walk = this.walks.get(mapName) ?? { open: 0, removed: new Set() };
@@ -87,6 +92,9 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
     const map = this.config.getMap(mapName);
     const walk = this.walks.get(mapName);
     if (map instanceof LWWMap) {
+      // Compared while it is being loaded, the map would pull what this device holds
+      // already. The map follows the server since its init, so it misses nothing meanwhile.
+      await this.config.restored?.(mapName);
       // The server forgets the leaf of a key its sweep expired, so a client
       // root that still holds an expired leaf never matches. The prune and its
       // storage removal are awaited before the root is read, so the root the

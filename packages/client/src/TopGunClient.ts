@@ -553,10 +553,9 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWMap generic params erased at the registry level; actual type provided by the caller's overload
     const lwwMap = new LWWMap<any, any>(this.syncEngine.getHLC());
     this.maps.set(name, lwwMap);
-    // First: a server event may reach the map as soon as it is registered, and its sync
-    // waits for the end of the load.
-    this.syncEngine.beginLwwMapRestore(name);
     this.syncEngine.registerMap(name, lwwMap);
+    // Before any await: a server event may reach the map as soon as it is registered.
+    this.syncEngine.beginLwwMapRestore(name);
 
     // Restore state from storage asynchronously
     this.syncEngine.storage
