@@ -23,7 +23,7 @@ import { gzipSync } from 'node:zlib';
 process.env.LOG_LEVEL ??= 'error';
 const require = createRequire(import.meta.url);
 const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 'schema'];
-// The size when this was set (70,683) plus 2.6%. Raise it only for a feature that is worth its bytes.
+// The size when this was set (71,013) plus 2.1%. Raise it only for a feature that is worth its bytes.
 const BUNDLE_BUDGET_GZIP = 72_500;
 // An application that imports one small class of the client pays for that class.
 const SMALL_IMPORT_BUDGET_GZIP = 1_000;

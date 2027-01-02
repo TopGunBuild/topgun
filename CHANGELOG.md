@@ -647,7 +647,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Node) it is a warning. A storage that opens slowly holds back the login for at most 2 s.
   `confirmWrite` answers `'timeout'` after its timeout also when the storage does not answer.
 - **Changed (core, client): the client adds 50% less to a browser bundle.** `TopGunClient` with
-  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 70.7 KB: a bundler now leaves out
+  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 71.0 KB: a bundler now leaves out
   zod and the message schemas, which a client never runs, and the parts of the client that your app does
   not import. `pino`, `sorted-btree` and a second `idb` are no longer installed with core and client.
   Nothing to change in your app, unless it uses `logger` (next entry); a bundle made from the CommonJS
