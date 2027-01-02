@@ -1207,11 +1207,10 @@ export class TopGunClient<TSchema extends Record<string, any> = any> {
    * Get the Event Journal reader for subscribing to and reading
    * map change events.
    *
-   * The Event Journal provides:
-   * - Append-only log of all map changes (PUT, UPDATE, DELETE)
-   * - Subscription to real-time events
-   * - Historical event replay
-   * - Audit trail for compliance
+   * The server keeps the most recent map changes (PUT, DELETE) in memory. A
+   * subscription gets new ones, each at most once, and comes back after a
+   * reconnect; what happened in between does not come. `readFrom` returns what
+   * the server still holds.
    *
    * @returns EventJournalReader instance
    *

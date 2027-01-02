@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, it stayed without a connection and mostly said `CONNECTED`. `connectionTimeoutMs` has an effect.
 - **Changed (mcp-server): `topgun_stats` no longer shows `Mode: Single Server`** and has no cluster
   block. The MCP server is given one address.
+- **Fixed (client, react): a journal subscription lasts until you end it.** One made with
+  `getEventJournal().subscribe()` or `useEventJournal` before the client was connected never brought an
+  event, and after a reconnect every one went silent. Events of the time without a connection still do
+  not come; [the client reference](https://topgun.build/docs/reference/client#event-journal) says how to
+  see and read what is missing. A listener that ends itself and subscribes again is no longer called for
+  ever for one event.
 - **Fixed (client and server): a map you open holds what the server has, and gets every change
   (`TG-SYNC-006`).** A map opened with `getMap`, `getORMap`, `useMap` or `useORMap` after the client had
   connected stayed empty until the next connection, and a map without a live query on it got no changes
