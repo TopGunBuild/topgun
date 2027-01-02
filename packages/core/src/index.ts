@@ -139,7 +139,7 @@ export { compareValues } from './utils/compare';
 
 // Logger utilities
 export { logger } from './utils/logger';
-export type { Logger } from './utils/logger';
+export type { Logger, LogLevel, LogFn } from './utils/logger';
 
 // Full-Text Search exports
 export {

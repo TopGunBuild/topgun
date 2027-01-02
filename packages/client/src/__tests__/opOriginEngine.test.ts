@@ -187,7 +187,7 @@ describe('op origins over the engine', () => {
     jest.useFakeTimers();
     logCalls = [];
     seenOrigins.clear();
-    for (const level of ['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const) {
+    for (const level of ['debug', 'info', 'warn', 'error'] as const) {
       jest.spyOn(logger, level).mockImplementation(((...args: unknown[]) => {
         logCalls.push(args);
       }) as never);
