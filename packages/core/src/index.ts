@@ -125,9 +125,6 @@ export {
   DEFAULT_REPLICATION_CONFIG,
 } from './types/cluster';
 
-// From the file, not from the `./query` barrel, which would bring the unpublished query engine along.
-export { SortedMap } from './query/ds/SortedMap';
-
 // Base64URL utilities
 export { encodeBase64Url, decodeBase64Url } from './utils/base64url';
 

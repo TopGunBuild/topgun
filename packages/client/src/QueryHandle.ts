@@ -1,13 +1,8 @@
-import {
-  Predicates,
-  SortedMap,
-  compareCodePoints,
-  evaluatePredicate,
-  toStorable,
-} from '@topgunbuild/core';
+import { Predicates, compareCodePoints, evaluatePredicate, toStorable } from '@topgunbuild/core';
 import { SyncEngine } from './SyncEngine';
 import type { ChangeEvent } from './ChangeTracker';
 import { deepEqual } from './utils/deepEqual';
+import { SortedList } from './utils/SortedList';
 import { logger } from './utils/logger';
 import type { Aggregation, PredicateNode, QueryRespPayload, Timestamp } from '@topgunbuild/core';
 import { compareTimestamps } from './RecordSyncState';
@@ -249,9 +244,8 @@ export class QueryHandle<T> {
   private filter: QueryFilter;
   private listeners: Set<SubscribeCallback<T>> = new Set();
   private rows: Map<string, Entry<T>> = new Map();
-  // Rows in the server's sort-key order, so a live update moves one row in
-  // O(log N) instead of re-sorting the whole result set.
-  private order: SortedMap<SortKey, Entry<T>>;
+  // The entries of `rows` in the server's sort-key order.
+  private order: SortedList<Entry<T>>;
   private sortFields: [string, 'asc' | 'desc'][];
 
   // Intent flag distinguishing a live-window handle (render-time top-N clamp
@@ -356,7 +350,9 @@ export class QueryHandle<T> {
     this.mapName = mapName;
     this.fields = this.filter.fields;
     this.sortFields = Object.entries(this.filter.sort ?? {});
-    this.order = new SortedMap<SortKey, Entry<T>>((a, b) => compareSortKeys(this.sortFields, a, b));
+    this.order = new SortedList<Entry<T>>((a, b) =>
+      compareSortKeys(this.sortFields, a.sortKey, b.sortKey),
+    );
   }
 
   public subscribe(callback: SubscribeCallback<T>): () => void {
@@ -681,9 +677,9 @@ export class QueryHandle<T> {
   }
 
   /**
-   * Called by SyncEngine when server sends a live update. Costs O(log N); the
-   * emission follows on the next timer turn, together with every other update
-   * of this turn. `stamp` is the frame's: it says which own writes of the key the
+   * Called by SyncEngine when server sends a live update. The change is only
+   * noted; the emission, which puts the rows in order, follows on the next timer
+   * turn, together with every other update of this turn. `stamp` is the frame's: it says which own writes of the key the
    * stream has passed, and is never the row's timestamp.
    */
   public onUpdate(key: string, value: T | null, stamp?: Timestamp) {
@@ -854,7 +850,7 @@ export class QueryHandle<T> {
     if (row === undefined || limit === Infinity) return row;
     const place = sortKeyOf(this.sortFields, write.key, row);
     let before = 0;
-    for (const { sortKey } of this.order.values()) {
+    for (const { sortKey } of this.order.items()) {
       if (sortKey.key === write.key) continue;
       if (compareSortKeys(this.sortFields, sortKey, place) > 0) break;
       if (++before >= limit) return undefined;
@@ -978,23 +974,19 @@ export class QueryHandle<T> {
     if (entry !== undefined && deepEqual(entry.value, value)) return null;
     // Built once per value and handed out by every emission until the value changes.
     const row = { ...(value as object), _key: key } as QueryResultItem<T>;
-    if (entry === undefined) {
-      const added: Entry<T> = { value, row, sortKey: sortKeyOf(this.sortFields, key, value) };
-      this.rows.set(key, added);
-      this.order.set(added.sortKey, added);
-      this.resultsSnapshotDirty = true;
-      return { type: 'add', key, value, timestamp };
-    }
-    const previousValue = entry.value;
     const sortKey = sortKeyOf(this.sortFields, key, value);
-    if (compareSortKeys(this.sortFields, entry.sortKey, sortKey) !== 0) {
-      this.order.delete(entry.sortKey);
-      entry.sortKey = sortKey;
-      this.order.set(sortKey, entry);
-    }
-    entry.value = value;
-    entry.row = row;
     this.resultsSnapshotDirty = true;
+    const previousValue = entry?.value;
+    if (entry && compareSortKeys(this.sortFields, entry.sortKey, sortKey) === 0) {
+      entry.value = value;
+      entry.row = row;
+    } else {
+      if (entry) this.order.remove(entry);
+      const placed: Entry<T> = { value, row, sortKey };
+      this.rows.set(key, placed);
+      this.order.add(placed);
+    }
+    if (!entry) return { type: 'add', key, value, timestamp };
     return { type: 'update', key, value, previousValue, timestamp };
   }
 
@@ -1003,7 +995,7 @@ export class QueryHandle<T> {
     const entry = this.rows.get(key);
     if (entry === undefined) return null;
     this.rows.delete(key);
-    this.order.delete(entry.sortKey);
+    this.order.remove(entry);
     this.resultsSnapshotDirty = true;
     return { type: 'remove', key, previousValue: entry.value, timestamp };
   }
@@ -1127,7 +1119,7 @@ export class QueryHandle<T> {
       // is paginated, since loadMore intentionally accumulates rows beyond `limit`.
       const limit = this.windowLimit();
       const results: QueryResultItem<T>[] = [];
-      for (const entry of this.order.values()) {
+      for (const entry of this.order.items()) {
         results.push(entry.row);
         if (results.length >= limit) break;
       }

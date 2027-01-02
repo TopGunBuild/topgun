@@ -1,38 +1,39 @@
 /**
  * QueryHandle under a burst of live updates: the event-loop block of a burst
- * and its flush against a fixed budget, and hardware-independent proof that one
- * update costs O(log N) — no untouched row is read, the tree does O(1)
- * operations per update and no iteration, and the comparator is called
- * O(log N) times.
+ * and its flush against a fixed budget, and hardware-independent proof that an
+ * update is only noted: no untouched row is read, the order takes at most one
+ * add and one remove and is not read, and the comparator is not called. The turn
+ * then reads the order once: few changes cost O(log N) comparisons each, many
+ * one sort of a list that is nearly in order.
  *
  * Real timers throughout: the budget is the event loop's own measurement.
  */
 
 import { monitorEventLoopDelay } from 'perf_hooks';
-import { SortedMap } from '@topgunbuild/core';
 import { QueryHandle, QueryFilter, QueryResultItem } from '../QueryHandle';
 import type { IStorageAdapter } from '../IStorageAdapter';
 import { QueryManager } from '../sync/QueryManager';
 import type { SyncEngine } from '../SyncEngine';
+import { SortedList } from '../utils/SortedList';
 
-// Counts comparator calls without a hook in production code: every SortedMap
+// Counts comparator calls without a hook in production code: every SortedList
 // the handle builds wraps its comparator in a counter.
-jest.mock('@topgunbuild/core', () => {
-  const actual = jest.requireActual('@topgunbuild/core');
-  class CountingSortedMap<K, V> extends actual.SortedMap<K, V> {
+jest.mock('../utils/SortedList', () => {
+  const actual = jest.requireActual('../utils/SortedList');
+  class CountingSortedList<T> extends actual.SortedList<T> {
     static comparatorCalls = 0;
-    constructor(comparator?: (a: K, b: K) => number) {
-      super(
-        comparator &&
-          ((a: K, b: K) => {
-            CountingSortedMap.comparatorCalls++;
-            return comparator(a, b);
-          }),
-      );
+    constructor(compare: (a: T, b: T) => number) {
+      super((a: T, b: T) => {
+        CountingSortedList.comparatorCalls++;
+        return compare(a, b);
+      });
     }
   }
-  return { ...actual, SortedMap: CountingSortedMap };
+  return { ...actual, SortedList: CountingSortedList };
 });
+
+const comparatorCalls = () =>
+  (SortedList as unknown as { comparatorCalls: number }).comparatorCalls;
 
 /** Event-loop block budget, fixed before measurement. */
 const BUDGET_MS = 50;
@@ -281,36 +282,11 @@ describe('QueryHandle burst', () => {
     expect(untouchedReads).toBe(0);
   });
 
-  test('4. an update does O(1) tree operations and no iteration', async () => {
-    const proto = SortedMap.prototype as unknown as Record<string | symbol, unknown>;
-    const iterationNames: (string | symbol)[] = [
-      'entries',
-      'entriesReversed',
-      'values',
-      'keys',
-      'forEach',
-      Symbol.iterator,
-      'range',
-      'greaterThan',
-      'lessThan',
-      'at',
-      'higherKey',
-      'ceilingKey',
-      'lowerKey',
-      'floorKey',
-      'minKey',
-      'maxKey',
-      'getOrSet',
-      'update',
-      'clear',
-    ];
-    for (const name of iterationNames) expect(typeof proto[name]).toBe('function');
-    const spy = (name: string | symbol) =>
-      jest.spyOn(proto as Record<string | symbol, () => unknown>, name as string);
-    const set = spy('set');
-    const del = spy('delete');
-    const iteration = iterationNames.map(spy);
-    const iterationCalls = () => iteration.reduce((sum, s) => sum + s.mock.calls.length, 0);
+  test('4. an update notes at most one add and one remove, and reads nothing', async () => {
+    const list = SortedList.prototype;
+    const add = jest.spyOn(list, 'add');
+    const remove = jest.spyOn(list, 'remove');
+    const items = jest.spyOn(list, 'items');
 
     const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' } });
     handle.subscribe(() => {});
@@ -323,42 +299,43 @@ describe('QueryHandle burst', () => {
       (name) =>
         jest.spyOn(rows as unknown as Record<string | symbol, () => unknown>, name as string),
     );
-    const rowIterationCalls = () => rowIteration.reduce((sum, s) => sum + s.mock.calls.length, 0);
 
     const counts = (apply: () => void) => {
-      for (const s of [set, del, ...iteration, ...rowIteration]) s.mockClear();
+      for (const s of [add, remove, items, ...rowIteration]) s.mockClear();
       apply();
       return {
-        set: set.mock.calls.length,
-        delete: del.mock.calls.length,
-        iteration: iterationCalls(),
-        rowIteration: rowIterationCalls(),
+        add: add.mock.calls.length,
+        remove: remove.mock.calls.length,
+        reads: items.mock.calls.length,
+        rowIteration: rowIteration.reduce((sum, s) => sum + s.mock.calls.length, 0),
       };
     };
-    const none = { iteration: 0, rowIteration: 0 };
+    const none = { reads: 0, rowIteration: 0 };
     expect(counts(() => handle.onUpdate('new', { score: 5.5 }))).toEqual({
-      set: 1,
-      delete: 0,
+      add: 1,
+      remove: 0,
       ...none,
     });
-    expect(counts(() => handle.onUpdate('k3', null))).toEqual({ set: 0, delete: 1, ...none });
+    expect(counts(() => handle.onUpdate('k3', null))).toEqual({ add: 0, remove: 1, ...none });
     expect(counts(() => handle.onUpdate('k10', { score: 999.5 }))).toEqual({
-      set: 1,
-      delete: 1,
+      add: 1,
+      remove: 1,
       ...none,
     });
-    const still = counts(() => handle.onUpdate('k20', { score: 20, tag: 'x' }));
-    expect(still.set).toBeLessThanOrEqual(1);
-    expect(still).toMatchObject({ delete: 0, ...none });
+    // A row that stays in its place.
+    expect(counts(() => handle.onUpdate('k20', { score: 20, tag: 'x' }))).toEqual({
+      add: 0,
+      remove: 0,
+      ...none,
+    });
 
-    for (const s of iteration) s.mockClear();
+    items.mockClear();
     await nextTurn();
-    expect(iterationCalls()).toBe(1);
-    for (const s of [set, del, ...iteration, ...rowIteration]) s.mockRestore();
+    expect(items).toHaveBeenCalledTimes(1);
+    for (const s of [add, remove, items, ...rowIteration]) s.mockRestore();
   });
 
-  test('5. comparator calls per update are O(log N), with sync state observed', async () => {
-    const Counting = SortedMap as unknown as { comparatorCalls: number };
+  test('5. comparator calls: none per update; few moves cost O(log N) each, many one sort', async () => {
     const measure = async (n: number) => {
       const { seedRows, ops } = workload(n, 1_000, 7);
       const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' } });
@@ -369,63 +346,72 @@ describe('QueryHandle burst', () => {
       const internals = handle as unknown as Record<string, () => unknown>;
       const syncState = jest.spyOn(internals, 'computeFilteredSyncState');
       const snapshot = jest.spyOn(internals, 'getSnapshot');
-      const perUpdate: number[] = [];
-      for (const op of ops) {
-        const before = Counting.comparatorCalls;
-        handle.onUpdate(op.key, op.value);
-        perUpdate.push(Counting.comparatorCalls - before);
-      }
-      expect(syncState).not.toHaveBeenCalled();
-      expect(snapshot).not.toHaveBeenCalled();
-      await nextTurn();
-      expect(syncState.mock.calls.length).toBeLessThanOrEqual(1);
-      expect(snapshot.mock.calls.length).toBeLessThanOrEqual(1);
-      const max = Math.max(...perUpdate);
-      const mean = perUpdate.reduce((a, b) => a + b, 0) / perUpdate.length;
-      return { max, mean, bound: 4 * Math.ceil(Math.log2(n)) };
+      const turn = async (updates: Op[]) => {
+        syncState.mockClear();
+        snapshot.mockClear();
+        const before = comparatorCalls();
+        for (const op of updates) handle.onUpdate(op.key, op.value);
+        expect(comparatorCalls() - before).toBe(0);
+        expect(syncState).not.toHaveBeenCalled();
+        expect(snapshot).not.toHaveBeenCalled();
+        await nextTurn();
+        expect(syncState.mock.calls.length).toBeLessThanOrEqual(1);
+        expect(snapshot.mock.calls.length).toBeLessThanOrEqual(1);
+        return comparatorCalls() - before;
+      };
+      return { few: await turn(ops.slice(0, 50)), many: await turn(ops.slice(50)) };
     };
-    const small = await measure(5_000);
-    const large = await measure(20_000);
-    process.stdout.write(
-      `COMPARATOR N=5000 max=${small.max} mean=${small.mean.toFixed(2)} bound=${small.bound}; N=20000 max=${large.max} mean=${large.mean.toFixed(2)} bound=${large.bound}; mean_ratio=${(large.mean / small.mean).toFixed(3)}\n`,
-    );
-    expect(small.max).toBeLessThanOrEqual(small.bound);
-    expect(large.max).toBeLessThanOrEqual(large.bound);
-    expect(large.mean / small.mean).toBeLessThanOrEqual(1.5);
+    for (const n of [5_000, 20_000]) {
+      const { few, many } = await measure(n);
+      const bounds = {
+        few: 50 * 2 * (Math.ceil(Math.log2(n)) + 1),
+        many: 2 * n + 2 * 950 * Math.log2(950),
+      };
+      process.stdout.write(
+        `COMPARATOR N=${n} turn of 50: ${few} (bound ${bounds.few}); turn of 950: ${many} (bound ${bounds.many.toFixed(0)})\n`,
+      );
+      expect(few).toBeGreaterThan(0);
+      expect(few).toBeLessThanOrEqual(bounds.few);
+      expect(many).toBeGreaterThan(0);
+      expect(many).toBeLessThanOrEqual(bounds.many);
+    }
   });
 
-  test('5b. own writes in one turn: one emission, O(log N) comparator calls each', async () => {
-    const Counting = SortedMap as unknown as { comparatorCalls: number };
-    const n = 10_000;
-    const { seedRows, ops } = workload(n, 5_000, 11);
-    const manager = new QueryManager({
-      storageAdapter: {} as IStorageAdapter,
-      sendMessage: () => true,
-      isAuthenticated: () => false,
-    });
-    const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' } });
-    manager.subscribeToQuery(handle);
-    let emissions = 0;
-    let deltaCalls = 0;
-    handle.subscribe(() => emissions++);
-    handle.onDelta(() => deltaCalls++);
-    handle.onResult(seedRows, 'server');
-    await nextTurn();
-    emissions = 0;
-    deltaCalls = 0;
-    let max = 0;
-    for (const op of ops) {
-      const before = Counting.comparatorCalls;
-      manager.ownWriteMade('m', op.key, op.value);
-      max = Math.max(max, Counting.comparatorCalls - before);
-    }
-    expect(emissions).toBe(0);
-    await nextTurn();
-    await nextTurn();
-    expect({ emissions, deltaCalls }).toEqual({ emissions: 1, deltaCalls: 1 });
-    expect(max).toBeGreaterThan(0);
-    expect(max).toBeLessThanOrEqual(4 * Math.ceil(Math.log2(n)));
-  });
+  test.each([undefined, 100])(
+    '5b. own writes in one turn, limit %s: one emission, O(log N) comparator calls each',
+    async (limit) => {
+      const n = 10_000;
+      const { seedRows, ops } = workload(n, 5_000, 11);
+      const manager = new QueryManager({
+        storageAdapter: {} as IStorageAdapter,
+        sendMessage: () => true,
+        isAuthenticated: () => false,
+      });
+      const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' }, limit });
+      manager.subscribeToQuery(handle);
+      let emissions = 0;
+      let deltaCalls = 0;
+      handle.subscribe(() => emissions++);
+      handle.onDelta(() => deltaCalls++);
+      handle.onResult(seedRows, 'server');
+      await nextTurn();
+      emissions = 0;
+      deltaCalls = 0;
+      const before = comparatorCalls();
+      for (const op of ops) manager.ownWriteMade('m', op.key, op.value);
+      const perWrite = (comparatorCalls() - before) / ops.length;
+      expect(emissions).toBe(0);
+      await nextTurn();
+      await nextTurn();
+      expect({ emissions, deltaCalls }).toEqual({ emissions: 1, deltaCalls: 1 });
+      // Only a query with a limit asks for the place of an own write.
+      if (limit === undefined) expect(perWrite).toBe(0);
+      else {
+        expect(perWrite).toBeGreaterThan(0);
+        expect(perWrite).toBeLessThanOrEqual(2 * (Math.ceil(Math.log2(n)) + 1));
+      }
+    },
+  );
 
   test('6. a listener that mutates its array changes neither getSnapshot() nor later emissions', async () => {
     const handle = new QueryHandle<Row>(makeEngine(), 'm', { sort: { score: 'asc' } });
