@@ -679,8 +679,9 @@ export class QueryHandle<T> {
   /**
    * Called by SyncEngine when server sends a live update. The change is only
    * noted; the emission, which puts the rows in order, follows on the next timer
-   * turn, together with every other update of this turn. `stamp` is the frame's: it says which own writes of the key the
-   * stream has passed, and is never the row's timestamp.
+   * turn, together with every other update of this turn. `stamp` is the frame's:
+   * it says which own writes of the key the stream has passed, and is never the
+   * row's timestamp.
    */
   public onUpdate(key: string, value: T | null, stamp?: Timestamp) {
     // A stamped LEAVE may only confirm an own write of a loaded row, which the

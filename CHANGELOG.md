@@ -658,10 +658,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | | Before | Now |
   |---|---|---|
   | `logger` of client and core | two, each with its own level | one, with one level for both |
-  | Methods | all of pino's | `debug`, `info`, `warn`, `error` and the property `level`; no `child`, `trace`, `fatal` or `bindings` |
+  | Methods | all of pino's | `debug`, `info`, `warn`, `error` and the property `level`; no `child`, `trace`, `fatal` or `bindings`, and no format arguments: `logger.info('hello %s', name)` prints `hello %s` |
   | In a browser | one object `{time, level, msg, ...}` | `[topgun]`, the message, the fields |
   | In Node | client: stderr, pretty if `pino-pretty` is installed; core: stdout | JSON lines on stderr, without `pid` and `hostname` |
-  | An error in a log line | its own fields under `err`, `{}` under any other key | its own fields under any key, `cause` and `errors` included |
+  | An error in a log line | its own fields under `err`, `{}` under any other key | the same under any key, with `cause` and `errors`. If the fields cannot be written, as when one refers to itself, the line keeps the message and the stack of each error among them |
   | An unknown `LOG_LEVEL` | the import fails | counts as `info` |
 
   `LOG_LEVEL` in Node and `logger.level = 'warn'` anywhere work as before. **In Node, the first line adds
@@ -1430,8 +1430,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed: a live query's client-side cost per update no longer grows with the number of rows.** A
   burst of 1 000 live updates over a 5 000-row sorted query, delivered in one macrotask, blocked the
   event loop for at most 7.4 ms, against 14 101 ms for the previous code in the same test (an Apple
-  M1 Max, Node 22). An update from the server is only noted; the rows are put in order and rebuilt at
-  most once per timer turn.
+  M1 Max, Node 22). An update from the server is only noted; subscribers get the new rows at most
+  once per timer turn.
 - **Changed: when live query updates are delivered, and how rows are ordered.**
   - Live updates are delivered once per timer turn: one `subscribe` call and one `onDelta` array
     holding every change of the turn in arrival order. A server snapshot and a `loadMore()` page are
