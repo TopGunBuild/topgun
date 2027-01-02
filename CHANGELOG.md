@@ -691,7 +691,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed (core, client): the client adds 54% less to a browser bundle.** `TopGunClient` with
   `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 64.7 KB. A bundler now leaves
   out zod and the message schemas, which a client never runs, and the parts of the client that your app
-  does not import, and cluster mode has its own entry (above). `pino`, `sorted-btree` and a second `idb` are no longer installed with core and client.
+  does not import, and cluster mode has its own entry (above). `pino`, `sorted-btree` and a second `idb`
+  are no longer installed with core and client.
   Nothing to change in your app, unless it uses `logger` (next entry); a bundle made from the CommonJS
   build (`require`) still carries the schemas. The client also loads again on Node 18 before 18.19.
 - **Changed (breaking, core and client): `logger` is a small logger of TopGun's own, not pino.** Core and

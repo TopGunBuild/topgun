@@ -190,7 +190,7 @@ A live query that gets an error keeps its rows. The next poll asks again, and a 
 
 ## Server Architecture
 
-While clients are "Local-First", TopGun is backed by a Rust server (single-node stable today; cluster mode in development).
+While clients are "Local-First", TopGun is backed by a Rust server (single-node stable today; [cluster mode is experimental](/docs/reference/client#cluster-mode)).
 
 <div className="space-y-4 not-prose">
   <div className="p-4 rounded-lg border border-card-border">
@@ -199,7 +199,7 @@ While clients are "Local-First", TopGun is backed by a Rust server (single-node 
   </div>
   <div className="p-4 rounded-lg border border-card-border">
     <h4 className="font-bold text-foreground">2. Partition Engine</h4>
-    <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">In-memory sharding logic that distributes data across the cluster.</p>
+    <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1">Divides the keys into 271 partitions, which the server works on in parallel. In a cluster each partition has one node (experimental).</p>
   </div>
   <div className="p-4 rounded-lg border border-card-border">
     <h4 className="font-bold text-foreground">3. Persistence Layer</h4>

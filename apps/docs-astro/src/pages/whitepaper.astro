@@ -33,7 +33,7 @@ import { ArrowLeft } from 'lucide-react';
       </h2>
       <p>
         <strong>TopGun</strong> is a next-generation data platform designed for the modern "Local-First" web.
-        It bridges the gap between scalable <strong>In-Memory Data Grids (IMDG)</strong> (like Hazelcast) and
+        It bridges the gap between <strong>In-Memory Data Grids (IMDG)</strong> (like Hazelcast) and
         <strong>Offline-First Client Databases</strong> (like RxDB or PouchDB).
       </p>
       <p>
@@ -46,7 +46,7 @@ import { ArrowLeft } from 'lucide-react';
         <li><strong>Zero-Latency UI:</strong> Reads and writes happen locally against an in-memory CRDT.</li>
         <li><strong>Offline Capability:</strong> Data is persisted to IndexedDB (Browser) or SQLite (Mobile/Desktop).</li>
         <li><strong>Real-Time Sync:</strong> Automatic background synchronization using efficient Merkle Trees and WebSockets.</li>
-        <li><strong>Scalable Backend:</strong> A server-authoritative cluster that partitions data and persists to an embedded store inside the server.</li>
+        <li><strong>One Server Binary:</strong> An authoritative server that persists to an embedded store inside itself. Running several is <a href="/docs/reference/client#cluster-mode">experimental</a>.</li>
       </ul>
 
       <h2 class="flex items-center gap-3">
@@ -83,7 +83,7 @@ import { ArrowLeft } from 'lucide-react';
         <span class="text-brand">3.</span> Architecture
       </h2>
       <p>
-        TopGun consists of a <strong>Client SDK</strong> (running in browser/mobile) and a <strong>Server Cluster</strong> (running in cloud/on-prem).
+        TopGun consists of a <strong>Client SDK</strong> (running in browser/mobile) and a <strong>Server</strong> (running in cloud/on-prem).
       </p>
 
       <div class="my-8 p-6 bg-white dark:bg-card border border-card-border rounded-xl">
@@ -174,7 +174,7 @@ import { ArrowLeft } from 'lucide-react';
             </tr>
             <tr class="border-b border-card-border">
               <td class="py-2 px-2 font-medium">Backend Control</td>
-              <td class="py-2 px-2 bg-brand-subtle/5 border-x border-brand-subtle/10 text-brand">Self-Hosted Cluster</td>
+              <td class="py-2 px-2 bg-brand-subtle/5 border-x border-brand-subtle/10 text-brand">Self-Hosted Server</td>
               <td class="py-2 px-2 text-neutral-600 dark:text-neutral-300">Sync Service</td>
               <td class="py-2 px-2 text-neutral-600 dark:text-neutral-300">Proprietary</td>
               <td class="py-2 px-2 text-neutral-600 dark:text-neutral-300">CouchDB / Custom</td>
@@ -218,7 +218,7 @@ import { ArrowLeft } from 'lucide-react';
           <strong>vs Firebase:</strong> TopGun gives you ownership of your data. Run it on your own cloud, keep the data on your own volume.
         </li>
         <li>
-          <strong>vs RxDB:</strong> TopGun includes a powerful, sharded server cluster for handling massive datasets and complex server-side logic, rather than just replication.
+          <strong>vs RxDB:</strong> TopGun includes its own server, which stores, queries and searches the data, rather than just replication. Running several servers is <a href="/docs/reference/client#cluster-mode">experimental</a>.
         </li>
       </ul>
 

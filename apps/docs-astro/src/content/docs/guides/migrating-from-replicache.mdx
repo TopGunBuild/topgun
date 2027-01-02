@@ -283,8 +283,8 @@ Replicache groups multi-key writes inside a single mutator function so they appl
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Cluster (current)</td>
-        <td className="py-3 px-4 text-yellow-600 dark:text-yellow-400">Partition-routing, no Raft</td>
-        <td className="py-3 px-4 text-neutral-500">Safe when one node owns the partition; weaker guarantees under node failure — see <a href="/docs/roadmap">/docs/roadmap</a></td>
+        <td className="py-3 px-4 text-yellow-600 dark:text-yellow-400">Experimental</td>
+        <td className="py-3 px-4 text-neutral-500">Each node keeps its own locks, and there are no copies of the data — see <a href="/docs/reference/client#cluster-mode">the limits</a></td>
       </tr>
       <tr className="border-b border-card-border">
         <td className="py-3 px-4 font-medium text-foreground">Cluster (planned)</td>

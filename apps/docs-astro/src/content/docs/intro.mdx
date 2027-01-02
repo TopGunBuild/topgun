@@ -54,14 +54,16 @@ TopGun is well-suited for collaborative tools, offline-first mobile and desktop 
     desc="Persists to IndexedDB. Queues operations and syncs when online." 
   />
   <FeatureGridCard 
-    title="Scalable Backend" 
-    desc="Server cluster handles partitioning, authority, and durable storage." 
+    title="One Server Binary" 
+    desc="The server decides what is valid and stores it durably, with no database to run." 
   />
   <FeatureGridCard 
     title="Agent-Operable Backend" 
     desc="Built-in MCP server lets Claude, Cursor, and other AI agents query and mutate your live data. See the [AI Builder guide](/docs/guides/building-with-ai) to get started." 
   />
 </div>
+
+Run one server. Several as a cluster are experimental: see [what it does not do yet](/docs/reference/client#cluster-mode).
 
 <div className="flex justify-end pt-10 mt-10 border-t border-card-border">
     <a href="/docs/quickstart" className="group flex flex-col items-end gap-1 px-6 py-4 rounded-lg border border-card-border hover:border-neutral-400 dark:hover:border-neutral-700 transition-colors">

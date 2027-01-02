@@ -241,7 +241,7 @@ Prometheus metrics are exposed at `GET /metrics`. The metric names below are the
 
 | Metric | Type | Labels | Healthy range | Action if exceeded |
 |--------|------|--------|---------------|-------------------|
-| `topgun_active_connections` | Gauge | — | Depends on capacity | Add nodes or increase file descriptors |
+| `topgun_active_connections` | Gauge | — | Depends on capacity | Increase file descriptors |
 | `topgun_operations_total` | Counter | service, outcome | Steady rate | Investigate spikes by service label |
 | `topgun_operation_duration_seconds` | Histogram | service | p99 &lt; 500ms | Profile slow service, check DB |
 | `topgun_operation_errors_total` | Counter | service, error | Near 0 | Investigate by error label |
