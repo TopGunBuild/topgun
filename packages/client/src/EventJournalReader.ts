@@ -120,7 +120,9 @@ export class EventJournalReader {
   }
 
   /**
-   * Subscribe to new journal events.
+   * Subscribe to new journal events, each at most once, until the returned function is called.
+   * It works before the client is connected and comes back after a reconnect; events of the time
+   * without a connection do not come.
    *
    * @param listener Callback for each event
    * @param options Subscription options

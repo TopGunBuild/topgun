@@ -38,19 +38,21 @@ export interface UseEventJournalResult {
   readFrom: (sequence: bigint, limit?: number) => Promise<JournalEvent[]>;
   /** Get latest sequence number */
   getLatestSequence: () => Promise<bigint>;
-  /** Whether subscription is active */
+  /** Whether the hook has asked for events. The server does not say if it refused. */
   isSubscribed: boolean;
 }
 
 /**
  * React hook for subscribing to Event Journal changes.
  *
- * The Event Journal captures all map changes (PUT, UPDATE, DELETE) as an
- * append-only log, useful for:
+ * The server keeps the most recent map changes (PUT, DELETE) in memory. The
+ * hook gets new ones, each at most once, useful for:
  * - Real-time activity feeds
- * - Audit trails
  * - Change notifications
  * - Debugging and monitoring
+ *
+ * The subscription comes back after a reconnect. What happened in between does
+ * not come.
  *
  * @example Basic usage - show all changes
  * ```tsx

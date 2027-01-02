@@ -266,13 +266,31 @@ function usePNCounter(name: string): UsePNCounterResult
 
 ### `useEventJournal`
 
-Subscribe to the journal of map-change events. Useful for audit trails, activity feeds, undo stacks.
+Subscribe to the [journal of map-change events](/docs/reference/client#event-journal). Useful for activity feeds, change notifications, undo stacks.
 
 ```typescript
-function useEventJournal(
-  options?: { mapName?: string; types?: JournalEventType[]; limit?: number }
-): { events: JournalEvent[]; loading: boolean; error: Error | null }
+function useEventJournal(options?: {
+  mapName?: string;
+  types?: JournalEventType[];
+  fromSequence?: bigint;
+  maxEvents?: number;
+  onEvent?: (event: JournalEvent) => void;
+  paused?: boolean;
+}): {
+  events: JournalEvent[];
+  lastEvent: JournalEvent | null;
+  clearEvents: () => void;
+  readFrom: (sequence: bigint, limit?: number) => Promise<JournalEvent[]>;
+  getLatestSequence: () => Promise<bigint>;
+  isSubscribed: boolean;
+}
 ```
+
+`events` holds the last `maxEvents` (100 by default), the newest at the end.
+
+The subscription comes back after a reconnect. Events of the time without a connection do not come; the [client reference](/docs/reference/client#event-journal) says how to see and read what is missing.
+
+`isSubscribed` says that the hook has asked, not that the server has agreed: for a map you may not read, or with the journal off, it is `true` and no event comes.
 
 ## Refused Writes
 

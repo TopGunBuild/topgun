@@ -5852,7 +5852,8 @@ weaker than a test.
   - Apply-coverage (`CLIENT_APPLY_ACK`) across the gap (TODO-1017); cross-node live delivery (none
     exists); the HTTP `/sync` transport.
   - Event Journal, counter, topic and partition-map pushes: unchanged, best effort with the 256-drop
-    threshold; a journal subscriber across that disconnect (TODO-1018).
+    threshold. A journal event reaches a subscriber at most once: after that disconnect the client
+    asks for its journal subscriptions again, and what was pushed meanwhile does not come.
   - The search service's internal index-event queue, which drops on saturation before any outbound
     send (TODO-1016).
   - An outbound queue head-age metric (TODO-931). The queue's depth is

@@ -1851,7 +1851,7 @@ To look at the cluster, ask the `ClusterClient`: `getConnectedNodes()`, `isRouti
 | **Logging in works with one node only.** | With more nodes the client logs in at one of them. The others refuse its writes, which stay pending. Use several nodes only without authentication, in a closed network. |
 | **Reads can miss data.** | A query from another client can miss a write the cluster confirmed, or get no answer. |
 | **A node's data is on that node only.** | There are no copies and no failover: what a lost node held is not served until it is back. |
-| **One lost node of several goes unnoticed.** | Live queries, searches and maps are not asked for again when it comes back, and a node that falls silent while another answers is not given up. Changes made through another node may not arrive. |
+| **One lost node of several goes unnoticed.** | Live queries, searches, maps and journal subscriptions are not asked for again when it comes back, and a node that falls silent while another answers is not given up. Changes made through another node may not arrive. |
 | **A change of the cluster can go unnoticed for 90 seconds or longer.** | When a node joins or leaves, the client can keep its old list of nodes that long. A write then goes to a node that does not own its key. That node confirms the write and keeps it, but does not pass it on, so clients at the other nodes do not get it. |
 | **Only the seeds are known after a lost connection.** | If all of them are gone, the client does not find the other nodes. Name more than one seed. |
 | **It can take up to 50 seconds to connect again** | after a longer outage, because the browser's `online` event is not used. Call [`resetConnection()`](#resetconnection) to connect at once. |
@@ -2564,7 +2564,7 @@ client.onBackpressure('backpressure:resumed', () => hideLoadingSpinner());
 public getEventJournal(): EventJournalReader
 ```
 
-Returns the journal reader for subscribing to and replaying map-change events (audit trail, undo history, change-feed consumers).
+Returns the journal reader for subscribing to and replaying map-change events (activity feeds, undo history, change-feed consumers).
 
 ```typescript
 const journal = client.getEventJournal();
@@ -2589,7 +2589,8 @@ The server records every applied mutation (`PUT`/`OR_ADD` → `PUT`, `REMOVE`/`O
 
 - **In-memory, capped.** The buffer holds the most recent `TOPGUN_JOURNAL_CAPACITY` events (default 10,000); older events are evicted and the journal is not durable across a server restart.
 - **`previousValue` is not yet populated.** Events carry the new `value`; capturing the prior value on the hot path is a planned follow-up.
-- **Live push is best-effort (at-most-once).** A subscriber that is briefly disconnected or backpressured may miss a live event; use `readFrom`/`getLatestSequence` to backfill gaps from the buffer.
+- **A subscription lasts until you end it.** You can make it before the client is connected, and it comes back after a reconnect. **It brings new events only, each at most once:** what happened while the client was away, or too slow to read, does not come. After each `CONNECTED` of [`client.onConnectionStateChange`](#onconnectionstatechangelistener) but the first, events may be missing. To get them, read from the last event you saw: `readFrom(last.sequence, 1000)`. If the first event of the answer is that one (compare `timestamp`), the rest is what you missed. If not, the server was restarted or no longer holds it, and the gap cannot be closed. If you need the current state and not the history, use a query.
+- **A subscription to a map you may not read brings nothing and reports nothing,** and so does any on a server with `TOPGUN_JOURNAL_ENABLED=false`.
 - **Opt-out.** Set `TOPGUN_JOURNAL_ENABLED=false` on the server to disable capture; reads then return no events.
 - **Only maps you may read.** With [RBAC policies](/docs/guides/rbac) configured, a journal read or subscription that names a map needs read access to it, and one that names no map returns and pushes only events of the maps the caller may read. Events of the server's internal maps are never returned.
 
@@ -2957,13 +2958,31 @@ function usePNCounter(name: string): UsePNCounterResult
 
 ### `useEventJournal`
 
-Subscribe to the journal of map-change events. Useful for audit trails, activity feeds, undo stacks.
+Subscribe to the [journal of map-change events](/docs/reference/client#event-journal). Useful for activity feeds, change notifications, undo stacks.
 
 ```typescript
-function useEventJournal(
-  options?: { mapName?: string; types?: JournalEventType[]; limit?: number }
-): { events: JournalEvent[]; loading: boolean; error: Error | null }
+function useEventJournal(options?: {
+  mapName?: string;
+  types?: JournalEventType[];
+  fromSequence?: bigint;
+  maxEvents?: number;
+  onEvent?: (event: JournalEvent) => void;
+  paused?: boolean;
+}): {
+  events: JournalEvent[];
+  lastEvent: JournalEvent | null;
+  clearEvents: () => void;
+  readFrom: (sequence: bigint, limit?: number) => Promise<JournalEvent[]>;
+  getLatestSequence: () => Promise<bigint>;
+  isSubscribed: boolean;
+}
 ```
+
+`events` holds the last `maxEvents` (100 by default), the newest at the end.
+
+The subscription comes back after a reconnect. Events of the time without a connection do not come; the [client reference](/docs/reference/client#event-journal) says how to see and read what is missing.
+
+`isSubscribed` says that the hook has asked, not that the server has agreed: for a map you may not read, or with the journal off, it is `true` and no event comes.
 
 ## Refused Writes
 
