@@ -646,11 +646,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the failure was an unhandled rejection. Where there is no IndexedDB (a server-side render,
   Node) it is a warning. A storage that opens slowly holds back the login for at most 2 s.
   `confirmWrite` answers `'timeout'` after its timeout also when the storage does not answer.
-- **Changed (core, client): the client adds 43% less to a browser bundle.** `TopGunClient` with
-  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 80.4 KB: a bundler now leaves out
-  zod and the message schemas, which a client never runs, and one of two copies of the logger. Nothing to
-  change in your app; a bundle made from the CommonJS build (`require`) still carries the schemas. The
-  client also loads again on Node 18 before 18.19.
+- **Changed (core, client): the client adds 50% less to a browser bundle.** `TopGunClient` with
+  `IDBAdapter`, minified and gzipped with esbuild, goes from 141.6 KB to 70.7 KB: a bundler now leaves out
+  zod and the message schemas, which a client never runs, and the parts of the client that your app does
+  not import. `pino`, `sorted-btree` and a second `idb` are no longer installed with core and client.
+  Nothing to change in your app, unless it uses `logger` (next entry); a bundle made from the CommonJS
+  build (`require`) still carries the schemas. The client also loads again on Node 18 before 18.19.
+- **Changed (breaking, core and client): `logger` is a small logger of TopGun's own, not pino.** Core and
+  client export the same one, with the types `Logger`, `LogLevel` and `LogFn`.
+
+  | | Before | Now |
+  |---|---|---|
+  | `logger` of client and core | two, each with its own level | one, with one level for both |
+  | Methods | all of pino's | `debug`, `info`, `warn`, `error` and the property `level`; no `child`, `trace`, `fatal` or `bindings` |
+  | In a browser | one object `{time, level, msg, ...}` | `[topgun]`, the message, the fields |
+  | In Node | client: stderr, pretty if `pino-pretty` is installed; core: stdout | JSON lines on stderr, without `pid` and `hostname` |
+  | An error in a log line | its own fields under `err`, `{}` under any other key | its own fields under any key, `cause` and `errors` included |
+  | An unknown `LOG_LEVEL` | the import fails | counts as `info` |
+
+  `LOG_LEVEL` in Node and `logger.level = 'warn'` anywhere work as before. **In Node, the first line adds
+  an `error` listener to `process.stderr`:** if whatever reads stderr goes away, as in
+  `node app.js 2>&1 | head`, your process goes on instead of ending with `EPIPE`, also when your own code
+  writes there. A listener of your own still gets the event.
+- **Removed (breaking, core): `SortedMap`.** It was not documented, and nothing published uses it any
+  more. If you imported it, use the package `sorted-btree`, which it wrapped.
+- **Fixed (client): the client loads in a web worker or service worker.** The import ended with
+  `ReferenceError: process is not defined`.
+- **Fixed (core): nothing is logged to stdout in Node.** The warning about a clock that is off went there,
+  and so into the JSON-RPC stream of a program such as `topgun-mcp`.
 - **Changed (client, adapters): apps that call `adapter.initialize(name)` themselves.** *If your app
   calls `adapter.initialize('some-name')`: it must stand **before** `new TopGunClient(…)`, or it has
   no effect. If your app also calls `client.start()`, your data is in the default database: delete
@@ -1407,7 +1430,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed: a live query's client-side cost per update no longer grows with the number of rows.** A
   burst of 1 000 live updates over a 5 000-row sorted query, delivered in one macrotask, blocked the
   event loop for at most 7.4 ms, against 14 101 ms for the previous code in the same test (an Apple
-  M1 Max, Node 22). Each update now costs O(log N); the rows are rebuilt at most once per timer turn.
+  M1 Max, Node 22). An update from the server is only noted; the rows are put in order and rebuilt at
+  most once per timer turn.
 - **Changed: when live query updates are delivered, and how rows are ordered.**
   - Live updates are delivered once per timer turn: one `subscribe` call and one `onDelta` array
     holding every change of the turn in arrival order. A server snapshot and a `loadMore()` page are

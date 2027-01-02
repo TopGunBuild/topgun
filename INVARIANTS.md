@@ -8967,8 +8967,8 @@ weaker than a test.
   10. A pending local REMOVE whose `recordOperation` has not committed when the event is applied:
       its `commitWrite` writes the tombstone into storage afterwards, and a reload restores the
       leaf (the writer-tombstone class, TODO-736 (1)).
-  11. A key dropped by the client's expiry prune or by `handleGcPrune` while the map's restore
-      runs and merged back by that restore: only the server-REMOVE path is guarded (TODO-920).
+  11. A key dropped by the client's expiry prune while the map's restore runs and merged back by
+      that restore: only the server-REMOVE path is guarded (TODO-920).
   12. A REMOVE applied before the boot op-log load forgets a key whose PUT from an earlier session
       is still queued on disk: the PUT is still sent and wins on the server, and the walk brings
       the key back (TODO-921). Waiting for the load inside `applyServerEvent` is deliberately not

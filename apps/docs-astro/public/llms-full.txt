@@ -2694,6 +2694,45 @@ client.setAuthTokenProvider(async () => {
 
 For Clerk/Firebase/BetterAuth/Custom, prefer the `auth` constructor option with a pluggable `AuthProvider` instead of calling these methods directly.
 
+## Logging
+
+See what the client is doing, or keep it quiet. `logger` is one object for the client and for
+`@topgunbuild/core`, and its level holds for both:
+
+```typescript
+
+logger.level = 'warn'; // only warnings and errors, from the next line on
+```
+
+- **Levels:** `trace`, `debug`, `info` (the default), `warn`, `error`, `fatal` and `silent`. Each shows
+  its own lines and those of the levels after it. TopGun writes lines of `debug`, `info`, `warn` and
+  `error`, so `fatal` and `silent` show nothing. A value that is not a level counts as `info`.
+- **In Node** you can also set the level from outside, with the environment variable `LOG_LEVEL`:
+  `LOG_LEVEL=debug node app.js`. Every line is one line of JSON on stderr, never on stdout.
+- **In a browser or a worker** set `logger.level`. Lines go to the console and start with `[topgun]`.
+- **In Jest with jsdom** there is a `window`, so lines appear as console calls in the test output.
+  `logger.level = 'silent'` in a setup file turns them off.
+
+## Load the client later
+
+To show the first page before the client has loaded, put the client in a module of your own:
+
+```typescript
+// topgun.ts
+
+```
+
+and import that module when you need it:
+
+{/* doctest skip reason="imports the module of the snippet above" */}
+```typescript
+const { client } = await import('./topgun');
+```
+
+Your bundler makes a separate file of it, with only the parts you import by name. Do not write
+`await import('@topgunbuild/client')` in your app: a bundler then keeps everything the package exports,
+about 8 KB more after gzip.
+
 ---
 
 [← Reference Overview](/docs/reference) · [Core →](/docs/reference/core)
