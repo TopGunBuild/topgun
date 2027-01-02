@@ -186,9 +186,10 @@ describe('Integration: a backlog of writes', () => {
     expect(await storage.getPendingOps()).toHaveLength(5);
     await sleep(2_000);
     map.set('k', { v: 'newer' });
-    await sleep(15_000);
+    // The repeat of the refused sync request takes a token too, so the later write may be
+    // refused once itself, and is then sent again after another 10 s.
+    await drained(storage, 40_000);
     expect(await onServer('order')).toEqual({ a: 'a', b: 'b', c: 'c', d: 'd', k: 'newer' });
-    await drained(storage);
     expect(map.get('k')).toEqual({ v: 'newer' });
   }, 90_000);
 

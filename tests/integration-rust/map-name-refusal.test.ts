@@ -13,10 +13,11 @@
  * - in a batch where an operation has no id, the refusal cannot be attributed,
  *   so the batch gets one error (code 400), nothing of it is applied and
  *   nothing is acknowledged;
- * - a single write, a query subscription and a sync request get no frame at
- *   all — the operator's log line is the signal there — and the same request
- *   for a storable name, sent next on the same socket, is answered, so the
- *   silence is a refusal and not a connection that stopped being served;
+ * - a single write gets no frame at all — the operator's log line is the
+ *   signal there — a query subscription gets its error answer, and a sync
+ *   request gets an error that names it; the same request for a storable name,
+ *   sent next on the same socket, is answered, so a silence is a refusal and
+ *   not a connection that stopped being served;
  * - over HTTP the refusal is one entry of the response's error list;
  * - on the embedded store, the write-ahead log never holds the refused
  *   operation.
@@ -316,7 +317,7 @@ describe.each(BACKENDS)(
           queryKey(port, VALID_MAP, 'shared', `refusal-qs-${tag}`),
         );
 
-        // The three silent paths are watched at the same time, each on a socket
+        // The three single-message paths are watched at the same time, each on a socket
         // of its own, so the whole exchange with this process stays well inside
         // one window of the operator's log limiter.
         [o.clientOp, o.querySub, o.syncInit] = await Promise.all([
@@ -449,8 +450,17 @@ describe.each(BACKENDS)(
         expect(querySub.control).toBe('QUERY_RESP');
       });
 
-      test('a sync request gets no frame of any type, and a sync request for a storable name on the same socket is then answered', () => {
-        expect(o.syncInit).toEqual({ frames: [], payloads: [], control: 'SYNC_RESP_ROOT' });
+      test('a sync request gets one error that names it, and a sync request for a storable name on the same socket is then answered', () => {
+        const error = {
+          code: 400,
+          message: 'the sync request could not be served: invalid_map_name',
+          details: { type: 'SYNC_INIT', mapName: name },
+        };
+        expect(o.syncInit).toEqual({
+          frames: ['ERROR'],
+          payloads: [error],
+          control: 'SYNC_RESP_ROOT',
+        });
       });
 
       test('the server logs exactly one warning for the refusals, naming the violation', () => {

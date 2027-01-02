@@ -1085,6 +1085,51 @@ describe('ORMapSyncHandler per-key tombstone scoping', () => {
     );
   });
 
+  describe('a listed key is pushed only if this client holds more of it than the leaf lists', () => {
+    test.each([true, false])(
+      'a tombstone the leaf lacks, for a key with a live record (leaf with a path: %s)',
+      async (hasPath) => {
+        const { map, handler, pending, pushedEntriesFor, sent } = makeHarness();
+        const kept = map.add('K', 'kept');
+        const even = map.add('even', 'same on both sides');
+        const removed = addThenRemove(map, 'K', 'removed here');
+        pending.set('K', [removed]);
+
+        await handler.handleORMapSyncRespLeaf({
+          mapName: MAP_NAME,
+          ...(hasPath && { path: leafPathOf(map, 'K') }),
+          entries: [
+            { key: 'K', records: [kept], tombstones: [] },
+            { key: 'even', records: [even], tombstones: [] },
+          ],
+        });
+
+        expect(pushedEntriesFor('K')).toEqual([
+          { key: 'K', records: [kept], tombstones: [removed] },
+        ]);
+        expect(pushedEntriesFor('even')).toEqual([]);
+        expect(sent).toHaveLength(1);
+      },
+    );
+
+    test('beside a key the leaf brings something of, a key that is the same on both sides is not pushed', async () => {
+      const { map, handler, sent } = makeHarness();
+      const kept = map.add('K', 'kept');
+      const removed = addThenRemove(map, 'K', 'removed');
+      const news = { ...kept, value: 'news', tag: 'a-tag-of-the-server' };
+      await handler.handleORMapSyncRespLeaf({
+        mapName: MAP_NAME,
+        path: leafPathOf(map, 'K'),
+        entries: [
+          { key: 'K', records: [kept], tombstones: [removed] },
+          { key: 'new', records: [news], tombstones: [] },
+        ],
+      });
+      expect(map.get('new')).toEqual(['news']);
+      expect(sent).toEqual([]);
+    });
+  });
+
   describe('pending removes are read from the op log once per response', () => {
     type Harness = ReturnType<typeof makeHarness>;
 

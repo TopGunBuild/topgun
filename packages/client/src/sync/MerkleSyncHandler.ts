@@ -15,8 +15,47 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
   /** Accumulated sync stats per map, flushed after a quiet period */
   private syncStats = new Map<string, { count: number; timer: ReturnType<typeof setTimeout> }>();
 
+  /** The walk of each map that has a request out on this connection. */
+  private readonly walks = new Map<string, LwwWalk>();
+
   constructor(config: MerkleSyncHandlerConfig) {
     this.config = config;
+  }
+
+  /** The requests of the lost connection get no answer, and the next one walks anew. */
+  public onConnectionLost(): void {
+    this.walks.clear();
+  }
+
+  /**
+   * A server event changed `key`. A leaf read before a remove can arrive after its event,
+   * so while the map's walk runs a removed key is not taken from a leaf (TG-SYNC-006). If
+   * the key was written again, that event brings it.
+   */
+  public noteServerEvent(mapName: string, key: string, isRemoved: boolean): void {
+    const removed = this.walks.get(mapName)?.removed;
+    if (isRemoved) removed?.add(key);
+    else removed?.delete(key);
+  }
+
+  /** The refused request ends like an answered one. */
+  public requestRefused(mapName: string): void {
+    this.answered(mapName, this.walks.get(mapName));
+  }
+
+  /** Sends a request of the map's walk and counts it until its answer is applied. */
+  private ask(mapName: string, message: object): boolean {
+    const walk = this.walks.get(mapName) ?? { open: 0, removed: new Set() };
+    walk.open += 1;
+    this.walks.set(mapName, walk);
+    return this.config.sendMessage(message);
+  }
+
+  /** An answer of `walk` is applied and what it asked for is counted. */
+  private answered(mapName: string, walk: LwwWalk | undefined): void {
+    if (!walk) return;
+    walk.open -= 1;
+    if (walk.open === 0 && this.walks.get(mapName) === walk) this.walks.delete(mapName);
   }
 
   /**
@@ -25,14 +64,16 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
    */
   public async handleSyncResetRequired(payload: { mapName: string }): Promise<void> {
     const { mapName } = payload;
+    const walk = this.walks.get(mapName);
     logger.warn({ mapName }, 'Sync Reset Required due to GC Age');
     await this.config.resetMap(mapName);
     // Trigger re-sync as fresh
-    this.config.sendMessage({
+    this.ask(mapName, {
       type: 'SYNC_INIT',
       mapName,
       lastSyncTimestamp: 0,
     });
+    this.answered(mapName, walk);
   }
 
   /**
@@ -49,26 +90,33 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
     // Coerce BigInt — Rust server sends u64 hashes which MsgPack decodes as BigInt
     const rootHash = Number(payload.rootHash);
     const map = this.config.getMap(mapName);
+    const walk = this.walks.get(mapName);
     if (map instanceof LWWMap) {
+      // Compared while it is being loaded, the map would pull what this device holds
+      // already. The map follows the server since its init, so it misses nothing meanwhile.
+      await this.config.restored?.(mapName);
       // The server forgets the leaf of a key its sweep expired, so a client
       // root that still holds an expired leaf never matches. The prune and its
       // storage removal are awaited before the root is read, so the root the
       // walk starts from is one that a reload would also give (TG-TTL-002).
       await this.config.pruneExpired(mapName);
       const localRootHash = map.getMerkleTree().getRootHash();
-      if (localRootHash !== rootHash) {
-        logger.info(
-          { mapName, localRootHash, remoteRootHash: rootHash },
-          'Root hash mismatch, requesting buckets',
-        );
-        this.config.sendMessage({
-          type: 'MERKLE_REQ_BUCKET',
-          payload: { mapName, path: '' },
-        });
-      } else {
-        logger.info({ mapName }, 'Map is in sync');
+      // The connection may be lost by now: the next one walks the map itself.
+      if (this.walks.get(mapName) === walk) {
+        // A root of 0 ends the walk: the server holds nothing this map could lack, and an
+        // older server answers a request for its empty tree with no message.
+        if (rootHash !== 0 && localRootHash !== rootHash) {
+          logger.info(
+            { mapName, localRootHash, remoteRootHash: rootHash },
+            'Root hash mismatch, requesting buckets',
+          );
+          this.requestBucket(mapName, '');
+        } else {
+          logger.info({ mapName }, 'Nothing to pull for the map');
+        }
       }
     }
+    this.answered(mapName, walk);
     // Update HLC with server timestamp
     if (timestamp) {
       await this.config.onTimestampUpdate(timestamp);
@@ -86,20 +134,22 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
   }): void {
     const { mapName, path, buckets } = payload;
     const map = this.config.getMap(mapName);
+    const walk = this.walks.get(mapName);
     if (map instanceof LWWMap) {
       const tree = map.getMerkleTree();
       const localBuckets = tree.getBuckets(path);
       for (const [bucketKey, remoteHash] of Object.entries(buckets)) {
         const localHash = localBuckets[bucketKey] || 0;
         if (localHash !== remoteHash) {
-          const newPath = path + bucketKey;
-          this.config.sendMessage({
-            type: 'MERKLE_REQ_BUCKET',
-            payload: { mapName, path: newPath },
-          });
+          this.requestBucket(mapName, path + bucketKey);
         }
       }
     }
+    this.answered(mapName, walk);
+  }
+
+  private requestBucket(mapName: string, path: string): void {
+    this.ask(mapName, { type: 'MERKLE_REQ_BUCKET', payload: { mapName, path } });
   }
 
   /**
@@ -111,9 +161,11 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- LWWRecord value type is erased at the sync protocol layer; record is handed to the engine's applyServerLwwRecords without inspection
     records: Array<{ key: string; record: any }>;
   }): Promise<void> {
-    const { mapName, records } = payload;
+    const { mapName } = payload;
     const map = this.config.getMap(mapName);
+    const walk = this.walks.get(mapName);
     if (map instanceof LWWMap) {
+      const records = payload.records.filter(({ key }) => !walk?.removed.has(key));
       const updateCount = await this.config.applyServerLwwRecords(mapName, records);
       if (updateCount > 0) {
         // Aggregate sync stats and flush after a quiet period to avoid per-leaf log spam
@@ -133,6 +185,7 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
         );
       }
     }
+    this.answered(mapName, walk);
   }
 
   /**
@@ -143,7 +196,7 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
   public sendSyncInit(mapName: string, lastSyncTimestamp: number): boolean {
     this.lastSyncTimestamp = lastSyncTimestamp;
     logger.info({ mapName }, 'Starting Merkle sync for LWWMap');
-    return this.config.sendMessage({
+    return this.ask(mapName, {
       type: 'SYNC_INIT',
       mapName,
       lastSyncTimestamp,
@@ -156,4 +209,12 @@ export class MerkleSyncHandler implements IMerkleSyncHandler {
   public getLastSyncTimestamp(): number {
     return this.lastSyncTimestamp;
   }
+}
+
+/** The walk of one map on one connection. */
+interface LwwWalk {
+  /** The sync init and the bucket requests without an applied answer. */
+  open: number;
+  /** The keys a server event removed since the walk began. */
+  removed: Set<string>;
 }

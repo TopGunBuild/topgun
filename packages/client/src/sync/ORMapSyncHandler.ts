@@ -400,7 +400,12 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       // response's scope is unknown and no absence can be inferred from it.
       const localKeysInScope =
         typeof path === 'string' ? localKeysUnder(map.getMerkleTree(), path) : [];
-      const healedKeys = await this.mergeAndStore(map, mapName, entries, localKeysInScope);
+      const { healedKeys, hasChanged } = await this.mergeAndStore(
+        map,
+        mapName,
+        entries,
+        localKeysInScope,
+      );
       // What was merged is the server's state as of a connection that is gone: it is
       // stored, or dropped by the full resync that answered the next one, and this
       // response pushes and confirms nothing more.
@@ -412,14 +417,25 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
       this.foldLeafEpoch(mapName, walkEntry, coveringEpoch);
 
       if (this.walkFor(mapName).isFullResync) return;
-      // Now push any local records that server might not have, those of the keys
-      // the leaf leaves out included. A healed key is one of the response's keys,
-      // so it goes out in this same single push, once, whether or not it holds a
-      // live record.
-      const keysToCheck = Array.from(
-        new Set([...entries.map((entry) => entry.key), ...localKeysInScope]),
+      // Now push, each key whole, the keys of which this client holds something the
+      // leaf does not list, those the leaf leaves out included. A healed key is such a
+      // key by its tombstone, and goes whether or not it holds a live record. What the
+      // leaf has just brought is not sent back: a push has no answer, so a device that
+      // pulls a large map would hear nothing while the server works its echo off, and
+      // take the connection for dead.
+      const listed = new Map(entries.map((entry) => [entry.key, entry]));
+      const keysToPush = Array.from(new Set([...listed.keys(), ...localKeysInScope])).filter(
+        (key) => holdsMoreThan(map, key, listed.get(key)),
       );
-      await this.pushORMapDiff(mapName, keysToCheck, map, healedKeys);
+      if (!hasChanged && keysToPush.length === 0) {
+        // Both sides list the same, yet their hashes differ, or the walk had not come
+        // here: the server's index lacks what its leaf shows, because a push was cut after
+        // it had changed the server's memory. Only the next write of the keys stores it and
+        // lets the other devices find it, so they go again, those of a remove too.
+        await this.pushORMapDiff(mapName, [...listed.keys()], map, new Set(listed.keys()));
+        return;
+      }
+      await this.pushORMapDiff(mapName, keysToPush, map, healedKeys);
     }
   }
 
@@ -438,7 +454,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     if (map instanceof ORMap) {
       // Read before the first await, as the bucket and leaf handlers do.
       const generationAtEntry = this.walkFor(mapName).generation;
-      const healedKeys = await this.mergeAndStore(map, mapName, entries);
+      const { healedKeys } = await this.mergeAndStore(map, mapName, entries);
       if (this.outlivedItsConnection(mapName, generationAtEntry)) return;
 
       // The diff entries (including tombstone tags) are now durably applied —
@@ -467,8 +483,9 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
    *
    * @param covered the keys the response speaks for; one it has no entry for is held by
    * the server in no form
-   * @returns the keys the server serves a record for under a tag this client has
-   * tombstoned: each is pushed even if it holds no live record here
+   * @returns `healedKeys`: the keys the server serves a record for under a tag this client
+   * has tombstoned, each of which is pushed even if it holds no live record here; and
+   * `hasChanged`: whether the response brought this device anything
    */
   private async mergeAndStore(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
@@ -477,7 +494,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as above, for the records of the response
     entries: Array<{ key: string; records: any[]; tombstones: string[] }>,
     covered: string[] = [],
-  ): Promise<Set<string>> {
+  ): Promise<{ healedKeys: Set<string>; hasChanged: boolean }> {
     const pendingFor = this.pendingRemoveLookup(mapName);
     const healedKeys = new Set<string>();
     const mergedKeys = new Set<string>();
@@ -510,7 +527,7 @@ export class ORMapSyncHandler implements IORMapSyncHandler {
     if (added > 0 || updated > 0) {
       logger.info({ mapName, added, updated }, 'Merged ORMap records from server');
     }
-    return healedKeys;
+    return { healedKeys, hasChanged: added + updated + changedKeys.length > 0 };
   }
 
   /**
@@ -860,4 +877,22 @@ function sameTags(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
     if (!b.has(tag)) return false;
   }
   return true;
+}
+
+/**
+ * Whether the map holds a live record of `key`, or a tombstone attributed to it, that
+ * the server's entry for the key does not list.
+ */
+function holdsMoreThan(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- ORMap value type is erased at the sync handler layer
+  map: ORMap<any, any>,
+  key: string,
+  entry?: { records: ReadonlyArray<{ tag: string }>; tombstones: readonly string[] },
+): boolean {
+  const live = new Set(entry?.records.map((record) => record.tag));
+  const removed = new Set(entry?.tombstones);
+  return (
+    map.getRecords(key).some((record) => !live.has(record.tag)) ||
+    Array.from(map.getKeyTombstones(key)).some((tag) => !removed.has(tag))
+  );
 }

@@ -772,54 +772,12 @@ impl SyncService {
             // No children at this path — check leaf membership.
             let leaf_keys = session.leaf_keys(&path);
             if !leaf_keys.is_empty() {
-                let mut records = Vec::new();
-                for key in &leaf_keys {
-                    let key_partition = hash_to_partition(key);
-                    let store = self
-                        .record_store_factory
-                        .get_or_create(&map_name, key_partition);
-                    match store.get(key, false).await {
-                        Ok(Some(record)) => {
-                            if let RecordValue::Lww {
-                                value,
-                                timestamp,
-                                ttl_ms,
-                            } = record.value
-                            {
-                                records.push(SyncLeafRecord {
-                                    key: key.clone(),
-                                    record: LWWRecord {
-                                        value: Some(value_to_rmpv(&value)),
-                                        timestamp,
-                                        ttl_ms,
-                                    },
-                                });
-                            }
-                        }
-                        Ok(None) => {
-                            tracing::warn!(key = %key, partition = key_partition,
-                                "Merkle leaf (durable): record not found in store");
-                        }
-                        Err(e) => {
-                            tracing::error!(key = %key, partition = key_partition, error = %e,
-                                "Merkle leaf (durable): store.get() error");
-                        }
-                    }
-                }
-                return Ok(OperationResponse::Message(Box::new(Message::SyncRespLeaf(
-                    SyncRespLeafMessage {
-                        payload: SyncRespLeafPayload {
-                            map_name,
-                            path,
-                            records,
-                        },
-                    },
-                ))));
+                return self.lww_leaf(map_name, path, &leaf_keys).await;
             }
 
             // Path not present in the durable trie — map is empty or path is beyond
-            // the trie depth. Return empty so the client stops drilling.
-            return Ok(OperationResponse::Empty);
+            // the trie depth.
+            return self.lww_leaf(map_name, path, &[]).await;
         }
 
         // Fallback: no durable index wired — use the in-memory MerkleSyncManager.
@@ -843,51 +801,7 @@ impl SyncService {
                 });
 
             return match node_data {
-                NodeData::Leaf(keys) => {
-                    let mut records = Vec::new();
-                    for key in &keys {
-                        let key_partition = hash_to_partition(key);
-                        let store = self
-                            .record_store_factory
-                            .get_or_create(&map_name, key_partition);
-                        match store.get(key, false).await {
-                            Ok(Some(record)) => {
-                                if let RecordValue::Lww {
-                                    value,
-                                    timestamp,
-                                    ttl_ms,
-                                } = record.value
-                                {
-                                    records.push(SyncLeafRecord {
-                                        key: key.clone(),
-                                        record: LWWRecord {
-                                            value: Some(value_to_rmpv(&value)),
-                                            timestamp,
-                                            ttl_ms,
-                                        },
-                                    });
-                                }
-                            }
-                            Ok(None) => {
-                                tracing::warn!(key = %key, partition = key_partition,
-                                    "Merkle leaf (routed): record not found in store");
-                            }
-                            Err(e) => {
-                                tracing::error!(key = %key, partition = key_partition, error = %e,
-                                    "Merkle leaf (routed): store.get() error");
-                            }
-                        }
-                    }
-                    Ok(OperationResponse::Message(Box::new(Message::SyncRespLeaf(
-                        SyncRespLeafMessage {
-                            payload: SyncRespLeafPayload {
-                                map_name,
-                                path,
-                                records,
-                            },
-                        },
-                    ))))
-                }
+                NodeData::Leaf(keys) => self.lww_leaf(map_name, path, &keys).await,
                 NodeData::Internal(buckets) => {
                     // Return sub-paths prefixed with the same partition ID so the
                     // client can continue drilling down via routed mode.
@@ -906,7 +820,7 @@ impl SyncService {
                         }),
                     )))
                 }
-                NodeData::Missing => Ok(OperationResponse::Empty),
+                NodeData::Missing => self.lww_leaf(map_name, path, &[]).await,
             };
         }
 
@@ -917,7 +831,7 @@ impl SyncService {
             // No data for this map at all — check if any partition has a leaf at this path.
             let partition_ids = self.merkle_manager.lww_partition_ids(&map_name);
             if partition_ids.is_empty() {
-                return Ok(OperationResponse::Empty);
+                return self.lww_leaf(map_name, path, &[]).await;
             }
             // Some partitions exist but path is a leaf in all of them — collect keys.
             let mut all_keys: Vec<String> = Vec::new();
@@ -930,53 +844,8 @@ impl SyncService {
                     }
                 });
             }
-            if all_keys.is_empty() {
-                return Ok(OperationResponse::Empty);
-            }
-            // Return leaf records for all collected keys.
-            let mut records = Vec::new();
-            for key in &all_keys {
-                let key_partition = hash_to_partition(key);
-                let store = self
-                    .record_store_factory
-                    .get_or_create(&map_name, key_partition);
-                match store.get(key, false).await {
-                    Ok(Some(record)) => {
-                        if let RecordValue::Lww {
-                            value,
-                            timestamp,
-                            ttl_ms,
-                        } = record.value
-                        {
-                            records.push(SyncLeafRecord {
-                                key: key.clone(),
-                                record: LWWRecord {
-                                    value: Some(value_to_rmpv(&value)),
-                                    timestamp,
-                                    ttl_ms,
-                                },
-                            });
-                        }
-                    }
-                    Ok(None) => {
-                        tracing::warn!(key = %key, partition = key_partition,
-                            "Merkle leaf (aggregate): record not found in store");
-                    }
-                    Err(e) => {
-                        tracing::error!(key = %key, partition = key_partition, error = %e,
-                            "Merkle leaf (aggregate): store.get() error");
-                    }
-                }
-            }
-            return Ok(OperationResponse::Message(Box::new(Message::SyncRespLeaf(
-                SyncRespLeafMessage {
-                    payload: SyncRespLeafPayload {
-                        map_name,
-                        path,
-                        records,
-                    },
-                },
-            ))));
+            // No key is left when the path is in none of them: a leaf without records.
+            return self.lww_leaf(map_name, path, &all_keys).await;
         }
 
         // Internal node in aggregate mode: return combined bucket hashes.
@@ -996,6 +865,66 @@ impl SyncService {
                 },
             }),
         )))
+    }
+
+    /// The leaf of an LWW map at `path`: the records of `keys` as stored now.
+    ///
+    /// Every bucket request has an answer, so a path the map does not have gets
+    /// a leaf without records: a client that waits for the last answer of its
+    /// walk would otherwise wait for ever (`TG-SYNC-006`).
+    ///
+    /// # Errors
+    ///
+    /// A record that cannot be read fails the request. Left out of the leaf, it
+    /// would be missing at the client without a sign; a key with no LWW record
+    /// now is left out, which is the truth.
+    async fn lww_leaf(
+        &self,
+        map_name: String,
+        path: String,
+        keys: &[String],
+    ) -> Result<OperationResponse, OperationError> {
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            let partition = hash_to_partition(key);
+            let store = self
+                .record_store_factory
+                .get_or_create(&map_name, partition);
+            let record = store.get(key, false).await.map_err(|e| {
+                tracing::error!(map = %map_name, key = %key, partition, error = %e,
+                    "Merkle leaf: store.get() error; failing the request");
+                OperationError::Internal(anyhow::anyhow!(
+                    "leaf read failed for map {map_name}, key {key}: {e}"
+                ))
+            })?;
+            match record.map(|record| record.value) {
+                Some(RecordValue::Lww {
+                    value,
+                    timestamp,
+                    ttl_ms,
+                }) => records.push(SyncLeafRecord {
+                    key: key.clone(),
+                    record: LWWRecord {
+                        value: Some(value_to_rmpv(&value)),
+                        timestamp,
+                        ttl_ms,
+                    },
+                }),
+                Some(_) => {}
+                None => {
+                    tracing::warn!(key = %key, partition, "Merkle leaf: record not found in store");
+                }
+            }
+        }
+        Ok(OperationResponse::Message(Box::new(Message::SyncRespLeaf(
+            SyncRespLeafMessage {
+                payload: SyncRespLeafPayload {
+                    map_name,
+                    path,
+                    records,
+                },
+            },
+        ))))
     }
 
     // -----------------------------------------------------------------------
@@ -1250,20 +1179,11 @@ impl SyncService {
                         }
                     }
                 }
-                return Ok(OperationResponse::Message(Box::new(
-                    Message::ORMapSyncRespLeaf(ORMapSyncRespLeaf {
-                        payload: ORMapSyncRespLeafPayload {
-                            map_name,
-                            path,
-                            entries,
-                            covering_epoch,
-                        },
-                    }),
-                )));
+                return Ok(or_leaf(map_name, path, entries, covering_epoch));
             }
 
-            // Path absent from the OR-Map trie — return empty.
-            return Ok(OperationResponse::Empty);
+            // Path absent from the OR-Map trie.
+            return Ok(or_leaf(map_name, path, Vec::new(), covering_epoch));
         }
 
         // Fallback: no durable index wired — use the in-memory MerkleSyncManager.
@@ -1345,16 +1265,7 @@ impl SyncService {
                             }
                         }
                     }
-                    Ok(OperationResponse::Message(Box::new(
-                        Message::ORMapSyncRespLeaf(ORMapSyncRespLeaf {
-                            payload: ORMapSyncRespLeafPayload {
-                                map_name,
-                                path,
-                                entries,
-                                covering_epoch,
-                            },
-                        }),
-                    )))
+                    Ok(or_leaf(map_name, path, entries, covering_epoch))
                 }
                 NodeData::Internal(buckets) => {
                     let prefix = format!("{partition_id:03}/");
@@ -1372,7 +1283,7 @@ impl SyncService {
                         }),
                     )))
                 }
-                NodeData::Missing => Ok(OperationResponse::Empty),
+                NodeData::Missing => Ok(or_leaf(map_name, path, Vec::new(), covering_epoch)),
             };
         }
 
@@ -1383,9 +1294,6 @@ impl SyncService {
 
         if combined_buckets.is_empty() {
             let partition_ids = self.merkle_manager.ormap_partition_ids(&map_name);
-            if partition_ids.is_empty() {
-                return Ok(OperationResponse::Empty);
-            }
             // Check if partitions have leaf entries at this path.
             let mut all_keys: Vec<String> = Vec::new();
             for pid in &partition_ids {
@@ -1398,9 +1306,7 @@ impl SyncService {
                         }
                     });
             }
-            if all_keys.is_empty() {
-                return Ok(OperationResponse::Empty);
-            }
+            // No key is left when the path is in no partition: a leaf without entries.
             let mut entries = Vec::new();
             for key in all_keys {
                 let key_partition = hash_to_partition(&key);
@@ -1454,16 +1360,7 @@ impl SyncService {
                     }
                 }
             }
-            return Ok(OperationResponse::Message(Box::new(
-                Message::ORMapSyncRespLeaf(ORMapSyncRespLeaf {
-                    payload: ORMapSyncRespLeafPayload {
-                        map_name,
-                        path,
-                        entries,
-                        covering_epoch,
-                    },
-                }),
-            )));
+            return Ok(or_leaf(map_name, path, entries, covering_epoch));
         }
 
         let buckets: HashMap<String, u32> = combined_buckets
@@ -1783,7 +1680,7 @@ impl SyncService {
             // stage over a delete the other writer already staged, or stage its
             // snapshot after a later mutation's. The named binding keeps the guard
             // alive for the whole loop body — the gate check, the merge through the
-            // seam, AND the OR_ADD broadcast below. A refactor must not hoist the
+            // seam, AND the broadcast below. A refactor must not hoist the
             // broadcast out of this scope: subscribers would then be able to observe
             // this key's events out of order with a concurrent writer's. Only one
             // key's writer is held at a time, so no multi-key lock ordering exists.
@@ -1839,9 +1736,10 @@ impl SyncService {
             // The closure runs at most once per call (TG-OR-001), so the
             // tombstone-bytes gauge is charged once per genuinely-new tag and the
             // server clock is read once per newly accepted tag; because `init` is
-            // `Some` it runs exactly once on every `Ok`, so the broadcast list it
-            // records is always defined.
+            // `Some` it runs exactly once on every `Ok`, so the broadcast lists it
+            // records are always defined.
             let mut broadcast: Vec<ORMapRecord<rmpv::Value>> = Vec::new();
+            let mut new_tombstones: Vec<String> = Vec::new();
             let mut merge = |value: &mut RecordValue| {
                 // A legacy `OrTombstones` blob folds into an `OrMap`; an `Lww` value
                 // under a key pushed as OR becomes an empty `OrMap` and is replaced.
@@ -1923,12 +1821,14 @@ impl SyncService {
                         });
                         records.push(stored);
                     }
+                    new_tombstones.clone_from(&new_tags);
                     tombstones.extend(new_tags);
                 }
-                // Always write, even when the merge changed nothing: a client's
-                // re-push is what re-persists a resident whose earlier write-through
-                // failed or was cancelled, and skipping it would leave that content
-                // non-durable. `witness: None` means a full-snapshot write-through.
+                // Always write, even when the merge changed nothing: the slot may
+                // hold content whose earlier write-through failed or was cancelled,
+                // and this write stores it. A client pushes for that when its walk
+                // finds a leaf equal to what it holds though the hashes differ.
+                // `witness: None` means a full-snapshot write-through.
                 MutateOutcome {
                     changed: true,
                     witness: None,
@@ -1964,19 +1864,26 @@ impl SyncService {
                 return Err(OperationError::Internal(anyhow::anyhow!("{e}")));
             }
 
-            // Send OR_ADD only for the records this entry newly stored. A record
-            // whose tag is tombstoned (remove-wins) was suppressed from stored
-            // state, so emitting an OR_ADD for it would tell subscribers to
-            // resurrect a removed entry. This runs while `key_guard` is still
-            // held (see above).
-            for record in broadcast {
+            // Send OR_REMOVE for the tombstones and OR_ADD for the records this
+            // entry newly stored: a connected client learns what another device
+            // hands back from these events alone (TG-SYNC-006). A record whose tag
+            // is tombstoned (remove-wins) was suppressed from stored state, so
+            // emitting an OR_ADD for it would tell subscribers to resurrect a
+            // removed entry. This runs while `key_guard` is still held (see above).
+            let removes = new_tombstones
+                .into_iter()
+                .map(|tag| (ServerEventType::OR_REMOVE, tag, None));
+            let adds = broadcast
+                .into_iter()
+                .map(|record| (ServerEventType::OR_ADD, record.tag.clone(), Some(record)));
+            for (event_type, tag, or_record) in removes.chain(adds) {
                 let event_payload = ServerEventPayload {
                     map_name: map_name.to_string(),
                     key: entry.key.clone(),
-                    event_type: ServerEventType::OR_ADD,
+                    event_type,
                     record: None,
-                    or_tag: Some(record.tag.clone()),
-                    or_record: Some(record),
+                    or_tag: Some(tag),
+                    or_record,
                 };
                 broadcast_server_event(
                     &self.query_registry,
@@ -2190,6 +2097,25 @@ pub(crate) static REFUSED_PUSH_LOG: RefusedPushLog = RefusedPushLog::new();
 // ---------------------------------------------------------------------------
 // Tests (AC1, AC2, AC3, AC14)
 // ---------------------------------------------------------------------------
+
+/// The leaf of an OR-Map at `path`. A path the map does not have gets one
+/// without entries, as the LWW handler answers it: a bucket request without an
+/// answer would keep the client's walk from ever ending.
+fn or_leaf(
+    map_name: String,
+    path: String,
+    entries: Vec<ORMapEntry>,
+    covering_epoch: Option<u64>,
+) -> OperationResponse {
+    OperationResponse::Message(Box::new(Message::ORMapSyncRespLeaf(ORMapSyncRespLeaf {
+        payload: ORMapSyncRespLeafPayload {
+            map_name,
+            path,
+            entries,
+            covering_epoch,
+        },
+    })))
+}
 
 #[cfg(test)]
 #[allow(
@@ -3361,6 +3287,7 @@ pub(crate) mod tests {
         fn or_adds(&mut self) -> Vec<ORMapRecord<rmpv::Value>> {
             received_events(&mut self.subscriber_rx)
                 .into_iter()
+                .filter(|e| e.event_type == messages::ServerEventType::OR_ADD)
                 .map(|e| e.or_record.expect("an OR_ADD carries its record"))
                 .collect()
         }
@@ -6647,12 +6574,23 @@ pub(crate) mod tests {
     /// non-resident key reaches it: the log is the list of slot reads that
     /// missed memory.
     struct PushLoadProbe {
-        inner: NullDataStore,
+        inner: Arc<dyn MapDataStore>,
         loaded: parking_lot::Mutex<Vec<String>>,
         unreadable: parking_lot::Mutex<Option<String>>,
+        /// Every `add` fails while set.
+        refuses_writes: std::sync::atomic::AtomicBool,
     }
 
     impl PushLoadProbe {
+        fn over(inner: Arc<dyn MapDataStore>) -> Self {
+            Self {
+                inner,
+                loaded: parking_lot::Mutex::default(),
+                unreadable: parking_lot::Mutex::default(),
+                refuses_writes: std::sync::atomic::AtomicBool::default(),
+            }
+        }
+
         fn loaded(&self) -> Vec<String> {
             self.loaded.lock().clone()
         }
@@ -6672,6 +6610,12 @@ pub(crate) mod tests {
             value: &RecordValue,
             now: i64,
         ) -> anyhow::Result<()> {
+            if self
+                .refuses_writes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(anyhow::anyhow!("injected write failure"));
+            }
             self.inner.add(map, key, value, now).await
         }
 
@@ -6794,11 +6738,7 @@ pub(crate) mod tests {
     }
 
     fn probed_push_service() -> ProbedPushService {
-        let loads = Arc::new(PushLoadProbe {
-            inner: NullDataStore,
-            loaded: parking_lot::Mutex::new(Vec::new()),
-            unreadable: parking_lot::Mutex::new(None),
-        });
+        let loads = Arc::new(PushLoadProbe::over(Arc::new(NullDataStore)));
         let stores = Arc::new(PushStoreCreations(parking_lot::Mutex::new(Vec::new())));
         let factory = Arc::new(
             RecordStoreFactory::new(
@@ -7703,9 +7643,9 @@ pub(crate) mod tests {
         });
     }
 
-    /// The neighbours of a refused entry come back at every sync: each is
-    /// written once more, which re-persists a slot whose earlier write failed,
-    /// and none is announced again.
+    /// The neighbours of a refused entry, pushed again as 2.x clients do at
+    /// every sync: each is written once more, which stores a slot whose earlier
+    /// write failed, and none is announced again.
     #[tokio::test]
     async fn neighbours_of_a_refused_entry_are_written_and_not_announced() {
         use crate::storage::record::{live_census, tombstone_bytes};
@@ -7723,7 +7663,12 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>()
             };
             rig.push(MAP, known()).await.expect("seed the keys");
-            assert_eq!(rig.announced(), keys, "fixture: the listener hears");
+            // One event for the tombstone of each key and one for its record.
+            let twice: Vec<String> = keys
+                .iter()
+                .flat_map(|key| [key.clone(), key.clone()])
+                .collect();
+            assert_eq!(rig.announced(), twice, "fixture: the listener hears");
             assert_eq!(rig.frames(), K, "fixture: one frame for each key");
 
             let mut seeded = Vec::new();
@@ -8805,11 +8750,7 @@ pub(crate) mod tests {
         /// Record stores over a probe: A is resident, B is not, so every read
         /// of B reaches the probe's `load`.
         async fn stores_holding_a() -> (Arc<PushLoadProbe>, Arc<RecordStoreFactory>) {
-            let probe = Arc::new(PushLoadProbe {
-                inner: NullDataStore,
-                loaded: parking_lot::Mutex::new(Vec::new()),
-                unreadable: parking_lot::Mutex::new(None),
-            });
+            let probe = Arc::new(PushLoadProbe::over(Arc::new(NullDataStore)));
             let factory = Arc::new(RecordStoreFactory::new(
                 StorageConfig::default(),
                 probe.clone() as Arc<dyn MapDataStore>,
@@ -9056,11 +8997,12 @@ pub(crate) mod tests {
         value: &RecordValue,
         branch: LeafBranch,
     ) -> (Arc<SyncService>, String, Option<tempfile::TempDir>) {
-        use crate::storage::datastores::RedbDataStore;
-        use crate::storage::durable_merkle::DurableMerkle;
-        use crate::storage::map_data_store::{merkle_leaf_hash, MerkleLeafKind};
-
         let factory = make_factory();
+        seed_ttl_key(&factory, value).await;
+        leaf_service(factory, value, branch).await
+    }
+
+    async fn seed_ttl_key(factory: &RecordStoreFactory, value: &RecordValue) {
         factory
             .get_or_create(TTL_MAP, hash_to_partition(TTL_KEY))
             .put(
@@ -9071,6 +9013,20 @@ pub(crate) mod tests {
             )
             .await
             .expect("seed");
+    }
+
+    /// A sync service over the record stores of `factory` whose index has the
+    /// leaf of `value` under `TTL_KEY`, read on `branch`, with the path that
+    /// requests it.
+    async fn leaf_service(
+        factory: Arc<RecordStoreFactory>,
+        value: &RecordValue,
+        branch: LeafBranch,
+    ) -> (Arc<SyncService>, String, Option<tempfile::TempDir>) {
+        use crate::storage::datastores::RedbDataStore;
+        use crate::storage::durable_merkle::DurableMerkle;
+        use crate::storage::map_data_store::{merkle_leaf_hash, MerkleLeafKind};
+
         let leaf = round_leaf_path(TTL_KEY);
         let manager = Arc::new(MerkleSyncManager::default());
         let new_service = |manager| {
@@ -9224,6 +9180,140 @@ pub(crate) mod tests {
         }
     }
 
+    /// The answer to an LWW bucket request.
+    async fn lww_bucket(
+        svc: &Arc<SyncService>,
+        map: &str,
+        path: &str,
+    ) -> Result<OperationResponse, OperationError> {
+        Arc::clone(svc)
+            .oneshot(Operation::MerkleReqBucket {
+                ctx: make_ctx(service_names::SYNC),
+                payload: messages::MerkleReqBucketMessage {
+                    payload: messages::MerkleReqBucketPayload {
+                        map_name: map.to_string(),
+                        path: path.to_string(),
+                    },
+                },
+            })
+            .await
+    }
+
+    /// The keys of an LWW leaf answer.
+    fn lww_leaf_keys(what: &str, response: OperationResponse) -> Vec<String> {
+        let OperationResponse::Message(message) = response else {
+            panic!("{what}: expected a leaf, got {response:?}");
+        };
+        match *message {
+            Message::SyncRespLeaf(leaf) => {
+                leaf.payload.records.into_iter().map(|r| r.key).collect()
+            }
+            other => panic!("{what}: expected a leaf, got {other:?}"),
+        }
+    }
+
+    /// TG-SYNC-006: a bucket request always has an answer, so a path the map
+    /// does not have gets a leaf without records. One case for each place that
+    /// finds the path missing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_lww_path_the_map_does_not_have_is_answered_with_an_empty_leaf() {
+        for (case, branch, map) in [
+            ("durable", LeafBranch::Durable, TTL_MAP),
+            ("routed", LeafBranch::Routed, TTL_MAP),
+            ("aggregate", LeafBranch::Aggregate, TTL_MAP),
+            (
+                "aggregate, no such map",
+                LeafBranch::Aggregate,
+                "no-such-map",
+            ),
+        ] {
+            let (svc, path, _dir) = ttl_leaf_service(&ttl_lww_value(None), branch).await;
+            let known = lww_bucket(&svc, TTL_MAP, &path).await.expect("answered");
+            assert_eq!(lww_leaf_keys(case, known), vec![TTL_KEY], "{case}, control");
+
+            let last = if path.ends_with('0') { '1' } else { '0' };
+            let unknown = format!("{}{last}", &path[..path.len() - 1]);
+            let answer = lww_bucket(&svc, map, &unknown).await.expect("answered");
+            assert!(
+                lww_leaf_keys(case, answer).is_empty(),
+                "{case}: no record is under the path"
+            );
+        }
+    }
+
+    /// TG-SYNC-006, the same for an OR-Map.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_or_path_the_map_does_not_have_is_answered_with_an_empty_leaf() {
+        for (case, branch, map) in [
+            ("durable", LeafBranch::Durable, TTL_MAP),
+            ("routed", LeafBranch::Routed, TTL_MAP),
+            ("aggregate", LeafBranch::Aggregate, TTL_MAP),
+            (
+                "aggregate, no such map",
+                LeafBranch::Aggregate,
+                "no-such-map",
+            ),
+        ] {
+            let (svc, path, _dir) = ttl_leaf_service(&ttl_or_value(None), branch).await;
+            let known = round_bucket(&svc, TTL_MAP, None, &path).await.expect(case);
+            assert_eq!(round_leaf(known).entries.len(), 1, "{case}, control");
+
+            let last = if path.ends_with('0') { '1' } else { '0' };
+            let unknown = format!("{}{last}", &path[..path.len() - 1]);
+            let answer = round_bucket(&svc, map, None, &unknown).await.expect(case);
+            assert!(
+                !matches!(answer, OperationResponse::Empty),
+                "{case}: a path the map does not have is answered"
+            );
+            let leaf = round_leaf(answer);
+            assert!(leaf.entries.is_empty(), "{case}");
+            assert_eq!(leaf.path, unknown, "{case}");
+        }
+    }
+
+    /// TG-SYNC-006: an LWW leaf with a record that cannot be read fails the
+    /// request on every branch. A leaf without the record would leave the
+    /// client without it, and nothing would tell it so. Once the store answers,
+    /// the same request has the record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_lww_leaf_request_fails_when_a_record_cannot_be_read() {
+        for branch in [
+            LeafBranch::Durable,
+            LeafBranch::Routed,
+            LeafBranch::Aggregate,
+        ] {
+            let probe = Arc::new(PushLoadProbe::over(Arc::new(NullDataStore)));
+            probe.set_unreadable(Some(TTL_KEY));
+            let factory = Arc::new(RecordStoreFactory::new(
+                StorageConfig::default(),
+                probe.clone() as Arc<dyn MapDataStore>,
+                Vec::new(),
+            ));
+            let value = ttl_lww_value(None);
+            let (svc, path, _dir) = leaf_service(Arc::clone(&factory), &value, branch).await;
+
+            let answer = lww_bucket(&svc, TTL_MAP, &path).await;
+            assert!(
+                matches!(answer, Err(OperationError::Internal(_))),
+                "{branch:?}: an unreadable record fails the request, got {answer:?}"
+            );
+            assert_eq!(
+                probe.loaded(),
+                vec![TTL_KEY],
+                "{branch:?}: it was asked for"
+            );
+
+            probe.set_unreadable(None);
+            seed_ttl_key(&factory, &value).await;
+            let answer = lww_bucket(&svc, TTL_MAP, &path).await.expect("answered");
+            assert_eq!(
+                lww_leaf_keys("once readable", answer),
+                vec![TTL_KEY],
+                "{branch:?}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // The followers of a map (TG-SYNC-006)
     // -------------------------------------------------------------------------
@@ -9272,6 +9362,7 @@ pub(crate) mod tests {
         conns: Arc<ConnectionRegistry>,
         queries: Arc<QueryRegistry>,
         index: Arc<HookedIndex>,
+        store: Arc<PushLoadProbe>,
         _dir: tempfile::TempDir,
     }
 
@@ -9282,11 +9373,12 @@ pub(crate) mod tests {
         use crate::storage::datastores::RedbDataStore;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn MapDataStore> =
-            Arc::new(RedbDataStore::new(dir.path().join("follow.redb")).expect("redb open"));
+        let store = Arc::new(PushLoadProbe::over(Arc::new(
+            RedbDataStore::new(dir.path().join("follow.redb")).expect("redb open"),
+        )));
         let factory = Arc::new(RecordStoreFactory::new(
             StorageConfig::default(),
-            Arc::clone(&store),
+            Arc::clone(&store) as Arc<dyn MapDataStore>,
             Vec::new(),
         ));
         let conns = Arc::new(ConnectionRegistry::new());
@@ -9317,7 +9409,7 @@ pub(crate) mod tests {
                 Arc::clone(&conns),
                 Arc::clone(&queries),
             )
-            .with_durable_index(Arc::clone(&index) as _, store)
+            .with_durable_index(Arc::clone(&index) as _, Arc::clone(&store) as _)
             .with_key_writer(writers)
             .with_hlc(hlc),
         );
@@ -9327,6 +9419,7 @@ pub(crate) mod tests {
             conns,
             queries,
             index,
+            store,
             _dir: dir,
         })
     }
@@ -9412,9 +9505,19 @@ pub(crate) mod tests {
         /// The keys of the `SERVER_EVENT`s `conn` was sent, once every admitted
         /// fan-out is delivered, in order and as often as they came.
         async fn events(&self, conn: ConnectionId, rx: &mut Outbound) -> Vec<String> {
+            let events = self.event_payloads(conn, rx).await;
+            events.into_iter().map(|event| event.key).collect()
+        }
+
+        /// [`Self::events`], whole.
+        async fn event_payloads(
+            &self,
+            conn: ConnectionId,
+            rx: &mut Outbound,
+        ) -> Vec<messages::ServerEventPayload> {
             self.queries.fence_lanes().await;
             let handle = self.conns.get(conn).expect("connected");
-            let mut keys = Vec::new();
+            let mut events = Vec::new();
             while let Some(frame) = handle.recv_pumped(rx) {
                 let Some(bytes) = frame.payload() else {
                     continue;
@@ -9422,10 +9525,29 @@ pub(crate) mod tests {
                 if let Message::ServerEvent { payload } =
                     rmp_serde::from_slice(bytes).expect("decodes")
                 {
-                    keys.push(payload.key);
+                    events.push(payload);
                 }
             }
-            keys
+            events
+        }
+
+        /// Hands `entry` back as `conn`'s push diff.
+        async fn push(
+            &self,
+            conn: ConnectionId,
+            entry: ORMapEntry,
+        ) -> Result<OperationResponse, OperationError> {
+            let mut ctx = make_ctx(service_names::SYNC);
+            ctx.connection_id = Some(conn);
+            let payload = topgun_core::messages::ORMapPushDiff {
+                payload: topgun_core::messages::ORMapPushDiffPayload {
+                    map_name: FOLLOWED.to_string(),
+                    entries: vec![entry],
+                },
+            };
+            Arc::clone(&self.sync)
+                .oneshot(Operation::ORMapPushDiff { ctx, payload })
+                .await
         }
 
         /// A hook that writes `key` and returns once the write is applied and
@@ -9621,5 +9743,96 @@ pub(crate) mod tests {
         drop(held);
         assert_eq!(registry.round_epoch("m", ended), None);
         assert_eq!(registry.round_epoch("m", other), Some(Some(1)));
+    }
+    /// TG-SYNC-006 (c): a remove that a device hands back with its push diff
+    /// reaches the clients that have the map open, each new tombstone once; the
+    /// device itself and a repeated push send nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remove_handed_back_reaches_the_followers() {
+        use topgun_core::messages::ServerEventType;
+        const UNSEEN: &str = "1700000000000:0:node-1";
+
+        let rig = follow_rig();
+        rig.write(MapKind::Or, "k", None).await;
+        let (follower, mut follower_rx) = rig.connect();
+        let (device, mut device_rx) = rig.connect();
+        rig.init(MapKind::Or, Some(follower)).await;
+        rig.init(MapKind::Or, Some(device)).await;
+        for push in ["first", "again"] {
+            let entry = ORMapEntry {
+                key: "k".to_string(),
+                records: Vec::new(),
+                tombstones: vec!["tag-k".to_string(), UNSEEN.to_string()],
+            };
+            rig.push(device, entry).await.expect(push);
+        }
+
+        let events = rig.event_payloads(follower, &mut follower_rx).await;
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e.event_type.clone(), e.key.as_str(), e.or_tag.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (ServerEventType::OR_REMOVE, "k", Some("tag-k")),
+                (ServerEventType::OR_REMOVE, "k", Some(UNSEEN)),
+            ],
+            "the removes reach the follower"
+        );
+        assert!(rig.events(device, &mut device_rx).await.is_empty());
+    }
+    /// A push whose write failed after it had changed the memory (TG-OR-009):
+    /// the leaf lists its entry and the root does not have it, so a device in
+    /// sync with the root never asks. The same push once more stores it, and the
+    /// next root differs. For a record and for a remove.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_cut_after_it_changed_memory_is_in_the_root_once_it_is_repeated() {
+        for is_remove in [false, true] {
+            let rig = follow_rig();
+            rig.write(MapKind::Or, "k", None).await;
+            let (device, _device_rx) = rig.connect();
+            let before = rig.init(MapKind::Or, Some(device)).await;
+            let entry = ORMapEntry {
+                key: "k".to_string(),
+                records: if is_remove {
+                    Vec::new()
+                } else {
+                    vec![ORMapRecord {
+                        value: rmpv::Value::from(2),
+                        timestamp: make_timestamp(),
+                        tag: "1700000000000:0:node-1".to_string(),
+                        ttl_ms: None,
+                    }]
+                },
+                tombstones: if is_remove {
+                    vec!["tag-k".to_string()]
+                } else {
+                    Vec::new()
+                },
+            };
+
+            let refuses = &rig.store.refuses_writes;
+            refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+            let cut = rig.push(device, entry.clone()).await;
+            assert!(matches!(cut, Err(OperationError::Internal(_))), "{cut:?}");
+            refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+
+            let root = rig.init(MapKind::Or, Some(device)).await;
+            assert_eq!(root, before, "remove {is_remove}: the root lacks the push");
+            let path = round_leaf_path("k");
+            let leaf = round_bucket(&rig.sync, FOLLOWED, Some(device), &path).await;
+            let leaf = round_leaf(leaf.expect("a leaf"));
+            let listed = (
+                leaf.entries[0].records.len(),
+                leaf.entries[0].tombstones.len(),
+            );
+            let expected = if is_remove { (0, 1) } else { (2, 0) };
+            assert_eq!(listed, expected, "remove {is_remove}: the leaf lists it");
+
+            rig.push(device, entry).await.expect("the push again");
+            let root = rig.init(MapKind::Or, Some(device)).await;
+            assert_ne!(root, before, "remove {is_remove}: the root has the push");
+        }
     }
 }

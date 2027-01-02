@@ -159,10 +159,8 @@ describe('a walk pushes everything the server lacks', () => {
 
       expect(Object.keys(pushes)).toEqual([at]);
       expect(pushes[at]).toHaveLength(1);
-      // The anchor's own leaf is pushed as before when the leaf is walked at all.
-      expect(pushedKeys(pushes[at])).toEqual(
-        [...lost, ...(at.length === 3 ? [ANCHOR] : [])].sort(),
-      );
+      // Not the anchor: both sides hold it, also where its leaf is walked.
+      expect(pushedKeys(pushes[at])).toEqual([...lost].sort());
       for (const key of lost) expect(server.map(MAP).get(key).sort()).toEqual(['one', 'two']);
       expect(server.map(MAP).getMerkleTree().getRootHash()).toBe(map.getMerkleTree().getRootHash());
       expect(await sync()).toEqual({});
@@ -242,6 +240,91 @@ describe('a walk pushes everything the server lacks', () => {
     ]);
     expect(server.map(MAP).get(ANCHOR)).toEqual([]);
   });
+
+  test('a device that pulls a whole map sends none of it back', async () => {
+    const { server, map, sync } = pair();
+    const keys = [...byLeaf.keys()].slice(0, 300).map((path) => byLeaf.get(path)![0]);
+    for (const key of keys) server.map(MAP).apply(key, server.record(`${key} served`));
+    server.tombstone(MAP, keys[0], 'a-removed-tag');
+
+    expect(await sync()).toEqual({});
+    expect(map.allKeys().sort()).toEqual([...keys].sort());
+    expect(map.getMerkleTree().getRootHash()).toBe(server.map(MAP).getMerkleTree().getRootHash());
+  });
+
+  test('a listed key of which the device holds one more record goes whole, its leaf neighbour not', async () => {
+    const { server, map, share, sync } = pair();
+    const [neighbour] = keysSharing(3, ANCHOR, 1);
+    share(ANCHOR, neighbour);
+    map.add(ANCHOR, 'own');
+
+    const pushes = Object.values(await sync()).flat();
+
+    expect(pushes.map((push) => push.payload.entries)).toEqual([
+      [{ key: ANCHOR, records: map.getRecords(ANCHOR), tombstones: [] }],
+    ]);
+    expect(map.getRecords(ANCHOR)).toHaveLength(2);
+    expect(server.map(MAP).get(ANCHOR).sort()).toEqual([`${ANCHOR} shared`, 'own']);
+  });
+
+  /**
+   * A walk of a server whose push was cut after it had changed the memory: the root and the
+   * buckets come from the index, which lacks the change, the leaves from memory, which has it.
+   * A push that is not cut puts its keys into both.
+   */
+  async function walkOverIndex(
+    { server, sent, handler, answer }: ReturnType<typeof pair>,
+    index: ServerModel,
+  ): Promise<Frame[]> {
+    sent.length = 0;
+    handler.sendSyncInit(MAP, 0);
+    const pushes: Frame[] = [];
+    const replies: Frame[] = [index.init(sent.shift(), false)];
+    for (let next = replies.shift(); next; next = replies.shift()) {
+      await answer(next);
+      for (const frame of sent.splice(0)) {
+        if (isPush(frame)) {
+          pushes.push(frame);
+          server.push(frame);
+          index.push(frame);
+          continue;
+        }
+        const reply = index.walk(frame);
+        for (const entry of reply?.payload.entries ?? []) {
+          entry.records = server.map(MAP).getRecords(entry.key);
+          entry.tombstones = [...server.map(MAP).getKeyTombstones(entry.key)];
+        }
+        if (reply) replies.push(reply);
+      }
+    }
+    return pushes;
+  }
+
+  test.each(['record', 'remove'])(
+    'a %s whose push was cut in the server goes again, and the other devices can find it',
+    async (what) => {
+      const both = pair();
+      const { server, map, share } = both;
+      const index = new ServerModel();
+      const [neighbour] = keysSharing(3, ANCHOR, 1);
+      share(ANCHOR, neighbour);
+      for (const key of [ANCHOR, neighbour]) index.map(MAP).apply(key, map.getRecords(key)[0]);
+      if (what === 'record') {
+        server.map(MAP).apply(ANCHOR, map.add(ANCHOR, 'cut'));
+      } else {
+        const [tag] = map.remove(ANCHOR, `${ANCHOR} shared`);
+        server.tombstone(MAP, ANCHOR, tag);
+      }
+      const rootOf = (of: ORMap<string, unknown>) => of.getMerkleTree().getRootHash();
+      expect(rootOf(index.map(MAP))).not.toBe(rootOf(map));
+
+      const pushes = await walkOverIndex(both, index);
+      expect(pushedKeys(pushes)).toEqual([ANCHOR, neighbour].sort());
+      expect(rootOf(index.map(MAP))).toBe(rootOf(map));
+      expect(index.map(MAP).get(ANCHOR)).toHaveLength(what === 'record' ? 2 : 0);
+      expect(await walkOverIndex(both, index)).toEqual([]);
+    },
+  );
 
   test('a full resync pushes nothing', async () => {
     const { map, share, onFullResync, sync } = pair();

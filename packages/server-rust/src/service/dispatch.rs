@@ -13,7 +13,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
 use std::task::{Context, Poll};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore, SemaphorePermit};
 use tower::Service;
 use tracing::info;
 
@@ -22,6 +22,11 @@ use super::operation::{Operation, OperationError, OperationPipeline, OperationRe
 
 /// Operations that ended in a panic of their handler (`TG-DISP-002`).
 pub(crate) const OPERATION_PANICS_TOTAL: &str = "topgun_operation_panics_total";
+
+/// Sync requests that are in the global inbox or with its worker at a time
+/// (`TG-SYNC-006`). The worker runs one operation at a time, so these keep it
+/// busy, and the rest of the inbox stays free for every other request.
+const SYNC_TURNS: usize = 8;
 
 // ---------------------------------------------------------------------------
 // DispatchRequest
@@ -81,6 +86,8 @@ pub struct PartitionDispatcher {
     global_worker: mpsc::Sender<DispatchRequest>,
     /// Number of partition workers (excluding the global worker).
     worker_count: usize,
+    /// The turns of the node's sync requests, [`SYNC_TURNS`] of them.
+    sync_turns: Semaphore,
     /// The enqueue hold and the inbox-order log of this dispatcher.
     #[cfg(test)]
     seam: EnqueueSeam,
@@ -124,9 +131,23 @@ impl PartitionDispatcher {
             workers,
             global_worker: global_tx,
             worker_count,
+            sync_turns: Semaphore::new(SYNC_TURNS),
             #[cfg(test)]
             seam: EnqueueSeam::default(),
         }
+    }
+
+    /// Waits for one of the node's turns for a sync request, first come first
+    /// served. The caller enqueues the request while it holds the turn and
+    /// drops the turn once the worker has answered.
+    ///
+    /// A map's walk is many requests, and the walks of many clients begin at
+    /// once after a restart. Without the wait they fill the inbox, and the
+    /// requests refused there are not only theirs. Nothing bounds the waiters
+    /// here; a connection has at most as many as it has requests in flight.
+    pub(crate) async fn sync_turn(&self) -> Option<SemaphorePermit<'_>> {
+        // Nothing closes the semaphore, so this is never `None`.
+        self.sync_turns.acquire().await.ok()
     }
 
     /// Dispatch an operation to the appropriate worker and await its response.
@@ -920,6 +941,7 @@ mod tests {
             workers: vec![tx.clone()],
             global_worker: global_tx,
             worker_count: 1,
+            sync_turns: Semaphore::new(SYNC_TURNS),
             seam: EnqueueSeam::default(),
         };
 
@@ -995,6 +1017,7 @@ mod tests {
             workers: vec![tx],
             global_worker: global_tx,
             worker_count: 1,
+            sync_turns: Semaphore::new(SYNC_TURNS),
             seam: EnqueueSeam::default(),
         };
 
