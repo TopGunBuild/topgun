@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -25,7 +26,7 @@ use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::StreamExt;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data as OpData, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -50,7 +51,7 @@ use super::auth::{
 use super::decode;
 use super::AppState;
 use crate::network::config::ConnectionConfig;
-use crate::network::connection::{ConnectionHandle, ConnectionId};
+use crate::network::connection::{ConnectionHandle, ConnectionId, ConnectionMetadata};
 use crate::network::delta_stage::{DeltaStage, RegistrationId};
 use crate::network::device_identity::{
     frontier_client_id, guest_credential_key, guest_present_or_mint, DeviceIdentityStore,
@@ -622,6 +623,10 @@ async fn handle_socket(
                     Err(unreadable) => InboundFrame::Unreadable(unreadable),
                 };
                 let op_cost = frame.cost();
+                let sync_request = match &frame {
+                    InboundFrame::Message(msg) => SyncRequest::of(msg),
+                    _ => None,
+                };
                 if let Charge::Refused { .. } = budget.charge(op_cost) {
                     metrics::counter!(METRIC_OP_RATE_REFUSALS_TOTAL, "transport" => "ws")
                         .increment(1);
@@ -629,10 +634,32 @@ async fn handle_socket(
                         "rate limit exceeded for {:?} (op_cost={}); backing off",
                         conn_id, op_cost
                     );
+                    let code = OperationError::Overloaded.wire_code();
+                    let message = "rate limit exceeded, slow down".to_string();
+                    if let Some(request) = sync_request {
+                        // The client waits for an answer to this request and
+                        // repeats it only when told of the refusal, so this one
+                        // is never dropped (TG-SYNC-006). Reading stops until
+                        // the client takes what is queued for it.
+                        let refusal = request.failed(code, message);
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                debug!("connection {:?} reaped (idle/half-open)", conn_id);
+                                break;
+                            }
+                            () = &mut expiry, if deadline.is_some() => {
+                                close_expired(&handle, conn_id);
+                                break;
+                            }
+                            () = send_frame(&refusal, &handle.tx) => {}
+                        }
+                        continue;
+                    }
                     let err_msg = TopGunMessage::Error {
                         payload: ErrorPayload {
-                            code: 429,
-                            message: "rate limit exceeded, slow down".to_string(),
+                            code,
+                            message,
                             details: None,
                         },
                     };
@@ -733,14 +760,13 @@ async fn handle_socket(
                     let (done, admitted) = oneshot::channel();
                     let subscribes = FrameSubscribes {
                         slots: subscribe_slots.clone(),
-                        cancel: cancel.clone(),
                         remaining: query_messages,
                         done: Some(done),
                     };
                     (Some(subscribes), Some(admitted))
                 };
 
-                let tx = handle.tx.clone();
+                let conn = FrameConnection::of(&handle);
                 let op_service = state.operation_service.clone();
                 let dispatcher = state.dispatcher.clone();
                 let principal_clone = principal.clone();
@@ -748,11 +774,10 @@ async fn handle_socket(
                 tokio::spawn(async move {
                     dispatch_message(
                         frame,
-                        conn_id,
+                        conn,
                         principal_clone,
                         op_service,
                         dispatcher,
-                        tx,
                         subscribes,
                     )
                     .await;
@@ -1487,8 +1512,6 @@ fn is_counted_query_message(msg: &TopGunMessage) -> bool {
 struct FrameSubscribes {
     /// The connection's subscribe slots.
     slots: Arc<Semaphore>,
-    /// The connection's token: a slot wait ends when it is cancelled.
-    cancel: CancellationToken,
     /// The frame's counted messages not yet enqueued or refused.
     remaining: usize,
     /// Dropped once `remaining` reaches zero, which wakes the read loop.
@@ -1506,6 +1529,90 @@ impl FrameSubscribes {
     }
 }
 
+/// The connection a frame came in on, as the dispatch of the frame needs it.
+struct FrameConnection {
+    id: ConnectionId,
+    /// Where the answers go.
+    tx: mpsc::Sender<OutboundMessage>,
+    /// A wait for a subscribe slot or a sync turn ends when it is cancelled.
+    cancel: CancellationToken,
+    metadata: Arc<RwLock<ConnectionMetadata>>,
+}
+
+impl FrameConnection {
+    fn of(handle: &ConnectionHandle) -> Self {
+        Self {
+            id: handle.id,
+            tx: handle.tx.clone(),
+            cancel: handle.cancel.clone(),
+            metadata: Arc::clone(&handle.metadata),
+        }
+    }
+
+    /// A connection that is in no registry.
+    #[cfg(test)]
+    fn test(id: ConnectionId, tx: &mpsc::Sender<OutboundMessage>) -> Self {
+        Self {
+            id,
+            tx: tx.clone(),
+            cancel: CancellationToken::new(),
+            metadata: Arc::default(),
+        }
+    }
+}
+
+/// A request of a map's sync walk, as the `ERROR` that answers its failure
+/// names it: the client repeats it, or gives it up, by this name (TG-SYNC-006).
+#[derive(Debug)]
+struct SyncRequest {
+    /// The request's `type` on the wire.
+    kind: &'static str,
+    map_name: String,
+    /// The path of a bucket request.
+    path: Option<String>,
+}
+
+impl SyncRequest {
+    fn of(msg: &TopGunMessage) -> Option<Self> {
+        let (kind, map_name, path) = match msg {
+            TopGunMessage::SyncInit(init) => ("SYNC_INIT", &init.map_name, None),
+            TopGunMessage::ORMapSyncInit(init) => ("ORMAP_SYNC_INIT", &init.map_name, None),
+            TopGunMessage::MerkleReqBucket(req) => (
+                "MERKLE_REQ_BUCKET",
+                &req.payload.map_name,
+                Some(&req.payload.path),
+            ),
+            TopGunMessage::ORMapMerkleReqBucket(req) => (
+                "ORMAP_MERKLE_REQ_BUCKET",
+                &req.payload.map_name,
+                Some(&req.payload.path),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            map_name: map_name.clone(),
+            path: path.cloned(),
+        })
+    }
+
+    /// The `ERROR` that answers this request.
+    fn failed(self, code: u32, message: String) -> TopGunMessage {
+        let mut details = vec![
+            ("type".into(), self.kind.into()),
+            ("mapName".into(), self.map_name.into()),
+        ];
+        details.extend(self.path.map(|path| ("path".into(), path.into())));
+        TopGunMessage::Error {
+            payload: ErrorPayload {
+                code,
+                message,
+                details: Some(rmpv::Value::Map(details)),
+            },
+        }
+    }
+}
+
 /// Dispatches one deserialized frame through the operation pipeline.
 ///
 /// Takes owned Arc and Sender so this function can be moved into a
@@ -1517,17 +1624,16 @@ impl FrameSubscribes {
 /// which routes a message and answers it.
 async fn dispatch_message(
     frame: InboundFrame,
-    conn_id: ConnectionId,
+    conn: FrameConnection,
     principal: Option<Principal>,
     operation_service: Option<Arc<OperationService>>,
     dispatcher: Option<Arc<PartitionDispatcher>>,
-    tx: mpsc::Sender<OutboundMessage>,
     mut subscribes: Option<FrameSubscribes>,
 ) {
     let (Some(classify_svc), Some(dispatcher)) = (operation_service, dispatcher) else {
         debug!(
             "dispatcher not configured, dropping message from {:?}",
-            conn_id
+            conn.id
         );
         return;
     };
@@ -1536,26 +1642,24 @@ async fn dispatch_message(
         InboundFrame::Envelope(envelope) => {
             dispatch_envelope(
                 envelope,
-                conn_id,
+                &conn,
                 principal,
                 &classify_svc,
                 &dispatcher,
-                &tx,
                 subscribes.as_mut(),
             )
             .await;
         }
         InboundFrame::Unreadable(unreadable) => {
-            send_frame(&unreadable.answer(), &tx).await;
+            send_frame(&unreadable.answer(), &conn.tx).await;
         }
         InboundFrame::Message(tg_msg) => {
             dispatch_one_message(
                 tg_msg,
-                conn_id,
+                &conn,
                 principal,
                 &classify_svc,
                 &dispatcher,
-                &tx,
                 subscribes.as_mut(),
             )
             .await;
@@ -1571,22 +1675,24 @@ async fn dispatch_message(
 /// to and the answer cannot depend on which caller that was.
 ///
 /// With `subscribes`, a `QUERY_SUB` first waits for one of its connection's
-/// subscribe slots; without, it is admitted against the node's bound alone.
-/// Returns `true` only when that wait ended because the connection's token was
-/// cancelled: the message was then neither dispatched nor answered.
+/// subscribe slots; without, it is admitted against the node's bound alone. A
+/// sync request first waits for one of the node's turns. Returns `true` only
+/// when such a wait ended because the connection's token was cancelled: the
+/// message was then neither dispatched nor answered.
 #[expect(
     clippy::too_many_lines,
     reason = "every answer a message can get is decided in this one place"
 )]
 async fn dispatch_one_message(
     tg_msg: TopGunMessage,
-    conn_id: ConnectionId,
+    conn: &FrameConnection,
     principal: Option<Principal>,
     classify_svc: &OperationService,
     dispatcher: &Arc<PartitionDispatcher>,
-    tx: &mpsc::Sender<OutboundMessage>,
     mut subscribes: Option<&mut FrameSubscribes>,
 ) -> bool {
+    let (conn_id, tx) = (conn.id, &conn.tx);
+
     // Intercept OpBatch messages before generic classify/dispatch.
     // Split by partition so each sub-batch runs on a dedicated partition worker
     // rather than serializing all ops on the single global worker.
@@ -1600,12 +1706,32 @@ async fn dispatch_one_message(
     // started no task (TG-LIVE-006).
     let slot = match (&tg_msg, subscribes.as_deref_mut()) {
         (TopGunMessage::QuerySub(_), Some(frame)) => {
-            match acquire_subscribe_slot(&frame.slots, &frame.cancel).await {
+            match acquire_subscribe_slot(&frame.slots, &conn.cancel).await {
                 Some(permit) => Some(SubscribeSlot::new(permit)),
                 None => return true,
             }
         }
         _ => None,
+    };
+
+    // A sync request waits for its turn instead of being refused, so that the
+    // walks of many clients neither lose a part of a map nor fill the global
+    // inbox for every other request (TG-SYNC-006). The turn is held until the
+    // worker has answered.
+    let sync_request = SyncRequest::of(&tg_msg);
+    let turn = if sync_request.is_some() || matches!(tg_msg, TopGunMessage::ORMapPushDiff(_)) {
+        let turn = tokio::select! {
+            biased;
+            () = conn.cancel.cancelled() => return true,
+            turn = dispatcher.sync_turn() => turn,
+        };
+        // A connection with every request in flight is not read, so its `PING`
+        // waits behind its own sync requests. Their turns show that it is
+        // served, and without this the reaper would close a healthy client.
+        conn.metadata.write().await.last_heartbeat = Instant::now();
+        turn
+    } else {
+        None
     };
 
     // A live subscribe sends its snapshot from its own task, which its prefix
@@ -1672,9 +1798,17 @@ async fn dispatch_one_message(
             // A slot the prefix did not take goes back before any answer is
             // sent, so a client that reads its answer finds the slot free.
             drop(slot.as_ref().and_then(SubscribeSlot::take));
+            // So does the turn: a client that does not read its answer never
+            // keeps one from another client.
+            drop(turn);
             match result {
                 Ok(resp) => {
-                    send_operation_response(resp, tx).await;
+                    let sent = send_operation_response(resp, tx).await;
+                    if let (Err(e), Some(request)) = (sent, sync_request) {
+                        warn!(?request, error = %e, "the answer of a sync request cannot be encoded");
+                        let message = "the answer cannot be encoded".to_string();
+                        send_frame(&request.failed(500, message), tx).await;
+                    }
                 }
                 Err(e @ (OperationError::Overloaded | OperationError::Timeout { .. }))
                     if live_query_id.is_some() =>
@@ -1717,6 +1851,16 @@ async fn dispatch_one_message(
                     if let Some(id) = search_id {
                         let error = format!("the search could not be served: {}", e.error_kind());
                         send_frame(&id.failed(error), tx).await;
+                    }
+                }
+                // The client waits for the answer of each request of a map's walk,
+                // and repeats one it is told has failed (TG-SYNC-006).
+                Err(e) if sync_request.is_some() => {
+                    debug!("dispatch error for {:?}: {}", conn_id, e);
+                    if let Some(request) = sync_request {
+                        let message =
+                            format!("the sync request could not be served: {}", e.error_kind());
+                        send_frame(&request.failed(e.wire_code(), message), tx).await;
                     }
                 }
                 Err(OperationError::Overloaded) => {
@@ -2531,11 +2675,10 @@ async fn dispatch_op_batch(
 /// bytes of its own: nothing here walks a framing or decodes an item.
 async fn dispatch_envelope(
     envelope: UnpackedEnvelope,
-    conn_id: ConnectionId,
+    conn: &FrameConnection,
     principal: Option<Principal>,
     classify_svc: &OperationService,
     dispatcher: &Arc<PartitionDispatcher>,
-    tx: &mpsc::Sender<OutboundMessage>,
     mut subscribes: Option<&mut FrameSubscribes>,
 ) {
     let messages = match envelope {
@@ -2548,7 +2691,7 @@ async fn dispatch_envelope(
         UnpackedEnvelope::OverCap { framed_items } => {
             debug!(
                 "batch from {:?} exceeds max inner items ({} > {}); dropping whole frame",
-                conn_id, framed_items, MAX_BATCH_INNER_ITEMS
+                conn.id, framed_items, MAX_BATCH_INNER_ITEMS
             );
             let err = TopGunMessage::Error {
                 payload: ErrorPayload {
@@ -2558,7 +2701,7 @@ async fn dispatch_envelope(
                 },
             };
             if let Ok(bytes) = rmp_serde::to_vec_named(&err) {
-                let _ = tx.send(OutboundMessage::Binary(bytes)).await;
+                let _ = conn.tx.send(OutboundMessage::Binary(bytes)).await;
             }
             return;
         }
@@ -2569,7 +2712,7 @@ async fn dispatch_envelope(
         let inner_msg = match item {
             Ok(msg) => msg,
             Err(unreadable) => {
-                send_frame(&unreadable.answer(), tx).await;
+                send_frame(&unreadable.answer(), &conn.tx).await;
                 continue;
             }
         };
@@ -2578,21 +2721,25 @@ async fn dispatch_envelope(
         // is what makes the answer the same on both paths (TG-DISP-001).
         let cancelled = dispatch_one_message(
             inner_msg,
-            conn_id,
+            conn,
             principal.clone(),
             classify_svc,
             dispatcher,
-            tx,
             subscribes.as_deref_mut(),
         )
         .await;
-        // A cancelled slot wait admits nothing, not even a later subscribe of
-        // the envelope that could take a slot freed meanwhile (TG-LIVE-006).
+        // A cancelled wait admits nothing, not even a later subscribe of the
+        // envelope that could take a slot freed meanwhile (TG-LIVE-006).
         if cancelled {
             break;
         }
     }
 }
+
+/// The text of an `ERROR` answer that a test wants not to encode: no value is
+/// known that the encoder refuses.
+#[cfg(test)]
+const UNENCODABLE: &str = "unencodable";
 
 /// Sends an `OperationResponse` as outbound WebSocket message(s).
 ///
@@ -2606,12 +2753,22 @@ async fn dispatch_envelope(
 /// operation batch and is built only where the ids of the answered operations
 /// are in hand (TG-SYNC-004). A handler-level counter is not such an id, and a
 /// client that received one would retire pending writes the server never applied.
-async fn send_operation_response(resp: OperationResponse, tx: &mpsc::Sender<OutboundMessage>) {
+///
+/// # Errors
+///
+/// The one answer of a `Message` cannot be encoded: nothing was sent.
+async fn send_operation_response(
+    resp: OperationResponse,
+    tx: &mpsc::Sender<OutboundMessage>,
+) -> Result<(), rmp_serde::encode::Error> {
     match resp {
         OperationResponse::Message(msg) => {
-            if let Ok(bytes) = rmp_serde::to_vec_named(&*msg) {
-                let _ = tx.send(OutboundMessage::Binary(bytes)).await;
+            #[cfg(test)]
+            if matches!(&*msg, TopGunMessage::Error { payload } if payload.message == UNENCODABLE) {
+                return Err(rmp_serde::encode::Error::Syntax("injected".to_string()));
             }
+            let bytes = rmp_serde::to_vec_named(&*msg)?;
+            let _ = tx.send(OutboundMessage::Binary(bytes)).await;
         }
         OperationResponse::Messages(msgs) => {
             for msg in msgs {
@@ -2644,6 +2801,7 @@ async fn send_operation_response(resp: OperationResponse, tx: &mpsc::Sender<Outb
             }
         }
     }
+    Ok(())
 }
 
 /// Awaits the outbound task's clean exit, then aborts it if it is wedged.
@@ -6273,7 +6431,8 @@ mod tests {
     async fn ack_response_variant_emits_no_frame() {
         let (tx, rx) = mpsc::channel(8);
 
-        send_operation_response(OperationResponse::Ack { call_id: 7 }, &tx).await;
+        let sent = send_operation_response(OperationResponse::Ack { call_id: 7 }, &tx).await;
+        assert!(sent.is_ok(), "{sent:?}");
         let msgs = queued_messages(tx, rx).await;
 
         assert!(
@@ -6339,11 +6498,10 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         dispatch_one_message(
             msg,
-            fx.conn_id,
+            &FrameConnection::test(fx.conn_id, &tx),
             Some(principal),
             &fx.classify_svc,
             &fx.dispatcher,
-            &tx,
             None,
         )
         .await;
@@ -6374,11 +6532,10 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         dispatch_envelope(
             UnpackedEnvelope::unpack(&batch.data),
-            fx.conn_id,
+            &FrameConnection::test(fx.conn_id, &tx),
             Some(principal),
             &fx.classify_svc,
             &fx.dispatcher,
-            &tx,
             None,
         )
         .await;
@@ -6484,11 +6641,10 @@ mod tests {
         for msg in messages {
             dispatch_one_message(
                 msg,
-                ConnectionId(1),
+                &FrameConnection::test(ConnectionId(1), &tx),
                 Some(fold_principal()),
                 &classify_svc,
                 &dispatcher,
-                &tx,
                 None,
             )
             .await;
@@ -6843,14 +6999,12 @@ mod tests {
         async fn send(&self, msg: TopGunMessage) {
             dispatch_one_message(
                 msg,
-                self.conn.id,
+                &FrameConnection::of(&self.conn),
                 Some(fold_principal()),
                 &self.classify_svc,
                 &self.dispatcher,
-                &self.conn.tx,
                 Some(&mut FrameSubscribes {
                     slots: self.slots.clone(),
-                    cancel: self.conn.cancel.clone(),
                     remaining: 1,
                     done: None,
                 }),
@@ -6930,15 +7084,14 @@ mod tests {
                 Arc::new(ServerConfig::default()),
             );
             let dispatcher = Arc::clone(&fx.dispatcher);
-            let (conn, tx) = (fx.conn.id, fx.conn.tx.clone());
+            let conn = FrameConnection::of(&fx.conn);
             tokio::spawn(async move {
                 dispatch_one_message(
                     query_sub("held", "m", false, None),
-                    conn,
+                    &conn,
                     Some(fold_principal()),
                     &classify_svc,
                     &dispatcher,
-                    &tx,
                     None,
                 )
                 .await;
@@ -8239,14 +8392,12 @@ mod tests {
                 let (done, admitted) = oneshot::channel();
                 let dispatched = dispatch_message(
                     InboundFrame::Message(query_unsub("r")),
-                    fx.conn.id,
+                    FrameConnection::of(&fx.conn),
                     Some(fold_principal()),
                     Some(classify_svc),
                     Some(Arc::clone(&fx.dispatcher)),
-                    fx.conn.tx.clone(),
                     Some(FrameSubscribes {
                         slots: Arc::clone(&fx.slots),
-                        cancel: fx.conn.cancel.clone(),
                         remaining: 1,
                         done: Some(done),
                     }),
@@ -9131,11 +9282,10 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         dispatch_envelope(
             envelope,
-            fx.conn_id,
+            &FrameConnection::test(fx.conn_id, &tx),
             Some(fold_principal()),
             &fx.classify_svc,
             &fx.dispatcher,
-            &tx,
             None,
         )
         .await;
@@ -12652,8 +12802,9 @@ mod close_tests {
     use tokio::sync::watch;
     use topgun_core::messages::{
         AuthMessage, BatchMessage, CounterRequestPayload, JournalSubscribeData, LockRequestPayload,
-        MerkleReqBucketMessage, MerkleReqBucketPayload, ORMapSyncInit, Query, QuerySubMessage,
-        QuerySubPayload, SearchSubPayload, SyncInitMessage, TopicSubPayload,
+        MerkleReqBucketMessage, MerkleReqBucketPayload, ORMapMerkleReqBucket,
+        ORMapMerkleReqBucketPayload, ORMapSyncInit, Query, QuerySubMessage, QuerySubPayload,
+        SearchSubPayload, SyncInitMessage, TopicSubPayload,
     };
     use topgun_core::{SystemClock, Timestamp, HLC};
     use tower::{Service, ServiceExt};
@@ -12665,7 +12816,7 @@ mod close_tests {
     use crate::network::rate_limit::SubjectBudgets;
     use crate::network::NetworkConfig;
     use crate::service::config::ServerConfig;
-    use crate::service::dispatch::DispatchConfig;
+    use crate::service::dispatch::{DispatchConfig, EnqueueKind};
     use crate::service::domain::coordination_lock::{LockOutcome, LockRegistry};
     use crate::service::domain::counter::CounterRegistry;
     use crate::service::domain::index::IndexObserverFactory;
@@ -12702,7 +12853,13 @@ mod close_tests {
         ended: AtomicUsize,
         /// Requests the service behind the gate has served.
         served: AtomicUsize,
+        /// How long the service takes for each request.
+        takes: parking_lot::Mutex<Duration>,
+        /// What answers every request in place of the service, if set.
+        fault: parking_lot::Mutex<Option<Fault>>,
     }
+
+    type Fault = fn() -> Result<OperationResponse, OperationError>;
 
     #[derive(Clone)]
     struct Gated<S> {
@@ -12742,7 +12899,15 @@ mod close_tests {
                 let _end = CountsItsEnd(Arc::clone(&gate));
                 let mut open = gate.open.subscribe();
                 let _ = open.wait_for(|open| *open).await;
-                let result = service.oneshot(op).await;
+                let takes = *gate.takes.lock();
+                if !takes.is_zero() {
+                    tokio::time::sleep(takes).await;
+                }
+                let fault = *gate.fault.lock();
+                let result = match fault {
+                    Some(fault) => fault(),
+                    None => service.oneshot(op).await,
+                };
                 gate.served.fetch_add(1, Ordering::SeqCst);
                 result
             })
@@ -12808,6 +12973,8 @@ mod close_tests {
                 open: watch::channel(true).0,
                 ended: AtomicUsize::new(0),
                 served: AtomicUsize::new(0),
+                takes: parking_lot::Mutex::default(),
+                fault: parking_lot::Mutex::default(),
             });
             let registry = Arc::new(ConnectionRegistry::new());
             let disconnects = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -12948,11 +13115,47 @@ mod close_tests {
         }
 
         async fn connect(&self) -> (Client, ConnectionId) {
+            let others = self.registry.count();
             let (client, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.addr))
                 .await
                 .expect("connect");
-            until("the connection registers", || self.registry.count() == 1).await;
-            (client, self.registry.connections()[0].id)
+            until("the connection registers", || {
+                self.registry.count() == others + 1
+            })
+            .await;
+            let ids = self.registry.connections().into_iter().map(|conn| conn.id);
+            (client, ids.max_by_key(|id| id.0).expect("registered"))
+        }
+
+        /// Spends the whole op budget of `conn`'s caller.
+        async fn spend_budget(&self, conn: ConnectionId) {
+            let handle = self.registry.get(conn).expect("connected");
+            let principal = handle.metadata.read().await.principal.clone();
+            let keys = CallerKeys::for_caller(principal.as_ref(), None);
+            let budget = self.budgets.handle(&keys);
+            while matches!(budget.charge(100), Charge::Allowed) {}
+            while matches!(budget.charge(1), Charge::Allowed) {}
+        }
+
+        /// Fills what the server holds for a client that does not read: its
+        /// socket and then its outbound queue.
+        async fn fill_outbound(&self, conn: ConnectionId) {
+            let handle = self.registry.get(conn).expect("connected");
+            let filled = tokio::time::timeout(BOUND, async {
+                let mut full = 0;
+                while full < 20 {
+                    if handle.try_send(OutboundMessage::Binary(vec![0; 1 << 20])) {
+                        full = 0;
+                    } else {
+                        full += 1;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            });
+            assert!(
+                filled.await.is_ok(),
+                "not within {BOUND:?}: the queue is full"
+            );
         }
 
         /// Sends `messages` with the gate closed and returns once `enqueued` of
@@ -13119,6 +13322,24 @@ mod close_tests {
                 ttl: None,
             },
         }
+    }
+
+    /// The admission with a token that expires in `secs`.
+    fn auth(secs: u64) -> TopGunMessage {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch");
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({ "sub": "user", "exp": now.as_secs() + secs }),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .expect("token");
+        TopGunMessage::Auth(AuthMessage {
+            token,
+            protocol_version: None,
+            device_token: None,
+        })
     }
 
     fn sync_init() -> TopGunMessage {
@@ -13301,10 +13522,16 @@ mod close_tests {
         let server = Server::start(ServerConfig::default()).await;
         let (mut client, conn) = server.connect().await;
         take_lock(&server, &mut client, conn).await;
-        // A `QUERY_SUB` waits for a subscribe slot, which a cancelled
-        // connection does not get, and that ends its envelope.
+        // A `QUERY_SUB` waits for a subscribe slot and a sync request for a
+        // turn, which a cancelled connection does not get, and that ends its
+        // envelope. The first sync init has its turn before the cancel.
         let mut requests = one_of_each();
-        requests.retain(|request| !matches!(request, TopGunMessage::QuerySub(_)));
+        requests.retain(|request| {
+            !matches!(
+                request,
+                TopGunMessage::QuerySub(_) | TopGunMessage::ORMapSyncInit(_)
+            )
+        });
         let mut data = Vec::new();
         for request in &requests {
             let item = rmp_serde::to_vec_named(request).expect("encodes");
@@ -13384,21 +13611,7 @@ mod close_tests {
         let server =
             Server::start_with(ServerConfig::default(), network, Some(SECRET.to_string())).await;
         let (mut client, conn) = server.connect().await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch");
-        let token = jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &serde_json::json!({ "sub": "user", "exp": now.as_secs() + 10 }),
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-        )
-        .expect("token");
-        let auth = TopGunMessage::Auth(AuthMessage {
-            token,
-            protocol_version: None,
-            device_token: None,
-        });
-        send(&mut client, &auth).await;
+        send(&mut client, &auth(10)).await;
         take_lock(&server, &mut client, conn).await;
         let held = server.wait_for_a_permit(&mut client).await;
 
@@ -13499,5 +13712,297 @@ mod close_tests {
         server.teardown_over().await;
         assert_eq!(*server.disconnects.lock(), vec![conn]);
         assert_eq!(server.left(conn).await, Vec::<&str>::new());
+    }
+    // -- Every sync request is served or named (TG-SYNC-006) --
+
+    /// The four requests of a map's walk, each with the `details` that name it.
+    fn walk_requests() -> Vec<(TopGunMessage, rmpv::Value)> {
+        let named = |kind: &str, map: &str, path: Option<&str>| {
+            let mut details = vec![("type".into(), kind.into()), ("mapName".into(), map.into())];
+            details.extend(path.map(|path| ("path".into(), path.into())));
+            rmpv::Value::Map(details)
+        };
+        let (map_name, path) = ("m".to_string(), "a1".to_string());
+        let or_bucket = TopGunMessage::ORMapMerkleReqBucket(ORMapMerkleReqBucket {
+            payload: ORMapMerkleReqBucketPayload {
+                map_name: map_name.clone(),
+                path: path.clone(),
+            },
+        });
+        let bucket = TopGunMessage::MerkleReqBucket(MerkleReqBucketMessage {
+            payload: MerkleReqBucketPayload { map_name, path },
+        });
+        vec![
+            (sync_init(), named("SYNC_INIT", "m", None)),
+            (or_sync_init(), named("ORMAP_SYNC_INIT", "o", None)),
+            (bucket, named("MERKLE_REQ_BUCKET", "m", Some("a1"))),
+            (or_bucket, named("ORMAP_MERKLE_REQ_BUCKET", "m", Some("a1"))),
+        ]
+    }
+
+    /// The next frame `client` can read for which `pick` has something. Fails
+    /// naming `what` after [`BOUND`].
+    async fn read_until<T>(
+        client: &mut Client,
+        what: &str,
+        pick: impl Fn(TopGunMessage) -> Option<T>,
+    ) -> T {
+        let picked = tokio::time::timeout(BOUND, async {
+            loop {
+                let frame = client.next().await.expect("the socket is open");
+                let Message::Binary(bytes) = frame.expect("a frame") else {
+                    continue;
+                };
+                // What `fill_outbound` sends is no message.
+                if let Some(picked) = rmp_serde::from_slice(&bytes).ok().and_then(&pick) {
+                    return picked;
+                }
+            }
+        })
+        .await;
+        picked.unwrap_or_else(|_| panic!("not within {BOUND:?}: {what}"))
+    }
+
+    fn error_of(message: TopGunMessage) -> Option<ErrorPayload> {
+        match message {
+            TopGunMessage::Error { payload } => Some(payload),
+            _ => None,
+        }
+    }
+
+    /// An answer whose encoding fails.
+    fn unencodable() -> OperationResponse {
+        OperationResponse::Message(Box::new(TopGunMessage::Error {
+            payload: ErrorPayload {
+                code: 0,
+                message: UNENCODABLE.to_string(),
+                details: None,
+            },
+        }))
+    }
+
+    /// A walk request that fails is answered with an `ERROR` that names it, so
+    /// the client can send it again: on a timeout, a store error, a denied map,
+    /// a refusal of the worker and an answer that cannot be encoded.
+    #[tokio::test]
+    async fn every_failed_sync_request_is_named() {
+        let faults: [(&str, u32, Option<Fault>); 5] = [
+            ("timeout", 504, None),
+            (
+                "store error",
+                500,
+                Some(|| Err(OperationError::Internal(anyhow::anyhow!("a secret path")))),
+            ),
+            (
+                "denied",
+                403,
+                Some(|| {
+                    Err(OperationError::Forbidden {
+                        map_name: "m".to_string(),
+                    })
+                }),
+            ),
+            ("overloaded", 429, Some(|| Err(OperationError::Overloaded))),
+            ("unencodable", 500, Some(|| Ok(unencodable()))),
+        ];
+        for (case, code, fault) in faults {
+            let server = Server::start(ServerConfig {
+                default_operation_timeout_ms: 300,
+                ..ServerConfig::default()
+            })
+            .await;
+            let (mut client, _) = server.connect().await;
+            server.gate.open.send_replace(fault.is_some());
+            *server.gate.fault.lock() = fault;
+            for (request, name) in walk_requests() {
+                send(&mut client, &request).await;
+                let what = format!("the error of {name} on {case}");
+                let error = read_until(&mut client, &what, error_of).await;
+                assert_eq!(error.code, code, "{case}, {name}");
+                assert_eq!(error.details, Some(name), "{case}");
+                assert!(!error.message.contains("secret"), "{}", error.message);
+            }
+        }
+    }
+
+    /// A walk request the op budget refuses is named too.
+    #[tokio::test]
+    async fn a_sync_request_over_the_op_budget_is_named() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        for (request, name) in walk_requests() {
+            server.spend_budget(conn).await;
+            send(&mut client, &request).await;
+            let error = read_until(&mut client, "the budget's refusal", error_of).await;
+            assert_eq!((error.code, error.details), (429, Some(name)));
+        }
+    }
+
+    /// The named refusal of the op budget waits for a place in a full outbound
+    /// queue: dropped, the client would wait for its answer for ever.
+    #[tokio::test]
+    async fn a_named_refusal_waits_for_a_place_in_a_full_queue() {
+        let server = Server::start_with(ServerConfig::default(), short_queue(), None).await;
+        let (mut client, conn) = server.connect().await;
+        server.fill_outbound(conn).await;
+        server.spend_budget(conn).await;
+        let (request, name) = walk_requests().remove(2);
+        send(&mut client, &request).await;
+        // Long enough for the read loop to have met the full queue.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let error = read_until(&mut client, "the named refusal", error_of).await;
+        assert_eq!((error.code, error.details), (429, Some(name)));
+    }
+
+    /// The wait above ends with the connection: at its cancel, and at the
+    /// expiry of its token, which nothing else watches meanwhile.
+    #[tokio::test]
+    async fn a_named_refusal_that_finds_no_place_ends_with_the_connection() {
+        for is_cancelled in [true, false] {
+            let server =
+                Server::start_with(ServerConfig::default(), short_queue(), Some(SECRET.into()))
+                    .await;
+            let (mut client, conn) = server.connect().await;
+            let lives = if is_cancelled { 3_600 } else { 4 };
+            send(&mut client, &auth(lives)).await;
+            take_lock(&server, &mut client, conn).await;
+            server.fill_outbound(conn).await;
+            server.spend_budget(conn).await;
+            send(&mut client, &sync_init()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(server.registry.count(), 1, "the client only does not read");
+
+            if is_cancelled {
+                server.registry.connections()[0].cancel();
+            }
+            server.lock_is_free("held").await;
+            server.teardown_over().await;
+        }
+    }
+
+    /// An outbound queue a test can fill, and tokens with no leeway.
+    fn short_queue() -> NetworkConfig {
+        let mut network = NetworkConfig {
+            jwt_clock_skew_secs: 0,
+            ..NetworkConfig::default()
+        };
+        network.connection.outbound_channel_capacity = 4;
+        network
+    }
+
+    /// More walk requests than the global inbox holds are all served, and a
+    /// request of another client still finds room in it.
+    #[tokio::test]
+    async fn a_storm_of_sync_requests_refuses_nobody() {
+        let server = Server::start(ServerConfig::default()).await;
+        server.gate.open.send_replace(false);
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let (mut client, _) = server.connect().await;
+            for _ in 0..MAX_IN_FLIGHT {
+                send(&mut client, &sync_init()).await;
+            }
+            clients.push(client);
+        }
+        // Long enough for every request to be in the inbox or waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (mut other, _) = server.connect().await;
+        send(&mut other, &lock("other")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let in_inbox = server.dispatcher.test_enqueue_log().len();
+        server.gate.open.send_replace(true);
+
+        let answer = |message| match message {
+            TopGunMessage::SyncRespRoot(_) | TopGunMessage::LockGranted { .. } => Some(None),
+            other => error_of(other).map(|error| Some(error.code)),
+        };
+        let refused = read_until(&mut other, "the other client's answer", answer).await;
+        assert_eq!(refused, None, "the other client is served");
+        for client in &mut clients {
+            for _ in 0..MAX_IN_FLIGHT {
+                let refused = read_until(client, "a root", answer).await;
+                assert_eq!(refused, None, "every walk request is served");
+            }
+        }
+        assert_eq!(in_inbox, 9, "eight turns and the other client's request");
+    }
+
+    /// A wait for a turn ends with its connection, and its request never runs.
+    #[tokio::test]
+    async fn a_wait_for_a_turn_ends_with_the_connection() {
+        let server = Server::start(ServerConfig::default()).await;
+        let (mut client, conn) = server.connect().await;
+        server.hold(&mut client, &vec![sync_init(); 20], 8).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        server.registry.connections()[0].cancel();
+        until("the connection is released", || {
+            server.registry.get(conn).is_none()
+        })
+        .await;
+        server.let_run(8).await;
+        server.teardown_over().await;
+        assert_eq!(
+            server.dispatcher.test_enqueue_log().len(),
+            8,
+            "no request of a dead connection takes a turn"
+        );
+    }
+
+    /// Two clients whose own sync requests keep their `PING` unread for more
+    /// than twice the idle limit are not reaped: each gets a turn well within
+    /// it, and a turn is as good a sign of life as the `PING`.
+    #[tokio::test]
+    async fn a_turn_counts_as_a_sign_of_life() {
+        const IDLE: Duration = Duration::from_secs(2);
+        let server = Server::start(ServerConfig::default()).await;
+        *server.gate.takes.lock() = Duration::from_millis(50);
+        let (mut one, _) = server.connect().await;
+        let (mut two, _) = server.connect().await;
+        let begun = std::time::Instant::now();
+        for _ in 0..95 {
+            send(&mut one, &sync_init()).await;
+            send(&mut two, &sync_init()).await;
+        }
+        let ping = TopGunMessage::Ping(topgun_core::messages::PingData { timestamp: 1 });
+        send(&mut one, &ping).await;
+        send(&mut two, &ping).await;
+
+        let pings = || {
+            let log = server.dispatcher.test_enqueue_log();
+            log.iter().filter(|op| op.kind == EnqueueKind::Ping).count()
+        };
+        let read = tokio::time::timeout(BOUND * 2, async {
+            while pings() < 2 {
+                let reaped =
+                    crate::network::reaper::reap_stale_once(&server.registry, IDLE, BOUND).await;
+                assert_eq!(reaped, 0, "a client that is served is reaped");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(read.await.is_ok(), "not in time: both PINGs are read");
+        assert!(begun.elapsed() > IDLE * 5 / 2, "fixture: they waited");
+    }
+
+    /// A client that does not read its answers holds no turn: with more of them
+    /// stuck than there are turns, another client's walk goes on.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_holds_no_turn() {
+        let server = Server::start_with(ServerConfig::default(), short_queue(), None).await;
+        let (mut slow, slow_conn) = server.connect().await;
+        server.fill_outbound(slow_conn).await;
+        for _ in 0..20 {
+            send(&mut slow, &sync_init()).await;
+        }
+        until("the worker has answered the slow client", || {
+            server.gate.served.load(Ordering::SeqCst) >= 8
+        })
+        .await;
+
+        let (mut other, _) = server.connect().await;
+        send(&mut other, &sync_init()).await;
+        let is_root = |message| matches!(message, TopGunMessage::SyncRespRoot(_)).then_some(());
+        read_until(&mut other, "the other client's root", is_root).await;
     }
 }
