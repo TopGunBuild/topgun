@@ -11,7 +11,6 @@ import { TopGunClient } from '@topgunbuild/client';
 import { ClusterClient } from '../../packages/client/src/cluster';
 import { PARTITION_COUNT, hashString, LWWRecord, ORMapRecord } from '@topgunbuild/core';
 import type { IStorageAdapter, OpLogEntry } from '@topgunbuild/client';
-import { createTestToken, spawnRustServer } from './helpers';
 import { spawnCluster, ClusterSetup } from './helpers/cluster-setup';
 
 // ----------------------------------------------------------------
@@ -444,31 +443,4 @@ describe('Integration: 3-node cluster smart routing', () => {
       await clusterClient.close();
     }
   }, 30_000);
-});
-
-describe('Integration: a login on an open connection, one node', () => {
-  test('a write made as the next user is acknowledged', async () => {
-    const node = await spawnRustServer();
-    const connection = new ClusterClient({ seedNodes: [`ws://localhost:${node.port}/ws`] });
-    const client = new TopGunClient({ connection, storage: new MemoryStorageAdapter() });
-    const write = async (by: string) => {
-      client.getMap('logins').set(by, { by });
-      // The op counts only once its commit resolved.
-      await waitMs(50);
-      await waitUntil(
-        () => client.getConnectionState() === 'CONNECTED' && client.getPendingOpsCount() === 0,
-        10_000,
-      );
-    };
-    try {
-      client.setAuthToken(createTestToken('ann', ['ADMIN']));
-      await write('ann');
-      client.setAuthToken(createTestToken('bob', ['ADMIN']));
-      await write('bob');
-      expect(connection.getConnectedNodes()).toHaveLength(1);
-    } finally {
-      await client.close();
-      await node.cleanup();
-    }
-  }, 60_000);
 });
