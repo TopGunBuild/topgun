@@ -30,7 +30,6 @@ function clientOver(options: {
   refusing?: string[];
 }) {
   const client = new ClusterClient({
-    enabled: true,
     seedNodes: ['ws://localhost:9001'],
     routingMode: options.routingMode,
   });

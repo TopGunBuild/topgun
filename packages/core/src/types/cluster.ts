@@ -95,8 +95,6 @@ export type RoutingError = NotOwnerError | StaleMapError;
 // ============================================
 
 export interface ConnectionPoolConfig {
-  /** Maximum connections per node (default: 1) */
-  maxConnectionsPerNode: number;
   /** Connection timeout in ms (default: 5000) */
   connectionTimeoutMs: number;
   /** Health check interval in ms (default: 10000) */
@@ -110,7 +108,6 @@ export interface ConnectionPoolConfig {
 }
 
 export const DEFAULT_CONNECTION_POOL_CONFIG: ConnectionPoolConfig = {
-  maxConnectionsPerNode: 1,
   connectionTimeoutMs: 5000,
   healthCheckIntervalMs: 10000,
   reconnectDelayMs: 1000,
@@ -157,12 +154,10 @@ export const DEFAULT_CIRCUIT_BREAKER_CONFIG: CircuitBreakerConfig = {
 };
 
 export interface ClusterClientConfig {
-  /** Enable cluster mode */
-  enabled: boolean;
   /** Initial seed nodes to connect to */
   seedNodes: string[];
-  /** Routing mode: 'direct' routes to owner, 'forward' uses server forwarding */
-  routingMode: 'direct' | 'forward';
+  /** 'direct' (default) sends a write to the owner of its key, 'forward' sends all to one node */
+  routingMode?: 'direct' | 'forward';
   /** Connection pool configuration */
   connectionPool?: Partial<ConnectionPoolConfig>;
   /** Partition router configuration */

@@ -49,7 +49,6 @@ export async function handleStats(rawArgs: unknown, ctx: ToolContext): Promise<M
     const stats: {
       connection: {
         state: string;
-        isCluster: boolean;
         pendingOps: number;
         backpressurePaused: boolean;
       };
@@ -61,29 +60,14 @@ export async function handleStats(rawArgs: unknown, ctx: ToolContext): Promise<M
         // Server could not be reached for this map's record count.
         unreachable: boolean;
       }>;
-      cluster?: {
-        nodes: string[];
-        partitionMapVersion: number;
-        routingActive: boolean;
-      };
     } = {
       connection: {
         state: ctx.client.getConnectionState(),
-        isCluster: ctx.client.isCluster(),
         pendingOps: ctx.client.getPendingOpsCount(),
         backpressurePaused: ctx.client.isBackpressurePaused(),
       },
       maps: [],
     };
-
-    // Add cluster info if in cluster mode
-    if (ctx.client.isCluster()) {
-      stats.cluster = {
-        nodes: ctx.client.getConnectedNodes(),
-        partitionMapVersion: ctx.client.getPartitionMapVersion(),
-        routingActive: ctx.client.isRoutingActive(),
-      };
-    }
 
     // Get map stats from the SERVER (settled, authoritative) rather than the MCP
     // process's local replica, which is empty for any data this process did not
@@ -111,16 +95,8 @@ export async function handleStats(rawArgs: unknown, ctx: ToolContext): Promise<M
     const connectionInfo =
       `Connection Status:\n` +
       `  - State: ${stats.connection.state}\n` +
-      `  - Mode: ${stats.connection.isCluster ? 'Cluster' : 'Single Server'}\n` +
       `  - Pending Operations: ${stats.connection.pendingOps}\n` +
       `  - Backpressure Paused: ${stats.connection.backpressurePaused}`;
-
-    const clusterInfo = stats.cluster
-      ? `\n\nCluster Info:\n` +
-        `  - Connected Nodes: ${stats.cluster.nodes.length > 0 ? stats.cluster.nodes.join(', ') : 'none'}\n` +
-        `  - Partition Map Version: ${stats.cluster.partitionMapVersion}\n` +
-        `  - Routing Active: ${stats.cluster.routingActive}`
-      : '';
 
     const mapInfo =
       stats.maps.length > 0
@@ -141,7 +117,7 @@ export async function handleStats(rawArgs: unknown, ctx: ToolContext): Promise<M
       content: [
         {
           type: 'text',
-          text: `TopGun Statistics:\n\n${connectionInfo}${clusterInfo}${mapInfo}`,
+          text: `TopGun Statistics:\n\n${connectionInfo}${mapInfo}`,
         },
       ],
     };

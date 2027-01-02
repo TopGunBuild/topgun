@@ -13,6 +13,7 @@
  */
 import { HLC, serialize } from '@topgunbuild/core';
 import { TopGunClient } from '../../TopGunClient';
+import { ClusterClient } from '../../cluster';
 import { HttpSyncProvider } from '../../connection/HttpSyncProvider';
 import { SyncState } from '../../SyncState';
 import type { IStorageAdapter, OpLogEntry, StorageMutation } from '../../IStorageAdapter';
@@ -164,7 +165,9 @@ async function main(): Promise<void> {
     // Cluster mode: health check, periodic partition-map refresh, per-node reconnect.
     case 'cluster': {
       const client = new TopGunClient({
-        cluster: { seeds: ['ws://mock-a.invalid', 'ws://mock-b.invalid'] },
+        connection: new ClusterClient({
+          seedNodes: ['ws://mock-a.invalid', 'ws://mock-b.invalid'],
+        }),
         storage: new MemoryStorage(),
       });
       void client;

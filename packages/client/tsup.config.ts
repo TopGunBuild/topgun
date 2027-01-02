@@ -7,12 +7,14 @@ const esbuild = createRequire(require.resolve('tsup'))('esbuild');
 
 // Only what the entry point reaches is published: some modules, and the tests of
 // them, are kept in the repository without being part of the package.
+const ENTRIES = ['src/index.ts', 'src/cluster/index.ts'];
 const { metafile } = await esbuild.build({
-  entryPoints: ['src/index.ts'],
+  entryPoints: ENTRIES,
   bundle: true,
   packages: 'external',
   metafile: true,
   write: false,
+  outdir: 'dist',
 });
 
 export default defineConfig({
@@ -25,9 +27,9 @@ export default defineConfig({
   esbuildOptions(options, { format }) {
     // `require` loads everything anyway, and without shared chunks every entry
     // would carry its own copy of what it imports.
-    if (format === 'cjs') options.entryPoints = ['src/index.ts'];
+    if (format === 'cjs') options.entryPoints = ENTRIES;
   },
-  dts: { entry: 'src/index.ts' },
+  dts: { entry: ENTRIES },
   clean: true,
   sourcemap: true,
 });

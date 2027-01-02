@@ -8,6 +8,7 @@ import { SingleServerProvider } from '../connection/SingleServerProvider';
 import { SyncEngine } from '../SyncEngine';
 import type { SyncState } from '../SyncState';
 import { TopGunClient } from '../TopGunClient';
+import type { TopGunClientConfig } from '../TopGunClient';
 import type { IConnectionProvider } from '../types';
 import { logger } from '../utils/logger';
 import { Disk, Storage, Wire } from './helpers/orMapHarness';
@@ -107,6 +108,15 @@ async function connected() {
   return { client, states };
 }
 
+function throwsBeforeAnythingIsBegun(config: Partial<TopGunClientConfig>, message: string) {
+  const storage = new Storage(new Disk());
+  const initialize = jest.spyOn(storage, 'initialize');
+  expect(() => new TopGunClient({ storage, ...config })).toThrow(message);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(FakeSocket.all).toEqual([]);
+  expect(jest.getTimerCount()).toBe(0);
+}
+
 /** How a promise ended, or that it did not. */
 function outcome(promise: Promise<unknown>) {
   const seen = { value: 'pending' as unknown };
@@ -147,16 +157,20 @@ describe('a client without a server', () => {
   it.each([
     ['an empty', { serverUrl: '' }],
     ['a blank', { serverUrl: ' \t' }],
-    ['an empty', { serverUrl: '', cluster: { seeds: ['ws://node'] } }],
+    ['an empty', { serverUrl: '', cluster: { seeds: ['ws://node'] } as never }],
   ])('is not what %s `serverUrl` makes: %j throws before anything is begun', (_name, config) => {
-    const storage = new Storage(new Disk());
-    const initialize = jest.spyOn(storage, 'initialize');
-    expect(() => new TopGunClient({ storage, ...config })).toThrow(
+    throwsBeforeAnythingIsBegun(
+      config,
       '`serverUrl` is empty: set it, or leave it out for a client without a server',
     );
-    expect(initialize).not.toHaveBeenCalled();
-    expect(FakeSocket.all).toEqual([]);
-    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('is not what the removed `cluster` makes: it throws and says what to write', () => {
+    // A caller without types: ignored, the option would leave a client that never syncs.
+    throwsBeforeAnythingIsBegun(
+      { cluster: { seeds: ['ws://node'] } as never },
+      "`cluster` was removed in 3.0.0. Write: import { ClusterClient } from '@topgunbuild/client/cluster'; new TopGunClient({ connection: new ClusterClient({ seedNodes: [...] }), ... })",
+    );
   });
 
   it('is INITIAL again after resetConnection()', () => {

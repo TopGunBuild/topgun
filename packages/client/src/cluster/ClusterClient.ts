@@ -61,6 +61,9 @@ export interface RoutingMetrics {
   totalRoutes: number;
 }
 
+/** One warning for each load of the module, however many clients are made. */
+let warned = false;
+
 export type ClusterRoutingMode = 'direct' | 'forward';
 
 /**
@@ -98,7 +101,14 @@ export class ClusterClient implements IConnectionProvider {
   private static readonly PARTITION_MAP_REQUEST_DEBOUNCE_MS = 500;
 
   constructor(config: ClusterClientConfig) {
-    this.config = config;
+    if (!config.seedNodes?.length) throw new Error('ClusterClient needs at least one seed node');
+    this.config = { ...config, routingMode: config.routingMode ?? 'direct' };
+    if (!warned) {
+      warned = true;
+      logger.warn(
+        'Cluster mode is experimental: see https://topgun.build/docs/reference/client#cluster-mode for what it does not do yet',
+      );
+    }
 
     // Initialize circuit breaker config
     this.circuitBreakerConfig = {
@@ -116,7 +126,7 @@ export class ClusterClient implements IConnectionProvider {
     // Initialize partition router
     const routerConfig: PartitionRouterConfig = {
       ...DEFAULT_PARTITION_ROUTER_CONFIG,
-      fallbackMode: config.routingMode === 'direct' ? 'error' : 'forward',
+      fallbackMode: this.config.routingMode === 'direct' ? 'error' : 'forward',
       ...config.routing,
     };
     this.partitionRouter = new PartitionRouter(this.connectionPool, routerConfig);
@@ -715,18 +725,20 @@ export class ClusterClient implements IConnectionProvider {
   }
 
   // ============================================
-  // Internal Access for TopGunClient
+  // Internal Access for Tests
   // ============================================
 
   /**
-   * Get the connection pool (for internal use)
+   * Get the connection pool
+   * @internal
    */
   public getConnectionPool(): ConnectionPool {
     return this.connectionPool;
   }
 
   /**
-   * Get the partition router (for internal use)
+   * Get the partition router
+   * @internal
    */
   public getPartitionRouter(): PartitionRouter {
     return this.partitionRouter;
