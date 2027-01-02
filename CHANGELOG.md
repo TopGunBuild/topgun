@@ -62,10 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ever for one event.
 - **Removed (breaking, client, react): `fromSequence` of a journal subscription and
   `getLatestSequence()`,** from `getEventJournal()` and `useEventJournal`. Neither did what its name says:
-  no server read `fromSequence`, and `getLatestSequence()` gave the oldest number the server still held.
-  For events from now on, subscribe. For those you missed, call `readFrom(last.sequence, limit)` with the
-  last event you saw; [the client reference](https://topgun.build/docs/reference/client#after-a-reconnect)
-  has the code.
+  no server since 0.12 reads `fromSequence`, and `getLatestSequence()` gave the oldest number the server
+  still held. For events from now on, subscribe. For those you missed, call `readFrom(last.sequence, limit)`
+  with the last event you saw. The answer begins with that event and is not filtered: skip the first one,
+  and apply your `mapName` and `types` again.
+  [The client reference](https://topgun.build/docs/reference/client#after-a-reconnect) has the code.
 - **Fixed (client and server): a map you open holds what the server has, and gets every change
   (`TG-SYNC-006`).** A map opened with `getMap`, `getORMap`, `useMap` or `useORMap` after the client had
   connected stayed empty until the next connection, and a map without a live query on it got no changes
