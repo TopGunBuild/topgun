@@ -240,6 +240,7 @@ describe('Integration: Event Journal under a read policy (Rust Server)', () => {
  */
 describe('Integration: a journal subscription outlives its connection (Rust Server)', () => {
   const MAP = 'journal-orders';
+  const OTHER_MAP = 'journal-noise';
   const WAIT_MS = 20_000;
   let server: SpawnedServer | undefined;
   let proxy: CutProxy | undefined;
@@ -261,7 +262,7 @@ describe('Integration: a journal subscription outlives its connection (Rust Serv
 
   const isConnected = () => client!.getConnectionState() === SyncState.CONNECTED;
 
-  test('made before the connect; after a cut it brings new events, and a read the missed one', async () => {
+  test('made before the connect; after a cut it brings new events, and reads bring the missed ones', async () => {
     server = await spawnRustServer();
     const { port } = server;
     proxy = new CutProxy(port);
@@ -300,30 +301,59 @@ describe('Integration: a journal subscription outlives its connection (Rust Serv
     await waitUntil(isConnected, WAIT_MS);
     const k1 = await writeUntilSeen('k1');
 
-    // As the client reference advises: read from the last event seen, on CONNECTED.
-    let answer: Promise<JournalEvent[]> | undefined;
+    /**
+     * As the client reference has it, under "After a reconnect": what the server still holds after
+     * `last`, or `null` if the gap cannot be closed.
+     */
+    async function readMissed(last: JournalEvent, mapName?: string, limit = 1000) {
+      const missed: JournalEvent[] = [];
+      for (;;) {
+        const [first, ...rest] = await (mapName
+          ? journal.readMapEvents(mapName, last.sequence, limit)
+          : journal.readFrom(last.sequence, limit));
+        const [a, b] = [first?.timestamp, last.timestamp];
+        // Another event, or none: the server was restarted or no longer holds `last`.
+        if (a?.millis !== b.millis || a.counter !== b.counter || a.nodeId !== b.nodeId) return null;
+        missed.push(...rest);
+        if (rest.length < limit - 1) return missed;
+        // The answer was full: go on from its last event.
+        last = rest[rest.length - 1];
+      }
+    }
+
+    // On CONNECTED, in answers smaller than the gap.
+    let answers: Promise<(JournalEvent[] | null)[]> | undefined;
     const stopReading = client.onConnectionStateChange(({ to }) => {
-      if (to === SyncState.CONNECTED) answer = journal.readFrom(k1.sequence, 1000);
+      if (to !== SyncState.CONNECTED) return;
+      answers = Promise.all([readMissed(k1, MAP, 5), readMissed(k1, undefined, 5)]);
     });
     proxy.cut();
     await waitUntil(() => !isConnected(), WAIT_MS, 10);
-    await write(writer, MAP, 'k2');
+    const missed = Array.from({ length: 12 }, (_, n) => `k2-${n}`);
+    for (const key of missed) {
+      await write(writer, MAP, key);
+      await write(writer, OTHER_MAP, key);
+    }
     proxy.heal();
     await waitUntil(isConnected, WAIT_MS);
     const k3 = await writeUntilSeen('k3');
 
-    const [first, next] = await answer!;
-    expect([first.key, first.sequence, first.timestamp]).toEqual([
-      k1.key,
-      k1.sequence,
-      k1.timestamp,
-    ]);
-    expect(next.key).toBe('k2');
+    // An event written meanwhile may be in the answer too.
+    const [ofMap, ofAll] = (await answers!).map((events) =>
+      events!.filter(({ key }) => key.startsWith('k2')).map(({ mapName, key }) => [mapName, key]),
+    );
+    expect(ofMap).toEqual(missed.map((key) => [MAP, key]));
+    expect(ofAll).toEqual(
+      missed.flatMap((key) => [
+        [MAP, key],
+        [OTHER_MAP, key],
+      ]),
+    );
     // A second push of an event would come right behind the first.
     await waitForSync(300);
     expect(new Set(keys()).size).toBe(seen.length);
     expect(keys()).toEqual(expect.arrayContaining([k1.key, k3.key]));
-    expect(keys()).not.toContain('k2');
+    expect(keys().filter((key) => key.startsWith('k2'))).toEqual([]);
     stopReading();
 
     // A new server counts from 1 again: the number of k1 then belongs to another event.
@@ -337,6 +367,7 @@ describe('Integration: a journal subscription outlives its connection (Rust Serv
     const [other] = await journal.readFrom(k1.sequence, 1000);
     expect(other.sequence).toBe(k1.sequence);
     expect(other.timestamp).not.toEqual(k1.timestamp);
+    expect(await readMissed(k1, MAP)).toBeNull();
     await writeUntilSeen('k4');
   }, 120_000);
 });
