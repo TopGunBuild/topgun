@@ -214,6 +214,12 @@ describe('Integration: OR-Map push scoping during a forced-divergence walk', () 
 
     await first.close();
 
+    // A record of key B that the server acknowledged and then lost: the client pushes a
+    // key only if it holds something of it that the leaf does not list.
+    const list = `${MAP_NAME}:${KEY_B}`;
+    const lost = createORRecord('b4', 'lost-by-the-server');
+    await storage.put(list, [...(await storage.get(list)), lost]);
+
     // --- While the client is away, another writer changes key B on the server. ---
     // This is what makes the divergence real server state: the server's leaf for
     // key B now holds a tag the client has never seen, so the walk has to reach it.

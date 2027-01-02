@@ -521,7 +521,7 @@ describe('OR maps get no client-side expiry write', () => {
     engine.close();
     jest.useRealTimers();
 
-    // A leaf response that serves the tag live makes the handler push the key back.
+    // A leaf response that lists the key without the tag makes the handler push the key.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- captured frames have no fixed shape at the test boundary
     const sent: any[] = [];
     const handler = new ORMapSyncHandler({
@@ -542,7 +542,7 @@ describe('OR maps get no client-side expiry write', () => {
     });
     await handler.handleORMapSyncRespLeaf({
       mapName: 'tags',
-      entries: [{ key: 'k', records: [expired], tombstones: [] }],
+      entries: [{ key: 'k', records: [], tombstones: [] }],
     });
 
     const pushes = sent.filter((m) => m.type === 'ORMAP_PUSH_DIFF');
