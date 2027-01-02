@@ -889,7 +889,8 @@ import type { JournalEvent } from '@topgunbuild/core';
 const journal = client.getEventJournal();
 
 /** What the server still holds after `last`, or `null` if the gap cannot be closed. */
-async function readMissed(last: JournalEvent, mapName?: string, limit = 1000) {
+async function readMissed(last: JournalEvent, mapName?: string) {
+  const limit = 1000;
   const missed: JournalEvent[] = [];
   for (;;) {
     const [first, ...rest] = await (mapName
@@ -908,10 +909,19 @@ async function readMissed(last: JournalEvent, mapName?: string, limit = 1000) {
 let last: JournalEvent | undefined;
 journal.subscribe((event) => { last = event; }, { mapName: 'orders' });
 
+/** Where the gap that is still open begins. */
+let from: JournalEvent | undefined;
 client.onConnectionStateChange(async ({ to }) => {
-  if (to !== SyncState.CONNECTED || !last) return;
-  const missed = await readMissed(last, 'orders');
-  console.log(missed ?? 'events are missing for good');
+  if (to !== SyncState.CONNECTED) return;
+  from ??= last;
+  if (!from) return;
+  try {
+    const missed = await readMissed(from, 'orders');
+    from = undefined;
+    console.log(missed ?? 'events are missing for good');
+  } catch {
+    // No answer: the next CONNECTED reads from the same event.
+  }
 });
 ```
 
