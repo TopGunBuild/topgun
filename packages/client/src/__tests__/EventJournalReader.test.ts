@@ -344,6 +344,16 @@ describe('the listeners of journal events', () => {
     expect(calls).toEqual(keys);
   });
 
+  it('get an event of their own, which another listener cannot change', () => {
+    client.getEventJournal().subscribe((event) => {
+      event.mapName = 'changed';
+      event.key = 'changed';
+    });
+    const users = subscribe({ mapName: 'users' });
+    const key = write('users');
+    expect(users.keys).toEqual([key]);
+  });
+
   it('do not get an event during which another listener ended them', () => {
     let stop = (): void => undefined;
     client.getEventJournal().subscribe(() => stop());
@@ -372,20 +382,49 @@ it('a refreshed token does not send the journal subscriptions again', async () =
   expect(keys).toEqual([key]);
 });
 
+/** The handlers at the engine: of messages, and of changes of the connection state. */
+const handlers = () => {
+  const { messageListeners, stateMachine } = (
+    client as unknown as {
+      syncEngine: {
+        messageListeners: Set<unknown>;
+        stateMachine: { listeners: Set<unknown> };
+      };
+    }
+  ).syncEngine;
+  return { messages: messageListeners.size, states: stateMachine.listeners.size };
+};
+
+it('the journal of a client keeps one handler, whatever comes and goes', async () => {
+  build();
+  const without = handlers();
+  const one = { messages: without.messages + 1, states: without.states + 1 };
+  const stops = Array.from({ length: 10 }, () => subscribe().stop);
+  expect(handlers()).toEqual(one);
+
+  for (const count of [1, 2, 3]) {
+    await connected(count);
+    for (const stop of stops.splice(0, 5)) stop();
+    for (let n = 0; n < 5; n++) stops.push(subscribe().stop);
+    expect(handlers()).toEqual(one);
+    last().end();
+  }
+  await connected(4);
+  for (const stop of stops) stop();
+  expect(handlers()).toEqual(one);
+});
+
 it('a journal read that times out leaves no listener behind', async () => {
   build();
   await connected();
   const journal = client.getEventJournal();
-  const { messageListeners } = (
-    client as unknown as { syncEngine: { messageListeners: Set<unknown> } }
-  ).syncEngine;
-  const before = messageListeners.size;
+  const before = handlers().messages;
 
   for (const read of [() => journal.readFrom(1n), () => journal.readMapEvents('users')]) {
     const outcome = read().catch((error: Error) => error.message);
-    expect(messageListeners.size).toBe(before + 1);
+    expect(handlers().messages).toBe(before + 1);
     await pass(10_000);
     expect(await outcome).toBe('Journal read timeout');
-    expect(messageListeners.size).toBe(before);
+    expect(handlers().messages).toBe(before);
   }
 });

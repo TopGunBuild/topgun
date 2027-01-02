@@ -54,8 +54,9 @@ export class EventJournalReader {
     this.syncEngine = syncEngine;
     // Once and for good: taken off and put on again within an event, it would get that event twice.
     syncEngine.on('message', (message) => this.handleEvent(message));
-    // Each connection passes SYNCING once, when the server has admitted it. Its subscriptions
-    // ended with the one before. Who reads on CONNECTED, which follows, is then subscribed.
+    // Each connection passes SYNCING when the server has admitted it; the subscriptions ended with
+    // the connection before. Should it pass again, a second send of the same id does no harm.
+    // Who reads on CONNECTED, which follows, is then subscribed.
     syncEngine.onConnectionStateChange(({ to }) => {
       if (to !== SyncState.SYNCING) return;
       for (const id of this.subscriptions.keys()) this.sendSubscribe(id);
@@ -163,10 +164,11 @@ export class EventJournalReader {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a decoded message; narrowed by its type
   private handleEvent(message: any): void {
     if (message.type !== 'JOURNAL_EVENT') return;
-    const event = this.parseEvent(message.event);
     // Over a copy: a listener may subscribe, and would else get this event again and again.
     for (const [id, { listener, options }] of [...this.subscriptions]) {
       if (!this.subscriptions.has(id)) continue;
+      // Its own for each listener: one that changes it changes nothing for the next.
+      const event = this.parseEvent(message.event);
       if (options.mapName && event.mapName !== options.mapName) continue;
       if (options.types && !options.types.includes(event.type)) continue;
       try {
