@@ -938,29 +938,30 @@ describe('SyncEngine', () => {
   });
 
   describe('Garbage collection', () => {
-    test('should handle GC_PRUNE message for LWWMap', async () => {
+    test('a GC_PRUNE message drops no tombstone, and the client stays connected', async () => {
       syncEngine = new SyncEngine(config);
-      const hlc = syncEngine.getHLC();
-      const lwwMap = new LWWMap<string, any>(hlc);
+      const lwwMap = new LWWMap<string, any>(syncEngine.getHLC());
       syncEngine.registerMap('users', lwwMap);
-
-      // Add and remove item to create tombstone
       lwwMap.set('user1', { name: 'Alice' });
-      lwwMap.remove('user1');
-
-      mockStorage.getAllKeys.mockResolvedValue(['users:user1']);
+      const tombstone = lwwMap.remove('user1');
       await jest.runOnlyPendingTimersAsync();
 
       const ws = MockWebSocket.getLastInstance()!;
-      const olderThan = { millis: Date.now() + 10000, counter: 0, nodeId: 'gc' };
-
+      const warn = jest.spyOn(logger, 'warn');
       ws.simulateMessage({
         type: 'GC_PRUNE',
-        payload: { olderThan },
+        payload: { olderThan: { millis: Date.now() + 10_000, counter: 0, nodeId: 'gc' } },
       });
       await jest.runOnlyPendingTimersAsync();
 
-      // Tombstone should be pruned
+      expect(lwwMap.getRecord('user1')).toEqual(tombstone);
+      expect(tombstone.value).toBeNull();
+      expect(mockStorage.remove).not.toHaveBeenCalled();
+      expect(ws.readyState).toBe(MockWebSocket.OPEN);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      // It did arrive.
+      expect(warn).toHaveBeenCalledWith({ type: 'GC_PRUNE' }, 'Unhandled message type');
+      warn.mockRestore();
     });
 
     test('should handle SYNC_RESET_REQUIRED', async () => {

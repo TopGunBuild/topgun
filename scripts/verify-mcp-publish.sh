@@ -15,10 +15,10 @@
 # (default ws://localhost:8080). Use locally before `pnpm publish`.
 #
 # Background:
-# @topgunbuild/client@2.0.1 shipped with pino-pretty as a devDependency
-# but hard-required it as a pino transport target. `npx -y @topgunbuild/mcp-server`
-# crashed synchronously on require. This gate catches that class of bug
-# (package boots only when its devDeps are accidentally present).
+# @topgunbuild/client@2.0.1 had pino-pretty as a devDependency but required it
+# at run time, so `npx -y @topgunbuild/mcp-server` crashed on require. The client
+# no longer uses pino; the MCP server still does. This gate catches that class of
+# bug (package boots only when its devDeps are accidentally present).
 
 set -euo pipefail
 
@@ -67,7 +67,8 @@ echo "[4/5] Installing tarballs in sandbox (--omit=dev)…"
 cd "$SANDBOX_DIR"
 npm install --omit=dev --no-audit --no-fund --silent
 
-# Sanity: pino-pretty MUST NOT be present — that's the regression we're guarding against.
+# Sanity: pino-pretty MUST NOT be present. The client once required it at run time; the MCP server,
+# which still logs through pino, must not do the same.
 if /usr/bin/find node_modules -maxdepth 4 -name pino-pretty -type d | /usr/bin/grep -q .; then
   echo "FAIL: pino-pretty was installed in the sandbox. The package must not require it at runtime." >&2
   exit 1

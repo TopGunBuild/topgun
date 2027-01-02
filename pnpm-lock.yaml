@@ -579,16 +579,7 @@ importers:
       '@topgunbuild/core':
         specifier: workspace:^
         version: link:../core
-      idb:
-        specifier: ^8.0.3
-        version: 8.0.3
-      pino:
-        specifier: ^9.5.0
-        version: 9.14.0
     devDependencies:
-      pino-pretty:
-        specifier: ^13.1.2
-        version: 13.1.3
       typescript:
         specifier: ^5.0.0
         version: 5.9.3
@@ -598,12 +589,6 @@ importers:
       msgpackr:
         specifier: ^1.11.8
         version: 1.11.8
-      pino:
-        specifier: ^9.5.0
-        version: 9.14.0
-      sorted-btree:
-        specifier: ^2.1.0
-        version: 2.1.0
       zod:
         specifier: ^4.1.13
         version: 4.1.13
@@ -611,6 +596,9 @@ importers:
       fast-check:
         specifier: ^4.4.0
         version: 4.4.0
+      sorted-btree:
+        specifier: ^2.1.0
+        version: 2.1.0
       typescript:
         specifier: ^5.0.0
         version: 5.9.3
@@ -5153,9 +5141,6 @@ packages:
   idb@7.1.1:
     resolution: {integrity: sha512-gchesWBzyvGHRO9W8tzUWFDycow5gwjvFKfyV9FF32Y7F50yZMp7mP+T2mJIWFx49zicqyC4uefHM17o6xKIVQ==}
 
-  idb@8.0.3:
-    resolution: {integrity: sha512-LtwtVyVYO5BqRvcsKuB2iUMnHwPVByPCXFXOpuU96IZPPoPN6xjOGxZQ74pgSVVLQWtUOYgyeL4GE98BY5D3wg==}
-
   ieee754@1.2.1:
     resolution: {integrity: sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA==}
 
@@ -6440,10 +6425,6 @@ packages:
 
   pino@10.1.0:
     resolution: {integrity: sha512-0zZC2ygfdqvqK8zJIr1e+wT1T/L+LF6qvqvbzEQ6tiMAoTqEVK9a1K3YRu8HEUvGEvNqZyPJTtb2sNIoTkB83w==}
-    hasBin: true
-
-  pino@9.14.0:
-    resolution: {integrity: sha512-8OEwKp5juEvb/MjpIc4hjqfgCNysrS94RIOMXYvpYCdm/jglrKEiAYmiumbmGhCvs+IcInsphYDFwqrjr7398w==}
     hasBin: true
 
   pirates@4.0.7:
@@ -13053,8 +13034,6 @@ snapshots:
 
   idb@7.1.1: {}
 
-  idb@8.0.3: {}
-
   ieee754@1.2.1: {}
 
   ignore@5.3.2: {}
@@ -14971,20 +14950,6 @@ snapshots:
   pino-std-serializers@7.0.0: {}
 
   pino@10.1.0:
-    dependencies:
-      '@pinojs/redact': 0.4.0
-      atomic-sleep: 1.0.0
-      on-exit-leak-free: 2.1.2
-      pino-abstract-transport: 2.0.0
-      pino-std-serializers: 7.0.0
-      process-warning: 5.0.0
-      quick-format-unescaped: 4.0.4
-      real-require: 0.2.0
-      safe-stable-stringify: 2.5.0
-      sonic-boom: 4.2.0
-      thread-stream: 3.1.0
-
-  pino@9.14.0:
     dependencies:
       '@pinojs/redact': 0.4.0
       atomic-sleep: 1.0.0

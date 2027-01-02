@@ -66,6 +66,7 @@ export {
   DEFAULT_CLUSTER_CONFIG,
 };
 export { logger } from './utils/logger';
+export type { Logger, LogLevel, LogFn } from '@topgunbuild/core';
 
 // Change tracking exports
 export { ChangeTracker };

@@ -6,9 +6,10 @@
  * on the sources, where ts-jest settles how a CommonJS dependency is imported;
  * in the built ES module that is up to Node or the application's bundler.
  * Then bundles a client the way a browser application does, runs it, and fails
- * if the bundle is over budget or holds zod, which a client never calls.
+ * if the bundle is over budget or holds zod, which a client never calls, if one
+ * small import brings the client along, or if it does not load in a worker.
  * And checks what is published: which names core, client and react export, and
- * that core ships no module its entry point does not reach.
+ * that core and client ship no module their entry point does not reach.
  *
  * Needs `pnpm -r build`.
  */
@@ -16,17 +17,20 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createContext, runInContext } from 'node:vm';
 import { gzipSync } from 'node:zlib';
 
 process.env.LOG_LEVEL ??= 'error';
 const require = createRequire(import.meta.url);
 const PACKAGES = ['core', 'client', 'adapters', 'react', 'adapter-better-auth', 'schema'];
-// The size when this was set (78,191) plus 3%. Raise it only for a feature that is worth its bytes.
-const BUNDLE_BUDGET_GZIP = 80_500;
+// The size when this was set (71,013) plus 2.1%. Raise it only for a feature that is worth its bytes.
+const BUNDLE_BUDGET_GZIP = 72_500;
+// An application that imports one small class of the client pays for that class.
+const SMALL_IMPORT_BUDGET_GZIP = 1_000;
 
 const names = (text) => text.trim().split(/\s+/);
 // The indexed maps answer some queries wrongly, no server runs an entry processor or a resolver, and
-// none answers a full-text predicate.
+// none answers a full-text predicate. SortedMap serves only the unpublished query engine.
 const NOT_IN_CORE = names(`
   IndexedLWWMap IndexedORMap ORMapQueryResult ORMapSearchResult
   SimpleAttribute MultiValueAttribute simpleAttribute multiAttribute Attribute
@@ -54,12 +58,12 @@ const NOT_IN_CORE = names(`
   BuiltInResolvers ConflictResolverDefSchema validateResolverCode RESOLVER_FORBIDDEN_PATTERNS
   DEFAULT_RESOLVER_RATE_LIMITS compareHLCTimestamps deepMerge ConflictResolverDef ConflictResolverFn
   MergeContext MergeResult ResolverRateLimitConfig MergeRejection
-  MatchOptions
+  MatchOptions SortedMap
 `);
 // What the other packages import, the messages of the wire, and the full-text search.
 const CORE_VALUES = names(`
   DEFAULT_CIRCUIT_BREAKER_CONFIG DEFAULT_CONNECTION_POOL_CONFIG DEFAULT_PARTITION_ROUTER_CONFIG
-  HLC LWWMap ORMap ORMapMerkleTree PARTITION_COUNT PNCounterImpl Predicates SortedMap bytesToVector
+  HLC LWWMap ORMap ORMapMerkleTree PARTITION_COUNT PNCounterImpl Predicates bytesToVector
   compareCodePoints sameContent
   decodeBase64Url deserialize evaluatePredicate hashString serialize toStorable vectorToBytes
   EntryProcessRequestSchema EntryProcessBatchRequestSchema EntryProcessResponseSchema
@@ -144,13 +148,13 @@ async function liveQuery({ TopGunClient }) {
   if (keys !== 'a,b') throw new Error(`a live query showed [${keys}], expected [a,b]`);
 }
 
-async function bundledClient() {
+/** Bundles this source the way a browser application does. */
+async function bundle(contents, options = {}) {
   // The esbuild that built the packages, so the check needs no dependency of its own.
   const esbuild = createRequire(require.resolve('tsup'))('esbuild');
   const { outputFiles, metafile } = await esbuild.build({
     stdin: {
-      contents: `export { TopGunClient } from './client/dist/index.mjs';
-                 export { IDBAdapter } from './adapters/dist/index.mjs';`,
+      contents,
       resolveDir: fileURLToPath(new URL('../packages', import.meta.url)),
     },
     bundle: true,
@@ -163,9 +167,16 @@ async function bundledClient() {
     // Its warnings are about files outside node_modules, where an application has them.
     logLevel: 'error',
     write: false,
+    ...options,
   });
   const code = Buffer.from(outputFiles[0].contents);
-  const gzip = gzipSync(code, { level: 9 }).length;
+  return { code, gzip: gzipSync(code, { level: 9 }).length, metafile };
+}
+
+async function bundledClient() {
+  const { code, gzip, metafile } = await bundle(`
+    export { TopGunClient } from './client/dist/index.mjs';
+    export { IDBAdapter } from './adapters/dist/index.mjs';`);
   console.log(
     `     bundled client: ${code.length} bytes, ${gzip} gzip (budget ${BUNDLE_BUDGET_GZIP})`,
   );
@@ -177,12 +188,44 @@ async function bundledClient() {
   if (zod > 0) problems.push(`it holds ${zod} bytes of zod`);
   if (gzip > BUNDLE_BUDGET_GZIP)
     problems.push(`it is ${gzip - BUNDLE_BUDGET_GZIP} bytes over budget`);
-  // The bundle has the browser's logger, which the client picks by this global.
-  globalThis.window ??= globalThis;
   await liveQuery(await import(`data:text/javascript;base64,${code.toString('base64')}`)).catch(
     (err) => problems.push(`it does not run: ${err?.stack ?? err}`),
   );
   if (problems.length > 0) throw new Error(problems.join('; '));
+}
+
+/** A bundler drops unused code file by file, so this holds only while the client ships one per module. */
+async function smallImport() {
+  const { gzip } = await bundle(`export { BackpressureError } from './client/dist/index.mjs';`);
+  console.log(
+    `     BackpressureError alone: ${gzip} bytes gzip (budget ${SMALL_IMPORT_BUDGET_GZIP})`,
+  );
+  if (gzip >= SMALL_IMPORT_BUDGET_GZIP)
+    throw new Error('it brings other modules of the client along');
+}
+
+/** A worker has neither `window` nor `process`. The line goes the way the client's own lines go. */
+async function inAWorker() {
+  const { code } = await bundle(`export { TopGunClient, logger } from './client/dist/index.mjs';`, {
+    format: 'iife',
+    globalName: 'topgun',
+  });
+  const logged = [];
+  const context = createContext({
+    console: { warn: (...args) => logged.push(args) },
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    crypto,
+  });
+  runInContext(`${code}; topgun.logger.warn({ n: 1 }, 'a line');`, context);
+  if (runInContext('typeof topgun.TopGunClient', context) !== 'function')
+    throw new Error('it has no TopGunClient');
+  const lines = JSON.stringify(logged);
+  if (lines !== '[["[topgun]","a line",{"n":1}]]')
+    throw new Error(`the console got ${lines} for one warning`);
 }
 
 const FORMATS = [
@@ -227,13 +270,13 @@ async function packageExports(pkg, unwanted, values, types = []) {
  * The CommonJS file is built from `src/index.ts` alone, so its map names every
  * module the entry point reaches; the ES module is built file by file.
  */
-async function coreFiles() {
+async function packageFiles(pkg) {
   const sources = (map) =>
     JSON.parse(readFileSync(map, 'utf8')).sources.map((source) => resolve(dirname(map), source));
-  const reached = new Set(sources(join(dist('core'), 'index.js.map')));
-  const shipped = readdirSync(dist('core'), { recursive: true })
+  const reached = new Set(sources(join(dist(pkg), 'index.js.map')));
+  const shipped = readdirSync(dist(pkg), { recursive: true })
     .filter((file) => file.endsWith('.mjs.map'))
-    .flatMap((file) => sources(join(dist('core'), file)));
+    .flatMap((file) => sources(join(dist(pkg), file)));
   if (reached.size === 0 || shipped.length === 0) throw new Error('its source maps name no source');
   const extra = [...new Set(shipped)].filter((source) => !reached.has(source));
   if (extra.length > 0)
@@ -294,10 +337,13 @@ for (const [format, load] of FORMATS) {
 }
 for (const [what, check] of [
   ['bundled client', bundledClient],
+  ['one small import', smallImport],
+  ['client in a worker', inAWorker],
   ['exports of core', () => packageExports('core', NOT_IN_CORE, CORE_VALUES, CORE_TYPES)],
   ['exports of client', () => packageExports('client', NOT_IN_CLIENT, CLIENT_VALUES)],
   ['exports of react', () => packageExports('react', NOT_IN_REACT, REACT_VALUES)],
-  ['files of core', coreFiles],
+  ['files of core', () => packageFiles('core')],
+  ['files of client', () => packageFiles('client')],
   ['predicates of core', predicateMethods],
   ['methods of the client', clientMethods],
 ]) {

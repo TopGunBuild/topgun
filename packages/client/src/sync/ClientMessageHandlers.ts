@@ -15,7 +15,6 @@ import type {
   QueryUpdateMessage,
   ServerEventMessage,
   ServerBatchEventMessage,
-  GcPruneMessage,
   SearchRespPayload,
   SyncRespRootPayload,
   SyncRespBucketsPayload,
@@ -45,7 +44,6 @@ export interface MessageHandlerDelegates {
   handleQueryUpdate(message: QueryUpdateMessage): void;
   handleServerEvent(message: ServerEventMessage): Promise<void>;
   handleServerBatchEvent(message: ServerBatchEventMessage): Promise<void>;
-  handleGcPrune(message: GcPruneMessage): Promise<void>;
 }
 
 /**
@@ -138,7 +136,6 @@ export const CLIENT_MESSAGE_TYPES = [
   'TOPIC_MESSAGE',
   'LOCK_GRANTED',
   'LOCK_RELEASED',
-  'GC_PRUNE',
   'COUNTER_UPDATE',
   'COUNTER_RESPONSE',
   'SEARCH_RESP',
@@ -210,9 +207,6 @@ export function registerClientMessageHandlers(
       const { requestId, name, success } = msg.payload;
       managers.lockManager.handleLockReleased(requestId, name, success);
     },
-
-    // GC handler
-    GC_PRUNE: (msg) => delegates.handleGcPrune(msg),
 
     // COUNTER handlers
     COUNTER_UPDATE: (msg) => {
