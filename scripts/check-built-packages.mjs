@@ -13,8 +13,10 @@
  *
  * Needs `pnpm -r build`.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
@@ -297,6 +299,40 @@ async function clusterEntry() {
   if (problems.length > 0) throw new Error(problems.join('\n     '));
 }
 
+/** What an application compiles against is the packed package, under each way TypeScript looks it up. */
+async function packedTypes() {
+  const ts = require('typescript');
+  const root = mkdtempSync(join(tmpdir(), 'topgun-pack-'));
+  try {
+    const into = join(root, 'node_modules/@topgunbuild/client');
+    mkdirSync(into, { recursive: true });
+    const from = fileURLToPath(new URL('../packages/client', import.meta.url));
+    const packed = execFileSync(
+      'npm',
+      ['pack', '--json', '--ignore-scripts', '--pack-destination', root],
+      { cwd: from, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const [{ filename }] = JSON.parse(packed);
+    execFileSync('tar', ['-xzf', join(root, filename), '-C', into, '--strip-components=1']);
+    const problems = [];
+    for (const kind of ['Node10', 'Node16', 'NodeNext', 'Bundler']) {
+      for (const name of ['@topgunbuild/client', '@topgunbuild/client/cluster']) {
+        const { resolvedModule } = ts.resolveModuleName(
+          name,
+          join(root, 'app.ts'),
+          { moduleResolution: ts.ModuleResolutionKind[kind] },
+          ts.sys,
+        );
+        if (!/\.d\.m?ts$/.test(resolvedModule?.resolvedFileName ?? ''))
+          problems.push(`${kind} finds no types for ${name}`);
+      }
+    }
+    if (problems.length > 0) throw new Error(problems.join('\n     '));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 /**
  * The CommonJS file of an entry is built from that entry alone, so its map names every
  * module the entry reaches; the ES module is built file by file.
@@ -375,6 +411,7 @@ for (const [what, check] of [
   ['exports of react', () => packageExports('react', NOT_IN_REACT, REACT_VALUES)],
   ['files of core', () => packageFiles('core')],
   ['cluster entry of client', clusterEntry],
+  ['types of the packed client', packedTypes],
   ['files of client', () => packageFiles('client', ['index', 'cluster/index'])],
   ['predicates of core', predicateMethods],
   ['methods of the client', clientMethods],

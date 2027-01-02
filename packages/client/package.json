@@ -16,6 +16,13 @@
       "require": "./dist/cluster/index.js"
     }
   },
+  "typesVersions": {
+    "*": {
+      "cluster": [
+        "./dist/cluster/index.d.ts"
+      ]
+    }
+  },
   "files": [
     "dist"
   ],
