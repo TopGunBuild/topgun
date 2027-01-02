@@ -417,8 +417,11 @@ describe('a remove while the walk of an LWW map runs', () => {
 describe('an LWW map opened on an open connection', () => {
   const KEYS = ['a', 'k', 'z'];
 
-  /** The map of a device that has `KEYS` stored, as the server has them, opened while `held` waits. */
-  async function opened(held: (call: StorageCall) => boolean) {
+  /**
+   * The map of a device that has `KEYS` stored, as the server has them beside `more`, opened
+   * while `held` waits.
+   */
+  async function opened(held: (call: StorageCall) => boolean, more: string[] = []) {
     const disk = new Disk();
     const session = start(disk);
     for (const key of KEYS) {
@@ -426,6 +429,7 @@ describe('an LWW map opened on an open connection', () => {
       disk.kv.set(`m:${key}`, record);
       session.lww.merge(key, record);
     }
+    for (const key of more) session.lww.set(key, key);
     const server = serve(session);
     session.wire.admit();
     await server.run();
@@ -480,15 +484,14 @@ describe('an LWW map opened on an open connection', () => {
   });
 
   test('a connection lost during the load ends its walk: the next one sends an init and asks once', async () => {
-    const { session, server, hold, map } = await opened(firstRow);
-    session.lww.set('more', 1);
+    const { session, server, hold, map } = await opened(firstRow, ['more']);
     session.wire.lose();
     session.wire.admit();
     await server.run();
     expect(sentOf(session, 'SYNC_INIT')).toHaveLength(2);
     hold.open();
     await server.run();
-    expect(map.get('more')).toBe(1);
+    expect(map.get('more')).toBe('more');
     const requests = sentOf(session, LWW_BUCKET);
     expect(new Set(requests).size).toBe(requests.length);
     expect(walkOf(session)).toBeUndefined();
