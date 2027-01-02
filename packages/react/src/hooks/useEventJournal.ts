@@ -10,8 +10,6 @@ const EMPTY_EVENTS: JournalEvent[] = [];
  * Options for useEventJournal hook.
  */
 export interface UseEventJournalOptions {
-  /** Start from specific sequence */
-  fromSequence?: bigint;
   /** Filter by map name */
   mapName?: string;
   /** Filter by event types */
@@ -36,8 +34,6 @@ export interface UseEventJournalResult {
   clearEvents: () => void;
   /** Read historical events from sequence */
   readFrom: (sequence: bigint, limit?: number) => Promise<JournalEvent[]>;
-  /** Get latest sequence number */
-  getLatestSequence: () => Promise<bigint>;
   /** Whether the hook has asked for events. The server does not say if it refused. */
   isSubscribed: boolean;
 }
@@ -141,24 +137,15 @@ export function useEventJournal(options: UseEventJournalOptions = {}): UseEventJ
     [client],
   );
 
-  // Get latest sequence
-  const getLatestSequence = useCallback(async (): Promise<bigint> => {
-    if (!journalRef.current) {
-      journalRef.current = client.getEventJournal();
-    }
-    return journalRef.current.getLatestSequence();
-  }, [client]);
-
   // Serialize filter options for dependency comparison
   const filterKey = useMemo(
     () =>
       JSON.stringify({
         mapName: options.mapName,
         types: options.types,
-        fromSequence: options.fromSequence?.toString(),
         paused: options.paused,
       }),
-    [options.mapName, options.types, options.fromSequence, options.paused],
+    [options.mapName, options.types, options.paused],
   );
 
   useEffect(() => {
@@ -172,7 +159,6 @@ export function useEventJournal(options: UseEventJournalOptions = {}): UseEventJ
     journalRef.current = journal;
 
     const subscribeOptions: JournalSubscribeOptions = {
-      fromSequence: options.fromSequence,
       mapName: options.mapName,
       types: options.types,
     };
@@ -197,8 +183,8 @@ export function useEventJournal(options: UseEventJournalOptions = {}): UseEventJ
       setIsSubscribed(false);
       unsubscribe();
     };
-    // filterKey is the serialized form of the filter options (mapName/types/
-    // fromSequence/paused); the raw option fields are intentionally not listed.
+    // filterKey is the serialized form of the filter options (mapName/types/paused);
+    // the raw option fields are intentionally not listed.
   }, [client, filterKey, maxEvents, notifyEvents]);
 
   return useMemo(
@@ -207,9 +193,8 @@ export function useEventJournal(options: UseEventJournalOptions = {}): UseEventJ
       lastEvent,
       clearEvents,
       readFrom,
-      getLatestSequence,
       isSubscribed,
     }),
-    [events, lastEvent, clearEvents, readFrom, getLatestSequence, isSubscribed],
+    [events, lastEvent, clearEvents, readFrom, isSubscribed],
   );
 }

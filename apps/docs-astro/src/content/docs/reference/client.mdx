@@ -867,7 +867,7 @@ journal.subscribe(
 const events = await journal.readFrom(0n, 100);
 ```
 
-`EventJournalReader` methods: `readFrom(sequence, limit)`, `readMapEvents(...)`, `getLatestSequence()`, `subscribe(listener, options?)`.
+`EventJournalReader` methods: `readFrom(sequence, limit)`, `readMapEvents(...)`, `subscribe(listener, options?)`.
 
 The server records every applied mutation (`PUT`/`OR_ADD` → `PUT`, `REMOVE`/`OR_REMOVE` → `DELETE`) into an in-memory ring buffer and pushes it to active subscribers. Notes on current behavior:
 
